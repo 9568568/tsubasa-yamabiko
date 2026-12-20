@@ -6,10 +6,11 @@ SDK=$HOME/workspace/tools/android-sdk
 BT=$SDK/build-tools/35.0.0
 AJAR=$SDK/platforms/android-34/android.jar
 cd $HOME/workspace/yamabiko-android
-rm -rf build && mkdir -p build/res build/classes build/dex build/lib/arm64-v8a build/lib/armeabi-v7a
+rm -rf build && mkdir -p build/res build/gen build/classes build/dex build/lib/arm64-v8a build/lib/armeabi-v7a
 $BT/aapt2 compile --dir app/src/main/res -o build/res.zip 2>/dev/null || echo "" > build/empty.txt
-$BT/aapt2 link -o build/app-unsigned.apk -I $AJAR --manifest app/src/main/AndroidManifest.xml -A app/src/main/assets build/res.zip
-$HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar -d build/classes \
+$BT/aapt2 link -o build/app-unsigned.apk -I $AJAR --manifest app/src/main/AndroidManifest.xml -A app/src/main/assets --java build/gen build/res.zip
+javac -cp $AJAR -d build/classes $(find build/gen -name "*.java")
+$HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build/classes -d build/classes \
   app/src/main/java/com/hass/yamabiko/MainActivity.kt \
   app/src/main/java/com/hass/yamabiko/YamabikoVpnService.kt
 # dex: app classes + gomobile classes + kotlin stdlib
@@ -27,6 +28,6 @@ if [ ! -f yamabiko.keystore ]; then
 fi
 mkdir -p $HOME/workspace/your_files/yamabiko
 $BT/apksigner sign --ks yamabiko.keystore --ks-pass pass:yamabiko123 --key-pass pass:yamabiko123 \
-  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v1.apk build/app-aligned.apk
+  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v2.apk build/app-aligned.apk
 echo BUILD_OK
-ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v1.apk
+ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v2.apk

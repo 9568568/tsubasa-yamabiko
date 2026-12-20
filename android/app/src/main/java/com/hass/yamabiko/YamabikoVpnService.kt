@@ -16,21 +16,31 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 class YamabikoVpnService : VpnService() {
     @Volatile private var fd: ParcelFileDescriptor? = null
     @Volatile private var out: FileOutputStream? = null
-    @Volatile private var stopping = false
+    @Volatile private var generation = 0
+    @Volatile private var lastConfig: String? = null
+    @Volatile private var serverLabel = ""
     private val pending = ConcurrentLinkedQueue<ByteArray>()
+    private val lifecycleLock = Any()
 
     companion object {
         const val ACTION_STOP = "com.hass.yamabiko.STOP"
+        const val ACTION_RESTART = "com.hass.yamabiko.RESTART"
         @Volatile var status: String = "未连接"
+        @Volatile var running: Boolean = false
+        @Volatile var connectedAtMs: Long = 0
+        val upBytes = AtomicLong(0)
+        val downBytes = AtomicLong(0)
     }
 
     private val flow = object : PacketFlow {
         override fun writePacket(packet: ByteArray) {
+            downBytes.addAndGet(packet.size.toLong())
             val o = out
             if (o == null) {
                 if (pending.size < 512) pending.add(packet.copyOf())
@@ -45,18 +55,38 @@ class YamabikoVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopAll()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> { stopAll(); return START_NOT_STICKY }
+            ACTION_RESTART -> {
+                val cfg = lastConfig
+                if (cfg != null) {
+                    startForeground(1, notification("重启中…"))
+                    thread(name = "yamabiko-restart") { restart(cfg) }
+                }
+                return START_STICKY
+            }
         }
         val config = intent?.getStringExtra("config") ?: return START_NOT_STICKY
+        lastConfig = config
+        serverLabel = intent.getStringExtra("server") ?: ""
         startForeground(1, notification("连接中…"))
         status = "连接中…"
         thread(name = "yamabiko-start") { connect(config) }
         return START_STICKY
     }
 
+    private fun restart(config: String) {
+        synchronized(lifecycleLock) {
+            status = "重启中…"
+            teardownLocked()
+            // Give the core a moment to release its sockets.
+            try { Thread.sleep(600) } catch (_: Exception) {}
+        }
+        connect(config)
+    }
+
     private fun connect(config: String) {
+        val gen = synchronized(lifecycleLock) { ++generation }
         try {
             Mobile.setMemoryLimit(256)
             val stateDir = File(filesDir, "state").apply { mkdirs() }.absolutePath
@@ -73,71 +103,107 @@ class YamabikoVpnService : VpnService() {
             if (dns != null) for (i in 0 until dns.length()) builder.addDnsServer(dns.getString(i))
             // Routes: everything except the core's "outside" networks
             // (the server itself and, in split mode, direct networks).
+            // The server IP is in "outside", so the core's own wire sockets
+            // bypass the tunnel by route — no addDisallowedApplication,
+            // which also lets this app measure exit IP / proxy speed
+            // through the tunnel like any other app.
             val outside = mutableListOf<String>()
             val arr = s.optJSONArray("outside")
             if (arr != null) for (i in 0 until arr.length()) outside.add(arr.getString(i))
             for ((addr, prefix) in complementRoutes(outside)) builder.addRoute(addr, prefix)
             if (s.optBoolean("ipv6", true)) {
-                // Take IPv6 into the tunnel where the core refuses it, so
-                // apps fall back to IPv4 instead of leaking beside the VPN.
                 builder.addAddress("fd00::2", 64)
                 builder.addRoute("::", 0)
             }
-            // Our own sockets (the core's wire to the server, domestic DNS)
-            // bypass the VPN entirely: the Android equivalent of protect().
-            try { builder.addDisallowedApplication(packageName) } catch (e: Exception) {
-                Log.w("yamabiko", "addDisallowedApplication: $e")
-            }
             val pfd = builder.establish() ?: throw IllegalStateException("VPN 网卡建立失败（权限被拒？）")
-            fd = pfd
-            out = FileOutputStream(pfd.fileDescriptor)
-            // Flush anything the core sent before the adapter existed.
+            synchronized(lifecycleLock) {
+                if (gen != generation) { pfd.close(); return }
+                fd = pfd
+                out = FileOutputStream(pfd.fileDescriptor)
+            }
             while (true) {
                 val p = pending.poll() ?: break
                 flow.writePacket(p)
             }
+            upBytes.set(0); downBytes.set(0)
+            connectedAtMs = System.currentTimeMillis()
+            running = true
             status = "已连接"
-            startForeground(1, notification("已连接"))
-            pump(pfd)
+            startForeground(1, notification(connectedText()))
+            startTicker(gen)
+            pump(pfd, gen)
         } catch (e: Exception) {
             Log.e("yamabiko", "connect failed", e)
-            status = "失败：${e.message}"
-            try { Mobile.stopTunnel() } catch (_: Exception) {}
-            stopSelf()
+            if (gen == generation) {
+                status = "失败：${e.message}"
+                running = false
+                try { Mobile.stopTunnel() } catch (_: Exception) {}
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
-    private fun pump(pfd: ParcelFileDescriptor) {
+    private fun pump(pfd: ParcelFileDescriptor, gen: Int) {
         val input = FileInputStream(pfd.fileDescriptor)
         val buf = ByteArray(32767)
-        while (!stopping) {
+        while (gen == generation) {
             val n = try { input.read(buf) } catch (e: Exception) { -1 }
             if (n <= 0) break
+            upBytes.addAndGet(n.toLong())
             Mobile.inputPacket(buf.copyOf(n))
         }
-        if (!stopping) {
+        if (gen == generation && running) {
             status = "已断开" + Mobile.tunnelLastError().let { if (it.isEmpty()) "" else "：$it" }
             stopAll()
         }
     }
 
-    private fun stopAll() {
-        stopping = true
-        status = "未连接"
-        thread(name = "yamabiko-stop") {
-            try { Mobile.stopTunnel() } catch (_: Exception) {}
-        }
+    private fun teardownLocked() {
+        generation++
+        running = false
         try { fd?.close() } catch (_: Exception) {}
         fd = null; out = null
+        pending.clear()
+        try { Mobile.stopTunnel() } catch (_: Exception) {}
+    }
+
+    private fun stopAll() {
+        synchronized(lifecycleLock) { teardownLocked() }
+        status = "未连接"
+        connectedAtMs = 0
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onRevoke() = stopAll()
     override fun onDestroy() {
-        stopping = true
+        synchronized(lifecycleLock) { generation++; running = false }
         try { fd?.close() } catch (_: Exception) {}
         super.onDestroy()
+    }
+
+    private fun connectedText(): String {
+        val secs = if (connectedAtMs > 0) (System.currentTimeMillis() - connectedAtMs) / 1000 else 0
+        val dur = "%d:%02d:%02d".format(secs / 3600, (secs % 3600) / 60, secs % 60)
+        val srv = if (serverLabel.isEmpty()) "" else " $serverLabel"
+        return "已连接$srv · $dur · ↑${fmtBytes(upBytes.get())} ↓${fmtBytes(downBytes.get())}"
+    }
+
+    private fun startTicker(gen: Int) {
+        thread(name = "yamabiko-notif", isDaemon = true) {
+            val nm = getSystemService(NotificationManager::class.java)
+            while (gen == generation && running) {
+                try { Thread.sleep(2000) } catch (_: Exception) { break }
+                if (gen == generation && running) nm.notify(1, notification(connectedText()))
+            }
+        }
+    }
+
+    private fun actionIntent(action: String, code: Int): PendingIntent {
+        val i = Intent(this, YamabikoVpnService::class.java).setAction(action)
+        return PendingIntent.getService(this, code, i,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
     private fun notification(text: String): Notification {
@@ -151,11 +217,21 @@ class YamabikoVpnService : VpnService() {
         val b = Notification.Builder(this, "vpn")
         b.setContentTitle("yamabiko")
         b.setContentText(text)
-        b.setSmallIcon(android.R.drawable.stat_sys_warning)
+        b.setSmallIcon(R.drawable.ic_stat_vpn)
         b.setContentIntent(pi)
         b.setOngoing(true)
+        b.setOnlyAlertOnce(true)
+        b.addAction(Notification.Action.Builder(null, "停止", actionIntent(ACTION_STOP, 1)).build())
+        b.addAction(Notification.Action.Builder(null, "重启", actionIntent(ACTION_RESTART, 2)).build())
         return b.build()
     }
+}
+
+fun fmtBytes(n: Long): String = when {
+    n >= 1_000_000_000 -> "%.2fGB".format(n / 1e9)
+    n >= 1_000_000 -> "%.1fMB".format(n / 1e6)
+    n >= 1_000 -> "%.0fKB".format(n / 1e3)
+    else -> "${n}B"
 }
 
 /** IPv4 CIDRs covering 0.0.0.0/0 minus the given outside CIDRs. */

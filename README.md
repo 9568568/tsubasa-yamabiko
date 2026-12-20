@@ -6,7 +6,12 @@
 
 - [docs/详细整理.md](docs/详细整理.md)：机制、作者实测数据、客户端功能、手机端现状、风险与限制（基于 v1.0.0-rc.3，2026-12-20 整理）
 - [docs/服务端部署.md](docs/服务端部署.md)：Linux VPS 上部署 tsubasa-tun 服务端（systemd）的完整步骤
-- `android/`：yamabiko 安卓版源码（开发中，gomobile 核心 + Kotlin VpnService）
+- `android/`：yamabiko 安卓版源码（gomobile 核心 + Kotlin VpnService）
+
+## 安卓版
+
+- v1（1.0.0-rc.3-android1）：配置、启停、日志，国内直连/全局分流，真机 IPv4 实测连通
+- v2（1.0.0-rc.3-android2）：状态栏图标与前台通知（显示服务器/时长/累计流量，带停止/重启按钮）、主界面启动/停止/重启服务、出口 IP 与直通 IP 显示、隧道实时速率、代理测速（经隧道下载）与直通测速（绑底层网络绕过 VPN）对比
 
 ## 快速开始
 
