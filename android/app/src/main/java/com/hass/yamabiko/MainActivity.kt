@@ -12,12 +12,15 @@ import android.net.ConnectivityManager
 import android.net.TrafficStats
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.VpnService
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.InputType
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -57,6 +60,7 @@ class MainActivity : Activity() {
     private lateinit var restartBtn: Button
     private lateinit var latencyBtn: Button
     private lateinit var logView: TextView
+    private lateinit var keepAliveView: TextView
     private val handler = Handler(Looper.getMainLooper())
     private val logBuf = StringBuilder()
     private var lastUp = 0L
@@ -157,6 +161,21 @@ class MainActivity : Activity() {
                 "直连本地网络，连着 VPN 也能访问路由器与局域网设备；隧道自身网段仍走隧道。"
             textSize = 12f
         })
+        // 后台保活（v8）：国产 ROM 锁屏清理/省电杀后台会让状态栏图标消失、
+        // 隧道断开。入口引导忽略电池优化 + 自启动/后台运行设置。
+        keepAliveView = TextView(this).apply { textSize = 13f }
+        root.addView(keepAliveView)
+        root.addView(Button(this).apply {
+            text = "后台保活设置（防锁屏杀后台）"
+            setOnClickListener { keepAliveDialog() }
+        })
+        root.addView(TextView(this).apply {
+            text = "锁屏后图标消失/断连多是系统省电杀后台：请在保活设置里允许忽略电池优化，" +
+                "并在系统设置中给 yamabiko 开「自启动」和「允许后台运行」" +
+                "（OPPO/ColorOS：设置 → 应用 → yamabiko → 耗电管理 → 允许后台运行；" +
+                "自启动在 设置 → 应用 → 自启动管理，或手机管家 → 权限隐私 → 自启动管理）。"
+            textSize = 12f
+        })
         root.addView(Button(this).apply {
             text = "刷新 IP"
             setOnClickListener { refreshIps() }
@@ -239,6 +258,9 @@ class MainActivity : Activity() {
         override fun run() {
             val running = YamabikoVpnService.running
             statusView.text = "状态：${YamabikoVpnService.status}"
+            keepAliveView.text = if (isIgnoringBatteryOptimizations())
+                "后台保活：已忽略电池优化 ✓（仍建议开自启动/允许后台运行）"
+            else "后台保活：未忽略电池优化，锁屏可能被杀后台 ✗ 点下方按钮设置"
             connectBtn.text = if (running) "停止" else "启动"
             val now = System.currentTimeMillis()
             val up = YamabikoVpnService.upBytes.get()
@@ -368,6 +390,75 @@ class MainActivity : Activity() {
 
     private fun updateSpeedView() {
         speedView.text = "代理速度：$proxySpeed\n直通速度：$directSpeed"
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean = try {
+        val pm = getSystemService(PowerManager::class.java)
+        pm != null && pm.isIgnoringBatteryOptimizations(packageName)
+    } catch (_: Exception) { false }
+
+    /** 后台保活设置（v8）：忽略电池优化（标准入口）/ 应用详情（耗电管理、
+     *  自启动等 ROM 设置都在里面）/ ColorOS 自启动管理（尽力直达，失败回退）。 */
+    private fun keepAliveDialog() {
+        val items = arrayOf(
+            if (isIgnoringBatteryOptimizations()) "忽略电池优化（已允许 ✓）"
+            else "请求忽略电池优化（推荐）",
+            "打开应用详情设置（耗电管理/后台运行）",
+            "打开自启动管理（OPPO/ColorOS，尽力直达）")
+        AlertDialog.Builder(this)
+            .setTitle("后台保活设置")
+            .setMessage("锁屏后状态栏图标消失、隧道断开，通常是系统省电杀后台。" +
+                "请依次：① 允许忽略电池优化；② 在应用详情的耗电管理里选「允许后台运行」" +
+                "（OPPO/ColorOS：设置 → 应用 → yamabiko → 耗电管理）；" +
+                "③ 开自启动（设置 → 应用 → 自启动管理，或手机管家 → 权限隐私 → 自启动管理）。")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> requestIgnoreBatteryOptimizations()
+                    1 -> openAppDetails()
+                    2 -> openAutoStartSettings()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun requestIgnoreBatteryOptimizations() {
+        if (isIgnoringBatteryOptimizations()) {
+            Toast.makeText(this, "已忽略电池优化", Toast.LENGTH_SHORT).show(); return
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                .setData(Uri.parse("package:$packageName")))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) { openAppDetails() }
+        }
+    }
+
+    private fun openAppDetails() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:$packageName")))
+        } catch (e: Exception) {
+            Toast.makeText(this, "打开设置失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openAutoStartSettings() {
+        // ColorOS 自启动管理入口在不同版本位置不同，逐个尝试，失败回退应用详情。
+        val candidates = listOf(
+            "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+            "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
+            "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity")
+        for ((pkg, cls) in candidates) {
+            try {
+                startActivity(Intent().setClassName(pkg, cls)); return
+            } catch (_: Exception) { /* 试下一个 */ }
+        }
+        Toast.makeText(this, "未找到自启动管理入口，已打开应用详情，请在里面找耗电管理/自启动",
+            Toast.LENGTH_LONG).show()
+        openAppDetails()
     }
 
     private fun prefs() = getSharedPreferences("config", MODE_PRIVATE)

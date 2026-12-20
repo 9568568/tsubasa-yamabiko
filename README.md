@@ -20,6 +20,8 @@
 
 - v7（1.0.0-rc.3-android7）：局域网直连开关（默认开，持久化，连接中切换自动重启服务生效）——私有网段 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、链路本地 169.254.0.0/16、组播 224.0.0.0/4 及 IPv6 本地链路 fe80::/10、ULA fc00::/7 不进隧道，连着 VPN 也能访问路由器（192.168.x.x）与局域网设备；实现为把局域网网段并入核心 outside 排除表算补集 addRoute（兼容 minSdk 26），隧道自身网段（10.9.0.0/24、fd00::/64）单独保留进隧道；通知展开显示局域网直连开/关
 
+- v8（1.0.0-rc.3-android8）：修「锁屏后状态栏图标消失」——通知渠道换新 ID（`vpn_status_v8`）升为 IMPORTANCE_DEFAULT（无声无震，旧 LOW 静默渠道删除，已建渠道 importance 改不了故换 ID），通知与渠道锁屏可见性设为 VISIBILITY_PUBLIC、类别 CATEGORY_SERVICE、Android 12+ 前台服务通知立即显示（FOREGROUND_SERVICE_IMMEDIATE），渠道只建一次、每 2 秒同 ID 更新；状态栏小图标改单色白色剪影+透明镂空（旧图标黑色填充在状态栏只认 alpha 会压成实心块），桌面图标拆为独立资源；前台服务补 Android 14 specialUse 权限与子类型声明，startForeground 带类型参数；服务被杀后 START_STICKY 空 intent 自恢复（上次会话持久化，VPN 授权被撤销或用户主动停止时不恢复、不死循环）；界面新增「后台保活设置」入口与状态行（请求忽略电池优化、应用详情耗电管理、OPPO/ColorOS 自启动管理尽力直达，并附文字路径引导）
+
 ## 桌面客户端（Windows/macOS/Linux）
 
 Release `desktop-v6` 提供命令行客户端（核心 v1.0.0-rc.3）：windows/amd64、darwin/arm64、darwin/amd64、linux/amd64、linux/arm64，每包含二进制、示例配置与中文说明。不含 Flutter 图形面板（需在对应平台用 Flutter 构建）；Linux amd64 已实测，Windows/macOS 交叉编译未实测。TUN 模式需管理员/root，SOCKS 模式免管理员。

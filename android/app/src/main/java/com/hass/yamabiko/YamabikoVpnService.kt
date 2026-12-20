@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -44,6 +45,12 @@ class YamabikoVpnService : VpnService() {
 
     companion object {
         const val ACTION_STOP = "com.hass.yamabiko.STOP"
+        /** v8 新渠道：旧 "vpn" 渠道是 IMPORTANCE_LOW（静默类），锁屏上易被
+         *  系统/国产 ROM 收起、状态栏图标不显示；已建渠道 importance 改不了，
+         *  故换新 ID 建 IMPORTANCE_DEFAULT 渠道（无声无震），并删旧渠道。 */
+        const val CHANNEL_ID = "vpn_status_v8"
+        const val OLD_CHANNEL_ID = "vpn"
+        const val NOTIF_ID = 1
         const val ACTION_RESTART = "com.hass.yamabiko.RESTART"
         @Volatile var status: String = "未连接"
         @Volatile var running: Boolean = false
@@ -72,25 +79,78 @@ class YamabikoVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> { stopAll(); return START_NOT_STICKY }
+            ACTION_STOP -> { clearPersistedSession(); stopAll(); return START_NOT_STICKY }
             ACTION_RESTART -> {
-                val cfg = lastConfig
+                val cfg = lastConfig ?: persistedConfig()
                 if (cfg != null) {
-                    startForeground(1, notification("重启中…"))
+                    lastConfig = cfg
+                    startForegroundTyped(notification("重启中…"))
                     thread(name = "yamabiko-restart") { restart(cfg) }
                 }
                 return START_STICKY
             }
         }
-        val config = intent?.getStringExtra("config") ?: return START_NOT_STICKY
+        val config = intent?.getStringExtra("config")
+        if (config == null) {
+            // v8 自恢复：服务被系统/省电策略杀掉后，START_STICKY 会以空
+            // intent 重拉服务。此前这里直接 START_NOT_STICKY 退出，锁屏后
+            // 图标与隧道一起消失且不回来。现从持久化的上次会话恢复；
+            // VPN 授权已被撤销（prepare 非空）时不死循环，直接退出。
+            val saved = persistedConfig()
+            if (saved == null) return START_NOT_STICKY
+            if (prepare(this) != null) {
+                Log.w("yamabiko", "VPN 授权已撤销，不自恢复")
+                status = "未连接（VPN 授权已撤销）"
+                return START_NOT_STICKY
+            }
+            lastConfig = saved
+            serverLabel = getSharedPreferences("config", MODE_PRIVATE)
+                .getString("lastServerLabel", "") ?: ""
+            startForegroundTyped(notification("恢复连接中…"))
+            status = "恢复连接中…"
+            thread(name = "yamabiko-recover") { connect(saved) }
+            return START_STICKY
+        }
         val wasActive = running || fd != null
         lastConfig = config
         serverLabel = intent.getStringExtra("server") ?: ""
-        startForeground(1, notification(if (wasActive) "切换节点，重启中…" else "连接中…"))
+        persistSession(config, serverLabel)
+        startForegroundTyped(notification(if (wasActive) "切换节点，重启中…" else "连接中…"))
         status = if (wasActive) "切换节点，重启中…" else "连接中…"
         // 已连接时收到新配置（切换节点）：先拆旧隧道再连新节点。
         thread(name = "yamabiko-start") { if (wasActive) restart(config) else connect(config) }
         return START_STICKY
+    }
+
+    /** Android 14+ startForeground 须带与 manifest 一致的类型参数
+     *  （specialUse，API 34 常量）；低版本走无类型重载。 */
+    private fun startForegroundTyped(n: Notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, n)
+        }
+    }
+
+    /** 持久化上次会话（应用私有 SharedPreferences，与节点密码同级存放），
+     *  供被杀后 START_STICKY 空 intent 自恢复；用户主动停止/授权撤销时清除。 */
+    private fun persistSession(config: String, label: String) {
+        getSharedPreferences("config", MODE_PRIVATE).edit()
+            .putString("lastConfig", config)
+            .putString("lastServerLabel", label)
+            .putBoolean("wantRunning", true).apply()
+    }
+
+    private fun persistedConfig(): String? {
+        val prefs = getSharedPreferences("config", MODE_PRIVATE)
+        if (!prefs.getBoolean("wantRunning", false)) return null
+        return prefs.getString("lastConfig", null)
+    }
+
+    private fun clearPersistedSession() {
+        getSharedPreferences("config", MODE_PRIVATE).edit()
+            .putBoolean("wantRunning", false)
+            .remove("lastConfig").remove("lastServerLabel").apply()
     }
 
     private fun restart(config: String) {
@@ -175,7 +235,7 @@ class YamabikoVpnService : VpnService() {
             connectedAtMs = System.currentTimeMillis()
             running = true
             status = "已连接"
-            startForeground(1, connectedNotification())
+            startForegroundTyped(connectedNotification())
             startTicker(gen)
             pump(pfd, gen)
         } catch (e: Exception) {
@@ -222,7 +282,7 @@ class YamabikoVpnService : VpnService() {
         stopSelf()
     }
 
-    override fun onRevoke() = stopAll()
+    override fun onRevoke() { clearPersistedSession(); stopAll() }
     override fun onDestroy() {
         synchronized(lifecycleLock) { generation++; running = false }
         try { fd?.close() } catch (_: Exception) {}
@@ -266,7 +326,7 @@ class YamabikoVpnService : VpnService() {
             val nm = getSystemService(NotificationManager::class.java)
             while (gen == generation && running) {
                 try { Thread.sleep(2000) } catch (_: Exception) { break }
-                if (gen == generation && running) nm.notify(1, connectedNotification())
+                if (gen == generation && running) nm.notify(NOTIF_ID, connectedNotification())
             }
         }
     }
@@ -277,15 +337,35 @@ class YamabikoVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
-    private fun notification(text: String, bigText: String? = null): Notification {
+    @Volatile private var channelReady = false
+
+    /** 渠道只建一次（每 2 秒刷新通知时不重建，避免无谓调用与降级风险）：
+     *  IMPORTANCE_DEFAULT 保证状态栏图标与锁屏通知正常显示（MIN/LOW 静默类
+     *  在锁屏上会被收起），同时关声音/震动/呼吸灯保持安静；锁屏可见性
+     *  VISIBILITY_PUBLIC。旧 LOW 渠道 "vpn" 删除。 */
+    private fun ensureChannel() {
+        if (channelReady) return
         val nm = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(
-                NotificationChannel("vpn", "yamabiko VPN", NotificationManager.IMPORTANCE_LOW))
+        try { nm.deleteNotificationChannel(OLD_CHANNEL_ID) } catch (_: Exception) {}
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val ch = NotificationChannel(CHANNEL_ID, "yamabiko VPN 连接状态",
+                NotificationManager.IMPORTANCE_DEFAULT)
+            ch.description = "VPN 连接状态、网速与启停按钮（锁屏可见）"
+            ch.setSound(null, null)
+            ch.enableVibration(false)
+            ch.enableLights(false)
+            ch.setShowBadge(false)
+            ch.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            nm.createNotificationChannel(ch)
         }
+        channelReady = true
+    }
+
+    private fun notification(text: String, bigText: String? = null): Notification {
+        ensureChannel()
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE)
-        val b = Notification.Builder(this, "vpn")
+        val b = Notification.Builder(this, CHANNEL_ID)
         val title = if (serverLabel.isEmpty()) "yamabiko $APP_VERSION · $APP_VERSION_NAME"
             else "yamabiko $APP_VERSION · $serverLabel"
         b.setContentTitle(title)
@@ -297,6 +377,16 @@ class YamabikoVpnService : VpnService() {
         b.setContentIntent(pi)
         b.setOngoing(true)
         b.setOnlyAlertOnce(true)
+        // 锁屏完整显示（默认 PRIVATE 在锁屏只显示图标+隐藏内容，部分 ROM
+        // 连图标一起收起）；CATEGORY_SERVICE 表明是前台服务常驻通知。
+        b.setVisibility(Notification.VISIBILITY_PUBLIC)
+        b.setCategory(Notification.CATEGORY_SERVICE)
+        b.setShowWhen(true)
+        if (connectedAtMs > 0) b.setWhen(connectedAtMs)
+        // Android 12+ 默认延迟展示前台服务通知，IMMEDIATE 立即显示。
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
         b.addAction(Notification.Action.Builder(null, "停止", actionIntent(ACTION_STOP, 1)).build())
         b.addAction(Notification.Action.Builder(null, "重启", actionIntent(ACTION_RESTART, 2)).build())
         return b.build()
