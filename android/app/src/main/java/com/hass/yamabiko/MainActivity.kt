@@ -2,6 +2,10 @@ package com.hass.yamabiko
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -49,6 +53,7 @@ class MainActivity : Activity() {
     private lateinit var speedView: TextView
     private lateinit var connectBtn: Button
     private lateinit var restartBtn: Button
+    private lateinit var latencyBtn: Button
     private lateinit var logView: TextView
     private val handler = Handler(Looper.getMainLooper())
     private val logBuf = StringBuilder()
@@ -140,9 +145,17 @@ class MainActivity : Activity() {
             addView(Button(this@MainActivity).apply {
                 text = "删除当前节点"; setOnClickListener { deleteNode() } })
         })
-        root.addView(Button(this).apply {
+        latencyBtn = Button(this).apply {
             text = "测试延迟（全部节点）"
             setOnClickListener { testLatencies() }
+        }
+        root.addView(latencyBtn)
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(Button(this@MainActivity).apply {
+                text = "导出节点"; setOnClickListener { exportNodes() } })
+            addView(Button(this@MainActivity).apply {
+                text = "导入节点"; setOnClickListener { importNodesDialog() } })
         })
         root.addView(TextView(this).apply {
             text = "延迟：ICMP ping 3 次平均，ping 不通回退 TCP 连接计时（标注 TCP）。" +
@@ -208,6 +221,10 @@ class MainActivity : Activity() {
 
     /** Underlying (non-VPN) network, for direct measurements. */
     private fun directNetwork(): Network? {
+        return try { directNetworkInner() } catch (_: Exception) { null }
+    }
+
+    private fun directNetworkInner(): Network? {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return null
         for (n in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(n) ?: continue
@@ -349,30 +366,51 @@ class MainActivity : Activity() {
     @Volatile private var testingLatency = false
     @Volatile private var testingLatencyNode: Node? = null
 
-    /** 一键测全部节点延迟：ICMP ping 优先，失败回退绑底层网络的 TCP 连接计时。 */
+    /** 一键测全部节点延迟：ICMP ping 优先，失败回退绑底层网络的 TCP 连接计时。
+     *  v6 修崩溃：整个后台线程与每节点都加异常保护（此前任一未捕获异常
+     *  如并发改节点列表的 ConcurrentModificationException、ping 输出并发读
+     *  StringBuilder、directNetwork 抛错，都会直接杀掉 App 界面消失）；
+     *  测试期间禁用按钮防重复点；保存时用快照副本避免与 UI 并发改列表。 */
     private fun testLatencies() {
         if (testingLatency) return
-        persistEditor()
+        try { persistEditor() } catch (_: Exception) {}
         testingLatency = true
+        latencyBtn.isEnabled = false
+        latencyBtn.text = "测试延迟中…"
         if (YamabikoVpnService.running) {
             Toast.makeText(this, "VPN 连接中：ping 可能走隧道，延迟仅供参考，建议断开再测",
                 Toast.LENGTH_LONG).show()
         }
-        val snapshot = nodes.toList()
+        val snapshot = try { nodes.toList() } catch (_: Exception) { emptyList() }
         thread(name = "yamabiko-latency") {
-            for (n in snapshot) {
-                testingLatencyNode = n
-                handler.post { refreshNodeList() }
-                val (ms, kind) = measureLatency(n.server)
-                n.latencyMs = ms; n.latencyKind = kind
-                saveNodes(prefs(), nodes, currentNode)
-                handler.post { refreshNodeList() }
-            }
-            testingLatencyNode = null
-            testingLatency = false
-            handler.post {
-                refreshNodeList()
-                Toast.makeText(this, "延迟测试完成", Toast.LENGTH_SHORT).show()
+            try {
+                for (n in snapshot) {
+                    try {
+                        testingLatencyNode = n
+                        handler.post { try { refreshNodeList() } catch (_: Exception) {} }
+                        val (ms, kind) = try { measureLatency(n.server) }
+                            catch (_: Exception) { -2L to "超时" }
+                        n.latencyMs = ms; n.latencyKind = kind
+                        try { saveNodes(prefs(), snapshot, currentNode.coerceIn(0, maxOf(0, snapshot.size - 1))) }
+                        catch (_: Exception) {}
+                    } catch (_: Exception) {
+                        try { n.latencyMs = -2; n.latencyKind = "超时" } catch (_: Exception) {}
+                    }
+                    handler.post { try { refreshNodeList() } catch (_: Exception) {} }
+                }
+            } catch (_: Exception) {
+                // 绝不让延迟测试杀掉界面
+            } finally {
+                testingLatencyNode = null
+                testingLatency = false
+                handler.post {
+                    try {
+                        refreshNodeList()
+                        latencyBtn.isEnabled = true
+                        latencyBtn.text = "测试延迟（全部节点）"
+                        Toast.makeText(this, "延迟测试完成", Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {}
+                }
             }
         }
     }
@@ -393,13 +431,13 @@ class MainActivity : Activity() {
         return try {
             val proc = ProcessBuilder(bin, "-c", "3", "-W", "2", "-i", "0.3", host)
                 .redirectErrorStream(true).start()
-            val out = StringBuilder()
+            val out = StringBuffer()
             val reader = thread(name = "yamabiko-ping-io") {
                 try { proc.inputStream.bufferedReader().forEachLine { out.append(it).append('\n') } }
                 catch (_: Exception) {}
             }
             if (!proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly()
-            reader.join(1000)
+            reader.join(3000)
             val times = Regex("time[=<]([0-9.]+)\\s*ms").findAll(out)
                 .mapNotNull { it.groupValues[1].toDoubleOrNull() }.toList()
             if (times.isEmpty()) null else times.average().toLong().coerceAtLeast(1)
@@ -408,6 +446,10 @@ class MainActivity : Activity() {
 
     /** TCP 连接计时回退：绑底层非 VPN 网络，连 22222/443，成功端口测 3 次取平均。 */
     private fun tcpLatency(host: String): Long? {
+        return try { tcpLatencyInner(host) } catch (_: Exception) { null }
+    }
+
+    private fun tcpLatencyInner(host: String): Long? {
         val net = directNetwork()
         val addr = try {
             if (net != null) net.getAllByName(host).firstOrNull() else java.net.InetAddress.getByName(host)
@@ -426,6 +468,103 @@ class MainActivity : Activity() {
             if (samples.isNotEmpty()) return samples.average().toLong().coerceAtLeast(1)
         }
         return null
+    }
+
+
+    /** 导出全部节点为 JSON：复制剪贴板 + 分享。含密码，提醒勿外泄。 */
+    private fun exportNodes() {
+        try {
+            persistEditor()
+            val arr = org.json.JSONArray()
+            for (n in nodes) arr.put(n.toJson())
+            val root = org.json.JSONObject()
+                .put("app", "yamabiko").put("version", 1).put("nodes", arr)
+            val text = root.toString(2)
+            val input = EditText(this).apply {
+                setText(text); setSelectAllOnFocus(true)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                minLines = 6; maxLines = 14
+            }
+            AlertDialog.Builder(this)
+                .setTitle("导出节点（${nodes.size} 个）")
+                .setMessage("导出内容含节点密码，请勿外泄。")
+                .setView(input)
+                .setPositiveButton("复制到剪贴板") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("yamabiko-nodes", text))
+                    Toast.makeText(this, "已复制 ${nodes.size} 个节点", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("分享") { _, _ ->
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "yamabiko 节点导出")
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    startActivity(Intent.createChooser(intent, "分享节点"))
+                }
+                .setNegativeButton("关闭", null)
+                .show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 导入节点：粘贴 JSON，追加到列表，同名自动改名。 */
+    private fun importNodesDialog() {
+        val input = EditText(this).apply {
+            hint = "粘贴导出的 JSON（或节点数组）"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 6; maxLines = 14
+        }
+        AlertDialog.Builder(this)
+            .setTitle("导入节点")
+            .setMessage("粘贴导出 JSON，追加到节点列表，同名自动改名。")
+            .setView(input)
+            .setPositiveButton("导入") { _, _ -> doImport(input.text.toString()) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun doImport(raw: String) {
+        try {
+            val text = raw.trim()
+            if (text.isEmpty()) { Toast.makeText(this, "导入失败：内容为空", Toast.LENGTH_LONG).show(); return }
+            val arr: org.json.JSONArray = when {
+                text.startsWith("[") -> org.json.JSONArray(text)
+                text.startsWith("{") -> {
+                    val o = org.json.JSONObject(text)
+                    o.optJSONArray("nodes") ?: throw IllegalArgumentException("JSON 里没有 nodes 数组")
+                }
+                else -> throw IllegalArgumentException("不是 JSON 格式")
+            }
+            if (arr.length() == 0) { Toast.makeText(this, "导入失败：没有节点", Toast.LENGTH_LONG).show(); return }
+            persistEditor()
+            var added = 0; var skipped = 0
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i)
+                if (o == null) { skipped++; continue }
+                val n = Node.fromJson(o)
+                if (n.server.isBlank()) { skipped++; continue }
+                var name = n.name.ifBlank { "导入节点" }
+                if (nodes.any { it.name == name }) {
+                    var k = 2
+                    while (nodes.any { it.name == "$name-$k" }) k++
+                    name = "$name-$k"
+                }
+                n.name = name
+                n.latencyMs = -1; n.latencyKind = ""
+                nodes.add(n); added++
+            }
+            if (added == 0) {
+                Toast.makeText(this, "导入失败：$skipped 条无效（缺服务器地址）", Toast.LENGTH_LONG).show(); return
+            }
+            saveNodes(prefs(), nodes, currentNode)
+            refreshNodeList()
+            Toast.makeText(this, "已导入 $added 个节点" + if (skipped > 0) "，跳过 $skipped 条无效" else "",
+                Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun selectNode(i: Int, restartIfRunning: Boolean) {
