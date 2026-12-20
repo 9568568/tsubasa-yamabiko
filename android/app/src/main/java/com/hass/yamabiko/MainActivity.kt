@@ -8,6 +8,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -24,6 +25,8 @@ import android.widget.TextView
 import android.widget.Toast
 import mobile.Mobile
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import kotlin.concurrent.thread
 
@@ -136,6 +139,15 @@ class MainActivity : Activity() {
                 text = "新增节点"; setOnClickListener { addNode() } })
             addView(Button(this@MainActivity).apply {
                 text = "删除当前节点"; setOnClickListener { deleteNode() } })
+        })
+        root.addView(Button(this).apply {
+            text = "测试延迟（全部节点）"
+            setOnClickListener { testLatencies() }
+        })
+        root.addView(TextView(this).apply {
+            text = "延迟：ICMP ping 3 次平均，ping 不通回退 TCP 连接计时（标注 TCP）。" +
+                "VPN 连接中 ping 可能走隧道，建议断开 VPN 再测。"
+            textSize = 12f
         })
         val cur = nodes[currentNode]
         nodeName = field("节点名称", cur.name)
@@ -302,14 +314,118 @@ class MainActivity : Activity() {
         fec.isChecked = n.fec; obfs.isChecked = n.obfs; chinaDirect.isChecked = n.chinaDirect
     }
 
+    private fun latencyLabel(n: Node): Pair<String, Int> = when {
+        testingLatencyNode === n -> "测试中…" to Color.GRAY
+        n.latencyMs == -2L -> "超时" to Color.rgb(198, 40, 40)
+        n.latencyMs < 0 -> "未测" to Color.GRAY
+        else -> {
+            val c = when {
+                n.latencyMs < 100 -> Color.rgb(46, 125, 50)
+                n.latencyMs <= 250 -> Color.rgb(230, 150, 0)
+                else -> Color.rgb(198, 40, 40)
+            }
+            "${n.latencyMs}ms ${n.latencyKind}" to c
+        }
+    }
+
     private fun refreshNodeList() {
         nodeListView.removeAllViews()
         for ((i, n) in nodes.withIndex()) {
-            nodeListView.addView(Button(this).apply {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(Button(this).apply {
                 text = (if (i == currentNode) "● " else "○ ") + "${n.name}  ${n.server}:${n.port}"
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
                 setOnClickListener { selectNode(i, restartIfRunning = true) }
             })
+            val (label, color) = latencyLabel(n)
+            row.addView(TextView(this).apply {
+                text = label; textSize = 14f; setTextColor(color)
+                setPadding(16, 24, 8, 0)
+            })
+            nodeListView.addView(row)
         }
+    }
+
+    @Volatile private var testingLatency = false
+    @Volatile private var testingLatencyNode: Node? = null
+
+    /** 一键测全部节点延迟：ICMP ping 优先，失败回退绑底层网络的 TCP 连接计时。 */
+    private fun testLatencies() {
+        if (testingLatency) return
+        persistEditor()
+        testingLatency = true
+        if (YamabikoVpnService.running) {
+            Toast.makeText(this, "VPN 连接中：ping 可能走隧道，延迟仅供参考，建议断开再测",
+                Toast.LENGTH_LONG).show()
+        }
+        val snapshot = nodes.toList()
+        thread(name = "yamabiko-latency") {
+            for (n in snapshot) {
+                testingLatencyNode = n
+                handler.post { refreshNodeList() }
+                val (ms, kind) = measureLatency(n.server)
+                n.latencyMs = ms; n.latencyKind = kind
+                saveNodes(prefs(), nodes, currentNode)
+                handler.post { refreshNodeList() }
+            }
+            testingLatencyNode = null
+            testingLatency = false
+            handler.post {
+                refreshNodeList()
+                Toast.makeText(this, "延迟测试完成", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 返回 (毫秒, ICMP/TCP)；都失败返回 (-2, 超时)。 */
+    private fun measureLatency(serverRaw: String): Pair<Long, String> {
+        val host = serverRaw.trim().removePrefix("[").removeSuffix("]")
+        if (host.isEmpty()) return -2L to "超时"
+        pingLatency(host)?.let { return it to "ICMP" }
+        tcpLatency(host)?.let { return it to "TCP" }
+        return -2L to "超时"
+    }
+
+    /** /system/bin/ping(6) 发 3 包，解析 time= 取平均；无应答返回 null。 */
+    private fun pingLatency(host: String): Long? {
+        val isV6 = host.contains(':')
+        val bin = if (isV6) "/system/bin/ping6" else "/system/bin/ping"
+        return try {
+            val proc = ProcessBuilder(bin, "-c", "3", "-W", "2", "-i", "0.3", host)
+                .redirectErrorStream(true).start()
+            val out = StringBuilder()
+            val reader = thread(name = "yamabiko-ping-io") {
+                try { proc.inputStream.bufferedReader().forEachLine { out.append(it).append('\n') } }
+                catch (_: Exception) {}
+            }
+            if (!proc.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly()
+            reader.join(1000)
+            val times = Regex("time[=<]([0-9.]+)\\s*ms").findAll(out)
+                .mapNotNull { it.groupValues[1].toDoubleOrNull() }.toList()
+            if (times.isEmpty()) null else times.average().toLong().coerceAtLeast(1)
+        } catch (_: Exception) { null }
+    }
+
+    /** TCP 连接计时回退：绑底层非 VPN 网络，连 22222/443，成功端口测 3 次取平均。 */
+    private fun tcpLatency(host: String): Long? {
+        val net = directNetwork()
+        val addr = try {
+            if (net != null) net.getAllByName(host).firstOrNull() else java.net.InetAddress.getByName(host)
+        } catch (_: Exception) { null } ?: return null
+        for (port in intArrayOf(22222, 443)) {
+            val samples = mutableListOf<Long>()
+            repeat(3) {
+                try {
+                    val sock: Socket = net?.socketFactory?.createSocket() ?: Socket()
+                    val t0 = System.nanoTime()
+                    sock.connect(InetSocketAddress(addr, port), 3000)
+                    samples.add(((System.nanoTime() - t0) / 1_000_000).coerceAtLeast(1))
+                    sock.close()
+                } catch (_: Exception) { /* 该次失败 */ }
+            }
+            if (samples.isNotEmpty()) return samples.average().toLong().coerceAtLeast(1)
+        }
+        return null
     }
 
     private fun selectNode(i: Int, restartIfRunning: Boolean) {

@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v3"
-const val APP_VERSION_NAME = "1.0.0-rc.3-android3"
+const val APP_VERSION = "v4"
+const val APP_VERSION_NAME = "1.0.0-rc.3-android4"
 const val CORE_VERSION = "1.0.0-rc.3"
 
 data class Node(
@@ -18,12 +18,16 @@ data class Node(
     var paths: String,
     var fec: Boolean,
     var obfs: Boolean,
-    var chinaDirect: Boolean
+    var chinaDirect: Boolean,
+    /** 上次延迟测试结果：毫秒，-1=未测，-2=超时；latencyKind=ICMP/TCP/超时。 */
+    var latencyMs: Long = -1,
+    var latencyKind: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("name", name).put("server", server).put("port", port)
         .put("password", password).put("tunAddr", tunAddr).put("paths", paths)
         .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect)
+        .put("latencyMs", latencyMs).put("latencyKind", latencyKind)
 
     companion object {
         fun fromJson(o: JSONObject) = Node(
@@ -31,7 +35,8 @@ data class Node(
             o.optString("port", "15300"), o.optString("password", ""),
             o.optString("tunAddr", "10.9.0.2/24"), o.optString("paths", "4"),
             o.optBoolean("fec", true), o.optBoolean("obfs", true),
-            o.optBoolean("chinaDirect", true))
+            o.optBoolean("chinaDirect", true),
+            o.optLong("latencyMs", -1), o.optString("latencyKind", ""))
     }
 }
 
