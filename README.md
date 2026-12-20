@@ -18,6 +18,10 @@
 
 - v6（1.0.0-rc.3-android6）：节点导入导出（全部节点导出 JSON 可复制/分享、粘贴 JSON 导入追加同名自动改名，格式带 app/version 字段，兼容节点数组；导出含密码勿外泄）；修复第一次点测试延迟界面消失（延迟测试后台线程全程异常保护、测试中禁用按钮、ping 输出改线程安全缓冲、保存用快照防并发）；节点编辑「保存节点」按钮（未保存切换自动保存）；界面与通知两行网速区分代理/直连流量（直连为 TrafficStats 总量减 2×隧道量的估算）
 
+## 桌面客户端（Windows/macOS/Linux）
+
+Release `desktop-v6` 提供命令行客户端（核心 v1.0.0-rc.3）：windows/amd64、darwin/arm64、darwin/amd64、linux/amd64、linux/arm64，每包含二进制、示例配置与中文说明。不含 Flutter 图形面板（需在对应平台用 Flutter 构建）；Linux amd64 已实测，Windows/macOS 交叉编译未实测。TUN 模式需管理员/root，SOCKS 模式免管理员。
+
 ## 快速开始
 
 服务端（Linux root）：
