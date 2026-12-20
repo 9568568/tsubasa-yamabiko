@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -33,6 +34,13 @@ class YamabikoVpnService : VpnService() {
     @Volatile private var lastDownBytes = 0L
     @Volatile private var upRate = 0L
     @Volatile private var downRate = 0L
+    // 直连流量估算状态（口径同界面：总增量 - 2×隧道增量，下限 0）
+    @Volatile private var lastTotalTx = -1L
+    @Volatile private var lastTotalRx = -1L
+    @Volatile private var directUpCum = 0L
+    @Volatile private var directDownCum = 0L
+    @Volatile private var directUpRate = 0L
+    @Volatile private var directDownRate = 0L
 
     companion object {
         const val ACTION_STOP = "com.hass.yamabiko.STOP"
@@ -135,6 +143,9 @@ class YamabikoVpnService : VpnService() {
             }
             upBytes.set(0); downBytes.set(0)
             lastUpBytes = 0; lastDownBytes = 0; upRate = 0; downRate = 0
+            directUpCum = 0; directDownCum = 0; directUpRate = 0; directDownRate = 0
+            lastTotalTx = TrafficStats.getTotalTxBytes()
+            lastTotalRx = TrafficStats.getTotalRxBytes()
             lastRateMs = System.currentTimeMillis()
             connectedAtMs = System.currentTimeMillis()
             running = true
@@ -202,12 +213,23 @@ class YamabikoVpnService : VpnService() {
             upRate = ((up - lastUpBytes).coerceAtLeast(0) / dt).toLong()
             downRate = ((down - lastDownBytes).coerceAtLeast(0) / dt).toLong()
         }
+        val totTx = TrafficStats.getTotalTxBytes()
+        val totRx = TrafficStats.getTotalRxBytes()
+        if (lastRateMs > 0 && now > lastRateMs && lastTotalTx >= 0 &&
+            totTx >= lastTotalTx && totRx >= lastTotalRx) {
+            val dt2 = (now - lastRateMs) / 1000.0
+            val dUp = maxOf(0L, (totTx - lastTotalTx) - 2 * (up - lastUpBytes).coerceAtLeast(0))
+            val dDown = maxOf(0L, (totRx - lastTotalRx) - 2 * (down - lastDownBytes).coerceAtLeast(0))
+            directUpCum += dUp; directDownCum += dDown
+            directUpRate = (dUp / dt2).toLong(); directDownRate = (dDown / dt2).toLong()
+        }
+        if (totTx >= 0) { lastTotalTx = totTx; lastTotalRx = totRx }
         lastUpBytes = up; lastDownBytes = down; lastRateMs = now
         val secs = if (connectedAtMs > 0) (now - connectedAtMs) / 1000 else 0
         val dur = "%d:%02d:%02d".format(secs / 3600, (secs % 3600) / 60, secs % 60)
         val srv = if (serverLabel.isEmpty()) "" else " $serverLabel"
-        val upLine = "↑ 上行 ${fmtBytes(upRate)}/s · 累计 ${fmtBytes(up)}"
-        val downLine = "↓ 下行 ${fmtBytes(downRate)}/s · 累计 ${fmtBytes(down)}"
+        val upLine = "↑ 上行 代理 ${fmtBytes(upRate)}/s (累计 ${fmtBytes(up)}) · 直连(估) ${fmtBytes(directUpRate)}/s (累计 ${fmtBytes(directUpCum)})"
+        val downLine = "↓ 下行 代理 ${fmtBytes(downRate)}/s (累计 ${fmtBytes(down)}) · 直连(估) ${fmtBytes(directDownRate)}/s (累计 ${fmtBytes(directDownCum)})"
         val summary = "已连接$srv · $dur · ↑${fmtBytes(upRate)}/s ↓${fmtBytes(downRate)}/s"
         val big = "已连接$srv · $dur\n$upLine\n$downLine\n软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"
         return notification(summary, big)

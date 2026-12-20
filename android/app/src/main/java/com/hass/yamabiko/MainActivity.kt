@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.TrafficStats
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
@@ -61,6 +62,10 @@ class MainActivity : Activity() {
     private var lastDown = 0L
     private var lastTickMs = 0L
     private var wasRunning = false
+    private var lastTotalTx = -1L
+    private var lastTotalRx = -1L
+    private var directUpCum = 0L
+    private var directDownCum = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,7 +104,7 @@ class MainActivity : Activity() {
             text = "软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"; textSize = 13f })
         statusView = TextView(this).apply { text = "状态：未连接"; textSize = 16f }
         root.addView(statusView)
-        rateView = TextView(this).apply { text = "↑ 上行 0B/s · 累计 0B\n↓ 下行 0B/s · 累计 0B" }
+        rateView = TextView(this).apply { text = "↑ 上行 代理 0B/s · 直连(估) 0B/s\n↓ 下行 代理 0B/s · 直连(估) 0B/s" }
         root.addView(rateView)
         ipView = TextView(this).apply { text = "出口 IP：—\n直通 IP：—" }
         root.addView(ipView)
@@ -172,6 +177,21 @@ class MainActivity : Activity() {
         fec = switch("FEC 前向纠错", cur.fec)
         obfs = switch("obfs 混淆", cur.obfs)
         chinaDirect = switch("国内直连分流（关=全局）", cur.chinaDirect)
+        root.addView(Button(this).apply {
+            text = "保存节点"
+            setOnClickListener {
+                try {
+                    persistEditor(); refreshNodeList()
+                    Toast.makeText(this@MainActivity, "已保存节点 ${nodes[currentNode].name}", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "保存失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+        root.addView(TextView(this).apply {
+            text = "改完点「保存节点」写入；未保存就切换节点会自动保存，不丢数据。"
+            textSize = 12f
+        })
         root.addView(TextView(this).apply { text = "日志" })
         logView = TextView(this).apply { textSize = 11f }
         root.addView(logView)
@@ -198,8 +218,20 @@ class MainActivity : Activity() {
                 val dt = (now - lastTickMs) / 1000.0
                 val upRate = ((up - lastUp).coerceAtLeast(0) / dt).toLong()
                 val downRate = ((down - lastDown).coerceAtLeast(0) / dt).toLong()
-                rateView.text = "↑ 上行 ${fmtBytes(upRate)}/s · 累计 ${fmtBytes(up)}\n" +
-                    "↓ 下行 ${fmtBytes(downRate)}/s · 累计 ${fmtBytes(down)}"
+                // 直连流量估算：系统总流量(TrafficStats)里代理包被数两次
+                // (tun 网卡 + 底层网络)，故直连 ≈ 总增量 - 2×隧道增量，下限 0。
+                val totTx = TrafficStats.getTotalTxBytes()
+                val totRx = TrafficStats.getTotalRxBytes()
+                var dUpRate = 0L; var dDownRate = 0L
+                if (lastTotalTx >= 0 && totTx >= lastTotalTx && totRx >= lastTotalRx) {
+                    val dUp = maxOf(0L, (totTx - lastTotalTx) - 2 * (up - lastUp).coerceAtLeast(0))
+                    val dDown = maxOf(0L, (totRx - lastTotalRx) - 2 * (down - lastDown).coerceAtLeast(0))
+                    directUpCum += dUp; directDownCum += dDown
+                    dUpRate = (dUp / dt).toLong(); dDownRate = (dDown / dt).toLong()
+                }
+                if (totTx >= 0) { lastTotalTx = totTx; lastTotalRx = totRx }
+                rateView.text = "↑ 上行 代理 ${fmtBytes(upRate)}/s (累计 ${fmtBytes(up)}) · 直连(估) ${fmtBytes(dUpRate)}/s (累计 ${fmtBytes(directUpCum)})\n" +
+                    "↓ 下行 代理 ${fmtBytes(downRate)}/s (累计 ${fmtBytes(down)}) · 直连(估) ${fmtBytes(dDownRate)}/s (累计 ${fmtBytes(directDownCum)})"
             }
             lastUp = up; lastDown = down; lastTickMs = now
             if (running && !wasRunning) refreshIps()
