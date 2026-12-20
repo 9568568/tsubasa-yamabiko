@@ -1,0 +1,23 @@
+# tsubasa + yamabiko 资料与安卓版
+
+[tsubasa](https://github.com/AFK-in-RL/tsubasa) 是为烂线路而生的 UDP 隧道（FEC 前向纠错重建丢包、多路径选优、避开被中间设备丢弃的包长区间），[yamabiko](https://github.com/AFK-in-RL/yamabiko) 是它在 Windows/Linux 上的桌面 VPN 客户端。本仓库整理两者的详细资料、服务端部署方法，并开发官方暂缺的安卓客户端。
+
+## 内容
+
+- [docs/详细整理.md](docs/详细整理.md)：机制、作者实测数据、客户端功能、手机端现状、风险与限制（基于 v1.0.0-rc.3，2026-12-20 整理）
+- [docs/服务端部署.md](docs/服务端部署.md)：Linux VPS 上部署 tsubasa-tun 服务端（systemd）的完整步骤
+- `android/`：yamabiko 安卓版源码（开发中，gomobile 核心 + Kotlin VpnService）
+
+## 快速开始
+
+服务端（Linux root）：
+
+```sh
+TSUBASA_PASSWORD=<你的密码> tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -gateway -fec -obfs -streams -multi
+```
+
+客户端配置要点：服务器地址、密码、`tun-addr = 10.9.0.2/24`、fec/obfs/streams 开。详见部署文档。
+
+## 许可证
+
+tsubasa / yamabiko 上游为 PolyForm Noncommercial 1.0.0（源码可见、非商用免费，商用需向原作者单独授权）。本仓库的整理文档与安卓版代码仅供个人学习与自用，转发请保留上游许可证与 NOTICE。
