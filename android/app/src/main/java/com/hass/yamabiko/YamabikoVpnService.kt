@@ -48,6 +48,8 @@ class YamabikoVpnService : VpnService() {
         @Volatile var status: String = "未连接"
         @Volatile var running: Boolean = false
         @Volatile var connectedAtMs: Long = 0
+        /** 当前连接实际生效的局域网直连状态（connect 时从偏好读入）。 */
+        @Volatile var lanDirectActive: Boolean = true
         val upBytes = AtomicLong(0)
         val downBytes = AtomicLong(0)
     }
@@ -126,11 +128,34 @@ class YamabikoVpnService : VpnService() {
             val outside = mutableListOf<String>()
             val arr = s.optJSONArray("outside")
             if (arr != null) for (i in 0 until arr.length()) outside.add(arr.getString(i))
-            for ((addr, prefix) in complementRoutes(outside)) builder.addRoute(addr, prefix)
+            // 局域网直连（v7，默认开）：私有/链路本地/组播网段并入 outside
+            // 排除表再算补集 addRoute（兼容 minSdk 26，不用 API 33 的
+            // excludeRoute）。隧道自身网段在 10.0.0.0/8 内，必须靠 keep
+            // 加回隧道（到对端 10.9.0.1 的包不能走物理网络）；keep 里与
+            // 核心 outside 重叠的部分不加回，服务器直连不受影响。
+            val lanDirect = getSharedPreferences("config", MODE_PRIVATE)
+                .getBoolean("lanDirect", true)
+            lanDirectActive = lanDirect
+            val tunCidr = "${s.getString("address")}/${s.optInt("prefix", 24)}"
+            val excludedV4 = if (lanDirect) outside + LAN_DIRECT_V4 else outside
+            val keepV4 = if (lanDirect) listOf(tunCidr) else emptyList()
+            val routesV4 = complementRoutes(excludedV4, keepV4, outside)
+            for ((addr, prefix) in routesV4) builder.addRoute(addr, prefix)
+            var routesV6 = 0
             if (s.optBoolean("ipv6", true)) {
                 builder.addAddress("fd00::2", 64)
-                builder.addRoute("::", 0)
+                if (lanDirect) {
+                    // 全局 IPv6 仍进隧道被核心拒绝；本地链路/ULA 直连，
+                    // 隧道自身 fd00::/64 在 fc00::/7 内，靠 keep 保留。
+                    val r6 = complementRoutesV6(LAN_DIRECT_V6, listOf(TUN_V6_CIDR))
+                    for ((addr, prefix) in r6) builder.addRoute(addr, prefix)
+                    routesV6 = r6.size
+                } else {
+                    builder.addRoute("::", 0)
+                    routesV6 = 1
+                }
             }
+            Log.i("yamabiko", "lanDirect=$lanDirect routes v4=${routesV4.size} v6=$routesV6 tun=$tunCidr")
             val pfd = builder.establish() ?: throw IllegalStateException("VPN 网卡建立失败（权限被拒？）")
             synchronized(lifecycleLock) {
                 if (gen != generation) { pfd.close(); return }
@@ -231,7 +256,8 @@ class YamabikoVpnService : VpnService() {
         val upLine = "↑ 上行 代理 ${fmtBytes(upRate)}/s (累计 ${fmtBytes(up)}) · 直连(估) ${fmtBytes(directUpRate)}/s (累计 ${fmtBytes(directUpCum)})"
         val downLine = "↓ 下行 代理 ${fmtBytes(downRate)}/s (累计 ${fmtBytes(down)}) · 直连(估) ${fmtBytes(directDownRate)}/s (累计 ${fmtBytes(directDownCum)})"
         val summary = "已连接$srv · $dur · ↑${fmtBytes(upRate)}/s ↓${fmtBytes(downRate)}/s"
-        val big = "已连接$srv · $dur\n$upLine\n$downLine\n软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"
+        val big = "已连接$srv · $dur\n$upLine\n$downLine\n" +
+            "局域网直连 ${if (lanDirectActive) "开" else "关"} · 软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"
         return notification(summary, big)
     }
 
@@ -284,40 +310,3 @@ fun fmtBytes(n: Long): String = when {
     else -> "${n}B"
 }
 
-/** IPv4 CIDRs covering 0.0.0.0/0 minus the given outside CIDRs. */
-fun complementRoutes(outside: List<String>): List<Pair<String, Int>> {
-    var ranges = listOf(0L to 0xFFFFFFFFL)
-    for (cidr in outside) {
-        val parts = cidr.split("/")
-        if (parts.size != 2) continue
-        val ip = parts[0].split(".").fold(0L) { acc, o -> (acc shl 8) or (o.toLongOrNull() ?: 0L) }
-        val prefix = parts[1].toIntOrNull() ?: continue
-        if (prefix !in 0..32) continue
-        val size = 1L shl (32 - prefix)
-        val lo = ip and (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
-        val hi = lo + size - 1
-        ranges = ranges.flatMap { (a, b) ->
-            when {
-                hi < a || lo > b -> listOf(a to b)
-                lo <= a && hi >= b -> emptyList()
-                lo <= a -> listOf(hi + 1 to b)
-                hi >= b -> listOf(a to lo - 1)
-                else -> listOf(a to lo - 1, hi + 1 to b)
-            }
-        }
-    }
-    val out = mutableListOf<Pair<String, Int>>()
-    for ((a0, b) in ranges) {
-        var a = a0
-        while (a <= b) {
-            var maxSize = a and (-a)
-            if (maxSize == 0L) maxSize = 1L shl 32
-            while (a + maxSize - 1 > b) maxSize = maxSize shr 1
-            val prefix = 32 - (63 - java.lang.Long.numberOfLeadingZeros(maxSize))
-            val addr = listOf(24, 16, 8, 0).joinToString(".") { ((a shr it) and 0xFF).toString() }
-            out.add(addr to prefix.toInt())
-            a += maxSize
-        }
-    }
-    return out
-}

@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     private lateinit var fec: Switch
     private lateinit var obfs: Switch
     private lateinit var chinaDirect: Switch
+    private lateinit var lanDirect: Switch
     private lateinit var statusView: TextView
     private lateinit var rateView: TextView
     private lateinit var ipView: TextView
@@ -128,6 +129,34 @@ class MainActivity : Activity() {
             }
         }
         root.addView(restartBtn)
+        // 局域网直连（v7）：全局开关（不分节点），默认开，持久化在
+        // SharedPreferences "config"/lanDirect，服务 connect 时读取；
+        // 连接中切换自动重启服务生效。
+        lanDirect = Switch(this).apply {
+            text = "局域网直连（私有网段不进隧道）"
+            isChecked = prefs.getBoolean("lanDirect", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs().edit().putBoolean("lanDirect", checked).apply()
+                val onOff = if (checked) "开" else "关"
+                val st = YamabikoVpnService.status
+                if (YamabikoVpnService.running || st.startsWith("连接") ||
+                    st.startsWith("重启") || st.startsWith("切换")) {
+                    Toast.makeText(this@MainActivity,
+                        "局域网直连已$onOff，自动重启服务生效", Toast.LENGTH_SHORT).show()
+                    startService(Intent(this@MainActivity, YamabikoVpnService::class.java)
+                        .setAction(YamabikoVpnService.ACTION_RESTART))
+                } else {
+                    Toast.makeText(this@MainActivity,
+                        "局域网直连已$onOff，下次连接生效", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        root.addView(lanDirect)
+        root.addView(TextView(this).apply {
+            text = "开：10/8、172.16/12、192.168/16、169.254/16、组播 224/4 及 IPv6 本地链路/ULA " +
+                "直连本地网络，连着 VPN 也能访问路由器与局域网设备；隧道自身网段仍走隧道。"
+            textSize = 12f
+        })
         root.addView(Button(this).apply {
             text = "刷新 IP"
             setOnClickListener { refreshIps() }
