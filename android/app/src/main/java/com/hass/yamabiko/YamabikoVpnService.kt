@@ -67,11 +67,13 @@ class YamabikoVpnService : VpnService() {
             }
         }
         val config = intent?.getStringExtra("config") ?: return START_NOT_STICKY
+        val wasActive = running || fd != null
         lastConfig = config
         serverLabel = intent.getStringExtra("server") ?: ""
-        startForeground(1, notification("连接中…"))
-        status = "连接中…"
-        thread(name = "yamabiko-start") { connect(config) }
+        startForeground(1, notification(if (wasActive) "切换节点，重启中…" else "连接中…"))
+        status = if (wasActive) "切换节点，重启中…" else "连接中…"
+        // 已连接时收到新配置（切换节点）：先拆旧隧道再连新节点。
+        thread(name = "yamabiko-start") { if (wasActive) restart(config) else connect(config) }
         return START_STICKY
     }
 
@@ -215,7 +217,7 @@ class YamabikoVpnService : VpnService() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE)
         val b = Notification.Builder(this, "vpn")
-        b.setContentTitle("yamabiko")
+        b.setContentTitle("yamabiko $APP_VERSION · $APP_VERSION_NAME")
         b.setContentText(text)
         b.setSmallIcon(R.drawable.ic_stat_vpn)
         b.setContentIntent(pi)

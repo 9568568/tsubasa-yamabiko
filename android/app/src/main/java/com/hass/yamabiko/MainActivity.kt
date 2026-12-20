@@ -21,12 +21,17 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import mobile.Mobile
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
+    private lateinit var nodes: MutableList<Node>
+    private var currentNode = 0
+    private lateinit var nodeListView: LinearLayout
+    private lateinit var nodeName: EditText
     private lateinit var server: EditText
     private lateinit var port: EditText
     private lateinit var password: EditText
@@ -56,6 +61,8 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         }
         val prefs = getSharedPreferences("config", MODE_PRIVATE)
+        val (loadedNodes, loadedCurrent) = loadNodes(prefs)
+        nodes = loadedNodes; currentNode = loadedCurrent
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
@@ -79,7 +86,9 @@ class MainActivity : Activity() {
             root.addView(s)
             return s
         }
-        root.addView(TextView(this).apply { text = "yamabiko"; textSize = 24f })
+        root.addView(TextView(this).apply { text = "yamabiko $APP_VERSION"; textSize = 24f })
+        root.addView(TextView(this).apply {
+            text = "软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"; textSize = 13f })
         statusView = TextView(this).apply { text = "状态：未连接"; textSize = 16f }
         root.addView(statusView)
         rateView = TextView(this).apply { text = "实时速率：↑0 B/s ↓0 B/s" }
@@ -118,14 +127,26 @@ class MainActivity : Activity() {
             text = "直通测速（不经代理下载 10MB）"
             setOnClickListener { speedTest(proxy = false) }
         })
-        server = field("服务器地址", prefs.getString("server", "203.0.113.1")!!)
-        port = field("端口", prefs.getString("port", "15300")!!, numeric = true)
-        password = field("密码", prefs.getString("password", "")!!, secret = true)
-        tunAddr = field("隧道地址 (tun-addr)", prefs.getString("tunAddr", "10.9.0.2/24")!!)
-        paths = field("多路径数 (paths)", prefs.getString("paths", "4")!!, numeric = true)
-        fec = switch("FEC 前向纠错", prefs.getBoolean("fec", true))
-        obfs = switch("obfs 混淆", prefs.getBoolean("obfs", true))
-        chinaDirect = switch("国内直连分流（关=全局）", prefs.getBoolean("chinaDirect", true))
+        root.addView(TextView(this).apply { text = "节点（点选切换，连接中切换会自动重启服务）"; textSize = 16f })
+        nodeListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(nodeListView)
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(Button(this@MainActivity).apply {
+                text = "新增节点"; setOnClickListener { addNode() } })
+            addView(Button(this@MainActivity).apply {
+                text = "删除当前节点"; setOnClickListener { deleteNode() } })
+        })
+        val cur = nodes[currentNode]
+        nodeName = field("节点名称", cur.name)
+        server = field("服务器地址", cur.server)
+        port = field("端口", cur.port, numeric = true)
+        password = field("密码", cur.password, secret = true)
+        tunAddr = field("隧道地址 (tun-addr)", cur.tunAddr)
+        paths = field("多路径数 (paths)", cur.paths, numeric = true)
+        fec = switch("FEC 前向纠错", cur.fec)
+        obfs = switch("obfs 混淆", cur.obfs)
+        chinaDirect = switch("国内直连分流（关=全局）", cur.chinaDirect)
         root.addView(TextView(this).apply { text = "日志" })
         logView = TextView(this).apply { textSize = 11f }
         root.addView(logView)
@@ -134,6 +155,7 @@ class MainActivity : Activity() {
                 Mobile.version()
             textSize = 11f
         })
+        refreshNodeList()
         setContentView(ScrollView(this).apply { addView(root) })
         handler.post(tick)
         refreshIps()
@@ -258,12 +280,89 @@ class MainActivity : Activity() {
         speedView.text = "代理速度：$proxySpeed\n直通速度：$directSpeed"
     }
 
+    private fun prefs() = getSharedPreferences("config", MODE_PRIVATE)
+
+    /** 把编辑区写回当前节点并持久化。 */
+    private fun persistEditor() {
+        val n = nodes[currentNode]
+        n.name = nodeName.text.toString().trim().ifEmpty { "节点" }
+        n.server = server.text.toString().trim()
+        n.port = port.text.toString().trim()
+        n.password = password.text.toString()
+        n.tunAddr = tunAddr.text.toString().trim()
+        n.paths = paths.text.toString().trim()
+        n.fec = fec.isChecked; n.obfs = obfs.isChecked; n.chinaDirect = chinaDirect.isChecked
+        saveNodes(prefs(), nodes, currentNode)
+    }
+
+    private fun loadEditor() {
+        val n = nodes[currentNode]
+        nodeName.setText(n.name); server.setText(n.server); port.setText(n.port)
+        password.setText(n.password); tunAddr.setText(n.tunAddr); paths.setText(n.paths)
+        fec.isChecked = n.fec; obfs.isChecked = n.obfs; chinaDirect.isChecked = n.chinaDirect
+    }
+
+    private fun refreshNodeList() {
+        nodeListView.removeAllViews()
+        for ((i, n) in nodes.withIndex()) {
+            nodeListView.addView(Button(this).apply {
+                text = (if (i == currentNode) "● " else "○ ") + "${n.name}  ${n.server}:${n.port}"
+                setOnClickListener { selectNode(i, restartIfRunning = true) }
+            })
+        }
+    }
+
+    private fun selectNode(i: Int, restartIfRunning: Boolean) {
+        if (i == currentNode) { persistEditor(); refreshNodeList(); return }
+        persistEditor()
+        currentNode = i
+        loadEditor()
+        saveNodes(prefs(), nodes, currentNode)
+        refreshNodeList()
+        val msg = "已切换到节点 ${nodes[i].name}"
+        if (restartIfRunning && YamabikoVpnService.running) {
+            logBuf.append(msg).append("，自动重启服务\n"); logView.text = logBuf.toString()
+            Toast.makeText(this, "$msg，自动重启服务", Toast.LENGTH_SHORT).show()
+            startVpn()
+        } else {
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun addNode() {
+        persistEditor()
+        val copy = nodes[currentNode].copy(name = "新节点${nodes.size + 1}")
+        nodes.add(copy)
+        currentNode = nodes.size - 1
+        loadEditor()
+        saveNodes(prefs(), nodes, currentNode)
+        refreshNodeList()
+        Toast.makeText(this, "已新增 ${copy.name}，改好地址密码后启动", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun deleteNode() {
+        if (nodes.size <= 1) {
+            Toast.makeText(this, "至少保留一个节点", Toast.LENGTH_SHORT).show(); return
+        }
+        val removed = nodes.removeAt(currentNode)
+        currentNode = currentNode.coerceAtMost(nodes.size - 1)
+        loadEditor()
+        saveNodes(prefs(), nodes, currentNode)
+        refreshNodeList()
+        if (YamabikoVpnService.running) {
+            Toast.makeText(this, "已删除 ${removed.name}，用 ${nodes[currentNode].name} 重启服务", Toast.LENGTH_SHORT).show()
+            startVpn()
+        } else {
+            Toast.makeText(this, "已删除 ${removed.name}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
 
     private fun buildConfig(): String {
         val sb = StringBuilder()
         sb.append("password = \"").append(esc(password.text.toString())).append("\"\n")
-        sb.append("exits = [\"acck=").append(server.text.toString().trim())
+        sb.append("exits = [\"exit=").append(server.text.toString().trim())
             .append(':').append(port.text.toString().trim()).append("\"]\n")
         sb.append("tun-addr = \"").append(esc(tunAddr.text.toString().trim())).append("\"\n")
         sb.append("paths = ").append(paths.text.toString().trim().toIntOrNull() ?: 1).append('\n')
@@ -280,6 +379,7 @@ class MainActivity : Activity() {
     }
 
     private fun saveAndConnect() {
+        persistEditor(); refreshNodeList()
         getSharedPreferences("config", MODE_PRIVATE).edit()
             .putString("server", server.text.toString().trim())
             .putString("port", port.text.toString().trim())
@@ -307,7 +407,7 @@ class MainActivity : Activity() {
     private fun startVpn() {
         val intent = Intent(this, YamabikoVpnService::class.java)
             .putExtra("config", buildConfig())
-            .putExtra("server", server.text.toString().trim() + ":" + port.text.toString().trim())
+            .putExtra("server", nodes[currentNode].name + " " + server.text.toString().trim() + ":" + port.text.toString().trim())
         startForegroundService(intent)
     }
 

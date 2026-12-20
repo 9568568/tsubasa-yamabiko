@@ -10,9 +10,15 @@ rm -rf build && mkdir -p build/res build/gen build/classes build/dex build/lib/a
 $BT/aapt2 compile --dir app/src/main/res -o build/res.zip 2>/dev/null || echo "" > build/empty.txt
 $BT/aapt2 link -o build/app-unsigned.apk -I $AJAR --manifest app/src/main/AndroidManifest.xml -A app/src/main/assets --java build/gen build/res.zip
 javac -cp $AJAR -d build/classes $(find build/gen -name "*.java")
+# 本地注入预置 IPv6 节点地址（ipv6-server.txt 不进公开仓库，源码只有占位符）
+mkdir -p build/src && cp app/src/main/java/com/hass/yamabiko/*.kt build/src/
+if [ -f ipv6-server.txt ]; then
+  sed -i "s|__IPV6_SERVER__|$(cat ipv6-server.txt)|g" build/src/*.kt
+fi
 $HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build/classes -d build/classes \
-  app/src/main/java/com/hass/yamabiko/MainActivity.kt \
-  app/src/main/java/com/hass/yamabiko/YamabikoVpnService.kt
+  build/src/MainActivity.kt \
+  build/src/YamabikoVpnService.kt \
+  build/src/Nodes.kt
 # dex: app classes + gomobile classes + kotlin stdlib
 mkdir -p build/jarx && cd build/jarx && unzip -qo ../../aar/classes.jar && cd ../..
 $BT/d8 --min-api 26 --lib $AJAR --output build/dex \
@@ -28,6 +34,6 @@ if [ ! -f yamabiko.keystore ]; then
 fi
 mkdir -p $HOME/workspace/your_files/yamabiko
 $BT/apksigner sign --ks yamabiko.keystore --ks-pass pass:yamabiko123 --key-pass pass:yamabiko123 \
-  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v2.apk build/app-aligned.apk
+  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v3.apk build/app-aligned.apk
 echo BUILD_OK
-ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v2.apk
+ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v3.apk
