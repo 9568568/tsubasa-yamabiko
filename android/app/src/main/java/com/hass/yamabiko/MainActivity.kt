@@ -94,7 +94,7 @@ class MainActivity : Activity() {
             text = "软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"; textSize = 13f })
         statusView = TextView(this).apply { text = "状态：未连接"; textSize = 16f }
         root.addView(statusView)
-        rateView = TextView(this).apply { text = "实时速率：↑0 B/s ↓0 B/s" }
+        rateView = TextView(this).apply { text = "↑ 上行 0B/s · 累计 0B\n↓ 下行 0B/s · 累计 0B" }
         root.addView(rateView)
         ipView = TextView(this).apply { text = "出口 IP：—\n直通 IP：—" }
         root.addView(ipView)
@@ -185,8 +185,8 @@ class MainActivity : Activity() {
                 val dt = (now - lastTickMs) / 1000.0
                 val upRate = ((up - lastUp).coerceAtLeast(0) / dt).toLong()
                 val downRate = ((down - lastDown).coerceAtLeast(0) / dt).toLong()
-                rateView.text = "实时速率：↑${fmtBytes(upRate)}/s ↓${fmtBytes(downRate)}/s" +
-                    "（累计 ↑${fmtBytes(up)} ↓${fmtBytes(down)}）"
+                rateView.text = "↑ 上行 ${fmtBytes(upRate)}/s · 累计 ${fmtBytes(up)}\n" +
+                    "↓ 下行 ${fmtBytes(downRate)}/s · 累计 ${fmtBytes(down)}"
             }
             lastUp = up; lastDown = down; lastTickMs = now
             if (running && !wasRunning) refreshIps()

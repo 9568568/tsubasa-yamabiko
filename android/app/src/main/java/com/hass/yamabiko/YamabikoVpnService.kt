@@ -27,6 +27,12 @@ class YamabikoVpnService : VpnService() {
     @Volatile private var serverLabel = ""
     private val pending = ConcurrentLinkedQueue<ByteArray>()
     private val lifecycleLock = Any()
+    // 上一拍的字节计数，用于算通知里的实时速率（ticker 每 2 秒一拍）。
+    @Volatile private var lastRateMs = 0L
+    @Volatile private var lastUpBytes = 0L
+    @Volatile private var lastDownBytes = 0L
+    @Volatile private var upRate = 0L
+    @Volatile private var downRate = 0L
 
     companion object {
         const val ACTION_STOP = "com.hass.yamabiko.STOP"
@@ -128,10 +134,12 @@ class YamabikoVpnService : VpnService() {
                 flow.writePacket(p)
             }
             upBytes.set(0); downBytes.set(0)
+            lastUpBytes = 0; lastDownBytes = 0; upRate = 0; downRate = 0
+            lastRateMs = System.currentTimeMillis()
             connectedAtMs = System.currentTimeMillis()
             running = true
             status = "已连接"
-            startForeground(1, notification(connectedText()))
+            startForeground(1, connectedNotification())
             startTicker(gen)
             pump(pfd, gen)
         } catch (e: Exception) {
@@ -185,11 +193,24 @@ class YamabikoVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun connectedText(): String {
-        val secs = if (connectedAtMs > 0) (System.currentTimeMillis() - connectedAtMs) / 1000 else 0
+    /** 已连接通知：折叠时一行摘要，展开后网速分两行（上行一行、下行一行）。 */
+    private fun connectedNotification(): Notification {
+        val now = System.currentTimeMillis()
+        val up = upBytes.get(); val down = downBytes.get()
+        if (lastRateMs > 0 && now > lastRateMs) {
+            val dt = (now - lastRateMs) / 1000.0
+            upRate = ((up - lastUpBytes).coerceAtLeast(0) / dt).toLong()
+            downRate = ((down - lastDownBytes).coerceAtLeast(0) / dt).toLong()
+        }
+        lastUpBytes = up; lastDownBytes = down; lastRateMs = now
+        val secs = if (connectedAtMs > 0) (now - connectedAtMs) / 1000 else 0
         val dur = "%d:%02d:%02d".format(secs / 3600, (secs % 3600) / 60, secs % 60)
         val srv = if (serverLabel.isEmpty()) "" else " $serverLabel"
-        return "已连接$srv · $dur · ↑${fmtBytes(upBytes.get())} ↓${fmtBytes(downBytes.get())}"
+        val upLine = "↑ 上行 ${fmtBytes(upRate)}/s · 累计 ${fmtBytes(up)}"
+        val downLine = "↓ 下行 ${fmtBytes(downRate)}/s · 累计 ${fmtBytes(down)}"
+        val summary = "已连接$srv · $dur · ↑${fmtBytes(upRate)}/s ↓${fmtBytes(downRate)}/s"
+        val big = "已连接$srv · $dur\n$upLine\n$downLine\n软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"
+        return notification(summary, big)
     }
 
     private fun startTicker(gen: Int) {
@@ -197,7 +218,7 @@ class YamabikoVpnService : VpnService() {
             val nm = getSystemService(NotificationManager::class.java)
             while (gen == generation && running) {
                 try { Thread.sleep(2000) } catch (_: Exception) { break }
-                if (gen == generation && running) nm.notify(1, notification(connectedText()))
+                if (gen == generation && running) nm.notify(1, connectedNotification())
             }
         }
     }
@@ -208,7 +229,7 @@ class YamabikoVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
-    private fun notification(text: String): Notification {
+    private fun notification(text: String, bigText: String? = null): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
@@ -217,8 +238,13 @@ class YamabikoVpnService : VpnService() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE)
         val b = Notification.Builder(this, "vpn")
-        b.setContentTitle("yamabiko $APP_VERSION · $APP_VERSION_NAME")
+        val title = if (serverLabel.isEmpty()) "yamabiko $APP_VERSION · $APP_VERSION_NAME"
+            else "yamabiko $APP_VERSION · $serverLabel"
+        b.setContentTitle(title)
         b.setContentText(text)
+        if (bigText != null) {
+            b.setStyle(Notification.BigTextStyle().bigText(bigText).setBigContentTitle(title))
+        }
         b.setSmallIcon(R.drawable.ic_stat_vpn)
         b.setContentIntent(pi)
         b.setOngoing(true)
