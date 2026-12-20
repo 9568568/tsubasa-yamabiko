@@ -4,7 +4,7 @@
 
 ## 内容
 
-- [docs/详细整理.md](docs/详细整理.md)：机制、作者实测数据、客户端功能、手机端现状、风险与限制（基于 v1.0.0-rc.3，2026-12-20 整理）
+- [docs/详细整理.md](docs/详细整理.md)：机制、作者实测数据、客户端功能、手机端现状、风险与限制（基于 v1.0.0-rc.3 整理，客户端/服务端已更新上游 v300.05（2026-12-20））
 - [docs/服务端部署.md](docs/服务端部署.md)：Linux VPS 上部署 tsubasa-tun 服务端（systemd）的完整步骤
 - `android/`：yamabiko 安卓版源码（gomobile 核心 + Kotlin VpnService）
 
@@ -21,11 +21,12 @@
 - v7（1.0.0-rc.3-android7）：局域网直连开关（默认开，持久化，连接中切换自动重启服务生效）——私有网段 10.0.0.0/8、172.16.0.0/12、192.168.0.0/16、链路本地 169.254.0.0/16、组播 224.0.0.0/4 及 IPv6 本地链路 fe80::/10、ULA fc00::/7 不进隧道，连着 VPN 也能访问路由器（192.168.x.x）与局域网设备；实现为把局域网网段并入核心 outside 排除表算补集 addRoute（兼容 minSdk 26），隧道自身网段（10.9.0.0/24、fd00::/64）单独保留进隧道；通知展开显示局域网直连开/关
 
 - v8（1.0.0-rc.3-android8）：修「锁屏后状态栏图标消失」——通知渠道换新 ID（`vpn_status_v8`）升为 IMPORTANCE_DEFAULT（无声无震，旧 LOW 静默渠道删除，已建渠道 importance 改不了故换 ID），通知与渠道锁屏可见性设为 VISIBILITY_PUBLIC、类别 CATEGORY_SERVICE、Android 12+ 前台服务通知立即显示（FOREGROUND_SERVICE_IMMEDIATE），渠道只建一次、每 2 秒同 ID 更新；状态栏小图标改单色白色剪影+透明镂空（旧图标黑色填充在状态栏只认 alpha 会压成实心块），桌面图标拆为独立资源；前台服务补 Android 14 specialUse 权限与子类型声明，startForeground 带类型参数；服务被杀后 START_STICKY 空 intent 自恢复（上次会话持久化，VPN 授权被撤销或用户主动停止时不恢复、不死循环）；界面新增「后台保活设置」入口与状态行（请求忽略电池优化、应用详情耗电管理、OPPO/ColorOS 自启动管理尽力直达，并附文字路径引导）
+- v10（300.05-android10）：核心升上游 v300.05（FEC 性能优化，AVX-512+GFNI；协议兼容 rc.3 服务端），功能同 v9
 - v9（1.0.0-rc.3-android9）：所有说明默认折叠（后台保活说明、局域网直连说明、使用说明含测延迟/导入导出、日志、核心与许可证说明），点标题展开/收起；节点配置参数编辑区同样默认折叠，标题显示当前节点名+地址摘要，点开编辑，保存按钮在展开区内；后台保活说明增加小米 MIUI 路径（省电策略无限制、自启动、多任务下拉锁定、应用智能省电），自启动入口尽力直达 MIUI 自启动管理
 
 ## 桌面客户端（Windows/macOS/Linux）
 
-Release `desktop-v6` 提供命令行客户端（核心 v1.0.0-rc.3）：windows/amd64、darwin/arm64、darwin/amd64、linux/amd64、linux/arm64，每包含二进制、示例配置与中文说明。不含 Flutter 图形面板（需在对应平台用 Flutter 构建）；Linux amd64 已实测，Windows/macOS 交叉编译未实测。TUN 模式需管理员/root，SOCKS 模式免管理员。
+Release `desktop-300.05` 提供命令行客户端（核心 v300.05，与 rc.3 服务端兼容；旧版 desktop-v6 为 rc.3）：windows/amd64、darwin/arm64、darwin/amd64、linux/amd64、linux/arm64，每包含二进制、示例配置与中文说明。不含 Flutter 图形面板（需在对应平台用 Flutter 构建）；Linux amd64 已实测，Windows/macOS 交叉编译未实测。TUN 模式需管理员/root，SOCKS 模式免管理员。
 
 ## 快速开始
 
@@ -36,6 +37,10 @@ TSUBASA_PASSWORD=<你的密码> tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -
 ```
 
 客户端配置要点：服务器地址、密码、`tun-addr = 10.9.0.2/24`、fec/obfs/streams 开。详见部署文档。
+
+## 服务端
+
+Release `server-300.05` 提供 tsubasa-tun 服务端（linux/amd64、linux/arm64、windows/amd64、darwin/arm64、darwin/amd64），含 systemd unit 示例、env 示例与中文部署说明，与客户端同版、兼容 rc.3 客户端。
 
 ## 许可证
 
