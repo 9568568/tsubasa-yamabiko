@@ -22,6 +22,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
@@ -61,6 +62,8 @@ class MainActivity : Activity() {
     private lateinit var latencyBtn: Button
     private lateinit var logView: TextView
     private lateinit var keepAliveView: TextView
+    private var configHeader: TextView? = null
+    private var configExpanded = false
     private val handler = Handler(Looper.getMainLooper())
     private val logBuf = StringBuilder()
     private var lastUp = 0L
@@ -85,8 +88,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
         }
-        fun field(label: String, value: String, numeric: Boolean = false, secret: Boolean = false): EditText {
-            root.addView(TextView(this).apply { text = label })
+        fun field(parent: LinearLayout, label: String, value: String, numeric: Boolean = false, secret: Boolean = false): EditText {
+            parent.addView(TextView(this).apply { text = label })
             val e = EditText(this).apply {
                 setText(value)
                 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
@@ -96,14 +99,28 @@ class MainActivity : Activity() {
                     else -> InputType.TYPE_CLASS_TEXT
                 }
             }
-            root.addView(e)
+            parent.addView(e)
             return e
         }
-        fun switch(label: String, value: Boolean): Switch {
+        fun switch(parent: LinearLayout, label: String, value: Boolean): Switch {
             val s = Switch(this).apply { text = label; isChecked = value }
-            root.addView(s)
+            parent.addView(s)
             return s
         }
+        // v9：统一折叠区块，默认折叠只显示标题，点标题展开/收起。
+        fun collapsible(title: String, body: View) {
+            body.visibility = View.GONE
+            val header = TextView(this).apply {
+                text = "$title（点开）▸"; textSize = 14f; setPadding(0, 16, 0, 16)
+                setOnClickListener {
+                    val expand = body.visibility != View.VISIBLE
+                    body.visibility = if (expand) View.VISIBLE else View.GONE
+                    text = if (expand) "$title（点收起）▾" else "$title（点开）▸"
+                }
+            }
+            root.addView(header); root.addView(body)
+        }
+        fun note(text: String) = TextView(this).apply { this.text = text; textSize = 12f }
         root.addView(TextView(this).apply { text = "yamabiko $APP_VERSION"; textSize = 24f })
         root.addView(TextView(this).apply {
             text = "软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"; textSize = 13f })
@@ -156,11 +173,9 @@ class MainActivity : Activity() {
             }
         }
         root.addView(lanDirect)
-        root.addView(TextView(this).apply {
-            text = "开：10/8、172.16/12、192.168/16、169.254/16、组播 224/4 及 IPv6 本地链路/ULA " +
-                "直连本地网络，连着 VPN 也能访问路由器与局域网设备；隧道自身网段仍走隧道。"
-            textSize = 12f
-        })
+        collapsible("局域网直连说明", note(
+            "开：10/8、172.16/12、192.168/16、169.254/16、组播 224/4 及 IPv6 本地链路/ULA " +
+            "直连本地网络，连着 VPN 也能访问路由器与局域网设备；隧道自身网段仍走隧道。"))
         // 后台保活（v8）：国产 ROM 锁屏清理/省电杀后台会让状态栏图标消失、
         // 隧道断开。入口引导忽略电池优化 + 自启动/后台运行设置。
         keepAliveView = TextView(this).apply { textSize = 13f }
@@ -169,13 +184,19 @@ class MainActivity : Activity() {
             text = "后台保活设置（防锁屏杀后台）"
             setOnClickListener { keepAliveDialog() }
         })
-        root.addView(TextView(this).apply {
-            text = "锁屏后图标消失/断连多是系统省电杀后台：请在保活设置里允许忽略电池优化，" +
-                "并在系统设置中给 yamabiko 开「自启动」和「允许后台运行」" +
-                "（OPPO/ColorOS：设置 → 应用 → yamabiko → 耗电管理 → 允许后台运行；" +
-                "自启动在 设置 → 应用 → 自启动管理，或手机管家 → 权限隐私 → 自启动管理）。"
+        // v9：保活说明默认折叠，只留一行标题，点开才显示全文（分系统写路径）。
+        val keepAliveBody = TextView(this).apply {
+            text = "锁屏后图标消失/断连多是系统省电杀后台，请按你的系统设置：\n" +
+                "【通用】点上方「后台保活设置」允许忽略电池优化。\n" +
+                "【OPPO/ColorOS】设置 → 应用 → yamabiko → 耗电管理 → 允许后台运行；" +
+                "自启动在 设置 → 应用 → 自启动管理，或手机管家 → 权限隐私 → 自启动管理，给 yamabiko 打开。\n" +
+                "【小米/MIUI】① 设置 → 应用设置 → 应用管理 → yamabiko → 省电策略，选「无限制」；" +
+                "② 自启动管理里给 yamabiko 打开自启动（设置 → 应用设置 → 授权管理 → 自启动管理）；" +
+                "③ 多任务界面里把 yamabiko 卡片下拉锁定（出现锁图标）；" +
+                "④ 设置 → 省电与电池 → 应用智能省电，把 yamabiko 关掉（设为不限制）。"
             textSize = 12f
-        })
+        }
+        collapsible("后台保活说明", keepAliveBody)
         root.addView(Button(this).apply {
             text = "刷新 IP"
             setOnClickListener { refreshIps() }
@@ -188,7 +209,7 @@ class MainActivity : Activity() {
             text = "直通测速（不经代理下载 10MB）"
             setOnClickListener { speedTest(proxy = false) }
         })
-        root.addView(TextView(this).apply { text = "节点（点选切换，连接中切换会自动重启服务）"; textSize = 16f })
+        root.addView(TextView(this).apply { text = "节点"; textSize = 16f })
         nodeListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(nodeListView)
         root.addView(LinearLayout(this).apply {
@@ -210,22 +231,24 @@ class MainActivity : Activity() {
             addView(Button(this@MainActivity).apply {
                 text = "导入节点"; setOnClickListener { importNodesDialog() } })
         })
-        root.addView(TextView(this).apply {
-            text = "延迟：ICMP ping 3 次平均，ping 不通回退 TCP 连接计时（标注 TCP）。" +
-                "VPN 连接中 ping 可能走隧道，建议断开 VPN 再测。"
-            textSize = 12f
-        })
+        collapsible("使用说明", note(
+            "节点点选切换，连接中切换会自动重启服务。\n" +
+            "延迟：ICMP ping 3 次平均，ping 不通回退 TCP 连接计时（标注 TCP）；" +
+            "VPN 连接中 ping 可能走隧道，建议断开 VPN 再测。\n" +
+            "导出节点为 JSON（含密码，勿外泄），可复制或分享；导入时粘贴 JSON 追加到列表，同名自动改名。\n" +
+            "代理测速经隧道下载 10MB，直通测速不经代理；出口 IP 为经隧道看到的地址，直通 IP 为本地网络出口。"))
         val cur = nodes[currentNode]
-        nodeName = field("节点名称", cur.name)
-        server = field("服务器地址", cur.server)
-        port = field("端口", cur.port, numeric = true)
-        password = field("密码", cur.password, secret = true)
-        tunAddr = field("隧道地址 (tun-addr)", cur.tunAddr)
-        paths = field("多路径数 (paths)", cur.paths, numeric = true)
-        fec = switch("FEC 前向纠错", cur.fec)
-        obfs = switch("obfs 混淆", cur.obfs)
-        chinaDirect = switch("国内直连分流（关=全局）", cur.chinaDirect)
-        root.addView(Button(this).apply {
+        val configBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        nodeName = field(configBody, "节点名称", cur.name)
+        server = field(configBody, "服务器地址", cur.server)
+        port = field(configBody, "端口", cur.port, numeric = true)
+        password = field(configBody, "密码", cur.password, secret = true)
+        tunAddr = field(configBody, "隧道地址 (tun-addr)", cur.tunAddr)
+        paths = field(configBody, "多路径数 (paths)", cur.paths, numeric = true)
+        fec = switch(configBody, "FEC 前向纠错", cur.fec)
+        obfs = switch(configBody, "obfs 混淆", cur.obfs)
+        chinaDirect = switch(configBody, "国内直连分流（关=全局）", cur.chinaDirect)
+        configBody.addView(Button(this).apply {
             text = "保存节点"
             setOnClickListener {
                 try {
@@ -236,14 +259,21 @@ class MainActivity : Activity() {
                 }
             }
         })
-        root.addView(TextView(this).apply {
-            text = "改完点「保存节点」写入；未保存就切换节点会自动保存，不丢数据。"
-            textSize = 12f
-        })
-        root.addView(TextView(this).apply { text = "日志" })
+        configBody.addView(note("改完点「保存节点」写入；未保存就切换节点会自动保存，不丢数据。"))
+        // 节点配置默认折叠，标题显示当前节点名+地址摘要，点开编辑。
+        configBody.visibility = View.GONE
+        configHeader = TextView(this).apply {
+            textSize = 14f; setPadding(0, 16, 0, 16)
+            setOnClickListener {
+                configExpanded = !configExpanded
+                configBody.visibility = if (configExpanded) View.VISIBLE else View.GONE
+                updateConfigHeader()
+            }
+        }
+        root.addView(configHeader); root.addView(configBody)
         logView = TextView(this).apply { textSize = 11f }
-        root.addView(logView)
-        root.addView(TextView(this).apply {
+        collapsible("日志", logView)
+        collapsible("核心与许可证说明", TextView(this).apply {
             text = "核心：tsubasa/yamabiko v1.0.0-rc.3，PolyForm Noncommercial 许可证，见 assets 内 LICENSE/NOTICE。\n" +
                 Mobile.version()
             textSize = 11f
@@ -403,14 +433,13 @@ class MainActivity : Activity() {
         val items = arrayOf(
             if (isIgnoringBatteryOptimizations()) "忽略电池优化（已允许 ✓）"
             else "请求忽略电池优化（推荐）",
-            "打开应用详情设置（耗电管理/后台运行）",
-            "打开自启动管理（OPPO/ColorOS，尽力直达）")
+            "打开应用详情设置（耗电管理/省电策略）",
+            "打开自启动管理（OPPO/小米，尽力直达）")
         AlertDialog.Builder(this)
             .setTitle("后台保活设置")
-            .setMessage("锁屏后状态栏图标消失、隧道断开，通常是系统省电杀后台。" +
-                "请依次：① 允许忽略电池优化；② 在应用详情的耗电管理里选「允许后台运行」" +
-                "（OPPO/ColorOS：设置 → 应用 → yamabiko → 耗电管理）；" +
-                "③ 开自启动（设置 → 应用 → 自启动管理，或手机管家 → 权限隐私 → 自启动管理）。")
+            .setMessage("锁屏后状态栏图标消失、隧道断开，通常是系统省电杀后台。详细路径见界面「后台保活说明」。\n" +
+                "OPPO/ColorOS：耗电管理选「允许后台运行」+ 开自启动。\n" +
+                "小米/MIUI：省电策略选「无限制」+ 开自启动 + 多任务下拉锁定 + 应用智能省电里关掉 yamabiko。")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> requestIgnoreBatteryOptimizations()
@@ -446,8 +475,11 @@ class MainActivity : Activity() {
     }
 
     private fun openAutoStartSettings() {
-        // ColorOS 自启动管理入口在不同版本位置不同，逐个尝试，失败回退应用详情。
+        // 各 ROM 自启动管理入口位置不同，逐个尝试，失败回退应用详情。
         val candidates = listOf(
+            // 小米 MIUI 自启动管理
+            "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            // OPPO ColorOS 自启动管理
             "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity",
             "com.coloros.safecenter" to "com.coloros.safecenter.startupapp.StartupAppListActivity",
             "com.oppo.safe" to "com.oppo.safe.permission.startup.StartupAppListActivity")
@@ -497,7 +529,16 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateConfigHeader() {
+        val h = configHeader ?: return
+        if (nodes.isEmpty() || currentNode !in nodes.indices) return
+        val n = nodes[currentNode]
+        h.text = "节点配置：${n.name} ${n.server}:${n.port}" +
+            if (configExpanded) "（点收起）▾" else "（点开编辑）▸"
+    }
+
     private fun refreshNodeList() {
+        updateConfigHeader()
         nodeListView.removeAllViews()
         for ((i, n) in nodes.withIndex()) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
