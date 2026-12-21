@@ -83,6 +83,8 @@ class MainActivity : Activity() {
     private lateinit var ipView2: TextView
     private lateinit var trafficCumView: TextView
     private lateinit var nodeCountView: TextView
+    private lateinit var updateStatusView: TextView
+    private lateinit var autoUpdateSwitch: Switch
 private val pages = mutableListOf<View>()
 private val tabViews = mutableListOf<LinearLayout>()
 private var searchQuery = ""
@@ -100,15 +102,21 @@ private var searchQuery = ""
 
    // ===== v14 UI 设计系统（借鉴 jidori0527/yamabiko-android 的界面组织，
 // 原生 Kotlin 自行实现）：浅灰紫底、白大圆角卡、青绿主色、悬浮底栏 =====
-private val cBg = Color.rgb(241, 240, 246)
-private val cCard = Color.WHITE
-private val cTeal = Color.rgb(0, 137, 123)
-private val cTealDark = Color.rgb(0, 105, 92)
-private val cTealLight = Color.rgb(217, 240, 235)
-private val cInk = Color.rgb(26, 28, 30)
-private val cMuted = Color.rgb(107, 111, 118)
-private val cChip = Color.rgb(236, 234, 242)
-private val cRed = Color.rgb(198, 40, 40)
+// v15 暗色主题：颜色按 dark 动态取，onCreate 建 UI 前定好；
+// 切换主题持久化后 recreate() 重建界面。
+private var dark = false
+private val cBg get() = if (dark) Color.rgb(18, 18, 24) else Color.rgb(241, 240, 246)
+private val cCard get() = if (dark) Color.rgb(32, 32, 42) else Color.WHITE
+private val cTeal get() = if (dark) Color.rgb(38, 198, 178) else Color.rgb(0, 137, 123)
+private val cTealDark get() = if (dark) Color.rgb(128, 222, 208) else Color.rgb(0, 105, 92)
+private val cTealLight get() = if (dark) Color.rgb(20, 58, 54) else Color.rgb(217, 240, 235)
+private val cInk get() = if (dark) Color.rgb(238, 238, 242) else Color.rgb(26, 28, 30)
+private val cMuted get() = if (dark) Color.rgb(168, 170, 180) else Color.rgb(107, 111, 118)
+private val cChip get() = if (dark) Color.rgb(46, 46, 60) else Color.rgb(236, 234, 242)
+private val cRed get() = if (dark) Color.rgb(239, 120, 120) else Color.rgb(198, 40, 40)
+private fun dialogTheme(): Int =
+    if (dark) android.R.style.Theme_Material_Dialog_Alert
+    else android.R.style.Theme_Material_Light_Dialog_Alert
 
 private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -206,12 +214,22 @@ tab.background = if (selected) rounded(cTealLight, 24) else null
 
 override fun onCreate(savedInstanceState: Bundle?) {
 super.onCreate(savedInstanceState)
+// 主题：light / dark / system（默认跟随系统），建 UI 前定好
+val themeMode0 = getSharedPreferences("config", MODE_PRIVATE)
+.getString("themeMode", "system") ?: "system"
+dark = when (themeMode0) {
+"dark" -> true
+"light" -> false
+else -> (resources.configuration.uiMode and
+android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+android.content.res.Configuration.UI_MODE_NIGHT_YES
+}
 if (Build.VERSION.SDK_INT >= 33 &&
 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!= PackageManager.PERMISSION_GRANTED) {
 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
 }
 window.statusBarColor = cBg
-window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
 val prefs = getSharedPreferences("config", MODE_PRIVATE)
 val (loadedNodes, loadedCurrent) = loadNodes(prefs)
 nodes = loadedNodes; currentNode = loadedCurrent
@@ -296,6 +314,10 @@ layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
 topMargin = dp(10)}
 }
 midLeft.addView(dashNodeName); midLeft.addView(dashNodeServer); midLeft.addView(dashChips)
+midLeft.addView(mutedText("点此切换节点 ▾", 12f).apply {
+setTextColor(cTealDark); setPadding(0, dp(6), 0, 0)})
+midLeft.isClickable = true
+midLeft.setOnClickListener { showNodePicker()}
 midRow.addView(midLeft)
 connectBtn = Button(this).apply {
 text = "▶"; textSize = 26f; setTextColor(Color.WHITE); isAllCaps = false
@@ -331,6 +353,8 @@ text = "—"; textSize = 16f; setTextColor(cInk)
 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
 }
 nodeCol.addView(dashNodeLabel)
+nodeCol.isClickable = true
+nodeCol.setOnClickListener { showNodePicker()}
 bottomRow.addView(durCol); bottomRow.addView(nodeCol)
 statusCard.addView(bottomRow)
 dash.addView(statusCard)
@@ -459,7 +483,7 @@ bottomMargin = dp(10)}}
 proxy.addView(nodeCountView)
 nodeListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL}
 proxy.addView(nodeListView)
-proxy.addView(mutedText("轻点选择节点（连接中切换自动重启）；延迟与配置见下方。", 12f).apply {
+proxy.addView(mutedText("单击切换（连接中自动重启）· 双击编辑 · 左滑删除；延迟与配置见下方。", 12f).apply {
 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
 bottomMargin = dp(16)}})
 val nodeBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
@@ -584,6 +608,55 @@ logView = TextView(this).apply { textSize = 11f; setTextColor(cMuted)}
 collapsible(logCard, "日志", logView)
 settings.addView(logCard)
 
+
+
+val themeCard = card()
+themeCard.addView(cardTitle("主题"))
+val themeMode = prefs.getString("themeMode", "system") ?: "system"
+val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+for ((mode, label) in listOf("light" to "浅色", "dark" to "深色", "system" to "跟随系统")) {
+themeRow.addView(Button(this).apply {
+text = (if (themeMode == mode) "● " else "") + label
+textSize = 14f; isAllCaps = false; stateListAnimator = null; elevation = 0f
+background = if (themeMode == mode) rounded(cTeal, 24)
+else rounded(cCard, 24, cTeal, 1)
+setTextColor(if (themeMode == mode) Color.WHITE else cTealDark)
+minHeight = dp(46)
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+rightMargin = dp(5); leftMargin = dp(5); bottomMargin = dp(6)}
+setOnClickListener {
+if (themeMode != mode) {
+prefs().edit().putString("themeMode", mode).apply()
+recreate()
+}
+}
+})
+}
+themeCard.addView(themeRow)
+settings.addView(themeCard)
+
+val updateCard = card()
+updateCard.addView(cardTitle("软件更新"))
+updateStatusView = TextView(this).apply {
+text = "当前版本 $APP_VERSION（$APP_VERSION_NAME）"
+textSize = 14f; setTextColor(cMuted); setLineSpacing(0f, 1.3f)
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)}
+}
+updateCard.addView(updateStatusView)
+updateCard.addView(pillButton("检查更新") { checkUpdate(manual = true)})
+autoUpdateSwitch = Switch(this).apply {
+text = "启动时自动检查更新（每天最多一次）"
+textSize = 15f; setTextColor(cInk)
+isChecked = prefs.getBoolean("autoUpdateCheck", true)
+setOnCheckedChangeListener { _, checked ->
+prefs().edit().putBoolean("autoUpdateCheck", checked).apply()
+}
+}
+updateCard.addView(autoUpdateSwitch)
+updateCard.addView(note("新版本发布在 GitHub 9568568/tsubasa-yamabiko；发现新版会提示，下载与安装都要你点确认，不会静默安装。"))
+settings.addView(updateCard)
+
 val aboutCard = card()
 aboutCard.addView(cardTitle("关于"))
 aboutCard.addView(TextView(this).apply {
@@ -638,6 +711,7 @@ switchPage(0)
 setContentView(root)
 handler.post(tick)
 refreshIps()
+maybeAutoCheckUpdate()
 }
 
  private val tick = object: Runnable {
@@ -755,20 +829,65 @@ handler.postDelayed(this, 1000)
     @Volatile private var exitIp = "—"
     @Volatile private var directIp = "—"
 
+    @Volatile private var refreshingIps = false
+
+    /** v15 修「刷新 IP 没显示」：v14 四标签重构时流量页新增 ipView2，
+     *  但 refreshIps 只回填仪表盘 ipView，流量页永远停在初始「—」。
+     *  现两页同步回填；刷新中先显示状态，失败显示原因，未连接明确提示；
+     *  出口查询走默认路由（连接时经隧道，china-direct 下 ipify 为境外域名
+     *  走隧道），多服务兜底。 */
     private fun refreshIps() {
+        if (refreshingIps) return
+        refreshingIps = true
+        val connected = YamabikoVpnService.running
+        val loading = (if (connected) "出口 IP：查询中…（经隧道）"
+                       else "出口 IP：未连接，先连接再查出口") + "\n直通 IP：查询中…"
+        ipView.text = loading
+        ipView2.text = loading
         thread(name = "yamabiko-ip") {
-            exitIp = try {
-                String(httpGet("https://api.ipify.org", direct = false).first).trim()
-            } catch (e: Exception) { "查询失败" }
-            directIp = try {
-                String(httpGet("https://api.ipify.org", direct = true).first).trim()
-            } catch (e: Exception) { "查询失败" }
+            val exit = if (connected) queryIp(direct = false) else null
+            val direct = queryIp(direct = true)
+            exitIp = exit?.first ?: "—"
+            directIp = direct.first
+            refreshingIps = false
             handler.post {
-                ipView.text = "出口 IP：$exitIp" +
-                    (if (YamabikoVpnService.running) "（经隧道）" else "（未连接，与直通相同）") +
-                    "\n直通 IP：$directIp"
+                val text = buildString {
+                    if (!connected) append("出口 IP：未连接，先连接再查出口")
+                    else append("出口 IP：${exit!!.first}（经隧道）")
+                    append("\n直通 IP：${direct.first}")
+                }
+                ipView.text = text
+                ipView2.text = text
             }
         }
+    }
+
+    /** 多个 IP 查询服务兜底，返回 (IP 或失败原因, 是否成功)。 */
+    private fun queryIp(direct: Boolean): Pair<String, Boolean> {
+        val urls = listOf(
+            "https://api.ipify.org",
+            "https://api64.ipify.org",
+            "https://icanhazip.com",
+            "https://ifconfig.me/ip")
+        var lastError = "无响应"
+        for (url in urls) {
+            try {
+                val body = String(httpGet(url, direct = direct).first).trim()
+                // 只接受看起来像 IP 的响应，避免把错误页当 IP 显示
+                if (body.matches(Regex("[0-9a-fA-F:.]{3,45}")) &&
+                    (body.contains('.') || body.contains(':'))) {
+                    return body to true
+                }
+                lastError = "响应异常"
+            } catch (e: Exception) {
+                lastError = when (e) {
+                    is java.net.SocketTimeoutException -> "超时"
+                    is java.net.UnknownHostException -> "DNS 解析失败"
+                    else -> e.message ?: e.javaClass.simpleName
+                }
+            }
+        }
+        return "查询失败（$lastError）" to false
     }
 
     @Volatile private var proxySpeed = "—"
@@ -815,7 +934,7 @@ handler.postDelayed(this, 1000)
             else "请求忽略电池优化（推荐）",
             "打开应用详情设置（耗电管理/省电策略）",
             "打开自启动管理（OPPO/小米，尽力直达）")
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogTheme())
             .setTitle("后台保活设置")
             .setMessage("锁屏后状态栏图标消失、隧道断开，通常是系统省电杀后台。详细路径见界面「后台保活说明」。\n" +
                 "OPPO/ColorOS：耗电管理选「允许后台运行」+ 开自启动。\n" +
@@ -872,6 +991,243 @@ handler.postDelayed(this, 1000)
             Toast.LENGTH_LONG).show()
         openAppDetails()
     }
+
+
+    // ===== v15 新版本升级 =====
+    @Volatile private var checkingUpdate = false
+    @Volatile private var downloadingUpdate = false
+
+    /** 启动时静默检查：开关开且距上次检查超过 24 小时才查，
+     *  只在有新版时弹窗，没新版/失败都不打扰。 */
+    private fun maybeAutoCheckUpdate() {
+        val p = prefs()
+        if (!p.getBoolean("autoUpdateCheck", true)) return
+        val last = p.getLong("lastUpdateCheckMs", 0L)
+        if (System.currentTimeMillis() - last < 24L * 3600 * 1000) return
+        checkUpdate(manual = false)
+    }
+
+    private fun checkUpdate(manual: Boolean) {
+        if (checkingUpdate) {
+            if (manual) Toast.makeText(this, "正在检查更新…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        checkingUpdate = true
+        if (manual) updateStatusView.text = "当前版本 $APP_VERSION（$APP_VERSION_NAME）\n正在检查更新…"
+        thread(name = "yamabiko-update-check") {
+            var error: String? = null
+            var info: ReleaseInfo? = null
+            // 先走默认路由（VPN 开着时 GitHub 一般经隧道；关着走直连），
+            // 失败再绑底层网络直连重试一次，覆盖分流把 GitHub 坑掉的情况。
+            for (direct in listOf(false, true)) {
+                try {
+                    val json = fetchText(UpdateCheck.RELEASES_API, direct)
+                    info = UpdateCheck.parseReleases(json)
+                    if (info != null) { error = null; break }
+                    error = "没找到安卓版发布记录"
+                } catch (e: Exception) {
+                    error = e.message ?: e.javaClass.simpleName
+                }
+            }
+            prefs().edit().putLong("lastUpdateCheckMs", System.currentTimeMillis()).apply()
+            checkingUpdate = false
+            handler.post {
+                val cur = UpdateCheck.currentVersion()
+                when {
+                    info == null -> {
+                        if (manual) {
+                            updateStatusView.text =
+                                "当前版本 $APP_VERSION（$APP_VERSION_NAME）\n检查失败：$error"
+                            AlertDialog.Builder(this, dialogTheme())
+                                .setTitle("检查更新失败")
+                                .setMessage("连不上 GitHub（$error）。\n" +
+                                    "国内直连 GitHub 常不通：先连接 VPN（代理）再重试，" +
+                                    "或打开 Release 页面手动下载。")
+                                .setPositiveButton("打开 Release 页面") { _, _ ->
+                                    openUrl(UpdateCheck.RELEASES_PAGE)
+                                }
+                                .setNegativeButton("关闭", null)
+                                .show()
+                        }
+                    }
+                    UpdateCheck.isNewer(info.version, cur) -> {
+                        updateStatusView.text =
+                            "当前版本 $APP_VERSION（$APP_VERSION_NAME）\n发现新版本 v${info.version}（${info.tag}）"
+                        showUpdateDialog(info)
+                    }
+                    else -> {
+                        updateStatusView.text =
+                            "当前版本 $APP_VERSION（$APP_VERSION_NAME）\n已是最新版本（远端最新 ${info.tag}）"
+                        if (manual) Toast.makeText(this, "已是最新版本 $APP_VERSION",
+                            Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun fetchText(url: String, direct: Boolean): String {
+        val u = URL(url)
+        val conn = (if (direct) {
+            directNetwork()?.openConnection(u) ?: u.openConnection()
+        } else u.openConnection()) as HttpURLConnection
+        conn.connectTimeout = 12000
+        conn.readTimeout = 20000
+        conn.setRequestProperty("User-Agent", "yamabiko-android")
+        conn.setRequestProperty("Accept", "application/vnd.github+json")
+        val code = conn.responseCode
+        if (code == 403 || code == 429) throw Exception("GitHub 接口限流（HTTP $code），稍后再试")
+        if (code !in 200..299) throw Exception("HTTP $code")
+        return conn.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    private fun showUpdateDialog(info: ReleaseInfo) {
+        val msg = StringBuilder()
+        msg.append("新版本 v${info.version}（${info.tag}），当前 $APP_VERSION。\n")
+        if (info.notes.isNotEmpty()) msg.append("\n").append(info.notes).append("\n")
+        msg.append("\n下载后会调起系统安装器，覆盖安装、配置保留。")
+        val b = AlertDialog.Builder(this, dialogTheme())
+            .setTitle("发现新版本 v${info.version}")
+            .setMessage(msg.toString())
+            .setNegativeButton("以后再说", null)
+            .setNeutralButton("打开 Release 页面") { _, _ -> openUrl(info.pageUrl) }
+        if (info.apkUrl.isNotEmpty()) {
+            b.setPositiveButton("下载并安装") { _, _ -> downloadAndInstall(info) }
+        }
+        b.show()
+    }
+
+    private fun openUrl(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            Toast.makeText(this, "打开链接失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 用户点确认后才下载；下载到 cacheDir/updates，进度弹窗，完成后调安装器。 */
+    private fun downloadAndInstall(info: ReleaseInfo) {
+        if (downloadingUpdate) {
+            Toast.makeText(this, "正在下载更新…", Toast.LENGTH_SHORT).show(); return
+        }
+        downloadingUpdate = true
+        val progress = AlertDialog.Builder(this, dialogTheme())
+            .setTitle("下载 v${info.version}")
+            .setMessage("准备下载…")
+            .setCancelable(false)
+            .create()
+        progress.show()
+        thread(name = "yamabiko-update-download") {
+            var failure: String? = null
+            var apkFile: java.io.File? = null
+            for (direct in listOf(false, true)) {
+                try {
+                    apkFile = downloadApk(info, direct) { done, total ->
+                        handler.post {
+                            progress.setMessage(
+                                if (total > 0) "已下载 ${fmtBytes(done)} / ${fmtBytes(total)}" +
+                                    "（${done * 100 / total}%）"
+                                else "已下载 ${fmtBytes(done)}")
+                        }
+                    }
+                    failure = null; break
+                } catch (e: Exception) {
+                    failure = e.message ?: e.javaClass.simpleName
+                }
+            }
+            downloadingUpdate = false
+            handler.post {
+                progress.dismiss()
+                if (apkFile == null) {
+                    AlertDialog.Builder(this, dialogTheme())
+                        .setTitle("下载失败")
+                        .setMessage("下载新版 APK 失败（$failure）。\n" +
+                            "可先连接 VPN 再重试，或打开 Release 页面手动下载。")
+                        .setPositiveButton("打开 Release 页面") { _, _ -> openUrl(info.pageUrl) }
+                        .setNegativeButton("关闭", null)
+                        .show()
+                } else {
+                    installApk(apkFile)
+                }
+            }
+        }
+    }
+
+    private fun downloadApk(info: ReleaseInfo, direct: Boolean,
+                            onProgress: (Long, Long) -> Unit): java.io.File {
+        val dir = java.io.File(cacheDir, "updates").apply { mkdirs() }
+        val name = info.apkName.ifEmpty { "yamabiko-android-v${info.version}.apk" }
+        val out = java.io.File(dir, name)
+        val tmp = java.io.File(dir, "$name.part")
+        var url = info.apkUrl
+        var redirects = 0
+        while (true) {
+            val u = URL(url)
+            val conn = (if (direct) {
+                directNetwork()?.openConnection(u) ?: u.openConnection()
+            } else u.openConnection()) as HttpURLConnection
+            conn.connectTimeout = 15000
+            conn.readTimeout = 30000
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "yamabiko-android")
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                    ?: throw Exception("下载重定向无地址（HTTP $code）")
+                if (++redirects > 5) throw Exception("下载重定向过多")
+                url = loc; continue
+            }
+            if (code !in 200..299) throw Exception("下载 HTTP $code")
+            val total = conn.contentLengthLong
+            var done = 0L
+            conn.inputStream.use { input ->
+                tmp.outputStream().use { os ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        os.write(buf, 0, n); done += n
+                        onProgress(done, total)
+                    }
+                }
+            }
+            if (done < 1_000_000) throw Exception("下载文件异常（${done} 字节）")
+            if (out.exists()) out.delete()
+            if (!tmp.renameTo(out)) throw Exception("保存下载文件失败")
+            return out
+        }
+    }
+
+    private fun installApk(file: java.io.File) {
+        // Android 8+ 未知来源安装授权
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this, dialogTheme())
+                .setTitle("需要允许安装未知应用")
+                .setMessage("新版已下载好。安装前请在系统设置里允许 yamabiko「安装未知应用」，" +
+                    "回来后再点一次「检查更新」重新下载安装，或到设置页处理。")
+                .setPositiveButton("去设置") { _, _ ->
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                            .setData(Uri.parse("package:$packageName")))
+                    } catch (_: Exception) { openAppDetails() }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        try {
+            val uri = Uri.parse("content://com.hass.yamabiko.updatefiles/${file.name}")
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "调起安装器失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
 
     private fun prefs() = getSharedPreferences("config", MODE_PRIVATE)
 
@@ -944,11 +1300,24 @@ background = rounded(cCard, 24, if (selected) cTeal else cChip,
 if (selected) 2 else 1)
 elevation = dp(2).toFloat()
 setPadding(dp(18), dp(16), dp(18), dp(16))
+layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+}
+attachNodeGestures(row, i)
+val wrap = FrameLayout(this).apply {
 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
 bottomMargin = dp(12)}
-isClickable = true
-setOnClickListener { selectNode(i, restartIfRunning = true)}
 }
+val deleteBg = TextView(this).apply {
+text = "删除"; textSize = 16f; setTextColor(Color.WHITE)
+gravity = Gravity.CENTER
+background = rounded(Color.rgb(198, 40, 40), 24)
+layoutParams = FrameLayout.LayoutParams(dp(96), MATCH_PARENT).apply {
+gravity = Gravity.END}
+isClickable = true
+setOnClickListener { confirmDeleteNode(i)}
+}
+wrap.addView(deleteBg)
+wrap.addView(row)
 row.addView(TextView(this).apply {
 text = if (selected) "●" else "○"; textSize = 18f
 setTextColor(if (selected) cTeal else cMuted)
@@ -971,7 +1340,7 @@ text = label; textSize = 13f; setTextColor(color)
 background = rounded(cChip, 20)
 setPadding(dp(12), dp(5), dp(12), dp(5))
 })
-nodeListView.addView(row)
+nodeListView.addView(wrap)
 }
 }
 
@@ -1097,7 +1466,7 @@ nodeListView.addView(row)
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 minLines = 6; maxLines = 14
             }
-            AlertDialog.Builder(this)
+            AlertDialog.Builder(this, dialogTheme())
                 .setTitle("导出节点（${nodes.size} 个）")
                 .setMessage("导出内容含节点密码，请勿外泄。")
                 .setView(input)
@@ -1128,7 +1497,7 @@ nodeListView.addView(row)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             minLines = 6; maxLines = 14
         }
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogTheme())
             .setTitle("导入节点")
             .setMessage("支持 JSON、tsubasa:// 单条或多行订阅、base64 包裹订阅；追加到节点列表，同名自动改名。")
             .setView(input)
@@ -1208,7 +1577,7 @@ nodeListView.addView(row)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             minLines = 4; maxLines = 14
         }
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogTheme())
             .setTitle(title)
             .setMessage("内容含节点密码，请勿外泄。")
             .setView(input)
@@ -1252,6 +1621,236 @@ nodeListView.addView(row)
         refreshNodeList()
         Toast.makeText(this, "已导入 ${parsed.size} 个节点" +
             if (failed > 0) "，失败 $failed 行已跳过" else "", Toast.LENGTH_LONG).show()
+    }
+
+
+    /** v15 仪表盘点节点：弹出节点选择（与代理页同风格的卡片列表），
+     *  点选走现有 selectNode（连接中自动重连），取消不切换。 */
+    private fun showNodePicker() {
+        if (nodes.isEmpty()) {
+            Toast.makeText(this, "还没有节点，先到代理页新增", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(list) }
+        val dialog = AlertDialog.Builder(this, dialogTheme())
+            .setTitle("选择节点")
+            .setView(scroll)
+            .setNeutralButton("测延迟") { _, _ -> testLatencies() }
+            .setPositiveButton("去代理页") { _, _ -> switchPage(2) }
+            .setNegativeButton("取消", null)
+            .create()
+        for ((i, n) in nodes.withIndex()) {
+            val selected = i == currentNode
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = rounded(cCard, 24, if (selected) cTeal else cChip,
+                    if (selected) 2 else 1)
+                elevation = dp(2).toFloat()
+                setPadding(dp(18), dp(14), dp(18), dp(14))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    bottomMargin = dp(10) }
+                isClickable = true
+                setOnClickListener {
+                    dialog.dismiss()
+                    selectNode(i, restartIfRunning = true)
+                }
+            }
+            row.addView(TextView(this).apply {
+                text = if (selected) "●" else "○"; textSize = 18f
+                setTextColor(if (selected) cTeal else cMuted)
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                    rightMargin = dp(14) }
+            })
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(this).apply {
+                text = n.name + if (selected) "（当前）" else ""
+                textSize = 16f; setTextColor(cInk)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            })
+            col.addView(mutedText("${n.server}:${n.port}", 13f))
+            row.addView(col)
+            val (label, color) = latencyLabel(n)
+            row.addView(TextView(this).apply {
+                text = label; textSize = 13f; setTextColor(color)
+                background = rounded(cChip, 20)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            })
+            list.addView(row)
+        }
+        dialog.show()
+    }
+
+
+    /** v15 节点卡片手势：单击切换（延迟 280ms 等双击判定）、双击编辑、
+     *  左滑露出删除。横向拖动占优时禁止父级滚动拦截，避免与列表滚动冲突。 */
+    private fun attachNodeGestures(row: View, index: Int) {
+        var downX = 0f; var downY = 0f
+        var dragging = false
+        var lastTapMs = 0L
+        val reveal = dp(96).toFloat()
+        row.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY; dragging = false
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX
+                    val dy = e.rawY - downY
+                    if (!dragging && kotlin.math.abs(dx) > dp(12) &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) {
+                        dragging = true
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (dragging) {
+                        v.translationX = dx.coerceIn(-reveal, 0f)
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    val dx = e.rawX - downX
+                    if (dragging) {
+                        // 滑过一半保持露出删除，否则回弹
+                        v.animate().translationX(
+                            if (dx < -reveal / 2) -reveal else 0f).setDuration(160).start()
+                    } else if (e.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                        if (v.translationX < -dp(8)) {
+                            // 已露出删除时点卡片先收回，不切换
+                            v.animate().translationX(0f).setDuration(160).start()
+                        } else {
+                            val now = System.currentTimeMillis()
+                            if (now - lastTapMs < 300) {
+                                lastTapMs = 0
+                                handler.removeCallbacksAndMessages("nodeTap")
+                                editNodeDialog(index)
+                            } else {
+                                lastTapMs = now
+                                handler.postAtTime({
+                                    if (lastTapMs != 0L) {
+                                        lastTapMs = 0
+                                        selectNode(index, restartIfRunning = true)
+                                    }
+                                }, "nodeTap", now + 300)
+                            }
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    /** 左滑删除确认：当前连接中的节点阻止删除（先断开）；删当前未连接节点
+     *  切到剩余第一个；最后一个节点不删。 */
+    private fun confirmDeleteNode(index: Int) {
+        if (index !in nodes.indices) return
+        if (nodes.size <= 1) {
+            Toast.makeText(this, "至少保留一个节点", Toast.LENGTH_SHORT).show(); return
+        }
+        if (index == currentNode && YamabikoVpnService.running) {
+            Toast.makeText(this, "「${nodes[index].name}」正在连接中，先断开再删除",
+                Toast.LENGTH_LONG).show(); return
+        }
+        AlertDialog.Builder(this, dialogTheme())
+            .setTitle("删除节点")
+            .setMessage("确定删除「${nodes[index].name}」（${nodes[index].server}:${nodes[index].port}）？")
+            .setPositiveButton("删除") { _, _ ->
+                val wasCurrent = index == currentNode
+                nodes.removeAt(index)
+                if (wasCurrent) currentNode = 0
+                else if (index < currentNode) currentNode--
+                loadEditor()
+                saveNodes(prefs(), nodes, currentNode)
+                refreshNodeList()
+                Toast.makeText(this, "已删除节点", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消") { _, _ -> refreshNodeList() }
+            .setOnCancelListener { refreshNodeList() }
+            .show()
+    }
+
+    /** v15 双击节点编辑弹窗：字段同节点配置；改当前连接节点参数自动重连。 */
+    private fun editNodeDialog(index: Int) {
+        if (index !in nodes.indices) return
+        val n = nodes[index]
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        fun field(label: String, value: String, numeric: Boolean = false,
+                  secret: Boolean = false): EditText {
+            body.addView(mutedText(label).apply { setPadding(0, dp(8), 0, dp(4)) })
+            val e = EditText(this).apply {
+                setText(value); textSize = 15f; setTextColor(cInk)
+                setHintTextColor(cMuted)
+                background = rounded(cBg, 14)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                inputType = when {
+                    secret -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    numeric -> InputType.TYPE_CLASS_NUMBER
+                    else -> InputType.TYPE_CLASS_TEXT
+                }
+            }
+            body.addView(e)
+            return e
+        }
+        fun switchRow(label: String, value: Boolean): Switch {
+            val s = Switch(this).apply {
+                text = label; isChecked = value; textSize = 15f; setTextColor(cInk)
+                setPadding(0, dp(8), 0, dp(8))
+            }
+            body.addView(s)
+            return s
+        }
+        val fName = field("节点名称", n.name)
+        val fServer = field("服务器地址", n.server)
+        val fPort = field("端口", n.port, numeric = true)
+        val fPassword = field("密码", n.password, secret = true)
+        val fTun = field("隧道地址 (tun-addr)", n.tunAddr)
+        val fPaths = field("多路径数 (paths)", n.paths, numeric = true)
+        val fFec = switchRow("FEC 前向纠错", n.fec)
+        val fObfs = switchRow("obfs 混淆", n.obfs)
+        val fChina = switchRow("国内直连分流（关=全局）", n.chinaDirect)
+        val scroll = ScrollView(this).apply { addView(body) }
+        AlertDialog.Builder(this, dialogTheme())
+            .setTitle("编辑节点")
+            .setView(scroll)
+            .setPositiveButton("保存") { _, _ ->
+                val oldConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
+                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString())
+                n.name = fName.text.toString().trim().ifEmpty { "节点" }
+                n.server = fServer.text.toString().trim()
+                n.port = fPort.text.toString().trim()
+                n.password = fPassword.text.toString()
+                n.tunAddr = fTun.text.toString().trim()
+                n.paths = fPaths.text.toString().trim()
+                n.fec = fFec.isChecked; n.obfs = fObfs.isChecked
+                n.chinaDirect = fChina.isChecked
+                val newConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
+                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString())
+                saveNodes(prefs(), nodes, currentNode)
+                if (index == currentNode) loadEditor()
+                refreshNodeList()
+                if (index == currentNode && YamabikoVpnService.running && oldConn != newConn) {
+                    Toast.makeText(this, "连接参数已改，自动重连生效", Toast.LENGTH_SHORT).show()
+                    startVpn()
+                } else {
+                    Toast.makeText(this, "已保存节点 ${n.name}", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun selectNode(i: Int, restartIfRunning: Boolean) {

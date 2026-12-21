@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 状态栏/锁屏小图标规范：单色白色剪影 + 透明底，系统只取 alpha 通道着色。
-     旧图标内层是黑色填充（alpha 不透明），在状态栏会被压成实心块；v8 改为
-     evenOdd 镂空，内层真正透明。24dp 标准尺寸。 -->
+<!-- 状态栏/锁屏小图标：单色白色剪影 + 透明底，系统只取 alpha 着色。
+     v15 同步桌面新图标造型：双峰 + 峰顶回声弧，隧道拱门 evenOdd 镂空。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
     android:viewportWidth="24" android:viewportHeight="24"
     android:tint="#FFFFFF">
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="1.7"
+        android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M13.4,4.6 A3.4,3.4 0,0 1,16.9 9.4"/>
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="1.7"
+        android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M13.2,2.2 A5.8,5.8 0,0 1,19.1 10.6"/>
     <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
-        android:pathData="M12,2 L20,5 L20,11 C20,16 16.5,19.8 12,22 C7.5,19.8 4,16 4,11 L4,5 Z
-                          M12,5.2 L17,7.1 L17,11 C17,14.6 14.8,17.4 12,18.9 C9.2,17.4 7,14.6 7,11 L7,7.1 Z"/>
-    <path android:fillColor="#FFFFFF"
-        android:pathData="M11,8.6 h2 v3.6 h-2 z M11,13.6 h2 v2.2 h-2 z"/>
+        android:pathData="M1.5,20.5 L7.5,11 L10.5,15 L14,8.5 L22.5,20.5 Z
+                          M11.8,20.5 L11.8,17.2 A1.9,1.9 0,0 1,15.6 17.2 L15.6,20.5 Z"/>
 </vector>
