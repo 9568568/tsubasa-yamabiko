@@ -1,0 +1,58 @@
+# tsubasa:// 订阅格式
+
+与上游 yamabiko 的分享链接格式一致（上游实现：`internal/subscribe` 的 `ParseURI` / `Node.URI` / `ParseSubscription`），安卓端与桌面端互通。
+
+## 单条链接
+
+```
+tsubasa://PASSWORD@host:port?obfs=tls#节点名
+```
+
+示例（占位符）：
+
+```
+tsubasa://example-password@203.0.113.1:15300?obfs=tls&paths=4&fec=1&chinaDirect=1&tun=10.9.0.2%2F24#示例节点
+tsubasa://example-password@[2001:db8::1]:15300?obfs=tls#IPv6节点
+```
+
+- `PASSWORD`：节点密码，百分号编码（`@ : / # ? & = + 空格` 等特殊字符必须编码；中文按 UTF-8 编码）。无密码可省略 `PASSWORD@`。上游语义：`user:pass@` 形式整体拼回为密码 `user:pass`。
+- `host:port`：服务器地址与端口，端口必填（1–65535）；IPv6 主机用方括号。
+- `#节点名`：显示名，百分号编码；省略时用 `host:port` 作名。
+
+## 上游参数（query）
+
+| 参数 | 取值 | 缺省 | 说明 |
+|---|---|---|---|
+| `transport` | `udp` / `tcp` / `faketcp` / `faketcp-auto` | `udp` | 传输方式 |
+| `obfs` | `tls` / `none` | 关 | 外层混淆；`obfs=tls` 为开，缺省或 `none` 为关 |
+| `sni` | 域名 | 空 | TCP/TLS 或 look 的服务器名 |
+| `look` | `quic` / `tls` | 空 | 伪装浏览器握手，须配 `sni`，与 obfs 互斥 |
+| `via` | 中继链密码 | 空 | 经 tsubasa-middle 中继链连接，不可与 `transport=tcp` 同用 |
+
+安卓端目前只支持 UDP 且无 sni/look/via：带 `transport=tcp/faketcp/faketcp-auto`、`look`、`via`、`sni` 的链接导入时判失败跳过并报数，不静默降级。
+
+## 安卓端扩展参数
+
+安卓节点特有字段用扩展参数携带，上游桌面端解析时忽略未知参数，链接仍可导入桌面端：
+
+| 参数 | 取值 | 缺省 | 说明 |
+|---|---|---|---|
+| `paths` | 整数 | `4` | 多路径数 |
+| `fec` | `1` / `0` | `1` | FEC 前向纠错开关 |
+| `chinaDirect` | `1` / `0` | `1` | 国内直连分流（关=全局）；导入也认 `china-direct`、`domestic` |
+| `tun` | CIDR | `10.9.0.2/24` | 隧道地址 tun-addr（`/` 须编码为 `%2F`） |
+
+安卓端导出时总是写全扩展参数，导出再导入字段无损。
+
+## 订阅文本
+
+一行一条链接，空行忽略；也接受整体 base64 包裹（标准/URL-safe、有无填充均可，与上游一致）。安卓端导入自动识别 JSON、单条/多行订阅、base64 订阅，追加导入、同名自动改名，失败行跳过并报成功/失败数。
+
+```
+tsubasa://example-password@203.0.113.1:15300?obfs=tls#节点一
+tsubasa://example-password@[2001:db8::1]:15300?obfs=tls#节点二
+```
+
+桌面端 yamabiko 配置里也可直接写 `nodes = ["tsubasa://…", …]`，或用订阅 URL 拉取（见上游 `yamabiko.example.toml`）。
+
+**注意：链接与订阅文本都含明文密码（仅编码、非加密），请勿外泄。**

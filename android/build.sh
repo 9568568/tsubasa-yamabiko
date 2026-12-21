@@ -19,7 +19,8 @@ $HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build
   build/src/MainActivity.kt \
   build/src/YamabikoVpnService.kt \
   build/src/Nodes.kt \
-  build/src/Routes.kt
+  build/src/Routes.kt \
+  build/src/ShareLink.kt
 # dex: app classes + gomobile classes + kotlin stdlib
 mkdir -p build/jarx && cd build/jarx && unzip -qo ../../aar/classes.jar && cd ../..
 $BT/d8 --min-api 26 --lib $AJAR --output build/dex \
@@ -35,6 +36,6 @@ if [ ! -f yamabiko.keystore ]; then
 fi
 mkdir -p $HOME/workspace/your_files/yamabiko
 $BT/apksigner sign --ks yamabiko.keystore --ks-pass pass:yamabiko123 --key-pass pass:yamabiko123 \
-  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v11.apk build/app-aligned.apk
+  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v13.apk build/app-aligned.apk
 echo BUILD_OK
-ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v11.apk
+ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v13.apk

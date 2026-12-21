@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v12"
-const val APP_VERSION_NAME = "300.07-android12"
+const val APP_VERSION = "v13"
+const val APP_VERSION_NAME = "300.07-android13"
 const val CORE_VERSION = "300.07"
 
 data class Node(
@@ -80,3 +80,7 @@ fun saveNodes(prefs: SharedPreferences, nodes: List<Node>, current: Int) {
     for (n in nodes) arr.put(n.toJson())
     prefs.edit().putString("nodes", arr.toString()).putInt("currentNode", current).apply()
 }
+
+/** Node <-> tsubasa:// 分享链接的中间模型转换（延迟结果不进链接）。 */
+fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect)
+fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect)

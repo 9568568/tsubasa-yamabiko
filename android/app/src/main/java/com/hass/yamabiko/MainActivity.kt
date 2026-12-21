@@ -227,15 +227,23 @@ class MainActivity : Activity() {
         root.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(Button(this@MainActivity).apply {
-                text = "导出节点"; setOnClickListener { exportNodes() } })
+                text = "导出节点(JSON)"; setOnClickListener { exportNodes() } })
             addView(Button(this@MainActivity).apply {
                 text = "导入节点"; setOnClickListener { importNodesDialog() } })
+        })
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(Button(this@MainActivity).apply {
+                text = "导出订阅(tsubasa://)"; setOnClickListener { exportSubscription() } })
+            addView(Button(this@MainActivity).apply {
+                text = "导出当前节点链接"; setOnClickListener { exportCurrentLink() } })
         })
         collapsible("使用说明", note(
             "节点点选切换，连接中切换会自动重启服务。\n" +
             "延迟：ICMP ping 3 次平均，ping 不通回退 TCP 连接计时（标注 TCP）；" +
             "VPN 连接中 ping 可能走隧道，建议断开 VPN 再测。\n" +
-            "导出节点为 JSON（含密码，勿外泄），可复制或分享；导入时粘贴 JSON 追加到列表，同名自动改名。\n" +
+            "导出有两种：JSON（含全部字段）与 tsubasa:// 订阅文本（一行一条，与桌面端 yamabiko 互通），都含密码，勿外泄。\n" +
+            "导入自动识别 JSON、tsubasa:// 单条/多行订阅、base64 包裹订阅，追加到列表，同名自动改名。\n" +
             "代理测速经隧道下载 10MB，直通测速不经代理；出口 IP 为经隧道看到的地址，直通 IP 为本地网络出口。"))
         val cur = nodes[currentNode]
         val configBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -702,16 +710,16 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 导入节点：粘贴 JSON，追加到列表，同名自动改名。 */
+    /** 导入节点：自动识别 JSON / tsubasa:// 订阅，追加到列表，同名自动改名。 */
     private fun importNodesDialog() {
         val input = EditText(this).apply {
-            hint = "粘贴导出的 JSON（或节点数组）"
+            hint = "粘贴 JSON / tsubasa:// 链接 / 订阅文本"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             minLines = 6; maxLines = 14
         }
         AlertDialog.Builder(this)
             .setTitle("导入节点")
-            .setMessage("粘贴导出 JSON，追加到节点列表，同名自动改名。")
+            .setMessage("支持 JSON、tsubasa:// 单条或多行订阅、base64 包裹订阅；追加到节点列表，同名自动改名。")
             .setView(input)
             .setPositiveButton("导入") { _, _ -> doImport(input.text.toString()) }
             .setNegativeButton("取消", null)
@@ -722,13 +730,13 @@ class MainActivity : Activity() {
         try {
             val text = raw.trim()
             if (text.isEmpty()) { Toast.makeText(this, "导入失败：内容为空", Toast.LENGTH_LONG).show(); return }
+            if (!text.startsWith("[") && !text.startsWith("{")) { doImportSubscription(text); return }
             val arr: org.json.JSONArray = when {
                 text.startsWith("[") -> org.json.JSONArray(text)
-                text.startsWith("{") -> {
+                else -> {
                     val o = org.json.JSONObject(text)
                     o.optJSONArray("nodes") ?: throw IllegalArgumentException("JSON 里没有 nodes 数组")
                 }
-                else -> throw IllegalArgumentException("不是 JSON 格式")
             }
             if (arr.length() == 0) { Toast.makeText(this, "导入失败：没有节点", Toast.LENGTH_LONG).show(); return }
             persistEditor()
@@ -758,6 +766,81 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             Toast.makeText(this, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+
+    /** 导出全部节点为 tsubasa:// 订阅文本（一行一条，与桌面端互通）。含密码。 */
+    private fun exportSubscription() {
+        try {
+            persistEditor()
+            val text = nodes.joinToString("\n") { ShareLink.encode(it.toShare()) }
+            showExportDialog("导出订阅（${nodes.size} 个节点）", text, "yamabiko-subscription")
+        } catch (e: Exception) {
+            Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** 导出当前节点为一条 tsubasa:// 链接。含密码。 */
+    private fun exportCurrentLink() {
+        try {
+            persistEditor()
+            val text = ShareLink.encode(nodes[currentNode].toShare())
+            showExportDialog("当前节点链接（${nodes[currentNode].name}）", text, "yamabiko-node-link")
+        } catch (e: Exception) {
+            Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showExportDialog(title: String, text: String, clipLabel: String) {
+        val input = EditText(this).apply {
+            setText(text); setSelectAllOnFocus(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 4; maxLines = 14
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("内容含节点密码，请勿外泄。")
+            .setView(input)
+            .setPositiveButton("复制到剪贴板") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText(clipLabel, text))
+                Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("分享") { _, _ ->
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                startActivity(Intent.createChooser(intent, "分享节点"))
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /** 导入 tsubasa:// 订阅文本：逐行解析，追加、同名改名，报成功/失败数。 */
+    private fun doImportSubscription(text: String) {
+        val (parsed, failed) = ShareLink.parseSubscription(text)
+        if (parsed.isEmpty()) {
+            Toast.makeText(this, "导入失败：没有可识别的 tsubasa:// 节点（失败 $failed 行）",
+                Toast.LENGTH_LONG).show(); return
+        }
+        persistEditor()
+        for (sn in parsed) {
+            val n = sn.toNode()
+            var name = n.name.ifBlank { "导入节点" }
+            if (nodes.any { it.name == name }) {
+                var k = 2
+                while (nodes.any { it.name == "$name-$k" }) k++
+                name = "$name-$k"
+            }
+            n.name = name
+            nodes.add(n)
+        }
+        saveNodes(prefs(), nodes, currentNode)
+        refreshNodeList()
+        Toast.makeText(this, "已导入 ${parsed.size} 个节点" +
+            if (failed > 0) "，失败 $failed 行已跳过" else "", Toast.LENGTH_LONG).show()
     }
 
     private fun selectNode(i: Int, restartIfRunning: Boolean) {
