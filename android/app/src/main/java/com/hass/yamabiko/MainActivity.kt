@@ -15,6 +15,11 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.VpnService
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -26,6 +31,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -63,6 +69,23 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var keepAliveView: TextView
     private var configHeader: TextView? = null
+// v14 四标签 UI 新增视图（全部在 onCreate 一次建好，切页只改可见性）
+    private lateinit var statusPill: TextView
+    private lateinit var dashNodeName: TextView
+    private lateinit var dashNodeServer: TextView
+    private lateinit var dashChips: LinearLayout
+    private lateinit var durationView: TextView
+    private lateinit var dashNodeLabel: TextView
+    private lateinit var upRateView: TextView
+    private lateinit var downRateView: TextView
+    private lateinit var upCumView: TextView
+    private lateinit var downCumView: TextView
+    private lateinit var ipView2: TextView
+    private lateinit var trafficCumView: TextView
+    private lateinit var nodeCountView: TextView
+private val pages = mutableListOf<View>()
+private val tabViews = mutableListOf<LinearLayout>()
+private var searchQuery = ""
     private var configExpanded = false
     private val handler = Handler(Looper.getMainLooper())
     private val logBuf = StringBuilder()
@@ -75,267 +98,616 @@ class MainActivity : Activity() {
     private var directUpCum = 0L
     private var directDownCum = 0L
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
-        }
-        val prefs = getSharedPreferences("config", MODE_PRIVATE)
-        val (loadedNodes, loadedCurrent) = loadNodes(prefs)
-        nodes = loadedNodes; currentNode = loadedCurrent
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
-        }
-        fun field(parent: LinearLayout, label: String, value: String, numeric: Boolean = false, secret: Boolean = false): EditText {
-            parent.addView(TextView(this).apply { text = label })
-            val e = EditText(this).apply {
-                setText(value)
-                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-                inputType = when {
-                    secret -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    numeric -> InputType.TYPE_CLASS_NUMBER
-                    else -> InputType.TYPE_CLASS_TEXT
-                }
-            }
-            parent.addView(e)
-            return e
-        }
-        fun switch(parent: LinearLayout, label: String, value: Boolean): Switch {
-            val s = Switch(this).apply { text = label; isChecked = value }
-            parent.addView(s)
-            return s
-        }
-        // v9：统一折叠区块，默认折叠只显示标题，点标题展开/收起。
-        fun collapsible(title: String, body: View) {
-            body.visibility = View.GONE
-            val header = TextView(this).apply {
-                text = "$title（点开）▸"; textSize = 14f; setPadding(0, 16, 0, 16)
-                setOnClickListener {
-                    val expand = body.visibility != View.VISIBLE
-                    body.visibility = if (expand) View.VISIBLE else View.GONE
-                    text = if (expand) "$title（点收起）▾" else "$title（点开）▸"
-                }
-            }
-            root.addView(header); root.addView(body)
-        }
-        fun note(text: String) = TextView(this).apply { this.text = text; textSize = 12f }
-        root.addView(TextView(this).apply { text = "yamabiko $APP_VERSION"; textSize = 24f })
-        root.addView(TextView(this).apply {
-            text = "软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"; textSize = 13f })
-        statusView = TextView(this).apply { text = "状态：未连接"; textSize = 16f }
-        root.addView(statusView)
-        rateView = TextView(this).apply { text = "↑ 上行 代理 0B/s · 直连(估) 0B/s\n↓ 下行 代理 0B/s · 直连(估) 0B/s" }
-        root.addView(rateView)
-        ipView = TextView(this).apply { text = "出口 IP：—\n直通 IP：—" }
-        root.addView(ipView)
-        speedView = TextView(this).apply { text = "代理速度：—\n直通速度：—" }
-        root.addView(speedView)
-        connectBtn = Button(this).apply {
-            text = "启动"
-            setOnClickListener {
-                if (YamabikoVpnService.running || YamabikoVpnService.status.startsWith("连接")) stopVpn()
-                else saveAndConnect()
-            }
-        }
-        root.addView(connectBtn)
-        restartBtn = Button(this).apply {
-            text = "重启服务"
-            setOnClickListener {
-                if (YamabikoVpnService.running) {
-                    startService(Intent(this@MainActivity, YamabikoVpnService::class.java)
-                        .setAction(YamabikoVpnService.ACTION_RESTART))
-                } else saveAndConnect()
-            }
-        }
-        root.addView(restartBtn)
-        // 局域网直连（v7）：全局开关（不分节点），默认开，持久化在
-        // SharedPreferences "config"/lanDirect，服务 connect 时读取；
-        // 连接中切换自动重启服务生效。
-        lanDirect = Switch(this).apply {
-            text = "局域网直连（私有网段不进隧道）"
-            isChecked = prefs.getBoolean("lanDirect", true)
-            setOnCheckedChangeListener { _, checked ->
-                prefs().edit().putBoolean("lanDirect", checked).apply()
-                val onOff = if (checked) "开" else "关"
-                val st = YamabikoVpnService.status
-                if (YamabikoVpnService.running || st.startsWith("连接") ||
-                    st.startsWith("重启") || st.startsWith("切换")) {
-                    Toast.makeText(this@MainActivity,
-                        "局域网直连已$onOff，自动重启服务生效", Toast.LENGTH_SHORT).show()
-                    startService(Intent(this@MainActivity, YamabikoVpnService::class.java)
-                        .setAction(YamabikoVpnService.ACTION_RESTART))
-                } else {
-                    Toast.makeText(this@MainActivity,
-                        "局域网直连已$onOff，下次连接生效", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-        root.addView(lanDirect)
-        collapsible("局域网直连说明", note(
-            "开：10/8、172.16/12、192.168/16、169.254/16、组播 224/4 及 IPv6 本地链路/ULA " +
-            "直连本地网络，连着 VPN 也能访问路由器与局域网设备；隧道自身网段仍走隧道。"))
-        // 后台保活（v8）：国产 ROM 锁屏清理/省电杀后台会让状态栏图标消失、
-        // 隧道断开。入口引导忽略电池优化 + 自启动/后台运行设置。
-        keepAliveView = TextView(this).apply { textSize = 13f }
-        root.addView(keepAliveView)
-        root.addView(Button(this).apply {
-            text = "后台保活设置（防锁屏杀后台）"
-            setOnClickListener { keepAliveDialog() }
-        })
-        // v9：保活说明默认折叠，只留一行标题，点开才显示全文（分系统写路径）。
-        val keepAliveBody = TextView(this).apply {
-            text = "锁屏后图标消失/断连多是系统省电杀后台，请按你的系统设置：\n" +
-                "【通用】点上方「后台保活设置」允许忽略电池优化。\n" +
-                "【OPPO/ColorOS】设置 → 应用 → yamabiko → 耗电管理 → 允许后台运行；" +
-                "自启动在 设置 → 应用 → 自启动管理，或手机管家 → 权限隐私 → 自启动管理，给 yamabiko 打开。\n" +
-                "【小米/MIUI】① 设置 → 应用设置 → 应用管理 → yamabiko → 省电策略，选「无限制」；" +
-                "② 自启动管理里给 yamabiko 打开自启动（设置 → 应用设置 → 授权管理 → 自启动管理）；" +
-                "③ 多任务界面里把 yamabiko 卡片下拉锁定（出现锁图标）；" +
-                "④ 设置 → 省电与电池 → 应用智能省电，把 yamabiko 关掉（设为不限制）。"
-            textSize = 12f
-        }
-        collapsible("后台保活说明", keepAliveBody)
-        root.addView(Button(this).apply {
-            text = "刷新 IP"
-            setOnClickListener { refreshIps() }
-        })
-        root.addView(Button(this).apply {
-            text = "代理测速（经隧道下载 10MB）"
-            setOnClickListener { speedTest(proxy = true) }
-        })
-        root.addView(Button(this).apply {
-            text = "直通测速（不经代理下载 10MB）"
-            setOnClickListener { speedTest(proxy = false) }
-        })
-        root.addView(TextView(this).apply { text = "节点"; textSize = 16f })
-        nodeListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(nodeListView)
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(Button(this@MainActivity).apply {
-                text = "新增节点"; setOnClickListener { addNode() } })
-            addView(Button(this@MainActivity).apply {
-                text = "删除当前节点"; setOnClickListener { deleteNode() } })
-        })
-        latencyBtn = Button(this).apply {
-            text = "测试延迟（全部节点）"
-            setOnClickListener { testLatencies() }
-        }
-        root.addView(latencyBtn)
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(Button(this@MainActivity).apply {
-                text = "导出节点(JSON)"; setOnClickListener { exportNodes() } })
-            addView(Button(this@MainActivity).apply {
-                text = "导入节点"; setOnClickListener { importNodesDialog() } })
-        })
-        root.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(Button(this@MainActivity).apply {
-                text = "导出订阅(tsubasa://)"; setOnClickListener { exportSubscription() } })
-            addView(Button(this@MainActivity).apply {
-                text = "导出当前节点链接"; setOnClickListener { exportCurrentLink() } })
-        })
-        collapsible("使用说明", note(
-            "节点点选切换，连接中切换会自动重启服务。\n" +
-            "延迟：ICMP ping 3 次平均，ping 不通回退 TCP 连接计时（标注 TCP）；" +
-            "VPN 连接中 ping 可能走隧道，建议断开 VPN 再测。\n" +
-            "导出有两种：JSON（含全部字段）与 tsubasa:// 订阅文本（一行一条，与桌面端 yamabiko 互通），都含密码，勿外泄。\n" +
-            "导入自动识别 JSON、tsubasa:// 单条/多行订阅、base64 包裹订阅，追加到列表，同名自动改名。\n" +
-            "代理测速经隧道下载 10MB，直通测速不经代理；出口 IP 为经隧道看到的地址，直通 IP 为本地网络出口。"))
-        val cur = nodes[currentNode]
-        val configBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        nodeName = field(configBody, "节点名称", cur.name)
-        server = field(configBody, "服务器地址", cur.server)
-        port = field(configBody, "端口", cur.port, numeric = true)
-        password = field(configBody, "密码", cur.password, secret = true)
-        tunAddr = field(configBody, "隧道地址 (tun-addr)", cur.tunAddr)
-        paths = field(configBody, "多路径数 (paths)", cur.paths, numeric = true)
-        fec = switch(configBody, "FEC 前向纠错", cur.fec)
-        obfs = switch(configBody, "obfs 混淆", cur.obfs)
-        chinaDirect = switch(configBody, "国内直连分流（关=全局）", cur.chinaDirect)
-        configBody.addView(Button(this).apply {
-            text = "保存节点"
-            setOnClickListener {
-                try {
-                    persistEditor(); refreshNodeList()
-                    Toast.makeText(this@MainActivity, "已保存节点 ${nodes[currentNode].name}", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    Toast.makeText(this@MainActivity, "保存失败：${e.message}", Toast.LENGTH_LONG).show()
-                }
-            }
-        })
-        configBody.addView(note("改完点「保存节点」写入；未保存就切换节点会自动保存，不丢数据。"))
-        // 节点配置默认折叠，标题显示当前节点名+地址摘要，点开编辑。
-        configBody.visibility = View.GONE
-        configHeader = TextView(this).apply {
-            textSize = 14f; setPadding(0, 16, 0, 16)
-            setOnClickListener {
-                configExpanded = !configExpanded
-                configBody.visibility = if (configExpanded) View.VISIBLE else View.GONE
-                updateConfigHeader()
-            }
-        }
-        root.addView(configHeader); root.addView(configBody)
-        logView = TextView(this).apply { textSize = 11f }
-        collapsible("日志", logView)
-        collapsible("核心与许可证说明", TextView(this).apply {
-            text = "核心：tsubasa/yamabiko v300.07，PolyForm Noncommercial 许可证，见 assets 内 LICENSE/NOTICE。\n" +
-                Mobile.version()
-            textSize = 11f
-        })
-        refreshNodeList()
-        setContentView(ScrollView(this).apply { addView(root) })
-        handler.post(tick)
-        refreshIps()
-    }
+   // ===== v14 UI 设计系统（借鉴 jidori0527/yamabiko-android 的界面组织，
+// 原生 Kotlin 自行实现）：浅灰紫底、白大圆角卡、青绿主色、悬浮底栏 =====
+private val cBg = Color.rgb(241, 240, 246)
+private val cCard = Color.WHITE
+private val cTeal = Color.rgb(0, 137, 123)
+private val cTealDark = Color.rgb(0, 105, 92)
+private val cTealLight = Color.rgb(217, 240, 235)
+private val cInk = Color.rgb(26, 28, 30)
+private val cMuted = Color.rgb(107, 111, 118)
+private val cChip = Color.rgb(236, 234, 242)
+private val cRed = Color.rgb(198, 40, 40)
 
-    private val tick = object : Runnable {
-        override fun run() {
-            val running = YamabikoVpnService.running
-            statusView.text = "状态：${YamabikoVpnService.status}"
-            keepAliveView.text = if (isIgnoringBatteryOptimizations())
-                "后台保活：已忽略电池优化 ✓（仍建议开自启动/允许后台运行）"
-            else "后台保活：未忽略电池优化，锁屏可能被杀后台 ✗ 点下方按钮设置"
-            connectBtn.text = if (running) "停止" else "启动"
-            val now = System.currentTimeMillis()
-            val up = YamabikoVpnService.upBytes.get()
-            val down = YamabikoVpnService.downBytes.get()
-            if (lastTickMs > 0 && now > lastTickMs) {
-                val dt = (now - lastTickMs) / 1000.0
-                val upRate = ((up - lastUp).coerceAtLeast(0) / dt).toLong()
-                val downRate = ((down - lastDown).coerceAtLeast(0) / dt).toLong()
-                // 直连流量估算：系统总流量(TrafficStats)里代理包被数两次
-                // (tun 网卡 + 底层网络)，故直连 ≈ 总增量 - 2×隧道增量，下限 0。
-                val totTx = TrafficStats.getTotalTxBytes()
-                val totRx = TrafficStats.getTotalRxBytes()
-                var dUpRate = 0L; var dDownRate = 0L
-                if (lastTotalTx >= 0 && totTx >= lastTotalTx && totRx >= lastTotalRx) {
-                    val dUp = maxOf(0L, (totTx - lastTotalTx) - 2 * (up - lastUp).coerceAtLeast(0))
-                    val dDown = maxOf(0L, (totRx - lastTotalRx) - 2 * (down - lastDown).coerceAtLeast(0))
-                    directUpCum += dUp; directDownCum += dDown
-                    dUpRate = (dUp / dt).toLong(); dDownRate = (dDown / dt).toLong()
-                }
-                if (totTx >= 0) { lastTotalTx = totTx; lastTotalRx = totRx }
-                rateView.text = "↑ 上行 代理 ${fmtBytes(upRate)}/s (累计 ${fmtBytes(up)}) · 直连(估) ${fmtBytes(dUpRate)}/s (累计 ${fmtBytes(directUpCum)})\n" +
-                    "↓ 下行 代理 ${fmtBytes(downRate)}/s (累计 ${fmtBytes(down)}) · 直连(估) ${fmtBytes(dDownRate)}/s (累计 ${fmtBytes(directDownCum)})"
-            }
-            lastUp = up; lastDown = down; lastTickMs = now
-            if (running && !wasRunning) refreshIps()
-            wasRunning = running
-            val lines = try { Mobile.logs() } catch (e: Exception) { "" }
-            if (lines.isNotEmpty()) {
-                logBuf.append(lines).append('\n')
-                if (logBuf.length > 20000) logBuf.delete(0, logBuf.length - 20000)
-                logView.text = logBuf.toString()
-            }
-            handler.postDelayed(this, 1000)
-        }
-    }
+private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    override fun onDestroy() {
+private fun rounded(color: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0) =
+GradientDrawable().apply {
+shape = GradientDrawable.RECTANGLE
+setColor(color); cornerRadius = dp(radiusDp).toFloat()
+if (strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
+}
+
+private fun card(): LinearLayout = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+background = rounded(cCard, 28)
+elevation = dp(3).toFloat()
+setPadding(dp(20), dp(20), dp(20), dp(20))
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(16)
+}
+}
+
+private fun chip(text: String): TextView = TextView(this).apply {
+this.text = text; textSize = 12f; setTextColor(cInk)
+background = rounded(cChip, 20)
+setPadding(dp(12), dp(5), dp(12), dp(5))
+layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+rightMargin = dp(8); bottomMargin = dp(4)
+}
+}
+
+private fun pillButton(text: String, filled: Boolean = true, onClick: () -> Unit): Button =
+Button(this).apply {
+this.text = text; textSize = 15f; isAllCaps = false
+stateListAnimator = null; elevation = 0f
+background = if (filled) rounded(cTeal, 24)
+else rounded(cCard, 24, cTeal, 1)
+setTextColor(if (filled) Color.WHITE else cTealDark)
+minHeight = dp(50)
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(10)
+}
+setOnClickListener { onClick()}
+}
+
+private fun halfButton(text: String, filled: Boolean, onClick: () -> Unit): Button =
+pillButton(text, filled, onClick).apply {
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+rightMargin = dp(6); leftMargin = dp(6); bottomMargin = dp(10)
+}
+}
+
+private fun pageTitle(text: String): TextView = TextView(this).apply {
+this.text = text; textSize = 30f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+bottomMargin = dp(18)
+}
+}
+
+private fun cardTitle(text: String): TextView = TextView(this).apply {
+this.text = text; textSize = 17f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)
+}
+}
+
+private fun mutedText(text: String, size: Float = 13f): TextView = TextView(this).apply {
+this.text = text; textSize = size; setTextColor(cMuted)
+}
+
+private fun collapsible(parent: LinearLayout, title: String, body: View) {
+body.visibility = View.GONE
+val header = TextView(this).apply {
+text = "$title（点开）▸"; textSize = 14f; setTextColor(cTealDark)
+setPadding(0, dp(10), 0, dp(10))
+setOnClickListener {
+val expand = body.visibility!= View.VISIBLE
+body.visibility = if (expand) View.VISIBLE else View.GONE
+text = if (expand) "$title（点收起）▾" else "$title（点开）▸"
+}
+}
+parent.addView(header); parent.addView(body)
+}
+
+private fun switchPage(index: Int) {
+for ((i, pg) in pages.withIndex())
+pg.visibility = if (i == index) View.VISIBLE else View.GONE
+for ((i, tab) in tabViews.withIndex()) {
+val selected = i == index
+tab.background = if (selected) rounded(cTealLight, 24) else null
+(tab.getChildAt(0) as TextView).setTextColor(if (selected) cTealDark else cMuted)
+(tab.getChildAt(1) as TextView).setTextColor(if (selected) cInk else cMuted)
+}
+}
+
+override fun onCreate(savedInstanceState: Bundle?) {
+super.onCreate(savedInstanceState)
+if (Build.VERSION.SDK_INT >= 33 &&
+checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!= PackageManager.PERMISSION_GRANTED) {
+requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+}
+window.statusBarColor = cBg
+window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+val prefs = getSharedPreferences("config", MODE_PRIVATE)
+val (loadedNodes, loadedCurrent) = loadNodes(prefs)
+nodes = loadedNodes; currentNode = loadedCurrent
+
+fun field(parent: LinearLayout, label: String, value: String,
+numeric: Boolean = false, secret: Boolean = false): EditText {
+parent.addView(mutedText(label).apply { setPadding(0, dp(8), 0, dp(4))})
+val e = EditText(this).apply {
+setText(value); textSize = 15f; setTextColor(cInk)
+background = rounded(cBg, 14)
+setPadding(dp(14), dp(10), dp(14), dp(10))
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+inputType = when {
+secret -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+numeric -> InputType.TYPE_CLASS_NUMBER
+else -> InputType.TYPE_CLASS_TEXT
+}
+}
+parent.addView(e)
+return e
+}
+fun switchRow(parent: LinearLayout, label: String, value: Boolean): Switch {
+val s = Switch(this).apply {
+text = label; isChecked = value; textSize = 15f; setTextColor(cInk)
+setPadding(0, dp(8), 0, dp(8))
+}
+parent.addView(s)
+return s
+}
+fun note(text: String) = mutedText(text, 12f).apply { setLineSpacing(0f, 1.25f)}
+fun page(): LinearLayout {
+val body = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+setPadding(dp(20), dp(28), dp(20), dp(20))
+}
+val scroll = ScrollView(this).apply {
+isFillViewport = true
+layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)
+addView(body, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+}
+pages.add(scroll)
+return body
+}
+
+// ---------- 仪表盘 ----------
+val dash = page()
+dash.addView(pageTitle("仪表盘"))
+val statusCard = card()
+val statusRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+statusRow.addView(mutedText("状态", 14f).apply {
+layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+rightMargin = dp(10)}
+})
+statusPill = TextView(this).apply {
+text = "未运行"; textSize = 13f; setTextColor(cMuted)
+background = rounded(cChip, 20)
+setPadding(dp(12), dp(4), dp(12), dp(4))
+}
+statusRow.addView(statusPill)
+statusView = TextView(this).apply { text = "状态：未连接"; textSize = 13f; setTextColor(cMuted)}
+statusRow.addView(statusView.apply {
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(10)}
+})
+statusCard.addView(statusRow)
+val midRow = LinearLayout(this).apply {
+orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+topMargin = dp(16); bottomMargin = dp(16)}
+}
+val midLeft = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+}
+dashNodeName = TextView(this).apply {
+textSize = 20f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+}
+dashNodeServer = mutedText("", 13f)
+dashChips = LinearLayout(this).apply {
+orientation = LinearLayout.HORIZONTAL
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+topMargin = dp(10)}
+}
+midLeft.addView(dashNodeName); midLeft.addView(dashNodeServer); midLeft.addView(dashChips)
+midRow.addView(midLeft)
+connectBtn = Button(this).apply {
+text = "▶"; textSize = 26f; setTextColor(Color.WHITE); isAllCaps = false
+stateListAnimator = null; elevation = dp(6).toFloat()
+background = GradientDrawable().apply {
+shape = GradientDrawable.OVAL; setColor(cTeal)}
+layoutParams = LinearLayout.LayoutParams(dp(76), dp(76))
+setOnClickListener {
+if (YamabikoVpnService.running || YamabikoVpnService.status.startsWith("连接")) stopVpn()
+else saveAndConnect()
+}
+}
+midRow.addView(connectBtn)
+statusCard.addView(midRow)
+val bottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+val durCol = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+}
+durCol.addView(mutedText("运行时长"))
+durationView = TextView(this).apply {
+text = "—"; textSize = 16f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+}
+durCol.addView(durationView)
+val nodeCol = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+}
+nodeCol.addView(mutedText("节点"))
+dashNodeLabel = TextView(this).apply {
+text = "—"; textSize = 16f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+}
+nodeCol.addView(dashNodeLabel)
+bottomRow.addView(durCol); bottomRow.addView(nodeCol)
+statusCard.addView(bottomRow)
+dash.addView(statusCard)
+
+val speedCard = card()
+speedCard.addView(cardTitle("⇅ 网络速度"))
+val rateRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+fun rateBox(label: String): Triple<LinearLayout, TextView, TextView> {
+val box = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+background = rounded(cBg, 20)
+setPadding(dp(16), dp(14), dp(16), dp(14))
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+rightMargin = dp(6); leftMargin = dp(6)}
+}
+box.addView(mutedText(label, 14f))
+val big = TextView(this).apply {
+text = "0 B/s"; textSize = 24f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+}
+val cum = mutedText("累计 0 B", 12f)
+box.addView(big); box.addView(cum)
+return Triple(box, big, cum)
+}
+val (upBox, upBig, upCum) = rateBox("↑ 上传（代理）")
+val (downBox, downBig, downCum) = rateBox("↓ 下载（代理）")
+upRateView = upBig; downRateView = downBig; upCumView = upCum; downCumView = downCum
+rateRow.addView(upBox); rateRow.addView(downBox)
+speedCard.addView(rateRow)
+rateView = mutedText("直连(估) ↑ 0B/s · ↓ 0B/s", 12f).apply {
+setPadding(dp(6), dp(10), 0, 0)}
+speedCard.addView(rateView)
+dash.addView(speedCard)
+
+val ipCard = card()
+ipCard.addView(cardTitle("出口 IP"))
+ipView = TextView(this).apply {
+text = "出口 IP：—\n直通 IP：—"; textSize = 15f; setTextColor(cInk)
+setLineSpacing(0f, 1.3f)
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)}
+}
+ipCard.addView(ipView)
+ipCard.addView(pillButton("刷新 IP", filled = false) { refreshIps()})
+dash.addView(ipCard)
+
+restartBtn = pillButton("重启服务", filled = false) {
+if (YamabikoVpnService.running) {
+startService(Intent(this@MainActivity, YamabikoVpnService::class.java)
+.setAction(YamabikoVpnService.ACTION_RESTART))
+} else saveAndConnect()
+}
+dash.addView(restartBtn)
+dash.addView(mutedText("yamabiko $APP_VERSION · 软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION", 12f)
+.apply { gravity = Gravity.CENTER})
+
+// ---------- 流量 ----------
+val traffic = page()
+traffic.addView(pageTitle("流量"))
+val cumCard = card()
+cumCard.addView(cardTitle("累计流量（本次连接）"))
+trafficCumView = TextView(this).apply {
+text = "代理 ↑ 0 B · ↓ 0 B\n直连(估) ↑ 0 B · ↓ 0 B"
+textSize = 15f; setTextColor(cInk); setLineSpacing(0f, 1.35f)
+}
+cumCard.addView(trafficCumView)
+traffic.addView(cumCard)
+val testCard = card()
+testCard.addView(cardTitle("测速"))
+speedView = TextView(this).apply {
+text = "代理速度：—\n直通速度：—"; textSize = 15f; setTextColor(cInk)
+setLineSpacing(0f, 1.35f)
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)}
+}
+testCard.addView(speedView)
+testCard.addView(pillButton("代理测速（经隧道下载 10MB）") { speedTest(proxy = true)})
+testCard.addView(pillButton("直通测速（不经代理下载 10MB）", filled = false) { speedTest(proxy = false)})
+traffic.addView(testCard)
+val ipCard2 = card()
+ipCard2.addView(cardTitle("出口 IP"))
+ipView2 = TextView(this).apply {
+text = "出口 IP：—\n直通 IP：—"; textSize = 15f; setTextColor(cInk)
+setLineSpacing(0f, 1.3f)
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)}
+}
+ipCard2.addView(ipView2)
+ipCard2.addView(pillButton("刷新 IP", filled = false) { refreshIps()})
+traffic.addView(ipCard2)
+
+// ---------- 代理 ----------
+val proxy = page()
+val proxyHead = LinearLayout(this).apply {
+orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+}
+proxyHead.addView(pageTitle("代理").apply {
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)})
+proxyHead.addView(Button(this).apply {
+text = "＋"; textSize = 22f; setTextColor(cTealDark); isAllCaps = false
+stateListAnimator = null; elevation = 0f; background = null
+layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+setOnClickListener { addNode()}
+})
+proxy.addView(proxyHead)
+val search = EditText(this).apply {
+hint = "🔍 搜索节点"; textSize = 15f; setTextColor(cInk)
+background = rounded(cCard, 20)
+setPadding(dp(16), dp(12), dp(16), dp(12))
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(14)}
+inputType = InputType.TYPE_CLASS_TEXT
+addTextChangedListener(object: TextWatcher {
+override fun afterTextChanged(s: Editable?) {
+searchQuery = s?.toString()?.trim()?: ""
+refreshNodeList()
+}
+override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+})
+}
+proxy.addView(search)
+nodeCountView = mutedText("已保存节点", 14f).apply {
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(10)}}
+proxy.addView(nodeCountView)
+nodeListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL}
+proxy.addView(nodeListView)
+proxy.addView(mutedText("轻点选择节点（连接中切换自动重启）；延迟与配置见下方。", 12f).apply {
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(16)}})
+val nodeBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+nodeBtnRow.addView(halfButton("新增节点", filled = true) { addNode()})
+nodeBtnRow.addView(halfButton("删除当前节点", filled = false) { deleteNode()})
+proxy.addView(nodeBtnRow)
+latencyBtn = pillButton("测试延迟（全部节点）", filled = false) { testLatencies()}
+proxy.addView(latencyBtn)
+val ioCard = card()
+ioCard.addView(cardTitle("导入 / 导出"))
+val ioRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+ioRow1.addView(halfButton("导出 JSON", filled = false) { exportNodes()})
+ioRow1.addView(halfButton("导入节点", filled = true) { importNodesDialog()})
+ioCard.addView(ioRow1)
+val ioRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+ioRow2.addView(halfButton("导出订阅", filled = false) { exportSubscription()})
+ioRow2.addView(halfButton("当前节点链接", filled = false) { exportCurrentLink()})
+ioCard.addView(ioRow2)
+ioCard.addView(note("导出含节点密码，勿外泄。导入自动识别 JSON、tsubasa:// 单条/多行订阅、base64 包裹订阅，追加到列表，同名自动改名。"))
+proxy.addView(ioCard)
+
+val cur = nodes[currentNode]
+val configCard = card()
+val configBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL}
+nodeName = field(configBody, "节点名称", cur.name)
+server = field(configBody, "服务器地址", cur.server)
+port = field(configBody, "端口", cur.port, numeric = true)
+password = field(configBody, "密码", cur.password, secret = true)
+tunAddr = field(configBody, "隧道地址 (tun-addr)", cur.tunAddr)
+paths = field(configBody, "多路径数 (paths)", cur.paths, numeric = true)
+fec = switchRow(configBody, "FEC 前向纠错", cur.fec)
+obfs = switchRow(configBody, "obfs 混淆", cur.obfs)
+chinaDirect = switchRow(configBody, "国内直连分流（关=全局）", cur.chinaDirect)
+configBody.addView(pillButton("保存节点") {
+try {
+persistEditor(); refreshNodeList()
+Toast.makeText(this@MainActivity, "已保存节点 ${nodes[currentNode].name}", Toast.LENGTH_SHORT).show()
+} catch (e: Exception) {
+Toast.makeText(this@MainActivity, "保存失败：${e.message}", Toast.LENGTH_LONG).show()
+}
+})
+configBody.addView(note("改完点「保存节点」写入；未保存就切换节点会自动保存，不丢数据。"))
+configBody.visibility = View.GONE
+configHeader = TextView(this).apply {
+textSize = 15f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+setPadding(0, dp(4), 0, dp(4))
+setOnClickListener {
+configExpanded =!configExpanded
+configBody.visibility = if (configExpanded) View.VISIBLE else View.GONE
+updateConfigHeader()
+}
+}
+configCard.addView(configHeader); configCard.addView(configBody)
+proxy.addView(configCard)
+val usageCard = card()
+collapsible(usageCard, "使用说明", note(
+"节点点选切换，连接中切换会自动重启服务。\n" +
+"延迟：ICMP ping 3 次平均，ping 不通回退 TCP 连接计时（标注 TCP）；" +
+"VPN 连接中 ping 可能走隧道，建议断开 VPN 再测。\n" +
+"导出有两种：JSON（含全部字段）与 tsubasa:// 订阅文本（一行一条，与桌面端 yamabiko 互通），都含密码，勿外泄。\n" +
+"代理测速经隧道下载 10MB，直通测速不经代理；出口 IP 为经隧道看到的地址，直通 IP 为本地网络出口。"))
+proxy.addView(usageCard)
+
+// ---------- 设置 ----------
+val settings = page()
+settings.addView(pageTitle("设置"))
+val lanCard = card()
+lanCard.addView(cardTitle("局域网直连"))
+// 局域网直连（v7）：全局开关（不分节点），默认开，持久化在
+// SharedPreferences "config"/lanDirect，服务 connect 时读取；
+// 连接中切换自动重启服务生效。
+lanDirect = Switch(this).apply {
+text = "局域网直连（私有网段不进隧道）"
+textSize = 15f; setTextColor(cInk)
+isChecked = prefs.getBoolean("lanDirect", true)
+setOnCheckedChangeListener { _, checked ->
+prefs().edit().putBoolean("lanDirect", checked).apply()
+val onOff = if (checked) "开" else "关"
+val st = YamabikoVpnService.status
+if (YamabikoVpnService.running || st.startsWith("连接") ||
+st.startsWith("重启") || st.startsWith("切换")) {
+Toast.makeText(this@MainActivity,
+"局域网直连已$onOff，自动重启服务生效", Toast.LENGTH_SHORT).show()
+startService(Intent(this@MainActivity, YamabikoVpnService::class.java)
+.setAction(YamabikoVpnService.ACTION_RESTART))
+} else {
+Toast.makeText(this@MainActivity,
+"局域网直连已$onOff，下次连接生效", Toast.LENGTH_SHORT).show()
+}
+}
+}
+lanCard.addView(lanDirect)
+collapsible(lanCard, "局域网直连说明", note(
+"开：10/8、172.16/12、192.168/16、169.254/16、组播 224/4 及 IPv6 本地链路/ULA " +
+"直连本地网络，连着 VPN 也能访问路由器与局域网设备；隧道自身网段仍走隧道。"))
+settings.addView(lanCard)
+
+val keepCard = card()
+keepCard.addView(cardTitle("后台保活"))
+keepAliveView = TextView(this).apply {
+textSize = 14f; setTextColor(cInk); setLineSpacing(0f, 1.3f)
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)}
+}
+keepCard.addView(keepAliveView)
+keepCard.addView(pillButton("后台保活设置（防锁屏杀后台）") { keepAliveDialog()})
+val keepAliveBody = note(
+"锁屏后图标消失/断连多是系统省电杀后台，请按你的系统设置：\n" +
+"点上方「后台保活设置」允许忽略电池优化。\n" +
+"设置 → 应用 → yamabiko → 耗电管理 → 允许后台运行；" +
+"自启动在 设置 → 应用 → 自启动管理，或手机管家 → 权限隐私 → 自启动管理，给 yamabiko 打开。\n" +
+"① 设置 → 应用设置 → 应用管理 → yamabiko → 省电策略，选「无限制」；" +
+"② 自启动管理里给 yamabiko 打开自启动（设置 → 应用设置 → 授权管理 → 自启动管理）；" +
+"③ 多任务界面里把 yamabiko 卡片下拉锁定（出现锁图标）；" +
+"④ 设置 → 省电与电池 → 应用智能省电，把 yamabiko 关掉（设为不限制）。")
+collapsible(keepCard, "后台保活说明", keepAliveBody)
+settings.addView(keepCard)
+
+val logCard = card()
+logView = TextView(this).apply { textSize = 11f; setTextColor(cMuted)}
+collapsible(logCard, "日志", logView)
+settings.addView(logCard)
+
+val aboutCard = card()
+aboutCard.addView(cardTitle("关于"))
+aboutCard.addView(TextView(this).apply {
+text = "yamabiko $APP_VERSION\n软件版本 $APP_VERSION_NAME · 核心 $CORE_VERSION"
+textSize = 15f; setTextColor(cInk); setLineSpacing(0f, 1.35f)
+})
+collapsible(aboutCard, "核心与许可证说明", TextView(this).apply {
+text = "核心：tsubasa/yamabiko v300.07，PolyForm Noncommercial 许可证，见 assets 内 LICENSE/NOTICE。\n" +
+"界面设计参考 jidori0527/yamabiko-android（PolyForm Noncommercial 1.0.0），仅借鉴 UI 组织，未使用其代码。\n" +
+Mobile.version()
+textSize = 11f; setTextColor(cMuted)
+})
+settings.addView(aboutCard)
+
+// ---------- 悬浮底栏 ----------
+val root = FrameLayout(this).apply { setBackgroundColor(cBg)}
+val content = FrameLayout(this).apply {
+layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply {
+bottomMargin = dp(104)}
+}
+for (pg in pages) content.addView(pg)
+root.addView(content)
+val tabBar = LinearLayout(this).apply {
+orientation = LinearLayout.HORIZONTAL
+background = rounded(cCard, 36)
+elevation = dp(8).toFloat()
+setPadding(dp(8), dp(8), dp(8), dp(8))
+layoutParams = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+gravity = Gravity.BOTTOM
+leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(16)
+}
+}
+val tabs = listOf("▦" to "仪表盘", "∿" to "流量", "◎" to "代理", "⚙" to "设置")
+for ((i, t) in tabs.withIndex()) {
+val tab = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+setPadding(0, dp(6), 0, dp(6))
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+isClickable = true
+setOnClickListener { switchPage(i)}
+}
+tab.addView(TextView(this).apply {
+text = t.first; textSize = 20f; gravity = Gravity.CENTER})
+tab.addView(TextView(this).apply {
+text = t.second; textSize = 12f; gravity = Gravity.CENTER})
+tabViews.add(tab)
+tabBar.addView(tab)
+}
+root.addView(tabBar)
+refreshNodeList()
+switchPage(0)
+setContentView(root)
+handler.post(tick)
+refreshIps()
+}
+
+ private val tick = object: Runnable {
+override fun run() {
+val running = YamabikoVpnService.running
+val st = YamabikoVpnService.status
+statusView.text = "状态：$st"
+statusPill.text = when {
+running -> "运行中"
+st.startsWith("连接") || st.startsWith("重启") ||
+st.startsWith("切换") || st.startsWith("恢复") ||
+st.contains("自动重连") -> "连接中"
+st.startsWith("失败") || st.startsWith("已断开") -> "已断开"
+else -> "未运行"
+}
+statusPill.setTextColor(if (running) cTealDark else cMuted)
+statusPill.background = rounded(if (running) cTealLight else cChip, 20)
+connectBtn.text = if (running || st.startsWith("连接")) "■" else "▶"
+(connectBtn.background as? GradientDrawable)?.setColor(
+if (running) cRed else cTeal)
+val started = YamabikoVpnService.connectedAtMs
+durationView.text = if (running && started > 0) {
+val sec = ((System.currentTimeMillis() - started) / 1000).coerceAtLeast(0)
+"%d:%02d:%02d".format(sec / 3600, (sec % 3600) / 60, sec % 60)
+} else "—"
+keepAliveView.text = if (isIgnoringBatteryOptimizations())
+"后台保活：已忽略电池优化 ✓（仍建议开自启动/允许后台运行）"
+else "后台保活：未忽略电池优化，锁屏可能被杀后台 ✗ 点下方按钮设置"
+val now = System.currentTimeMillis()
+val up = YamabikoVpnService.upBytes.get()
+val down = YamabikoVpnService.downBytes.get()
+if (lastTickMs > 0 && now > lastTickMs) {
+val dt = (now - lastTickMs) / 1000.0
+val upRate = ((up - lastUp).coerceAtLeast(0) / dt).toLong()
+val downRate = ((down - lastDown).coerceAtLeast(0) / dt).toLong()
+// 直连流量估算：系统总流量(TrafficStats)里代理包被数两次
+// (tun 网卡 + 底层网络)，故直连 ≈ 总增量 - 2×隧道增量，下限 0。
+val totTx = TrafficStats.getTotalTxBytes()
+val totRx = TrafficStats.getTotalRxBytes()
+var dUpRate = 0L; var dDownRate = 0L
+if (lastTotalTx >= 0 && totTx >= lastTotalTx && totRx >= lastTotalRx) {
+val dUp = maxOf(0L, (totTx - lastTotalTx) - 2 * (up - lastUp).coerceAtLeast(0))
+val dDown = maxOf(0L, (totRx - lastTotalRx) - 2 * (down - lastDown).coerceAtLeast(0))
+directUpCum += dUp; directDownCum += dDown
+dUpRate = (dUp / dt).toLong(); dDownRate = (dDown / dt).toLong()
+}
+if (totTx >= 0) { lastTotalTx = totTx; lastTotalRx = totRx}
+upRateView.text = "${fmtBytes(upRate)}/s"
+downRateView.text = "${fmtBytes(downRate)}/s"
+upCumView.text = "累计 ${fmtBytes(up)}"
+downCumView.text = "累计 ${fmtBytes(down)}"
+rateView.text = "直连(估) ↑ ${fmtBytes(dUpRate)}/s（累计 ${fmtBytes(directUpCum)}）" +
+" · ↓ ${fmtBytes(dDownRate)}/s（累计 ${fmtBytes(directDownCum)}）"
+trafficCumView.text = "代理 ↑ ${fmtBytes(up)} · ↓ ${fmtBytes(down)}\n" +
+"直连(估) ↑ ${fmtBytes(directUpCum)} · ↓ ${fmtBytes(directDownCum)}"
+}
+lastUp = up; lastDown = down; lastTickMs = now
+if (running &&!wasRunning) refreshIps()
+wasRunning = running
+val lines = try { Mobile.logs()} catch (e: Exception) { ""}
+if (lines.isNotEmpty()) {
+logBuf.append(lines).append('\n')
+if (logBuf.length > 20000) logBuf.delete(0, logBuf.length - 20000)
+logView.text = logBuf.toString()
+}
+handler.postDelayed(this, 1000)
+}
+}
+
+ override fun onDestroy() {
         handler.removeCallbacks(tick)
         super.onDestroy()
     }
@@ -546,25 +918,64 @@ class MainActivity : Activity() {
     }
 
     private fun refreshNodeList() {
-        updateConfigHeader()
-        nodeListView.removeAllViews()
-        for ((i, n) in nodes.withIndex()) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(Button(this).apply {
-                text = (if (i == currentNode) "● " else "○ ") + "${n.name}  ${n.server}:${n.port}"
-                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
-                setOnClickListener { selectNode(i, restartIfRunning = true) }
-            })
-            val (label, color) = latencyLabel(n)
-            row.addView(TextView(this).apply {
-                text = label; textSize = 14f; setTextColor(color)
-                setPadding(16, 24, 8, 0)
-            })
-            nodeListView.addView(row)
-        }
-    }
+updateConfigHeader()
+// 同步仪表盘当前节点展示
+if (nodes.isNotEmpty() && currentNode in nodes.indices) {
+val cur = nodes[currentNode]
+dashNodeName.text = cur.name
+dashNodeServer.text = "${cur.server}:${cur.port}"
+dashNodeLabel.text = cur.name
+dashChips.removeAllViews()
+dashChips.addView(chip("${cur.paths} 路并发"))
+if (cur.obfs) dashChips.addView(chip("obfs 混淆"))
+if (cur.fec) dashChips.addView(chip("FEC 纠错"))
+dashChips.addView(chip(if (cur.chinaDirect) "国内直连" else "全局代理"))
+}
+nodeCountView.text = "已保存节点（${nodes.size}）"
+nodeListView.removeAllViews()
+for ((i, n) in nodes.withIndex()) {
+if (searchQuery.isNotEmpty() &&
+!n.name.contains(searchQuery, ignoreCase = true) &&
+!n.server.contains(searchQuery, ignoreCase = true)) continue
+val selected = i == currentNode
+val row = LinearLayout(this).apply {
+orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+background = rounded(cCard, 24, if (selected) cTeal else cChip,
+if (selected) 2 else 1)
+elevation = dp(2).toFloat()
+setPadding(dp(18), dp(16), dp(18), dp(16))
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)}
+isClickable = true
+setOnClickListener { selectNode(i, restartIfRunning = true)}
+}
+row.addView(TextView(this).apply {
+text = if (selected) "●" else "○"; textSize = 18f
+setTextColor(if (selected) cTeal else cMuted)
+layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+rightMargin = dp(14)}
+})
+val col = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+}
+col.addView(TextView(this).apply {
+text = n.name; textSize = 16f; setTextColor(cInk)
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+})
+col.addView(mutedText("${n.server}:${n.port}", 13f))
+row.addView(col)
+val (label, color) = latencyLabel(n)
+row.addView(TextView(this).apply {
+text = label; textSize = 13f; setTextColor(color)
+background = rounded(cChip, 20)
+setPadding(dp(12), dp(5), dp(12), dp(5))
+})
+nodeListView.addView(row)
+}
+}
 
-    @Volatile private var testingLatency = false
+ @Volatile private var testingLatency = false
     @Volatile private var testingLatencyNode: Node? = null
 
     /** 一键测全部节点延迟：ICMP ping 优先，失败回退绑底层网络的 TCP 连接计时。
