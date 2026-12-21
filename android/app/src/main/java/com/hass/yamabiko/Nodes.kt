@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v15"
-const val APP_VERSION_NAME = "300.07-android15"
+const val APP_VERSION = "v16"
+const val APP_VERSION_NAME = "300.07-android16"
 const val CORE_VERSION = "300.07"
 
 data class Node(

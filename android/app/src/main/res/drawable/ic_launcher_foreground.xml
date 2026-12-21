@@ -1,32 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v15 新图标前景：白色双峰（山彦）+ 峰顶回声弧 + 山体隧道拱门（金色隧道光）。
-     主体在 108 画布的 18..90 安全区内，圆形/方形裁切都不糊边。 -->
+<!-- v16 简洁图标前景：白色单峰 + 一道回声弧，主体在安全区内 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <!-- 回声弧 -->
-    <path android:strokeColor="#FFFFFF" android:strokeWidth="5.2"
-        android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M62.9,23 A13,13 0,0 1,74.6 43.5"/>
-    <path android:strokeColor="#BFFFFFFF" android:strokeWidth="5.2"
-        android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M62.2,15.1 A21,21 0,0 1,81.2 48"/>
-    <path android:strokeColor="#78FFFFFF" android:strokeWidth="5.2"
-        android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M61.5,7.1 A29,29 0,0 1,87.8 52.6"/>
-    <!-- 峰顶金点 -->
-    <path android:fillColor="#FFD54F"
-        android:pathData="M64,31.8 m-4.2,0 a4.2,4.2 0,1 1,8.4 0 a4.2,4.2 0,1 1,-8.4 0"/>
-    <!-- 双峰 -->
     <path android:fillColor="#FFFFFF"
-        android:pathData="M12,84 L37,45 L49,63 L64,38 L96,84 Z"/>
-    <path android:fillColor="#B2DFDB"
-        android:pathData="M64,38 L96,84 L72,84 L58,58 Z"/>
-    <path android:fillColor="#E0F2F1"
-        android:pathData="M37,45 L49,63 L44,84 L28,84 Z"/>
-    <!-- 隧道拱门 -->
-    <path android:fillColor="#004D40"
-        android:pathData="M46,84 L46,72 A8,8 0,0 1,62 72 L62,84 Z"/>
-    <path android:fillColor="#FFD54F"
-        android:pathData="M50.5,84 L50.5,73 A3.5,3.5 0,0 1,57.5 73 L57.5,84 Z"/>
+        android:pathData="M24,80 L50,36 L76,80 Z"/>
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="6"
+        android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M56.2,20.7 A30,30 0,0 1,79.7 45.8"/>
 </vector>
