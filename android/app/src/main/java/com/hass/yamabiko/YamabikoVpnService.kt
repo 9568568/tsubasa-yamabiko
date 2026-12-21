@@ -6,6 +6,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -17,6 +21,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -42,6 +48,11 @@ class YamabikoVpnService : VpnService() {
     @Volatile private var directDownCum = 0L
     @Volatile private var directUpRate = 0L
     @Volatile private var directDownRate = 0L
+    // v12 看门狗：自动重连时间戳（10 分钟窗口限次）与底层网络句柄集合
+    private val autoRestartTimes = mutableListOf<Long>()
+    @Volatile private var underlyingNetworks: Set<Long> = emptySet()
+    @Volatile private var netRestartPending = false
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
 
     companion object {
         const val ACTION_STOP = "com.hass.yamabiko.STOP"
@@ -73,6 +84,68 @@ class YamabikoVpnService : VpnService() {
                 synchronized(o) { o.write(packet) }
             } catch (e: Exception) {
                 Log.w("yamabiko", "writePacket: $e")
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        registerNetworkWatch()
+    }
+
+    /** 监听底层（非 VPN）网络：连接时在用的网络消失（WiFi 断开/切移动数据、
+     *  IPv6 前缀变化常伴随网络重建）时，旧 UDP 会话多半已死，防抖后主动
+     *  重启隧道，不等看门狗探测。只认 onLost，不认 onAvailable，避免双网
+     *  并存时误触发；VPN 自身网络用 NOT_VPN 排除。 */
+    private fun registerNetworkWatch() {
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    if (!running) return
+                    if (network.networkHandle !in underlyingNetworks) return
+                    if (System.currentTimeMillis() - connectedAtMs < 15_000) return
+                    scheduleNetworkRestart()
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            netCallback = cb
+        } catch (e: Exception) {
+            Log.w("yamabiko", "registerNetworkWatch: $e")
+        }
+    }
+
+    private fun snapshotUnderlyingNetworks() {
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val handles = mutableSetOf<Long>()
+            for (n in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    handles.add(n.networkHandle)
+                }
+            }
+            underlyingNetworks = handles
+        } catch (e: Exception) {
+            Log.w("yamabiko", "snapshotUnderlyingNetworks: $e")
+        }
+    }
+
+    private fun scheduleNetworkRestart() {
+        if (netRestartPending) return
+        netRestartPending = true
+        thread(name = "yamabiko-netwatch", isDaemon = true) {
+            try { Thread.sleep(4_000) } catch (_: Exception) {}
+            netRestartPending = false
+            val cfg = lastConfig
+            if (running && cfg != null) {
+                Log.w("yamabiko", "底层网络变化，自动重启隧道")
+                autoRestart(cfg, "网络变化")
             }
         }
     }
@@ -237,6 +310,8 @@ class YamabikoVpnService : VpnService() {
             status = "已连接"
             startForegroundTyped(connectedNotification())
             startTicker(gen)
+            snapshotUnderlyingNetworks()
+            startWatchdog(gen)
             pump(pfd, gen)
         } catch (e: Exception) {
             Log.e("yamabiko", "connect failed", e)
@@ -247,6 +322,100 @@ class YamabikoVpnService : VpnService() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
+        }
+    }
+
+    /** v12 看门狗：断流时通知栏上下行仍有少量流量——隧道没全死，是吞吐
+     *  塌陷（paths 多数 dead 只剩烂路、streams/FEC 堵塞、会话被服务端回收
+     *  后核心在旧会话上空转），字节计数不归零，靠计数判活会漏检。
+     *  故每 45 秒经隧道做一次真实可用性探测：TCP 连接 1.1.1.1:80 发
+     *  HTTP 请求并读回响应（境外地址，china-direct 下走隧道），全程
+     *  超过 8 秒或失败判不通；连续 2 次不通判定断流，自动重启
+     *  （退避+10 分钟最多 5 次，超限停并说明）。锁屏空闲时探测本身
+     *  走隧道，通则不误杀；用户主动停止后 generation 变化即退出。 */
+    private fun startWatchdog(gen: Int) {
+        thread(name = "yamabiko-watchdog", isDaemon = true) {
+            var failStreak = 0
+            // 连接后宽限 60 秒再开始判活，避免握手/路由未稳误判
+            try { Thread.sleep(60_000) } catch (_: Exception) { return@thread }
+            while (gen == generation && running) {
+                val ok = probeThroughTunnel()
+                if (gen != generation || !running) break
+                if (ok) {
+                    failStreak = 0
+                } else {
+                    failStreak++
+                    Log.w("yamabiko", "看门狗探测失败 $failStreak/2 " +
+                        "up=${upBytes.get()} down=${downBytes.get()} pathsDead=${allPathsDead()}")
+                    if (failStreak >= 2) {
+                        val cfg = lastConfig ?: break
+                        autoRestart(cfg, "检测到断流")
+                        break
+                    }
+                }
+                try { Thread.sleep(45_000) } catch (_: Exception) { break }
+            }
+        }
+    }
+
+    /** 经隧道真实往返探测：本应用未被整包排除，境外地址路由进 TUN。
+     *  连接+发 HTTP 请求+读到响应头，全程 8 秒内完成才算通；
+     *  只连上不回数据（吞吐塌陷的典型表现）判不通。 */
+    private fun probeThroughTunnel(): Boolean {
+        val deadline = System.currentTimeMillis() + 8_000
+        try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("1.1.1.1", 80), 5_000)
+                sock.soTimeout = (deadline - System.currentTimeMillis())
+                    .coerceIn(1_000, 8_000).toInt()
+                val req = "GET / HTTP/1.0\r\nHost: one.one.one.one\r\n\r\n"
+                sock.getOutputStream().write(req.toByteArray())
+                sock.getOutputStream().flush()
+                val buf = ByteArray(256)
+                val n = sock.getInputStream().read(buf)
+                return n > 0 && System.currentTimeMillis() <= deadline
+            }
+        } catch (_: Exception) {
+            return false
+        }
+    }
+
+    /** 核心 /status 里 paths 是否全 dead（仅作日志参考，不单独判死）。 */
+    private fun allPathsDead(): Boolean {
+        return try {
+            val body = JSONObject(Mobile.tunnelControl("GET", "/status", ""))
+                .optString("body")
+            val paths = JSONObject(body).optJSONArray("paths") ?: return false
+            if (paths.length() == 0) return false
+            (0 until paths.length()).all { paths.getJSONObject(it).optBoolean("dead") }
+        } catch (_: Exception) { false }
+    }
+
+    /** 自动重启：退避 2/5/10/20/30 秒，10 分钟内最多 5 次；
+     *  超限则停止并在状态里说明，避免死循环耗电。 */
+    private fun autoRestart(config: String, reason: String) {
+        val now = System.currentTimeMillis()
+        val attempt: Int
+        synchronized(autoRestartTimes) {
+            autoRestartTimes.removeAll { now - it > 10 * 60_000 }
+            if (autoRestartTimes.size >= 5) {
+                Log.e("yamabiko", "自动重连次数超限，停止")
+                stopAll()
+                status = "自动重连多次失败，已停止，请检查网络后手动连接"
+                return
+            }
+            autoRestartTimes.add(now)
+            attempt = autoRestartTimes.size
+        }
+        val backoffMs = longArrayOf(2_000, 5_000, 10_000, 20_000, 30_000)[attempt - 1]
+        status = "$reason，自动重连中（第 $attempt 次）…"
+        try {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIF_ID, notification(status))
+        } catch (_: Exception) {}
+        thread(name = "yamabiko-autorestart") {
+            try { Thread.sleep(backoffMs) } catch (_: Exception) {}
+            restart(config)
         }
     }
 
@@ -284,6 +453,11 @@ class YamabikoVpnService : VpnService() {
 
     override fun onRevoke() { clearPersistedSession(); stopAll() }
     override fun onDestroy() {
+        try {
+            netCallback?.let {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
+            }
+        } catch (_: Exception) {}
         synchronized(lifecycleLock) { generation++; running = false }
         try { fd?.close() } catch (_: Exception) {}
         super.onDestroy()

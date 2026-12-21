@@ -813,6 +813,7 @@ class MainActivity : Activity() {
         sb.append("exits = [\"exit=").append(server.text.toString().trim())
             .append(':').append(port.text.toString().trim()).append("\"]\n")
         sb.append("tun-addr = \"").append(esc(tunAddr.text.toString().trim())).append("\"\n")
+        sb.append("keepalive = \"10s\"\n")
         sb.append("paths = ").append(paths.text.toString().trim().toIntOrNull() ?: 1).append('\n')
         sb.append("[fec]\nenabled = ").append(fec.isChecked).append('\n')
         sb.append("[obfs]\nenabled = ").append(obfs.isChecked).append('\n')
