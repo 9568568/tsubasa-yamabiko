@@ -547,7 +547,7 @@ class YamabikoVpnService : VpnService() {
         if (bigText != null) {
             b.setStyle(Notification.BigTextStyle().bigText(bigText).setBigContentTitle(title))
         }
-        b.setSmallIcon(R.drawable.ic_stat_vpn)
+        b.setSmallIcon(R.drawable.ic_stat_ya)
         b.setContentIntent(pi)
         b.setOngoing(true)
         b.setOnlyAlertOnce(true)
