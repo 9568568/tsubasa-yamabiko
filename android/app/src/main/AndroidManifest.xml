@@ -15,7 +15,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- v15 检查更新：下载新版 APK 后调起系统安装器（用户确认才装） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <application android:label="yamabiko" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:allowBackup="false"
+    <application android:label="yamabiko" android:icon="@mipmap/ic_launcher_ya" android:roundIcon="@mipmap/ic_launcher_ya_round" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
