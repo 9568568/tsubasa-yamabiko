@@ -1,12 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 状态栏小图标：与桌面图标同款造型（单峰+回声弧）的单色剪影，透明底 -->
+<!-- 状态栏小图标：草书 YA 单色剪影 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp"
     android:viewportWidth="24" android:viewportHeight="24"
     android:tint="#FFFFFF">
-    <path android:fillColor="#FFFFFF"
-        android:pathData="M5.3,17.8 L11.1,8 L16.9,17.8 Z"/>
-    <path android:strokeColor="#FFFFFF" android:strokeWidth="1.4"
-        android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M12.5,4.6 A6.7,6.7 0,0 1,17.7 10.2"/>
+    <group android:strokeLineCap="round">
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="2" android:fillColor="#00000000"
+            android:pathData="M4,5 Q7,13 10,12.5"/>
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="2" android:fillColor="#00000000"
+            android:pathData="M14,4.5 Q12,13 10,12.5"/>
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="2" android:fillColor="#00000000"
+            android:pathData="M10,12.5 Q9.5,17 7,19"/>
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="2" android:fillColor="#00000000"
+            android:pathData="M11,19 Q15,7 17,6.5"/>
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="2" android:fillColor="#00000000"
+            android:pathData="M17,6.5 Q19,13 20,19"/>
+    </group>
 </vector>

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v16 简洁图标背景：纯青绿，无渐变无装饰 -->
+<!-- v17 宣纸方印背景 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#00897B" android:pathData="M0,0h108v108h-108z"/>
+    <path android:fillColor="#FAF7F0" android:pathData="M0,0h108v108h-108z"/>
 </vector>

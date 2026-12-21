@@ -1,11 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v16 简洁图标前景：白色单峰 + 一道回声弧，主体在安全区内 -->
+<!-- v17 草书 YA + 红印，主体在安全区内 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFF"
-        android:pathData="M24,80 L50,36 L76,80 Z"/>
-    <path android:strokeColor="#FFFFFF" android:strokeWidth="6"
-        android:strokeLineCap="round" android:fillColor="#00000000"
-        android:pathData="M56.2,20.7 A30,30 0,0 1,79.7 45.8"/>
+    <group android:strokeLineCap="round">
+        <path android:strokeColor="#19191E" android:strokeWidth="5" android:fillColor="#00000000"
+            android:pathData="M28,30 Q40,58 50,56"/>
+        <path android:strokeColor="#19191E" android:strokeWidth="5" android:fillColor="#00000000"
+            android:pathData="M68,28 Q58,58 50,56"/>
+        <path android:strokeColor="#19191E" android:strokeWidth="5" android:fillColor="#00000000"
+            android:pathData="M50,56 Q47,74 36,82"/>
+        <path android:strokeColor="#19191E" android:strokeWidth="5" android:fillColor="#00000000"
+            android:pathData="M54,80 Q68,34 76,31"/>
+        <path android:strokeColor="#19191E" android:strokeWidth="5" android:fillColor="#00000000"
+            android:pathData="M76,31 Q82,58 87,81"/>
+        <path android:strokeColor="#19191E" android:strokeWidth="3.5" android:fillColor="#00000000"
+            android:pathData="M62,66 Q74,62 84,65"/>
+    </group>
+    <path android:fillColor="#C82823" android:pathData="M80,80h9v9h-9z"/>
 </vector>
