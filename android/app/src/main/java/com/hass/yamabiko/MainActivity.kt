@@ -274,7 +274,7 @@ class MainActivity : Activity() {
         logView = TextView(this).apply { textSize = 11f }
         collapsible("日志", logView)
         collapsible("核心与许可证说明", TextView(this).apply {
-            text = "核心：tsubasa/yamabiko v300.05，PolyForm Noncommercial 许可证，见 assets 内 LICENSE/NOTICE。\n" +
+            text = "核心：tsubasa/yamabiko v300.07，PolyForm Noncommercial 许可证，见 assets 内 LICENSE/NOTICE。\n" +
                 Mobile.version()
             textSize = 11f
         })
