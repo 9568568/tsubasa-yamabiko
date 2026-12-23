@@ -6,17 +6,22 @@ import java.util.Base64
  * tsubasa:// 分享链接 / 订阅文本编解码，与上游 yamabiko 的
  * internal/subscribe.ParseURI / Node.URI 格式一致：
  *
- *   tsubasa://PASSWORD@host:port?obfs=tls#节点名
+ *   tsubasa://PASSWORD@host:port?look=quic&sni=www.intel.com#节点名
  *
  * 上游参数：transport(udp/tcp/faketcp/faketcp-auto，缺省 udp)、
- * obfs(tls/none，缺省关)、sni、look(quic/tls)、via(中继链密码)。
- * 本安卓端只支持 UDP 且无 sni/look/via，带这些参数的链接导入时判失败跳过，
- * 不静默降级连错。
+ * obfs(tls/none，缺省关)、sni、look(quic/tls，须配 sni，与 obfs 互斥)、
+ * via(中继链密码)。本安卓端只支持 UDP + look=quic：transport 非 udp、
+ * look=tls/未知值、look 缺 sni、sni 单独出现、look 与 obfs=tls 同现、
+ * 带 via 的链接导入时判失败跳过，不静默降级连错（与上游口径一致）。
+ * 无 look 的旧链接按 v22 迁移口径默认 look=quic、sni=www.intel.com、obfs 关。
  *
  * 安卓端特有字段用扩展参数携带（上游解析器忽略未知参数，链接仍可被
- * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)、streams(1/0，缺省开)。
+ * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)、streams(1/0，缺省开)、
+ * nolook(1=look 关；上游链接 look 只认 quic/tls，写 look=none 会被桌面端
+ * 判坏链接，故关 look 用扩展参数，桌面端忽略后按无 look 导入，语义一致)、
+ * lookName(look 关时保留的域名)。
  * 缺省值与 Node.fromJson 一致：paths=4、fec=开、chinaDirect=开、
- * tun=10.9.0.2/24；obfs 缺省关（与上游一致）。
+ * tun=10.9.0.2/24；obfs 缺省关（与上游一致），导出不带 obfs=tls。
  *
  * 订阅文本：一行一条链接；也接受上游的 base64 包裹形式。
  * 纯 Kotlin 无 Android 依赖，可独立编译做往返测试。
@@ -31,7 +36,11 @@ data class ShareNode(
     var fec: Boolean,
     var obfs: Boolean,
     var chinaDirect: Boolean,
-    var streams: Boolean = true
+    var streams: Boolean = true,
+    /** look 伪装："quic"（默认）/ "none"（关），与 obfs 互斥。 */
+    var look: String = "quic",
+    /** look 域名（链接 sni），默认 www.intel.com。 */
+    var lookName: String = "www.intel.com"
 )
 
 object ShareLink {
@@ -81,7 +90,14 @@ object ShareLink {
         if (n.password.isNotEmpty()) sb.append(pctEncode(n.password)).append('@')
         sb.append(hostPart).append(':').append(n.port.trim())
         val q = mutableListOf<String>()
-        if (n.obfs) q.add("obfs=tls")
+        // look 与 obfs 互斥，导出不带 obfs=tls（v22 口径）。
+        if (n.look == "quic") {
+            q.add("look=quic")
+            q.add("sni=" + pctEncode(n.lookName.trim().ifEmpty { "www.intel.com" }))
+        } else {
+            q.add("nolook=1")
+            q.add("lookName=" + pctEncode(n.lookName.trim().ifEmpty { "www.intel.com" }))
+        }
         q.add("paths=" + pctEncode(n.paths))
         q.add("fec=" + if (n.fec) "1" else "0")
         q.add("chinaDirect=" + if (n.chinaDirect) "1" else "0")
@@ -138,13 +154,34 @@ object ShareLink {
         // 本端不支持的上游参数：明确判失败，不静默降级。
         val transport = params["transport"]?.lowercase() ?: "udp"
         if (transport != "udp") return null
-        if (!params["look"].isNullOrEmpty()) return null
         if (!params["via"].isNullOrEmpty()) return null
-        if (!params["sni"].isNullOrEmpty()) return null
-        val obfs = when (params["obfs"]?.lowercase()) {
+        val obfsParam = when (params["obfs"]?.lowercase()) {
             null, "", "none" -> false
             "tls" -> true
             else -> return null
+        }
+        // look 解析（v22）：显式 look 只认 quic 且须配 sni、不得与 obfs=tls 同现
+        // （上游同口径）；look=tls/none/未知值判失败。无 look 时 sni 单独出现判失败；
+        // nolook=1 为安卓扩展的显式关；两者皆无的旧链接默认 quic/www.intel.com、obfs 关。
+        val lookParam = params["look"]?.trim()?.lowercase()
+        val sni = params["sni"]?.trim().orEmpty()
+        val look: String
+        val lookName: String
+        val obfs: Boolean
+        when {
+            !lookParam.isNullOrEmpty() -> {
+                if (lookParam != "quic") return null
+                if (sni.isEmpty()) return null
+                if (obfsParam) return null
+                look = "quic"; lookName = sni; obfs = false
+            }
+            sni.isNotEmpty() -> return null
+            params["nolook"]?.trim()?.lowercase() in setOf("1", "true", "yes", "on") -> {
+                look = "none"
+                lookName = params["lookname"]?.trim()?.ifEmpty { "www.intel.com" } ?: "www.intel.com"
+                obfs = obfsParam
+            }
+            else -> { look = "quic"; lookName = "www.intel.com"; obfs = false }
         }
         fun boolParam(vararg keys: String, default: Boolean): Boolean {
             for (k in keys) params[k]?.let {
@@ -167,7 +204,9 @@ object ShareLink {
             fec = boolParam("fec", default = true),
             obfs = obfs,
             chinaDirect = boolParam("chinadirect", "china-direct", "domestic", default = true),
-            streams = boolParam("streams", default = true)
+            streams = boolParam("streams", default = true),
+            look = look,
+            lookName = lookName
         )
     }
 

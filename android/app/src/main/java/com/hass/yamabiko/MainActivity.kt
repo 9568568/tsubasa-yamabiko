@@ -59,6 +59,8 @@ class MainActivity : Activity() {
     private lateinit var obfs: Switch
     private lateinit var chinaDirect: Switch
     private lateinit var streams: Switch
+    private lateinit var look: Switch
+    private lateinit var lookName: EditText
     private lateinit var lanDirect: Switch
     private lateinit var statusView: TextView
     private lateinit var rateView: TextView
@@ -516,7 +518,12 @@ password = field(configBody, "密码", cur.password, secret = true)
 tunAddr = field(configBody, "隧道地址 (tun-addr)", cur.tunAddr)
 paths = field(configBody, "多路径数 (paths)", cur.paths, numeric = true)
 fec = switchRow(configBody, "FEC 前向纠错", cur.fec)
-obfs = switchRow(configBody, "obfs 混淆", cur.obfs)
+obfs = switchRow(configBody, "obfs 混淆", cur.obfs && cur.look != "quic")
+look = switchRow(configBody, "look quic 伪装（与 obfs 互斥）", cur.look == "quic")
+lookName = field(configBody, "look 域名 (look-name / sni)", cur.lookName)
+configBody.addView(note("look 与 obfs 互斥：开 look quic 自动关并禁用 obfs，服务端须开 -look quic 并去掉 -obfs；关 look 后 obfs 才可开。"))
+look.setOnCheckedChangeListener { _, _ -> syncLookUi() }
+syncLookUi()
 chinaDirect = switchRow(configBody, "国内直连分流（关=全局）", cur.chinaDirect)
 streams = switchRow(configBody, "streams（TCP 走流）", cur.streams)
 configBody.addView(pillButton("保存节点") {
@@ -666,7 +673,7 @@ text = "yamabiko $APP_VERSION\n软件版本 $APP_VERSION_NAME · 核心 $CORE_VE
 textSize = 15f; setTextColor(cInk); setLineSpacing(0f, 1.35f)
 })
 collapsible(aboutCard, "核心与许可证说明", TextView(this).apply {
-text = "核心：tsubasa/yamabiko v300.07，PolyForm Noncommercial 许可证，见 assets 内 LICENSE/NOTICE。\n" +
+text = "核心：tsubasa/yamabiko $CORE_VERSION，PolyForm Noncommercial 许可证，见 assets 内 LICENSE/NOTICE。\n" +
 "界面设计参考 jidori0527/yamabiko-android（PolyForm Noncommercial 1.0.0），仅借鉴 UI 组织，未使用其代码。\n" +
 Mobile.version()
 textSize = 11f; setTextColor(cMuted)
@@ -1242,8 +1249,12 @@ handler.postDelayed(this, 1000)
         n.password = password.text.toString()
         n.tunAddr = tunAddr.text.toString().trim()
         n.paths = paths.text.toString().trim()
-        n.fec = fec.isChecked; n.obfs = obfs.isChecked; n.chinaDirect = chinaDirect.isChecked
+        n.fec = fec.isChecked; n.chinaDirect = chinaDirect.isChecked
         n.streams = streams.isChecked
+        n.look = if (look.isChecked) "quic" else "none"
+        n.lookName = lookName.text.toString().trim().ifEmpty { "www.intel.com" }
+        // look 与 obfs 互斥：look=quic 时 obfs 存值恒关。
+        n.obfs = if (look.isChecked) false else obfs.isChecked
         saveNodes(prefs(), nodes, currentNode)
     }
 
@@ -1251,8 +1262,20 @@ handler.postDelayed(this, 1000)
         val n = nodes[currentNode]
         nodeName.setText(n.name); server.setText(n.server); port.setText(n.port)
         password.setText(n.password); tunAddr.setText(n.tunAddr); paths.setText(n.paths)
-        fec.isChecked = n.fec; obfs.isChecked = n.obfs; chinaDirect.isChecked = n.chinaDirect
+        fec.isChecked = n.fec; chinaDirect.isChecked = n.chinaDirect
         streams.isChecked = n.streams
+        lookName.setText(n.lookName)
+        look.isChecked = n.look == "quic"
+        obfs.isChecked = n.obfs && n.look != "quic"
+        syncLookUi()
+    }
+
+    /** look/obfs 互斥的界面状态：开 look 自动关并禁用 obfs、域名可改；
+     *  关 look 后 obfs 可开、域名禁用（值保留）。 */
+    private fun syncLookUi() {
+        if (look.isChecked) obfs.isChecked = false
+        obfs.isEnabled = !look.isChecked
+        lookName.isEnabled = look.isChecked
     }
 
     private fun latencyLabel(n: Node): Pair<String, Int> = when {
@@ -1287,7 +1310,8 @@ dashNodeServer.text = "${cur.server}:${cur.port}"
 dashNodeLabel.text = cur.name
 dashChips.removeAllViews()
 dashChips.addView(chip("${cur.paths} 路并发"))
-if (cur.obfs) dashChips.addView(chip("obfs 混淆"))
+if (cur.look == "quic") dashChips.addView(chip("look quic"))
+else if (cur.obfs) dashChips.addView(chip("obfs 混淆"))
 if (cur.fec) dashChips.addView(chip("FEC 纠错"))
 if (cur.streams) dashChips.addView(chip("streams"))
 dashChips.addView(chip(if (cur.chinaDirect) "国内直连" else "全局代理"))
@@ -1825,7 +1849,17 @@ nodeListView.addView(wrap)
         val fTun = field("隧道地址 (tun-addr)", n.tunAddr)
         val fPaths = field("多路径数 (paths)", n.paths, numeric = true)
         val fFec = switchRow("FEC 前向纠错", n.fec)
-        val fObfs = switchRow("obfs 混淆", n.obfs)
+        val fObfs = switchRow("obfs 混淆", n.obfs && n.look != "quic")
+        val fLook = switchRow("look quic 伪装（与 obfs 互斥）", n.look == "quic")
+        val fLookName = field("look 域名 (look-name / sni)", n.lookName)
+        body.addView(mutedText("look 与 obfs 互斥：开 look quic 自动关并禁用 obfs。", 12f))
+        fun syncDialogLook() {
+            if (fLook.isChecked) fObfs.isChecked = false
+            fObfs.isEnabled = !fLook.isChecked
+            fLookName.isEnabled = fLook.isChecked
+        }
+        fLook.setOnCheckedChangeListener { _, _ -> syncDialogLook() }
+        syncDialogLook()
         val fChina = switchRow("国内直连分流（关=全局）", n.chinaDirect)
         val fStreams = switchRow("streams（TCP 走流）", n.streams)
         val scroll = ScrollView(this).apply { addView(body) }
@@ -1834,18 +1868,23 @@ nodeListView.addView(wrap)
             .setView(scroll)
             .setPositiveButton("保存") { _, _ ->
                 val oldConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
-                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString())
+                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString(),
+                    n.look, n.lookName)
                 n.name = fName.text.toString().trim().ifEmpty { "节点" }
                 n.server = fServer.text.toString().trim()
                 n.port = fPort.text.toString().trim()
                 n.password = fPassword.text.toString()
                 n.tunAddr = fTun.text.toString().trim()
                 n.paths = fPaths.text.toString().trim()
-                n.fec = fFec.isChecked; n.obfs = fObfs.isChecked
+                n.fec = fFec.isChecked
                 n.chinaDirect = fChina.isChecked
                 n.streams = fStreams.isChecked
+                n.look = if (fLook.isChecked) "quic" else "none"
+                n.lookName = fLookName.text.toString().trim().ifEmpty { "www.intel.com" }
+                n.obfs = if (fLook.isChecked) false else fObfs.isChecked
                 val newConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
-                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString())
+                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString(),
+                    n.look, n.lookName)
                 saveNodes(prefs(), nodes, currentNode)
                 if (index == currentNode) loadEditor()
                 refreshNodeList()
@@ -1915,8 +1954,14 @@ nodeListView.addView(wrap)
         sb.append("tun-addr = \"").append(esc(tunAddr.text.toString().trim())).append("\"\n")
         sb.append("keepalive = \"10s\"\n")
         sb.append("paths = ").append(paths.text.toString().trim().toIntOrNull() ?: 1).append('\n')
+        // look/look-name 是顶层键，必须在任何 [section] 之前（上游口径）。
+        // look=quic 写两行且 [obfs] 恒关（互斥）；look 关时不写 look、保留 look-name
+        // （与上游 compose 一致），obfs 按开关。
+        val lookDomain = esc(lookName.text.toString().trim().ifEmpty { "www.intel.com" })
+        if (look.isChecked) sb.append("look = \"quic\"\n")
+        sb.append("look-name = \"").append(lookDomain).append("\"\n")
         sb.append("[fec]\nenabled = ").append(fec.isChecked).append('\n')
-        sb.append("[obfs]\nenabled = ").append(obfs.isChecked).append('\n')
+        sb.append("[obfs]\nenabled = ").append(!look.isChecked && obfs.isChecked).append('\n')
         sb.append("[streams]\ntcp = ").append(streams.isChecked).append('\n')
         sb.append("[route]\nchina-direct = ").append(chinaDirect.isChecked).append('\n')
         sb.append("ipv6 = \"block\"\n")
@@ -1936,9 +1981,11 @@ nodeListView.addView(wrap)
             .putString("tunAddr", tunAddr.text.toString().trim())
             .putString("paths", paths.text.toString().trim())
             .putBoolean("fec", fec.isChecked)
-            .putBoolean("obfs", obfs.isChecked)
+            .putBoolean("obfs", !look.isChecked && obfs.isChecked)
             .putBoolean("chinaDirect", chinaDirect.isChecked)
             .putBoolean("streams", streams.isChecked)
+            .putString("look", if (look.isChecked) "quic" else "none")
+            .putString("lookName", lookName.text.toString().trim().ifEmpty { "www.intel.com" })
             .apply()
         val prep = VpnService.prepare(this)
         if (prep != null) {

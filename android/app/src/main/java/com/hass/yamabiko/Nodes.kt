@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v21"
-const val APP_VERSION_NAME = "310.34-android21"
+const val APP_VERSION = "v22"
+const val APP_VERSION_NAME = "310.34-android22"
 const val CORE_VERSION = "310.34"
 
 data class Node(
@@ -21,6 +21,11 @@ data class Node(
     var chinaDirect: Boolean,
     /** streams（TCP 走流）：默认开，与 v20 恒开行为一致；旧配置无此字段迁移为开。 */
     var streams: Boolean = true,
+    /** look 伪装："quic"（默认）/ "none"（关）。与 obfs 互斥：look=quic 时 obfs 恒关。
+     *  旧配置无此字段迁移默认 quic 且 obfs 置关（v22 起服务端改 -look quic、去 -obfs）。 */
+    var look: String = "quic",
+    /** look 借用的站点域名（连接配置 look-name / 链接 sni），默认 www.intel.com。 */
+    var lookName: String = "www.intel.com",
     /** 上次延迟测试结果：毫秒，-1=未测，-2=超时；latencyKind=ICMP/TCP/超时。 */
     var latencyMs: Long = -1,
     var latencyKind: String = ""
@@ -29,17 +34,29 @@ data class Node(
         .put("name", name).put("server", server).put("port", port)
         .put("password", password).put("tunAddr", tunAddr).put("paths", paths)
         .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect).put("streams", streams)
+        .put("look", look).put("lookName", lookName)
         .put("latencyMs", latencyMs).put("latencyKind", latencyKind)
 
     companion object {
-        fun fromJson(o: JSONObject) = Node(
-            o.optString("name", "节点"), o.optString("server", ""),
-            o.optString("port", "15300"), o.optString("password", ""),
-            o.optString("tunAddr", "10.9.0.2/24"), o.optString("paths", "4"),
-            o.optBoolean("fec", true), o.optBoolean("obfs", true),
-            o.optBoolean("chinaDirect", true),
-            o.optBoolean("streams", true),
-            o.optLong("latencyMs", -1), o.optString("latencyKind", ""))
+        fun fromJson(o: JSONObject): Node {
+            // v22 迁移：旧配置无 look 字段 -> 默认 quic/www.intel.com 且 obfs 置关，
+            // 节点与密码原样保留。look 垃圾值按 quic；look=quic 时 obfs 恒关（互斥）。
+            val hasLook = o.has("look") && !o.isNull("look")
+            val look = if (o.optString("look", "quic").trim().lowercase() == "none") "none" else "quic"
+            val lookName = o.optString("lookName", "").trim()
+                .ifEmpty { o.optString("sni", "").trim() }
+                .ifEmpty { "www.intel.com" }
+            val obfs = if (!hasLook || look == "quic") false else o.optBoolean("obfs", false)
+            return Node(
+                o.optString("name", "节点"), o.optString("server", ""),
+                o.optString("port", "15300"), o.optString("password", ""),
+                o.optString("tunAddr", "10.9.0.2/24"), o.optString("paths", "4"),
+                o.optBoolean("fec", true), obfs,
+                o.optBoolean("chinaDirect", true),
+                o.optBoolean("streams", true),
+                look, lookName,
+                o.optLong("latencyMs", -1), o.optString("latencyKind", ""))
+        }
     }
 }
 
@@ -70,7 +87,8 @@ fun loadNodes(prefs: SharedPreferences): Pair<MutableList<Node>, Int> {
         tunAddr = prefs.getString("tunAddr", "10.9.0.2/24")!!,
         paths = prefs.getString("paths", "4")!!,
         fec = prefs.getBoolean("fec", true),
-        obfs = prefs.getBoolean("obfs", true),
+        // v22：look 默认 quic 与 obfs 互斥，旧单节点配置迁移 obfs 置关。
+        obfs = false,
         chinaDirect = prefs.getBoolean("chinaDirect", true))
     val v6 = base.copy(name = "acck-IPv6", server = "__IPV6_SERVER__")
     val list = mutableListOf(base, v6)
@@ -85,5 +103,5 @@ fun saveNodes(prefs: SharedPreferences, nodes: List<Node>, current: Int) {
 }
 
 /** Node <-> tsubasa:// 分享链接的中间模型转换（延迟结果不进链接）。 */
-fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams)
-fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams)
+fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName)
+fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName)
