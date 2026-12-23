@@ -4,7 +4,7 @@
 
 ## 内容
 
-- [docs/详细整理.md](docs/详细整理.md)：机制、作者实测数据、客户端功能、手机端现状、风险与限制（基于 v1.0.0-rc.3 整理，客户端/服务端已更新上游 v300.07（2026-12-21））
+- [docs/详细整理.md](docs/详细整理.md)：机制、作者实测数据、客户端功能、手机端现状、风险与限制（基于 v1.0.0-rc.3 整理，客户端/服务端已更新上游 v310.34（2026-12-23，协议 v2 与 300 世代不互通须同升））
 - [docs/服务端部署.md](docs/服务端部署.md)：Linux VPS 上部署 tsubasa-tun 服务端（systemd）的完整步骤
 - [docs/tsubasa订阅格式.md](docs/tsubasa订阅格式.md)：tsubasa:// 分享链接与订阅文本格式（与上游桌面端互通）
 - `android/`：yamabiko 安卓版源码（gomobile 核心 + Kotlin VpnService）
@@ -30,9 +30,11 @@
 - v15（300.07-android15）：新图标（青绿渐变+白色双峰+回声弧+隧道拱门，自适应图标与各密度，状态栏小图标同步单色剪影）；新版本升级（设置页检查更新+启动自动检查每天最多一次，查 GitHub Releases 的 android-vN，有新版提示并在用户确认后 App 内下载调起安装器，不静默安装）；仪表盘点节点弹出节点选择（延迟胶囊/测延迟/去代理页）；修流量页刷新 IP 不显示（v14 重构漏回填）；暗色主题（浅色/深色/跟随系统，持久化）；代理页节点左滑删除（确认弹窗，连接中节点阻止删除）、双击节点编辑（改连接参数自动重连）。核心仍 v300.07，同签名覆盖安装
 - v9（1.0.0-rc.3-android9）：所有说明默认折叠（后台保活说明、局域网直连说明、使用说明含测延迟/导入导出、日志、核心与许可证说明），点标题展开/收起；节点配置参数编辑区同样默认折叠，标题显示当前节点名+地址摘要，点开编辑，保存按钮在展开区内；后台保活说明增加小米 MIUI 路径（省电策略无限制、自启动、多任务下拉锁定、应用智能省电），自启动入口尽力直达 MIUI 自启动管理
 
+- v20（310.34-android20）：核心升上游 v310.34（wire protocol 2，与 300 世代不互通，服务端须同升 310；streams 性能大改、服务端须开 -streams，客户端恒开并在订阅/JSON 标注 streams；pacing/cc 保持关闭）；修 Manifest 版本号漏同步（20/310.34-android20）。同签名覆盖安装，旧节点与配置不丢。测评见 docs/测评-v20.md
+
 ## 桌面客户端（Windows/macOS/Linux）
 
-Release `desktop-300.07` 提供命令行客户端（核心 v300.07，streams 关闭泄漏修复、FEC 纠错更省，协议与 300.05/300.04/rc.3 服务端互通；旧版 desktop-300.05、desktop-v6 分别为 v300.05、rc.3）：windows/amd64、darwin/arm64、darwin/amd64、linux/amd64、linux/arm64，每包含二进制、示例配置与中文说明。不含 Flutter 图形面板（需在对应平台用 Flutter 构建）；Linux amd64 已实测，Windows/macOS 交叉编译未实测。TUN 模式需管理员/root，SOCKS 模式免管理员。
+Release `desktop-310.34`：Windows amd64 为上游官方包（含 Flutter GUI 面板 yamabiko_gui.exe 与 wintun.dll，解压即用；未在 Windows 真机实测）；其余 darwin/arm64、darwin/amd64、linux/amd64、linux/arm64 为命令行客户端（无面板，交叉编译未实测，Linux amd64 已实测连通各服务端并确认 streams）。协议 v2，只连 310 服务端。GUI「订阅」对话框只接受订阅 URL；多行 tsubasa:// 在设置页节点列表粘贴（每行一条），或把 yamabiko.toml 放 exe 同目录。TUN 模式需管理员/root，SOCKS 模式免管理员。
 
 ## 快速开始
 
@@ -46,7 +48,7 @@ TSUBASA_PASSWORD=<你的密码> tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -
 
 ## 服务端
 
-Release `server-300.07` 提供 tsubasa-tun 服务端（linux/amd64、linux/arm64、windows/amd64、darwin/arm64、darwin/amd64），含 systemd unit 示例、env 示例与中文部署说明，与客户端同版、兼容 300.05/300.04/rc.3 客户端。Linux amd64 已实测部署，Windows/macOS/Linux arm64 交叉编译未实测。
+Release `server-310.34` 提供 tsubasa-tun 服务端（linux/amd64、linux/arm64、windows/amd64、darwin/arm64、darwin/amd64），与客户端同版 310.34、协议 v2（不兼容 300 客户端），部署时加 -streams。Linux amd64 已逐台实测部署与出口，Windows/macOS/Linux arm64 交叉编译未实测。
 
 ## 许可证
 

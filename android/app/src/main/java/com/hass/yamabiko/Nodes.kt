@@ -5,9 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v19"
-const val APP_VERSION_NAME = "300.07-android19"
-const val CORE_VERSION = "300.07"
+const val APP_VERSION = "v20"
+const val APP_VERSION_NAME = "310.34-android20"
+const val CORE_VERSION = "310.34"
 
 data class Node(
     var name: String,
@@ -26,7 +26,7 @@ data class Node(
     fun toJson(): JSONObject = JSONObject()
         .put("name", name).put("server", server).put("port", port)
         .put("password", password).put("tunAddr", tunAddr).put("paths", paths)
-        .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect)
+        .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect).put("streams", true)
         .put("latencyMs", latencyMs).put("latencyKind", latencyKind)
 
     companion object {

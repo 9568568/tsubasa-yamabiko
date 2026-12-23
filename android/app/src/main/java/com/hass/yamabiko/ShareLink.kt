@@ -14,7 +14,7 @@ import java.util.Base64
  * 不静默降级连错。
  *
  * 安卓端特有字段用扩展参数携带（上游解析器忽略未知参数，链接仍可被
- * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)。
+ * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)、streams(1，恒开)。
  * 缺省值与 Node.fromJson 一致：paths=4、fec=开、chinaDirect=开、
  * tun=10.9.0.2/24；obfs 缺省关（与上游一致）。
  *
@@ -85,6 +85,7 @@ object ShareLink {
         q.add("fec=" + if (n.fec) "1" else "0")
         q.add("chinaDirect=" + if (n.chinaDirect) "1" else "0")
         q.add("tun=" + pctEncode(n.tunAddr))
+        q.add("streams=1")
         sb.append('?').append(q.joinToString("&"))
         if (n.name.isNotEmpty()) sb.append('#').append(pctEncode(n.name))
         return sb.toString()
