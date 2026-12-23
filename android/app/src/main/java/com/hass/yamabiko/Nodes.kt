@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v20"
-const val APP_VERSION_NAME = "310.34-android20"
+const val APP_VERSION = "v21"
+const val APP_VERSION_NAME = "310.34-android21"
 const val CORE_VERSION = "310.34"
 
 data class Node(
@@ -19,6 +19,8 @@ data class Node(
     var fec: Boolean,
     var obfs: Boolean,
     var chinaDirect: Boolean,
+    /** streams（TCP 走流）：默认开，与 v20 恒开行为一致；旧配置无此字段迁移为开。 */
+    var streams: Boolean = true,
     /** 上次延迟测试结果：毫秒，-1=未测，-2=超时；latencyKind=ICMP/TCP/超时。 */
     var latencyMs: Long = -1,
     var latencyKind: String = ""
@@ -26,7 +28,7 @@ data class Node(
     fun toJson(): JSONObject = JSONObject()
         .put("name", name).put("server", server).put("port", port)
         .put("password", password).put("tunAddr", tunAddr).put("paths", paths)
-        .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect).put("streams", true)
+        .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect).put("streams", streams)
         .put("latencyMs", latencyMs).put("latencyKind", latencyKind)
 
     companion object {
@@ -36,6 +38,7 @@ data class Node(
             o.optString("tunAddr", "10.9.0.2/24"), o.optString("paths", "4"),
             o.optBoolean("fec", true), o.optBoolean("obfs", true),
             o.optBoolean("chinaDirect", true),
+            o.optBoolean("streams", true),
             o.optLong("latencyMs", -1), o.optString("latencyKind", ""))
     }
 }
@@ -82,5 +85,5 @@ fun saveNodes(prefs: SharedPreferences, nodes: List<Node>, current: Int) {
 }
 
 /** Node <-> tsubasa:// 分享链接的中间模型转换（延迟结果不进链接）。 */
-fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect)
-fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect)
+fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams)
+fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams)

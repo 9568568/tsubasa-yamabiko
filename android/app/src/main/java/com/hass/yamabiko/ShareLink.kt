@@ -14,7 +14,7 @@ import java.util.Base64
  * 不静默降级连错。
  *
  * 安卓端特有字段用扩展参数携带（上游解析器忽略未知参数，链接仍可被
- * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)、streams(1，恒开)。
+ * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)、streams(1/0，缺省开)。
  * 缺省值与 Node.fromJson 一致：paths=4、fec=开、chinaDirect=开、
  * tun=10.9.0.2/24；obfs 缺省关（与上游一致）。
  *
@@ -30,7 +30,8 @@ data class ShareNode(
     var paths: String,
     var fec: Boolean,
     var obfs: Boolean,
-    var chinaDirect: Boolean
+    var chinaDirect: Boolean,
+    var streams: Boolean = true
 )
 
 object ShareLink {
@@ -85,7 +86,7 @@ object ShareLink {
         q.add("fec=" + if (n.fec) "1" else "0")
         q.add("chinaDirect=" + if (n.chinaDirect) "1" else "0")
         q.add("tun=" + pctEncode(n.tunAddr))
-        q.add("streams=1")
+        q.add("streams=" + if (n.streams) "1" else "0")
         sb.append('?').append(q.joinToString("&"))
         if (n.name.isNotEmpty()) sb.append('#').append(pctEncode(n.name))
         return sb.toString()
@@ -165,7 +166,8 @@ object ShareLink {
             paths = params["paths"]?.takeIf { it.toIntOrNull() != null } ?: "4",
             fec = boolParam("fec", default = true),
             obfs = obfs,
-            chinaDirect = boolParam("chinadirect", "china-direct", "domestic", default = true)
+            chinaDirect = boolParam("chinadirect", "china-direct", "domestic", default = true),
+            streams = boolParam("streams", default = true)
         )
     }
 

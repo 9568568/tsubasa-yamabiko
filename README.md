@@ -32,6 +32,8 @@
 
 - v20（310.34-android20）：核心升上游 v310.34（wire protocol 2，与 300 世代不互通，服务端须同升 310；streams 性能大改、服务端须开 -streams，客户端恒开并在订阅/JSON 标注 streams；pacing/cc 保持关闭）；修 Manifest 版本号漏同步（20/310.34-android20）。同签名覆盖安装，旧节点与配置不丢。测评见 docs/测评-v20.md
 
+- v21（310.34-android21）：节点增加 streams 选择项（节点配置区+编辑弹窗开关，默认开、按节点保存，旧配置迁移默认开）；连接按开关生成 `[streams] tcp=true/false`，订阅 streams=1/0、JSON streams:true/false 同步导入导出；仪表盘显示 streams 标签。核心仍 v310.34，服务端不变。同签名覆盖安装。测评见 docs/测评-v21.md
+
 ## 桌面客户端（Windows/macOS/Linux）
 
 Release `desktop-310.34`：Windows amd64 为上游官方包（含 Flutter GUI 面板 yamabiko_gui.exe 与 wintun.dll，解压即用；未在 Windows 真机实测）；其余 darwin/arm64、darwin/amd64、linux/amd64、linux/arm64 为命令行客户端（无面板，交叉编译未实测，Linux amd64 已实测连通各服务端并确认 streams）。协议 v2，只连 310 服务端。GUI「订阅」对话框只接受订阅 URL；多行 tsubasa:// 在设置页节点列表粘贴（每行一条），或把 yamabiko.toml 放 exe 同目录。TUN 模式需管理员/root，SOCKS 模式免管理员。

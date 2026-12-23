@@ -58,6 +58,7 @@ class MainActivity : Activity() {
     private lateinit var fec: Switch
     private lateinit var obfs: Switch
     private lateinit var chinaDirect: Switch
+    private lateinit var streams: Switch
     private lateinit var lanDirect: Switch
     private lateinit var statusView: TextView
     private lateinit var rateView: TextView
@@ -517,6 +518,7 @@ paths = field(configBody, "多路径数 (paths)", cur.paths, numeric = true)
 fec = switchRow(configBody, "FEC 前向纠错", cur.fec)
 obfs = switchRow(configBody, "obfs 混淆", cur.obfs)
 chinaDirect = switchRow(configBody, "国内直连分流（关=全局）", cur.chinaDirect)
+streams = switchRow(configBody, "streams（TCP 走流）", cur.streams)
 configBody.addView(pillButton("保存节点") {
 try {
 persistEditor(); refreshNodeList()
@@ -1241,6 +1243,7 @@ handler.postDelayed(this, 1000)
         n.tunAddr = tunAddr.text.toString().trim()
         n.paths = paths.text.toString().trim()
         n.fec = fec.isChecked; n.obfs = obfs.isChecked; n.chinaDirect = chinaDirect.isChecked
+        n.streams = streams.isChecked
         saveNodes(prefs(), nodes, currentNode)
     }
 
@@ -1249,6 +1252,7 @@ handler.postDelayed(this, 1000)
         nodeName.setText(n.name); server.setText(n.server); port.setText(n.port)
         password.setText(n.password); tunAddr.setText(n.tunAddr); paths.setText(n.paths)
         fec.isChecked = n.fec; obfs.isChecked = n.obfs; chinaDirect.isChecked = n.chinaDirect
+        streams.isChecked = n.streams
     }
 
     private fun latencyLabel(n: Node): Pair<String, Int> = when {
@@ -1285,6 +1289,7 @@ dashChips.removeAllViews()
 dashChips.addView(chip("${cur.paths} 路并发"))
 if (cur.obfs) dashChips.addView(chip("obfs 混淆"))
 if (cur.fec) dashChips.addView(chip("FEC 纠错"))
+if (cur.streams) dashChips.addView(chip("streams"))
 dashChips.addView(chip(if (cur.chinaDirect) "国内直连" else "全局代理"))
 }
 nodeCountView.text = "已保存节点（${nodes.size}）"
@@ -1822,13 +1827,14 @@ nodeListView.addView(wrap)
         val fFec = switchRow("FEC 前向纠错", n.fec)
         val fObfs = switchRow("obfs 混淆", n.obfs)
         val fChina = switchRow("国内直连分流（关=全局）", n.chinaDirect)
+        val fStreams = switchRow("streams（TCP 走流）", n.streams)
         val scroll = ScrollView(this).apply { addView(body) }
         AlertDialog.Builder(this, dialogTheme())
             .setTitle("编辑节点")
             .setView(scroll)
             .setPositiveButton("保存") { _, _ ->
                 val oldConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
-                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString())
+                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString())
                 n.name = fName.text.toString().trim().ifEmpty { "节点" }
                 n.server = fServer.text.toString().trim()
                 n.port = fPort.text.toString().trim()
@@ -1837,8 +1843,9 @@ nodeListView.addView(wrap)
                 n.paths = fPaths.text.toString().trim()
                 n.fec = fFec.isChecked; n.obfs = fObfs.isChecked
                 n.chinaDirect = fChina.isChecked
+                n.streams = fStreams.isChecked
                 val newConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
-                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString())
+                    n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString())
                 saveNodes(prefs(), nodes, currentNode)
                 if (index == currentNode) loadEditor()
                 refreshNodeList()
@@ -1910,7 +1917,7 @@ nodeListView.addView(wrap)
         sb.append("paths = ").append(paths.text.toString().trim().toIntOrNull() ?: 1).append('\n')
         sb.append("[fec]\nenabled = ").append(fec.isChecked).append('\n')
         sb.append("[obfs]\nenabled = ").append(obfs.isChecked).append('\n')
-        sb.append("[streams]\ntcp = true\n")
+        sb.append("[streams]\ntcp = ").append(streams.isChecked).append('\n')
         sb.append("[route]\nchina-direct = ").append(chinaDirect.isChecked).append('\n')
         sb.append("ipv6 = \"block\"\n")
         sb.append("[names]\nenabled = ").append(chinaDirect.isChecked).append('\n')
@@ -1931,6 +1938,7 @@ nodeListView.addView(wrap)
             .putBoolean("fec", fec.isChecked)
             .putBoolean("obfs", obfs.isChecked)
             .putBoolean("chinaDirect", chinaDirect.isChecked)
+            .putBoolean("streams", streams.isChecked)
             .apply()
         val prep = VpnService.prepare(this)
         if (prep != null) {

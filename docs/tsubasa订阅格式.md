@@ -11,7 +11,7 @@ tsubasa://PASSWORD@host:port?obfs=tls#节点名
 示例（占位符）：
 
 ```
-tsubasa://example-password@203.0.113.1:15300?obfs=tls&paths=4&fec=1&chinaDirect=1&tun=10.9.0.2%2F24#示例节点
+tsubasa://example-password@203.0.113.1:15300?obfs=tls&paths=4&fec=1&chinaDirect=1&streams=1&tun=10.9.0.2%2F24#示例节点
 tsubasa://example-password@[2001:db8::1]:15300?obfs=tls#IPv6节点
 ```
 
@@ -39,6 +39,7 @@ tsubasa://example-password@[2001:db8::1]:15300?obfs=tls#IPv6节点
 |---|---|---|---|
 | `paths` | 整数 | `4` | 多路径数 |
 | `fec` | `1` / `0` | `1` | FEC 前向纠错开关 |
+| `streams` | `1` / `0` | `1` | streams（TCP 走流）开关，v21 起可关；连接配置 `[streams] tcp=true/false` |
 | `chinaDirect` | `1` / `0` | `1` | 国内直连分流（关=全局）；导入也认 `china-direct`、`domestic` |
 | `tun` | CIDR | `10.9.0.2/24` | 隧道地址 tun-addr（`/` 须编码为 `%2F`） |
 
