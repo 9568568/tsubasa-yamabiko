@@ -277,7 +277,7 @@ class YamabikoVpnService : VpnService() {
         connect(config)
     }
 
-    private fun connect(config: String) {
+    private fun connect(config: String, fallbackLevel: Int = 0) {
         val gen = synchronized(lifecycleLock) { ++generation }
         try {
             Mobile.setMemoryLimit(256)
@@ -288,7 +288,7 @@ class YamabikoVpnService : VpnService() {
             val s = JSONObject(settingsJson)
             val builder = Builder()
                 .setSession("yamabiko")
-                .setMtu(s.optInt("mtu", 1380))
+                .setMtu(ConfigFallback.clampMtu(s.optInt("mtu", 1380), s.optBoolean("ipv6", true)))
                 .addAddress(s.getString("address"), s.optInt("prefix", 24))
                 .setBlocking(true)
             val dns = s.optJSONArray("dns")
@@ -362,7 +362,22 @@ class YamabikoVpnService : VpnService() {
             pump(pfd, gen)
         } catch (e: Exception) {
             Log.e("yamabiko", "connect failed", e)
-            DiagLog.log("连接失败：${e.message}")
+            DiagLog.log("连接失败：${e.message} 参数 ${ConfigFallback.summarize(config)} 降级级=$fallbackLevel")
+            // tv-v5 降级阶梯：参数组合导致连不上（如 mtu<1280 带 IPv6 地址
+            // 报 Cannot set address）时逐级退回 tv-v3 水平重试，不等自动重连
+            // 用同一份坏参数反复失败。降级成功后 lastConfig 更新为可用参数。
+            if (gen == generation && fallbackLevel < 2 && persistedConfig() != null) {
+                val downgraded = ConfigFallback.downgrade(config, fallbackLevel + 1)
+                if (downgraded != config) {
+                    DiagLog.log("降级重试 级=${fallbackLevel + 1} 参数 ${ConfigFallback.summarize(downgraded)}")
+                    lastConfig = downgraded
+                    persistSession(downgraded, serverLabel)
+                    try { Mobile.stopTunnel() } catch (_: Exception) {}
+                    try { Thread.sleep(600) } catch (_: Exception) {}
+                    connect(downgraded, fallbackLevel + 1)
+                    return
+                }
+            }
             if (gen == generation) {
                 status = "失败：${e.message}"
                 running = false

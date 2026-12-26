@@ -489,7 +489,7 @@ testCard.addView(pillButton("代理测速（经隧道下载 10MB）") { speedTes
 testCard.addView(pillButton("直通测速（不经代理下载 10MB）", filled = false) { speedTest(proxy = false)})
 testCard.addView(pillButton("一键对比：出口延迟 + 代理/直通速度", filled = false) { compareSpeed() })
 if (isTv()) testCard.addView(mutedText(
-"电视版 IPv6 抗丢包参数：paths 3 路、MTU 1180、keepalive 3s、FEC 强制开+冗余（手机版 paths 4 / MTU 1380）。" +
+"电视版 IPv6 抗丢包参数：paths 3 路、MTU 1280、keepalive 3s、FEC 强制开+冗余（手机版 paths 4 / MTU 1380）。" +
 "电视慢先看一键对比：直通也慢是 WiFi/宽带问题（优先 5GHz、靠近路由或插网线）；" +
 "直通快代理慢才是隧道/节点问题。", 12f))
 traffic.addView(testCard)
@@ -2259,14 +2259,15 @@ if (isTv()) applyTvFocus(nodeListView)
         // tv-v4 电视 IPv6 抗丢包参数（实测 v6vps IPv6 约 1 分钟路径全死、
         // IPv4 稳定但无流量额度，只能把 IPv6 做稳）：keepalive 3s 防路由
         // 器/防火墙 UDP 状态超时；paths 3 路不同源端口冗余（单流被限速/
-        // 状态过期时其余路顶上，tv-v3 的 2 路全死过）；tun-mtu 1180 使
-        // 线上包低于 IPv6 最小 MTU 1280，避 PMTU 黑洞与分片。手机版不变。
+        // 状态过期时其余路顶上，tv-v3 的 2 路全死过）；tun-mtu 1280 是
+        // IPv6 最小 MTU，tv-v4 曾降 1180 导致 VpnService 带 fd00::2 地址
+        // establish 报 Cannot set address 连不上，tv-v5 改回 1280。手机版不变。
         val tv = isTv()
         sb.append("keepalive = \"").append(if (tv) "3s" else "10s").append("\"\n")
         var pathsN = paths.text.toString().trim().toIntOrNull() ?: 1
         if (tv) pathsN = pathsN.coerceIn(3, 4)
         sb.append("paths = ").append(pathsN).append('\n')
-        if (tv) sb.append("tun-mtu = 1180\n")
+        if (tv) sb.append("tun-mtu = 1280\n")
         // look/look-name 是顶层键，必须在任何 [section] 之前（上游口径）。
         // look=quic 写两行且 [obfs] 恒关（互斥）；look 关时不写 look、保留 look-name
         // （与上游 compose 一致），obfs 按开关。
