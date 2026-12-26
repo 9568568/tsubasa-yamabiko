@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- yamabiko TV 版（tv-v1）：独立包名，与手机版可共存。
      与手机版清单差异：leanback 入口+banner、触摸屏非必需、横屏、
-     去掉通知/电池优化/安装包权限（TV ROM 上这些弹窗常无焦点卡住）。 -->
+     去掉通知/电池优化权限；tv-v7 起加安装包权限支持 APP 内更新。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hass.yamabiko.tv"
-    android:versionCode="6"
-    android:versionName="310.34-android-tv6">
+    android:versionCode="7"
+    android:versionName="310.34-android-tv7">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- tv-v7 APP 内更新：下载 TV APK 后调系统安装器 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application android:label="yamabiko TV" android:icon="@mipmap/ic_launcher_ya"
         android:roundIcon="@mipmap/ic_launcher_ya_round"
         android:banner="@drawable/banner" android:allowBackup="false"
@@ -38,5 +40,9 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="VPN tunnel foreground service keeping the user-initiated VPN connection alive with a persistent status notification" />
         </service>
+        <provider android:name="com.hass.yamabiko.UpdateFileProvider"
+            android:authorities="com.hass.yamabiko.tv.updatefiles"
+            android:exported="true"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

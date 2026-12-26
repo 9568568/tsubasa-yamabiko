@@ -1164,12 +1164,6 @@ logView.text = logBuf.toString()
     }
 
     private fun checkUpdate(manual: Boolean) {
-        if (isTv()) {
-            if (manual) Toast.makeText(this,
-                "电视版请用 U 盘或 ADB 安装新版 TV APK（GitHub Release 的 android-tv 包）",
-                Toast.LENGTH_LONG).show()
-            return
-        }
         if (checkingUpdate) {
             if (manual) Toast.makeText(this, "正在检查更新…", Toast.LENGTH_SHORT).show()
             return
@@ -1184,7 +1178,7 @@ logView.text = logBuf.toString()
             for (direct in listOf(false, true)) {
                 try {
                     val json = fetchText(UpdateCheck.RELEASES_API, direct)
-                    info = UpdateCheck.parseReleases(json)
+                    info = UpdateCheck.parseReleases(json, isTv())
                     if (info != null) { error = null; break }
                     error = "没找到安卓版发布记录"
                 } catch (e: Exception) {
@@ -1378,7 +1372,7 @@ logView.text = logBuf.toString()
             return
         }
         try {
-            val uri = Uri.parse("content://com.hass.yamabiko.updatefiles/${file.name}")
+            val uri = Uri.parse("content://$packageName.updatefiles/${file.name}")
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

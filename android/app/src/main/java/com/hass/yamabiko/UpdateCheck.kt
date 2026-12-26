@@ -33,7 +33,7 @@ object UpdateCheck {
 
     /** "android-v15" / "v15" -> 15；不匹配返回 null。 */
     fun parseTagVersion(tag: String): Int? {
-        val m = Regex("""^(?:android-)?v(\d+)$""").matchEntire(tag.trim()) ?: return null
+        val m = Regex("""^(?:android-)?(?:tv-)?v(\d+)$""").matchEntire(tag.trim()) ?: return null
         return m.groupValues[1].toIntOrNull()
     }
 
@@ -68,8 +68,10 @@ object UpdateCheck {
 
     /** 从 GitHub Releases API 的 JSON 文本里挑 android-vN 版本最大的一条。
      *  desktop/server 等其它 Release 忽略。找不到返回 null。 */
-    fun parseReleases(json: String): ReleaseInfo? {
-        val tagRe = Regex(""""tag_name"\s*:\s*"(android-v(\d+))"""")
+    fun parseReleases(json: String, tv: Boolean = false): ReleaseInfo? {
+        // 手机版认 android-vN，TV 版认 android-tv-vN，互不串包
+        val tagRe = if (tv) Regex(""""tag_name"\s*:\s*"(android-tv-v(\d+))"""")
+                    else Regex(""""tag_name"\s*:\s*"(android-v(\d+))"""")
         val matches = tagRe.findAll(json).toList()
         if (matches.isEmpty()) return null
         var best: ReleaseInfo? = null
