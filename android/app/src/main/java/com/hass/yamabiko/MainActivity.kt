@@ -933,21 +933,39 @@ logView.text = logBuf.toString()
         if (refreshingIps) return
         refreshingIps = true
         val connected = YamabikoVpnService.running
-        val loading = (if (connected) "出口 IP：查询中…（经隧道）"
-                       else "出口 IP：未连接，先连接再查出口") + "\n直通 IP：查询中…"
+        val loading = (if (connected) "出口 IPv4/IPv6：查询中…（经隧道）"
+                       else "出口 IP：未连接，先连接再查出口") + "\n直通 IPv4/IPv6：查询中…"
         ipView.text = loading
         ipView2.text = loading
         thread(name = "yamabiko-ip") {
-            val exit = if (connected) queryIp(direct = false) else null
-            val direct = queryIp(direct = true)
-            exitIp = exit?.first ?: "—"
-            directIp = direct.first
+            // tv-v6 双栈分别查：此前单查先试 IPv4 服务、失败落到双栈
+            // 服务，电视上 IPv6 泄漏时显示家宽 IPv6 还标「经隧道」。
+            // 现 IPv4 出口应为节点出口，IPv6 出口应查不到（被拦截），
+            // 查到即泄漏并明确警告。
+            val exitV4 = if (connected) queryIp(direct = false, v6 = false) else null
+            val exitV6 = if (connected) queryIp(direct = false, v6 = true) else null
+            val directV4 = queryIp(direct = true, v6 = false)
+            val directV6 = queryIp(direct = true, v6 = true)
+            exitIp = exitV4?.first ?: "—"
+            directIp = directV4.first
             refreshingIps = false
+            val warn = IpLeak.warning(connected,
+                exitV4?.takeIf { it.second }?.first,
+                exitV6?.takeIf { it.second }?.first,
+                directV4.takeIf { it.second }?.first)
+            if (warn != null) DiagLog.log("出口IP检测 $warn 出口v4=${exitV4?.first} 出口v6=${exitV6?.first}")
             handler.post {
                 val text = buildString {
                     if (!connected) append("出口 IP：未连接，先连接再查出口")
-                    else append("出口 IP：${exit!!.first}（经隧道）")
-                    append("\n直通 IP：${direct.first}")
+                    else {
+                        append("出口 IPv4：${exitV4!!.first}（经隧道）")
+                        append("\n出口 IPv6：")
+                        append(if (exitV6!!.second) "${exitV6.first}（应被拦截）"
+                               else "无（已拦截，正常）")
+                    }
+                    append("\n直通 IPv4：${directV4.first}")
+                    append("\n直通 IPv6：${if (directV6.second) directV6.first else "无"}")
+                    if (warn != null) append("\n$warn")
                 }
                 ipView.text = text
                 ipView2.text = text
@@ -955,22 +973,21 @@ logView.text = logBuf.toString()
         }
     }
 
-    /** 多个 IP 查询服务兜底，返回 (IP 或失败原因, 是否成功)。 */
-    private fun queryIp(direct: Boolean): Pair<String, Boolean> {
-        val urls = listOf(
+    /** 按族查询 IP（v4 只用 IPv4 服务、v6 只用 IPv6 服务），
+     *  返回 (IP 或失败原因, 是否成功)。 */
+    private fun queryIp(direct: Boolean, v6: Boolean): Pair<String, Boolean> {
+        val urls = if (v6) listOf(
+            "https://api6.ipify.org",
+            "https://ipv6.icanhazip.com")
+        else listOf(
             "https://api.ipify.org",
-            "https://api64.ipify.org",
-            "https://icanhazip.com",
+            "https://ipv4.icanhazip.com",
             "https://ifconfig.me/ip")
         var lastError = "无响应"
         for (url in urls) {
             try {
                 val body = String(httpGet(url, direct = direct).first).trim()
-                // 只接受看起来像 IP 的响应，避免把错误页当 IP 显示
-                if (body.matches(Regex("[0-9a-fA-F:.]{3,45}")) &&
-                    (body.contains('.') || body.contains(':'))) {
-                    return body to true
-                }
+                if (IpLeak.isFamilyIp(body, v6)) return body to true
                 lastError = "响应异常"
             } catch (e: Exception) {
                 lastError = when (e) {

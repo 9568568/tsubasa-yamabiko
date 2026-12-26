@@ -291,6 +291,14 @@ class YamabikoVpnService : VpnService() {
                 .setMtu(ConfigFallback.clampMtu(s.optInt("mtu", 1380), s.optBoolean("ipv6", true)))
                 .addAddress(s.getString("address"), s.optInt("prefix", 24))
                 .setBlocking(true)
+            // tv-v6：显式 allowFamily 双栈。此前从未调用，电视 ROM 上
+            // IPv6 流量未被适配器捕获、直连家宽泄漏（出口 IPv6 与直通
+            // 同为 2409 开头）；核心 route.ipv6=block 的前提是系统把
+            // IPv6 包送进适配器由核心拒绝，应用再回落 IPv4 经隧道。
+            builder.allowFamily(android.system.OsConstants.AF_INET)
+            if (s.optBoolean("ipv6", true)) {
+                builder.allowFamily(android.system.OsConstants.AF_INET6)
+            }
             val dns = s.optJSONArray("dns")
             if (dns != null) for (i in 0 until dns.length()) builder.addDnsServer(dns.getString(i))
             // Routes: everything except the core's "outside" networks
@@ -318,18 +326,18 @@ class YamabikoVpnService : VpnService() {
             var routesV6 = 0
             if (s.optBoolean("ipv6", true)) {
                 builder.addAddress("fd00::2", 64)
-                if (lanDirect) {
-                    // 全局 IPv6 仍进隧道被核心拒绝；本地链路/ULA 直连，
-                    // 隧道自身 fd00::/64 在 fc00::/7 内，靠 keep 保留。
-                    val r6 = complementRoutesV6(LAN_DIRECT_V6, listOf(TUN_V6_CIDR))
-                    for ((addr, prefix) in r6) builder.addRoute(addr, prefix)
-                    routesV6 = r6.size
-                } else {
-                    builder.addRoute("::", 0)
-                    routesV6 = 1
-                }
+                // tv-v6：IPv6 路由改 ::/0 全捕获，不再用补集排除
+                // fe80::/10、fc00::/7。电视实测补集路由下全局 IPv6
+                // 泄漏直连家宽；::/0 是各 ROM 都认的规范写法，核心
+                // block 拒绝后应用回落 IPv4。代价：ULA 局域网 IPv6
+                // 设备不再直连（链路本地 fe80 本就不经 VPN 路由），
+                // 电视看视频场景防泄漏优先。局域网直连开关只影响 IPv4。
+                builder.addRoute("::", 0)
+                routesV6 = 1
             }
             Log.i("yamabiko", "lanDirect=$lanDirect routes v4=${routesV4.size} v6=$routesV6 tun=$tunCidr")
+            DiagLog.log("路由 v4=${routesV4.size}条 v6=${if (routesV6 > 0) "::/0全捕获" else "无"} " +
+                "allowFamily=双栈 lanDirect=$lanDirect")
             val pfd = builder.establish() ?: throw IllegalStateException("VPN 网卡建立失败（权限被拒？）")
             synchronized(lifecycleLock) {
                 if (gen != generation) { pfd.close(); return }

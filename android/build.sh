@@ -25,7 +25,8 @@ $HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build
   build/src/LanIpPicker.kt \
   build/src/DiagLog.kt \
   build/src/WatchdogLogic.kt \
-  build/src/ConfigFallback.kt
+  build/src/ConfigFallback.kt \
+  build/src/IpLeak.kt
 # dex: app classes + gomobile classes + kotlin stdlib
 mkdir -p build/jarx && cd build/jarx && unzip -qo ../../aar/classes.jar && cd ../..
 $BT/d8 --min-api 26 --lib $AJAR --output build/dex \
