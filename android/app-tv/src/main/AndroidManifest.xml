@@ -4,13 +4,16 @@
      去掉通知/电池优化/安装包权限（TV ROM 上这些弹窗常无焦点卡住）。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hass.yamabiko.tv"
-    android:versionCode="2"
-    android:versionName="310.34-android-tv2">
+    android:versionCode="3"
+    android:versionName="310.34-android-tv3">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- tv-v3 连接期间 WakeLock/WifiLock 防待机断隧道 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application android:label="yamabiko TV" android:icon="@mipmap/ic_launcher_ya"

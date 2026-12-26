@@ -11,6 +11,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.TrafficStats
+import android.net.wifi.WifiManager
+import android.os.PowerManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -53,6 +55,41 @@ class YamabikoVpnService : VpnService() {
     @Volatile private var underlyingNetworks: Set<Long> = emptySet()
     @Volatile private var netRestartPending = false
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    // tv-v3：电视待机/屏保时 CPU 与 WiFi 休眠会断隧道，连接期间持有锁
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile private var capRetryPending = false
+
+    private fun isTv(): Boolean = try {
+        packageName.endsWith(".tv") ||
+            packageManager.hasSystemFeature("android.software.leanback")
+    } catch (_: Exception) { false }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(PowerManager::class.java)
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "yamabiko:vpn")
+                    ?.apply { setReferenceCounted(false) }
+            }
+            wakeLock?.takeIf { !it.isHeld }?.acquire()
+        } catch (e: Exception) { DiagLog.log("WakeLock 获取失败 $e") }
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(WifiManager::class.java)
+                val mode = if (Build.VERSION.SDK_INT >= 29)
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL
+                wifiLock = wm?.createWifiLock(mode, "yamabiko:vpn")
+                    ?.apply { setReferenceCounted(false) }
+            }
+            wifiLock?.takeIf { !it.isHeld }?.acquire()
+        } catch (e: Exception) { DiagLog.log("WifiLock 获取失败 $e") }
+    }
+
+    private fun releaseLocks() {
+        try { wakeLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+        try { wifiLock?.takeIf { it.isHeld }?.release() } catch (_: Exception) {}
+    }
 
     companion object {
         const val ACTION_STOP = "com.hass.yamabiko.STOP"
@@ -90,6 +127,8 @@ class YamabikoVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagLog.init(this)
+        DiagLog.log("服务进程创建 tv=${isTv()} 版本=$APP_VERSION_NAME")
         registerNetworkWatch()
     }
 
@@ -144,7 +183,7 @@ class YamabikoVpnService : VpnService() {
             netRestartPending = false
             val cfg = lastConfig
             if (running && cfg != null) {
-                Log.w("yamabiko", "底层网络变化，自动重启隧道")
+                DiagLog.log("底层网络丢失，自动重启隧道")
                 autoRestart(cfg, "网络变化")
             }
         }
@@ -152,7 +191,7 @@ class YamabikoVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> { clearPersistedSession(); stopAll(); return START_NOT_STICKY }
+            ACTION_STOP -> { DiagLog.log("用户停止"); clearPersistedSession(); stopAll(); return START_NOT_STICKY }
             ACTION_RESTART -> {
                 val cfg = lastConfig ?: persistedConfig()
                 if (cfg != null) {
@@ -172,7 +211,7 @@ class YamabikoVpnService : VpnService() {
             val saved = persistedConfig()
             if (saved == null) return START_NOT_STICKY
             if (prepare(this) != null) {
-                Log.w("yamabiko", "VPN 授权已撤销，不自恢复")
+                DiagLog.log("被杀后自恢复放弃：VPN 授权已撤销")
                 status = "未连接（VPN 授权已撤销）"
                 return START_NOT_STICKY
             }
@@ -181,6 +220,7 @@ class YamabikoVpnService : VpnService() {
                 .getString("lastServerLabel", "") ?: ""
             startForegroundTyped(notification("恢复连接中…"))
             status = "恢复连接中…"
+            DiagLog.log("服务被杀后自恢复连接")
             thread(name = "yamabiko-recover") { connect(saved) }
             return START_STICKY
         }
@@ -308,6 +348,8 @@ class YamabikoVpnService : VpnService() {
             connectedAtMs = System.currentTimeMillis()
             running = true
             status = "已连接"
+            acquireLocks()
+            DiagLog.log("连接成功 节点=$serverLabel mtu=${s.optInt("mtu", 1380)}")
             startForegroundTyped(connectedNotification())
             startTicker(gen)
             snapshotUnderlyingNetworks()
@@ -315,12 +357,21 @@ class YamabikoVpnService : VpnService() {
             pump(pfd, gen)
         } catch (e: Exception) {
             Log.e("yamabiko", "connect failed", e)
+            DiagLog.log("连接失败：${e.message}")
             if (gen == generation) {
                 status = "失败：${e.message}"
                 running = false
                 try { Mobile.stopTunnel() } catch (_: Exception) {}
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                // tv-v3：连接失败不再直接退出等用户手动点（电视上没人盯着），
+                // 只要用户没主动停止就走自动重连（退避+限次防死循环）
+                val cfg = lastConfig
+                if (cfg != null && persistedConfig() != null) {
+                    autoRestart(cfg, "连接失败")
+                } else {
+                    releaseLocks()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
     }
@@ -336,8 +387,11 @@ class YamabikoVpnService : VpnService() {
     private fun startWatchdog(gen: Int) {
         thread(name = "yamabiko-watchdog", isDaemon = true) {
             var failStreak = 0
-            // 连接后宽限 60 秒再开始判活，避免握手/路由未稳误判
-            try { Thread.sleep(60_000) } catch (_: Exception) { return@thread }
+            // 连接后宽限再开始判活，避免握手/路由未稳误判；
+            // TV 版插电常开、没人盯着，宽限与探测间隔都收紧，断流更快自愈
+            val graceMs = if (isTv()) 30_000L else 60_000L
+            val intervalMs = if (isTv()) 20_000L else 45_000L
+            try { Thread.sleep(graceMs) } catch (_: Exception) { return@thread }
             while (gen == generation && running) {
                 val ok = probeThroughTunnel()
                 if (gen != generation || !running) break
@@ -345,7 +399,7 @@ class YamabikoVpnService : VpnService() {
                     failStreak = 0
                 } else {
                     failStreak++
-                    Log.w("yamabiko", "看门狗探测失败 $failStreak/2 " +
+                    DiagLog.log("看门狗探测失败 $failStreak/2 " +
                         "up=${upBytes.get()} down=${downBytes.get()} pathsDead=${allPathsDead()}")
                     if (failStreak >= 2) {
                         val cfg = lastConfig ?: break
@@ -353,7 +407,7 @@ class YamabikoVpnService : VpnService() {
                         break
                     }
                 }
-                try { Thread.sleep(45_000) } catch (_: Exception) { break }
+                try { Thread.sleep(intervalMs) } catch (_: Exception) { break }
             }
         }
     }
@@ -362,7 +416,7 @@ class YamabikoVpnService : VpnService() {
      *  连接+发 HTTP 请求+读到响应头，全程 8 秒内完成才算通；
      *  只连上不回数据（吞吐塌陷的典型表现）判不通。 */
     private fun probeThroughTunnel(): Boolean {
-        val deadline = System.currentTimeMillis() + 8_000
+        val deadline = System.currentTimeMillis() + if (isTv()) 6_000 else 8_000
         try {
             Socket().use { sock ->
                 sock.connect(InetSocketAddress("1.1.1.1", 80), 5_000)
@@ -396,18 +450,31 @@ class YamabikoVpnService : VpnService() {
     private fun autoRestart(config: String, reason: String) {
         val now = System.currentTimeMillis()
         val attempt: Int
+        val cap = if (isTv()) 20 else 5
         synchronized(autoRestartTimes) {
             autoRestartTimes.removeAll { now - it > 10 * 60_000 }
-            if (autoRestartTimes.size >= 5) {
-                Log.e("yamabiko", "自动重连次数超限，停止")
-                stopAll()
-                status = "自动重连多次失败，已停止，请检查网络后手动连接"
+            if (autoRestartTimes.size >= cap) {
+                // tv-v3：超限不再永久停机（电视无人值守，停了就一直没网）；
+                // 冷静 2 分钟后清计数再试一轮，用户主动停止则不再恢复
+                DiagLog.log("自动重连超限($cap/10分钟)，2分钟后重试")
+                status = "自动重连多次失败，2 分钟后重试…"
+                if (!capRetryPending) {
+                    capRetryPending = true
+                    thread(name = "yamabiko-cap-retry", isDaemon = true) {
+                        try { Thread.sleep(120_000) } catch (_: Exception) {}
+                        capRetryPending = false
+                        synchronized(autoRestartTimes) { autoRestartTimes.clear() }
+                        if (persistedConfig() != null) restart(config)
+                    }
+                }
                 return
             }
             autoRestartTimes.add(now)
             attempt = autoRestartTimes.size
         }
-        val backoffMs = longArrayOf(2_000, 5_000, 10_000, 20_000, 30_000)[attempt - 1]
+        DiagLog.log("自动重连 第${attempt}次 原因=$reason")
+        val backoffMs = longArrayOf(2_000, 5_000, 10_000, 20_000, 30_000)[
+            (attempt - 1).coerceAtMost(4)]
         status = "$reason，自动重连中（第 $attempt 次）…"
         try {
             getSystemService(NotificationManager::class.java)
@@ -429,8 +496,13 @@ class YamabikoVpnService : VpnService() {
             Mobile.inputPacket(buf.copyOf(n))
         }
         if (gen == generation && running) {
-            status = "已断开" + Mobile.tunnelLastError().let { if (it.isEmpty()) "" else "：$it" }
-            stopAll()
+            val err = Mobile.tunnelLastError()
+            DiagLog.log("隧道泵退出 已断开 err=$err")
+            status = "已断开" + if (err.isEmpty()) "" else "：$err"
+            // tv-v3：泵退出（核心崩/网卡被回收）自动重连，不永久停机
+            val cfg = lastConfig
+            if (cfg != null && persistedConfig() != null) autoRestart(cfg, "隧道断开")
+            else stopAll()
         }
     }
 
@@ -444,6 +516,7 @@ class YamabikoVpnService : VpnService() {
     }
 
     private fun stopAll() {
+        releaseLocks()
         synchronized(lifecycleLock) { teardownLocked() }
         status = "未连接"
         connectedAtMs = 0
@@ -451,8 +524,11 @@ class YamabikoVpnService : VpnService() {
         stopSelf()
     }
 
-    override fun onRevoke() { clearPersistedSession(); stopAll() }
+    override fun onRevoke() { DiagLog.log("VPN 被系统撤销"); clearPersistedSession(); stopAll() }
     override fun onDestroy() {
+        DiagLog.log("服务销毁 running=$running")
+        releaseLocks()
+        try { Mobile.stopTunnel() } catch (_: Exception) {}
         try {
             netCallback?.let {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
@@ -499,7 +575,7 @@ class YamabikoVpnService : VpnService() {
         thread(name = "yamabiko-notif", isDaemon = true) {
             val nm = getSystemService(NotificationManager::class.java)
             while (gen == generation && running) {
-                try { Thread.sleep(2000) } catch (_: Exception) { break }
+                try { Thread.sleep(if (isTv()) 5000 else 2000) } catch (_: Exception) { break }
                 if (gen == generation && running) nm.notify(NOTIF_ID, connectedNotification())
             }
         }

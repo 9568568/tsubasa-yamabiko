@@ -243,6 +243,7 @@ private fun collapsible(parent: LinearLayout, title: String, body: View) {
 body.visibility = View.GONE
 val header = TextView(this).apply {
 text = "$title（点开）▸"; textSize = 14f; setTextColor(cTealDark)
+isClickable = true; if (isTv()) isFocusable = true
 setPadding(0, dp(10), 0, dp(10))
 setOnClickListener {
 val expand = body.visibility!= View.VISIBLE
@@ -486,6 +487,11 @@ bottomMargin = dp(12)}
 testCard.addView(speedView)
 testCard.addView(pillButton("代理测速（经隧道下载 10MB）") { speedTest(proxy = true)})
 testCard.addView(pillButton("直通测速（不经代理下载 10MB）", filled = false) { speedTest(proxy = false)})
+testCard.addView(pillButton("一键对比：出口延迟 + 代理/直通速度", filled = false) { compareSpeed() })
+if (isTv()) testCard.addView(mutedText(
+"电视版已用省电参数：paths 上限 2、MTU 1280、keepalive 5s（手机版 paths 4 / MTU 1380）。" +
+"电视慢先看一键对比：直通也慢是 WiFi/宽带问题（优先 5GHz、靠近路由或插网线）；" +
+"直通快代理慢才是隧道/节点问题。", 12f))
 traffic.addView(testCard)
 val ipCard2 = card()
 ipCard2.addView(cardTitle("出口 IP"))
@@ -664,8 +670,19 @@ collapsible(keepCard, "后台保活说明", keepAliveBody)
 settings.addView(keepCard)
 
 val logCard = card()
+logCard.addView(cardTitle("日志与诊断"))
 logView = TextView(this).apply { textSize = 11f; setTextColor(cMuted)}
-collapsible(logCard, "日志", logView)
+collapsible(logCard, "核心日志", logView)
+val diagView = TextView(this).apply {
+textSize = 12f; setTextColor(cInk); setLineSpacing(0f, 1.3f)
+visibility = View.GONE
+}
+logCard.addView(pillButton("诊断日志（连接/断流/重连记录，卡死时看这里）", false) {
+DiagLog.init(this@MainActivity)
+diagView.text = DiagLog.tail(60)
+diagView.visibility = if (diagView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+})
+logCard.addView(diagView)
 settings.addView(logCard)
 
 
@@ -775,8 +792,18 @@ refreshIps()
 maybeAutoCheckUpdate()
 }
 
+ private var tickCount = 0
  private val tick = object: Runnable {
 override fun run() {
+try { tickBody() } catch (e: Exception) {
+    // tv-v3：刷新异常不能让循环停摆（旧版异常后不再 postDelayed，界面假死）
+    try { DiagLog.log("界面刷新异常 $e") } catch (_: Exception) {}
+} finally {
+    handler.postDelayed(this, if (isTv()) 2000 else 1000)
+}
+}
+private fun tickBody() {
+tickCount++
 val running = YamabikoVpnService.running
 val st = YamabikoVpnService.status
 statusView.text = "状态：$st"
@@ -798,7 +825,9 @@ durationView.text = if (running && started > 0) {
 val sec = ((System.currentTimeMillis() - started) / 1000).coerceAtLeast(0)
 "%d:%02d:%02d".format(sec / 3600, (sec % 3600) / 60, sec % 60)
 } else "—"
-keepAliveView.text = if (isIgnoringBatteryOptimizations())
+keepAliveView.text = if (isTv())
+"电视版：连接期间已持有 WakeLock/WifiLock 防待机断隧道；仍建议在电视设置里允许本应用自启动/后台运行"
+else if (isIgnoringBatteryOptimizations())
 "后台保活：已忽略电池优化 ✓（仍建议开自启动/允许后台运行）"
 else "后台保活：未忽略电池优化，锁屏可能被杀后台 ✗ 点下方按钮设置"
 val now = System.currentTimeMillis()
@@ -832,13 +861,16 @@ trafficCumView.text = "代理 ↑ ${fmtBytes(up)} · ↓ ${fmtBytes(down)}\n" +
 lastUp = up; lastDown = down; lastTickMs = now
 if (running &&!wasRunning) refreshIps()
 wasRunning = running
+// tv-v3：核心日志只在日志区展开可见时拉取（旧版每秒在主线程调 Go 并
+// 重排 20KB 文本，弱 CPU 电视上易卡界面）；TV 每 5 拍拉一次
+if (logView.isShown && (!isTv() || tickCount % 5 == 0)) {
 val lines = try { Mobile.logs()} catch (e: Exception) { ""}
 if (lines.isNotEmpty()) {
 logBuf.append(lines).append('\n')
 if (logBuf.length > 20000) logBuf.delete(0, logBuf.length - 20000)
 logView.text = logBuf.toString()
 }
-handler.postDelayed(this, 1000)
+}
 }
 }
 
@@ -980,6 +1012,52 @@ handler.postDelayed(this, 1000)
 
     private fun updateSpeedView() {
         speedView.text = "代理速度：$proxySpeed\n直通速度：$directSpeed"
+    }
+
+    /** 当前 WiFi 链路信息（频段/速率/信号），电视慢时先分清 WiFi 还是隧道。 */
+    private fun wifiInfo(): String = try {
+        val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+        val info = wm?.connectionInfo
+        if (info == null || info.networkId == -1) "WiFi：未连接（有线或未知）"
+        else {
+            val band = if (info.frequency in 4900..5900) "5GHz" else "2.4GHz"
+            "WiFi：$band ${info.frequency}MHz 链路${info.linkSpeed}Mbps 信号${info.rssi}dBm"
+        }
+    } catch (e: Exception) { "WiFi：读取失败" }
+
+    /** 一键对比：出口延迟（经隧道 TCP 往返 3 次取中位）+ 代理/直通 10MB，
+     *  结果落诊断日志，方便与手机同节点同测速对比。 */
+    private fun compareSpeed() {
+        if (testing) return
+        if (!YamabikoVpnService.running) {
+            speedView.text = "未连接，先启动再一键对比\n${wifiInfo()}"; return
+        }
+        testing = true
+        speedView.text = "一键对比中…\n${wifiInfo()}"
+        thread(name = "yamabiko-compare") {
+            fun dl(direct: Boolean): String = try {
+                val bytes = 10_000_000L
+                val (_, ms) = httpGet("https://speed.cloudflare.com/__down?bytes=$bytes",
+                    direct = direct, maxBytes = bytes)
+                "%.1f Mbps".format(bytes * 8.0 / ms / 1000.0)
+            } catch (e: Exception) { "失败" }
+            val lats = mutableListOf<Long>()
+            repeat(3) {
+                try {
+                    val t0 = System.currentTimeMillis()
+                    java.net.Socket().use { it.connect(
+                        java.net.InetSocketAddress("1.1.1.1", 80), 5000) }
+                    lats.add(System.currentTimeMillis() - t0)
+                } catch (_: Exception) {}
+            }
+            val lat = if (lats.isEmpty()) "超时" else "${lats.sorted()[lats.size / 2]}ms"
+            val proxy = dl(false); val direct = dl(true)
+            val text = "出口延迟：$lat\n代理速度：$proxy\n直通速度：$direct\n${wifiInfo()}"
+            DiagLog.init(this@MainActivity)
+            DiagLog.log("一键对比 延迟=$lat 代理=$proxy 直通=$direct ${wifiInfo()}")
+            testing = false
+            handler.post { speedView.text = text }
+        }
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean = try {
@@ -2178,8 +2256,15 @@ if (isTv()) applyTvFocus(nodeListView)
         sb.append("exits = [\"exit=").append(server.text.toString().trim())
             .append(':').append(port.text.toString().trim()).append("\"]\n")
         sb.append("tun-addr = \"").append(esc(tunAddr.text.toString().trim())).append("\"\n")
-        sb.append("keepalive = \"10s\"\n")
-        sb.append("paths = ").append(paths.text.toString().trim().toIntOrNull() ?: 1).append('\n')
+        // tv-v3 电视省电参数：电视 CPU/WiFi 弱，paths=4 多路 UDP 抢带宽且
+        // 费电费 CPU，TV 上限 2；MTU 1280 避开 PPPoE/WiFi 分片；
+        // keepalive 5s 防路由器 NAT 映射过期（流量可忽略）。手机版不变。
+        val tv = isTv()
+        sb.append("keepalive = \"").append(if (tv) "5s" else "10s").append("\"\n")
+        var pathsN = paths.text.toString().trim().toIntOrNull() ?: 1
+        if (tv && pathsN > 2) pathsN = 2
+        sb.append("paths = ").append(pathsN).append('\n')
+        if (tv) sb.append("tun-mtu = 1280\n")
         // look/look-name 是顶层键，必须在任何 [section] 之前（上游口径）。
         // look=quic 写两行且 [obfs] 恒关（互斥）；look 关时不写 look、保留 look-name
         // （与上游 compose 一致），obfs 按开关。

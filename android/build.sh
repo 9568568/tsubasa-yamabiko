@@ -22,7 +22,8 @@ $HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build
   build/src/Routes.kt \
   build/src/ShareLink.kt \
   build/src/UpdateCheck.kt \
-  build/src/LanIpPicker.kt
+  build/src/LanIpPicker.kt \
+  build/src/DiagLog.kt
 # dex: app classes + gomobile classes + kotlin stdlib
 mkdir -p build/jarx && cd build/jarx && unzip -qo ../../aar/classes.jar && cd ../..
 $BT/d8 --min-api 26 --lib $AJAR --output build/dex \

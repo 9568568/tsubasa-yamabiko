@@ -7,6 +7,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- v12 看门狗监听底层网络变化 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- tv-v3 连接期间 WakeLock/WifiLock 防待机断隧道 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Android 14+ specialUse 前台服务必须声明对应权限 -->
