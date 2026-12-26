@@ -543,7 +543,7 @@ bottomMargin = dp(10)}}
 proxy.addView(nodeCountView)
 nodeListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL}
 proxy.addView(nodeListView)
-proxy.addView(mutedText("单击切换（连接中自动重启）· 双击编辑 · 左滑删除；延迟与配置见下方。", 12f).apply {
+proxy.addView(mutedText("单击切换（连接中自动重启）· 长按编辑 · 左滑删除；延迟与配置见下方。", 12f).apply {
 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
 bottomMargin = dp(16)}})
 val nodeBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
@@ -566,7 +566,7 @@ ioCard.addView(pillButton("局域网导入（电视推荐：手机浏览器打�
 ioCard.addView(note("导出含节点密码，勿外泄。导入自动识别 JSON、tsubasa:// 单条/多行订阅、base64 包裹订阅，追加到列表，同名自动改名。"))
 proxy.addView(ioCard)
 
-val cur = nodes[currentNode]
+val cur = nodes.getOrNull(currentNode) ?: defaultNode("新节点1")
 val configCard = card()
 val configBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL}
 nodeName = field(configBody, "节点名称", cur.name)
@@ -588,7 +588,7 @@ streams = switchRow(configBody, "streams（TCP 走流）", cur.streams)
 configBody.addView(pillButton("保存节点") {
 try {
 persistEditor(); refreshNodeList()
-Toast.makeText(this@MainActivity, "已保存节点 ${nodes[currentNode].name}", Toast.LENGTH_SHORT).show()
+Toast.makeText(this@MainActivity, "已保存节点 ${nodes.getOrNull(currentNode)?.name ?: ""}", Toast.LENGTH_SHORT).show()
 } catch (e: Exception) {
 Toast.makeText(this@MainActivity, "保存失败：${e.message}", Toast.LENGTH_LONG).show()
 }
@@ -1442,7 +1442,7 @@ logView.text = logBuf.toString()
 
     /** 把编辑区写回当前节点并持久化。 */
     private fun persistEditor() {
-        val n = nodes[currentNode]
+        val n = nodes.getOrNull(currentNode) ?: return
         n.name = nodeName.text.toString().trim().ifEmpty { "节点" }
         n.server = server.text.toString().trim()
         n.port = port.text.toString().trim()
@@ -1460,7 +1460,13 @@ logView.text = logBuf.toString()
     }
 
     private fun loadEditor() {
-        val n = nodes[currentNode]
+        val n = nodes.getOrNull(currentNode)
+        if (n == null) {
+            nodeName.setText(""); server.setText(""); port.setText("")
+            password.setText(""); tunAddr.setText(""); paths.setText("")
+            lookName.setText(""); also.setText("")
+            updateConfigHeader(); return
+        }
         nodeName.setText(n.name); server.setText(n.server); port.setText(n.port)
         password.setText(n.password); tunAddr.setText(n.tunAddr); paths.setText(n.paths)
         fec.isChecked = n.fec; chinaDirect.isChecked = n.chinaDirect
@@ -1495,7 +1501,9 @@ logView.text = logBuf.toString()
 
     private fun updateConfigHeader() {
         val h = configHeader ?: return
-        if (nodes.isEmpty() || currentNode !in nodes.indices) return
+        if (nodes.isEmpty() || currentNode !in nodes.indices) {
+            h.text = "节点配置：暂无节点，点「新增节点」或导入"; return
+        }
         val n = nodes[currentNode]
         h.text = "节点配置：${n.name} ${n.server}:${n.port}" +
             if (configExpanded) "（点收起）▾" else "（点开编辑）▸"
@@ -1516,6 +1524,11 @@ else if (cur.obfs) dashChips.addView(chip("obfs 混淆"))
 if (cur.fec) dashChips.addView(chip("FEC 纠错"))
 if (cur.streams) dashChips.addView(chip("streams"))
 dashChips.addView(chip(if (cur.chinaDirect) "国内直连" else "全局代理"))
+} else {
+dashNodeName.text = "暂无节点"
+dashNodeServer.text = "到代理页新增或导入节点"
+dashNodeLabel.text = "暂无节点"
+dashChips.removeAllViews()
 }
 nodeCountView.text = "已保存节点（${nodes.size}）"
 nodeListView.removeAllViews()
@@ -1603,7 +1616,7 @@ if (isTv()) applyTvFocus(nodeListView)
                         val (ms, kind) = try { measureLatency(n.server) }
                             catch (_: Exception) { -2L to "超时" }
                         n.latencyMs = ms; n.latencyKind = kind
-                        try { saveNodes(prefs(), snapshot, currentNode.coerceIn(0, maxOf(0, snapshot.size - 1))) }
+                        try { saveNodes(prefs(), snapshot, if (snapshot.isEmpty()) -1 else currentNode.coerceIn(0, snapshot.size - 1)) }
                         catch (_: Exception) {}
                     } catch (_: Exception) {
                         try { n.latencyMs = -2; n.latencyKind = "超时" } catch (_: Exception) {}
@@ -1928,6 +1941,7 @@ if (isTv()) applyTvFocus(nodeListView)
             if (added == 0) {
                 Toast.makeText(this, "导入失败：$skipped 条无效（缺服务器地址）", Toast.LENGTH_LONG).show(); return
             }
+            if (currentNode !in nodes.indices && nodes.isNotEmpty()) { currentNode = 0; loadEditor() }
             saveNodes(prefs(), nodes, currentNode)
             refreshNodeList()
             Toast.makeText(this, "已导入 $added 个节点" + if (skipped > 0) "，跳过 $skipped 条无效" else "",
@@ -1951,6 +1965,9 @@ if (isTv()) applyTvFocus(nodeListView)
 
     /** 导出当前节点为一条 tsubasa:// 链接。含密码。 */
     private fun exportCurrentLink() {
+        if (nodes.getOrNull(currentNode) == null) {
+            Toast.makeText(this, "暂无节点，先新增或导入", Toast.LENGTH_SHORT).show(); return
+        }
         try {
             persistEditor()
             val text = ShareLink.encode(nodes[currentNode].toShare())
@@ -2006,6 +2023,7 @@ if (isTv()) applyTvFocus(nodeListView)
             n.name = name
             nodes.add(n)
         }
+        if (currentNode !in nodes.indices && nodes.isNotEmpty()) { currentNode = 0; loadEditor() }
         saveNodes(prefs(), nodes, currentNode)
         refreshNodeList()
         Toast.makeText(this, "已导入 ${parsed.size} 个节点" +
@@ -2079,8 +2097,9 @@ if (isTv()) applyTvFocus(nodeListView)
     }
 
 
-    /** v15 节点卡片手势：单击切换（延迟 280ms 等双击判定）、双击编辑、
-     *  左滑露出删除。横向拖动占优时禁止父级滚动拦截，避免与列表滚动冲突。 */
+    /** 节点卡片手势（v24 修单击点不动：旧实现 postAtTime 传 epoch 毫秒，
+     *  Handler 要 uptime 毫秒，回调排到极远未来永不触发）。
+     *  单击立即切换、长按编辑、左滑露出删除；横向拖动占优时禁止父级滚动拦截。 */
     private fun attachNodeGestures(row: View, index: Int) {
         if (isTv()) {
             // TV 无触摸：OK 键切换，长按 OK 编辑；删除走「删除当前节点」按钮
@@ -2089,14 +2108,19 @@ if (isTv()) applyTvFocus(nodeListView)
             row.setOnLongClickListener { editNodeDialog(index); true }
             return
         }
-        var downX = 0f; var downY = 0f
-        var dragging = false
-        var lastTapMs = 0L
+        var downX = 0f; var downY = 0f; var downMs = 0L
+        var dragging = false; var longFired = false
         val reveal = dp(96).toFloat()
         row.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; dragging = false
+                    downX = e.rawX; downY = e.rawY; dragging = false; longFired = false
+                    downMs = android.os.SystemClock.uptimeMillis()
+                    handler.postAtTime({
+                        if (!dragging && v.translationX > -dp(8)) {
+                            longFired = true; editNodeDialog(index)
+                        }
+                    }, "nodeLong$index", downMs + 500)
                     true
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
@@ -2105,40 +2129,25 @@ if (isTv()) applyTvFocus(nodeListView)
                     if (!dragging && kotlin.math.abs(dx) > dp(12) &&
                         kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) {
                         dragging = true
+                        handler.removeCallbacksAndMessages("nodeLong$index")
                         v.parent?.requestDisallowInterceptTouchEvent(true)
                     }
-                    if (dragging) {
-                        v.translationX = dx.coerceIn(-reveal, 0f)
-                    }
+                    if (dragging) v.translationX = dx.coerceIn(-reveal, 0f)
                     true
                 }
                 android.view.MotionEvent.ACTION_UP,
                 android.view.MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacksAndMessages("nodeLong$index")
                     v.parent?.requestDisallowInterceptTouchEvent(false)
                     val dx = e.rawX - downX
                     if (dragging) {
-                        // 滑过一半保持露出删除，否则回弹
                         v.animate().translationX(
                             if (dx < -reveal / 2) -reveal else 0f).setDuration(160).start()
-                    } else if (e.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                    } else if (e.actionMasked == android.view.MotionEvent.ACTION_UP && !longFired) {
                         if (v.translationX < -dp(8)) {
-                            // 已露出删除时点卡片先收回，不切换
                             v.animate().translationX(0f).setDuration(160).start()
                         } else {
-                            val now = System.currentTimeMillis()
-                            if (now - lastTapMs < 300) {
-                                lastTapMs = 0
-                                handler.removeCallbacksAndMessages("nodeTap")
-                                editNodeDialog(index)
-                            } else {
-                                lastTapMs = now
-                                handler.postAtTime({
-                                    if (lastTapMs != 0L) {
-                                        lastTapMs = 0
-                                        selectNode(index, restartIfRunning = true)
-                                    }
-                                }, "nodeTap", now + 300)
-                            }
+                            selectNode(index, restartIfRunning = true)
                         }
                     }
                     true
@@ -2148,13 +2157,10 @@ if (isTv()) applyTvFocus(nodeListView)
         }
     }
 
-    /** 左滑删除确认：当前连接中的节点阻止删除（先断开）；删当前未连接节点
-     *  切到剩余第一个；最后一个节点不删。 */
+    /** 左滑删除确认：当前连接中的节点阻止删除（先断开）；允许删到零个，
+     *  删空后 currentNode=-1 显示无节点状态。 */
     private fun confirmDeleteNode(index: Int) {
         if (index !in nodes.indices) return
-        if (nodes.size <= 1) {
-            Toast.makeText(this, "至少保留一个节点", Toast.LENGTH_SHORT).show(); return
-        }
         if (index == currentNode && YamabikoVpnService.running) {
             Toast.makeText(this, "「${nodes[index].name}」正在连接中，先断开再删除",
                 Toast.LENGTH_LONG).show(); return
@@ -2163,10 +2169,9 @@ if (isTv()) applyTvFocus(nodeListView)
             .setTitle("删除节点")
             .setMessage("确定删除「${nodes[index].name}」（${nodes[index].server}:${nodes[index].port}）？")
             .setPositiveButton("删除") { _, _ ->
-                val wasCurrent = index == currentNode
+                val sizeBefore = nodes.size
                 nodes.removeAt(index)
-                if (wasCurrent) currentNode = 0
-                else if (index < currentNode) currentNode--
+                currentNode = currentAfterDelete(sizeBefore, index, currentNode)
                 loadEditor()
                 saveNodes(prefs(), nodes, currentNode)
                 refreshNodeList()
@@ -2177,7 +2182,7 @@ if (isTv()) applyTvFocus(nodeListView)
             .show()
     }
 
-    /** v15 双击节点编辑弹窗：字段同节点配置；改当前连接节点参数自动重连。 */
+    /** v15 节点编辑弹窗（长按打开）：字段同节点配置；改当前连接节点参数自动重连。 */
     private fun editNodeDialog(index: Int) {
         if (index !in nodes.indices) return
         val n = nodes[index]
@@ -2271,6 +2276,7 @@ if (isTv()) applyTvFocus(nodeListView)
     }
 
     private fun selectNode(i: Int, restartIfRunning: Boolean) {
+        if (i !in nodes.indices) return
         if (i == currentNode) { persistEditor(); refreshNodeList(); return }
         persistEditor()
         currentNode = i
@@ -2289,7 +2295,8 @@ if (isTv()) applyTvFocus(nodeListView)
 
     private fun addNode() {
         persistEditor()
-        val copy = nodes[currentNode].copy(name = "新节点${nodes.size + 1}")
+        val copy = nodes.getOrNull(currentNode)?.copy(name = "新节点${nodes.size + 1}")
+            ?: defaultNode("新节点1")
         nodes.add(copy)
         currentNode = nodes.size - 1
         loadEditor()
@@ -2299,20 +2306,22 @@ if (isTv()) applyTvFocus(nodeListView)
     }
 
     private fun deleteNode() {
-        if (nodes.size <= 1) {
-            Toast.makeText(this, "至少保留一个节点", Toast.LENGTH_SHORT).show(); return
+        if (nodes.getOrNull(currentNode) == null) {
+            Toast.makeText(this, "暂无节点可删除", Toast.LENGTH_SHORT).show(); return
         }
+        if (YamabikoVpnService.running) {
+            Toast.makeText(this, "「${nodes[currentNode].name}」正在连接中，先断开再删除",
+                Toast.LENGTH_LONG).show(); return
+        }
+        val sizeBefore = nodes.size; val deletedIndex = currentNode
         val removed = nodes.removeAt(currentNode)
-        currentNode = currentNode.coerceAtMost(nodes.size - 1)
+        currentNode = currentAfterDelete(sizeBefore, deletedIndex, currentNode)
+            .let { if (nodes.isEmpty()) -1 else it.coerceIn(0, nodes.size - 1) }
         loadEditor()
         saveNodes(prefs(), nodes, currentNode)
         refreshNodeList()
-        if (YamabikoVpnService.running) {
-            Toast.makeText(this, "已删除 ${removed.name}，用 ${nodes[currentNode].name} 重启服务", Toast.LENGTH_SHORT).show()
-            startVpn()
-        } else {
-            Toast.makeText(this, "已删除 ${removed.name}", Toast.LENGTH_SHORT).show()
-        }
+        Toast.makeText(this, "已删除 ${removed.name}" +
+            if (nodes.isEmpty()) "，暂无节点" else "", Toast.LENGTH_SHORT).show()
     }
 
     private fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
@@ -2381,6 +2390,9 @@ if (isTv()) applyTvFocus(nodeListView)
     }
 
     private fun saveAndConnect() {
+        if (nodes.getOrNull(currentNode) == null) {
+            Toast.makeText(this, "暂无节点，先到代理页新增或导入", Toast.LENGTH_LONG).show(); return
+        }
         persistEditor(); refreshNodeList()
         getSharedPreferences("config", MODE_PRIVATE).edit()
             .putString("server", server.text.toString().trim())
@@ -2410,9 +2422,13 @@ if (isTv()) applyTvFocus(nodeListView)
     }
 
     private fun startVpn() {
+        val cur = nodes.getOrNull(currentNode)
+        if (cur == null) {
+            Toast.makeText(this, "暂无节点，先到代理页新增或导入", Toast.LENGTH_LONG).show(); return
+        }
         val intent = Intent(this, YamabikoVpnService::class.java)
             .putExtra("config", buildConfig())
-            .putExtra("server", nodes[currentNode].name + " " + server.text.toString().trim() + ":" + port.text.toString().trim())
+            .putExtra("server", cur.name + " " + server.text.toString().trim() + ":" + port.text.toString().trim())
         startForegroundService(intent)
     }
 

@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v23"
-const val APP_VERSION_NAME = "312.25-android23"
+const val APP_VERSION = "v24"
+const val APP_VERSION_NAME = "312.25-android24"
 const val CORE_VERSION = "312.25"
 
 data class Node(
@@ -77,10 +77,11 @@ fun loadNodes(prefs: SharedPreferences): Pair<MutableList<Node>, Int> {
             val arr = JSONArray(raw)
             val list = mutableListOf<Node>()
             for (i in 0 until arr.length()) list.add(Node.fromJson(arr.getJSONObject(i)))
-            if (list.isNotEmpty()) {
-                val cur = prefs.getInt("currentNode", 0).coerceIn(0, list.size - 1)
-                return list to cur
-            }
+            // v24：允许删到零个。已存空数组是用户删空的结果，
+            // 直接返回空列表 + current=-1，不再走迁移把预置节点重建回来。
+            if (list.isEmpty()) return list to -1
+            val cur = prefs.getInt("currentNode", 0).coerceIn(0, list.size - 1)
+            return list to cur
         } catch (_: Exception) { /* 损坏则走迁移重建 */ }
     }
     val base = Node(
