@@ -57,3 +57,14 @@ Release `server-310.34` 提供 tsubasa-tun 服务端（linux/amd64、linux/arm64
 ## 许可证
 
 tsubasa / yamabiko 上游为 PolyForm Noncommercial 1.0.0（源码可见、非商用免费，商用需向原作者单独授权）。本仓库的整理文档与安卓版代码仅供个人学习与自用，转发请保留上游许可证与 NOTICE。
+
+## 上游源码（upstream/）
+
+`upstream/tsubasa/` 与 `upstream/yamabiko/` 为上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) 的 v312.25 源码，用 git subtree --squash 并入，保留上游 LICENSE（PolyForm Noncommercial 1.0.0）与 NOTICE。非商业使用免费，商用需向上游作者单独授权。
+
+以后同步上游新版：
+
+```sh
+git subtree pull --prefix=upstream/tsubasa https://github.com/AFK-in-RL/tsubasa.git v<新版本> --squash
+git subtree pull --prefix=upstream/yamabiko https://github.com/AFK-in-RL/yamabiko.git v<新版本> --squash
+```
