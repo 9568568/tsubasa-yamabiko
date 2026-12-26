@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.app.UiModeManager
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.TrafficStats
@@ -42,7 +43,10 @@ import mobile.Mobile
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.NetworkInterface
+import java.net.ServerSocket
 import java.net.URL
+import java.net.URLDecoder
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -88,6 +92,51 @@ class MainActivity : Activity() {
     private lateinit var nodeCountView: TextView
     private lateinit var updateStatusView: TextView
     private lateinit var autoUpdateSwitch: Switch
+// ===== TV 版适配（tv-v1）：同一份代码，运行时检测电视 =====
+private var tvMode: Boolean? = null
+private fun isTv(): Boolean {
+    tvMode?.let { return it }
+    val v = try {
+        val ui = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        ui?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature("android.software.leanback")
+    } catch (_: Exception) { false }
+    tvMode = v; return v
+}
+/** TV 远距离可读：整体放大字号。手机不走这里。 */
+override fun attachBaseContext(newBase: Context) {
+    val tv = try {
+        val ui = newBase.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        ui?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            newBase.packageManager.hasSystemFeature("android.software.leanback")
+    } catch (_: Exception) { false }
+    if (!tv) { super.attachBaseContext(newBase); return }
+    val cfg = android.content.res.Configuration(newBase.resources.configuration)
+    cfg.fontScale = (cfg.fontScale * 1.35f).coerceAtMost(1.8f)
+    super.attachBaseContext(newBase.createConfigurationContext(cfg))
+}
+/** TV 遥控器焦点：所有可点击控件可聚焦，聚焦时放大+描边前景，高亮明显。 */
+private fun applyTvFocus(root: View) {
+    if (!isTv()) return
+    fun walk(v: View) {
+        if (v.isClickable || v is Button || v is Switch || v is EditText) {
+            v.isFocusable = true
+            v.isFocusableInTouchMode = false
+            if (v.onFocusChangeListener == null) {
+                val prev: View.OnFocusChangeListener? = null
+                v.onFocusChangeListener = View.OnFocusChangeListener { view, has ->
+                    prev?.onFocusChange(view, has)
+                    view.animate().scaleX(if (has) 1.04f else 1f)
+                        .scaleY(if (has) 1.04f else 1f).setDuration(120).start()
+                    view.elevation = if (has) dp(10).toFloat() else dp(2).toFloat()
+                    view.foreground = if (has) rounded(0, 24, cTeal, 3) else null
+                }
+            }
+        }
+        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+    }
+    walk(root)
+}
 private val pages = mutableListOf<View>()
 private val tabViews = mutableListOf<LinearLayout>()
 private var searchQuery = ""
@@ -227,7 +276,8 @@ else -> (resources.configuration.uiMode and
 android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
 android.content.res.Configuration.UI_MODE_NIGHT_YES
 }
-if (Build.VERSION.SDK_INT >= 33 &&
+// TV 上通知权限弹窗在部分 ROM 无遥控器焦点、会卡住没反应，TV 版跳过（前台服务通知仍可显示）
+if (!isTv() && Build.VERSION.SDK_INT >= 33 &&
 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!= PackageManager.PERMISSION_GRANTED) {
 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
 }
@@ -505,6 +555,7 @@ val ioRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
 ioRow2.addView(halfButton("导出订阅", filled = false) { exportSubscription()})
 ioRow2.addView(halfButton("当前节点链接", filled = false) { exportCurrentLink()})
 ioCard.addView(ioRow2)
+ioCard.addView(pillButton("局域网导入（电视推荐：手机浏览器打开地址粘贴）") { lanImportDialog() })
 ioCard.addView(note("导出含节点密码，勿外泄。导入自动识别 JSON、tsubasa:// 单条/多行订阅、base64 包裹订阅，追加到列表，同名自动改名。"))
 proxy.addView(ioCard)
 
@@ -718,6 +769,7 @@ root.addView(tabBar)
 refreshNodeList()
 switchPage(0)
 setContentView(root)
+if (isTv()) { applyTvFocus(root); connectBtn.requestFocus() }
 handler.post(tick)
 refreshIps()
 maybeAutoCheckUpdate()
@@ -1017,6 +1069,12 @@ handler.postDelayed(this, 1000)
     }
 
     private fun checkUpdate(manual: Boolean) {
+        if (isTv()) {
+            if (manual) Toast.makeText(this,
+                "电视版请用 U 盘或 ADB 安装新版 TV APK（GitHub Release 的 android-tv 包）",
+                Toast.LENGTH_LONG).show()
+            return
+        }
         if (checkingUpdate) {
             if (manual) Toast.makeText(this, "正在检查更新…", Toast.LENGTH_SHORT).show()
             return
@@ -1371,6 +1429,7 @@ setPadding(dp(12), dp(5), dp(12), dp(5))
 })
 nodeListView.addView(wrap)
 }
+if (isTv()) applyTvFocus(nodeListView)
 }
 
  @Volatile private var testingLatency = false
@@ -1516,6 +1575,116 @@ nodeListView.addView(wrap)
                 .show()
         } catch (e: Exception) {
             Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ===== 局域网导入（TV 打字困难的替代方案）=====
+    // 一次性 HTTP 服务：随机端口 + 6 位码，5 分钟有效，导入成功即关。
+    // 手机与电视同一 WiFi，手机浏览器打开地址粘贴订阅/JSON 即可。
+    @Volatile private var lanServer: ServerSocket? = null
+    private fun lanImportDialog() {
+        stopLanServer()
+        val code = (100000..999999).random().toString()
+        val ip = lanIpv4()
+        if (ip == null) {
+            Toast.makeText(this, "没找到局域网 IP，先确认电视已连 WiFi/网线", Toast.LENGTH_LONG).show()
+            return
+        }
+        val server = try { ServerSocket(0) } catch (e: Exception) {
+            Toast.makeText(this, "启动导入服务失败：${e.message}", Toast.LENGTH_LONG).show(); return
+        }
+        lanServer = server
+        val port = server.localPort
+        val dlg = AlertDialog.Builder(this, dialogTheme())
+            .setTitle("局域网导入")
+            .setMessage("手机和电视连同一 WiFi，手机浏览器打开：\n\nhttp://$ip:$port\n\n" +
+                "输入验证码 $code，粘贴 tsubasa:// 订阅或 JSON 点导入。\n" +
+                "5 分钟内有效，导入成功自动关闭。节点含密码，只在自己局域网用。")
+            .setNegativeButton("关闭") { _, _ -> stopLanServer() }
+            .setOnCancelListener { stopLanServer() }
+            .show()
+        thread(name = "yamabiko-lan-import") {
+            try {
+                server.soTimeout = 5 * 60 * 1000
+                while (!server.isClosed) {
+                    val sock = try { server.accept() } catch (_: Exception) { break }
+                    thread {
+                        try { handleLanClient(sock, code) { ok ->
+                            if (ok) handler.post { dlg.dismiss() }
+                        } } catch (_: Exception) {}
+                    }
+                }
+            } catch (_: Exception) {
+            } finally { stopLanServer() }
+        }
+    }
+    private fun stopLanServer() {
+        try { lanServer?.close() } catch (_: Exception) {}
+        lanServer = null
+    }
+    private fun lanIpv4(): String? = try {
+        NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }
+            ?.hostAddress
+    } catch (_: Exception) { null }
+    private fun handleLanClient(sock: Socket, code: String, done: (Boolean) -> Unit) {
+        sock.use { s ->
+            s.soTimeout = 15000
+            val input = s.getInputStream().bufferedReader(Charsets.UTF_8)
+            val requestLine = input.readLine() ?: return
+            var contentLength = 0
+            while (true) {
+                val line = input.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.startsWith("Content-Length:", true))
+                    contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+            }
+            fun respond(body: String) {
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                s.getOutputStream().apply {
+                    write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
+                        "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
+                        .toByteArray(Charsets.UTF_8))
+                    write(bytes); flush()
+                }
+            }
+            if (requestLine.startsWith("GET")) {
+                respond("<html><head><meta name=viewport content='width=device-width,initial-scale=1'>" +
+                    "</head><body style='font-family:sans-serif;padding:16px'>" +
+                    "<h3>yamabiko 节点导入</h3><form method=POST action=/import>" +
+                    "<p>验证码 <input name=code inputmode=numeric style='font-size:18px'></p>" +
+                    "<p><textarea name=data rows=10 style='width:100%' " +
+                    "placeholder='粘贴 tsubasa:// 订阅或 JSON'></textarea></p>" +
+                    "<p><button style='font-size:18px;padding:10px 24px'>导入</button></p>" +
+                    "</form></body></html>")
+                return
+            }
+            if (!requestLine.startsWith("POST")) { respond("bad request"); return }
+            val buf = CharArray(contentLength.coerceIn(0, 1_000_000))
+            var read = 0
+            while (read < buf.size) {
+                val n = input.read(buf, read, buf.size - read)
+                if (n < 0) break
+                read += n
+            }
+            val params = String(buf, 0, read).split('&').mapNotNull {
+                val kv = it.split('=', limit = 2)
+                if (kv.size == 2) URLDecoder.decode(kv[0], "UTF-8") to
+                    URLDecoder.decode(kv[1], "UTF-8") else null
+            }.toMap()
+            if (params["code"]?.trim() != code) {
+                respond("<html><body style='font-family:sans-serif;padding:16px'>" +
+                    "<h3>验证码不对</h3><a href=/>返回重试</a></body></html>")
+                return
+            }
+            val data = params["data"].orEmpty()
+            handler.post { doImport(data) }
+            respond("<html><body style='font-family:sans-serif;padding:16px'>" +
+                "<h3>已发送到电视，请看电视上的导入结果</h3></body></html>")
+            stopLanServer()
+            done(true)
         }
     }
 
@@ -1711,15 +1880,24 @@ nodeListView.addView(wrap)
                 background = rounded(cChip, 20)
                 setPadding(dp(12), dp(5), dp(12), dp(5))
             })
+            if (isTv()) { row.isFocusable = true }
             list.addView(row)
         }
         dialog.show()
+        if (isTv()) applyTvFocus(list)
     }
 
 
     /** v15 节点卡片手势：单击切换（延迟 280ms 等双击判定）、双击编辑、
      *  左滑露出删除。横向拖动占优时禁止父级滚动拦截，避免与列表滚动冲突。 */
     private fun attachNodeGestures(row: View, index: Int) {
+        if (isTv()) {
+            // TV 无触摸：OK 键切换，长按 OK 编辑；删除走「删除当前节点」按钮
+            row.isClickable = true; row.isFocusable = true
+            row.setOnClickListener { selectNode(index, restartIfRunning = true) }
+            row.setOnLongClickListener { editNodeDialog(index); true }
+            return
+        }
         var downX = 0f; var downY = 0f
         var dragging = false
         var lastTapMs = 0L

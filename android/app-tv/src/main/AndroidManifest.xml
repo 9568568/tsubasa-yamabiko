@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- yamabiko TV 版（tv-v1）：独立包名，与手机版可共存。
+     与手机版清单差异：leanback 入口+banner、触摸屏非必需、横屏、
+     去掉通知/电池优化/安装包权限（TV ROM 上这些弹窗常无焦点卡住）。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.hass.yamabiko.tv"
+    android:versionCode="1"
+    android:versionName="310.34-android-tv1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <application android:label="yamabiko TV" android:icon="@mipmap/ic_launcher_ya"
+        android:roundIcon="@mipmap/ic_launcher_ya_round"
+        android:banner="@drawable/banner" android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.Light">
+        <activity android:name="com.hass.yamabiko.MainActivity" android:exported="true"
+            android:screenOrientation="landscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name="com.hass.yamabiko.YamabikoVpnService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="VPN tunnel foreground service keeping the user-initiated VPN connection alive with a persistent status notification" />
+        </service>
+    </application>
+</manifest>
