@@ -1585,19 +1585,27 @@ if (isTv()) applyTvFocus(nodeListView)
     private fun lanImportDialog() {
         stopLanServer()
         val code = (100000..999999).random().toString()
-        val ip = lanIpv4()
-        if (ip == null) {
+        val candidates = lanCandidates()
+        if (candidates.isEmpty()) {
             Toast.makeText(this, "没找到局域网 IP，先确认电视已连 WiFi/网线", Toast.LENGTH_LONG).show()
             return
         }
-        val server = try { ServerSocket(0) } catch (e: Exception) {
+        // 绑定 0.0.0.0：WiFi/有线哪个网段进来都能接，不只绑单个 IP
+        val server = try {
+            ServerSocket(0, 50, java.net.InetAddress.getByName("0.0.0.0"))
+        } catch (e: Exception) {
             Toast.makeText(this, "启动导入服务失败：${e.message}", Toast.LENGTH_LONG).show(); return
         }
         lanServer = server
         val port = server.localPort
+        val urls = candidates.mapIndexed { i, c ->
+            (if (i == 0) "★推荐 " else "　") +
+                "[${c.label}${if (c.online) "·能上网" else ""}] http://${c.ip}:$port"
+        }.joinToString("\n")
         val dlg = AlertDialog.Builder(this, dialogTheme())
             .setTitle("局域网导入")
-            .setMessage("手机和电视连同一 WiFi，手机浏览器打开：\n\nhttp://$ip:$port\n\n" +
+            .setMessage("手机和电视连同一网络，手机浏览器打开下面任一地址" +
+                "（手机连哪个网段就用哪个，优先★推荐的）：\n\n$urls\n\n" +
                 "输入验证码 $code，粘贴 tsubasa:// 订阅或 JSON 点导入。\n" +
                 "5 分钟内有效，导入成功自动关闭。节点含密码，只在自己局域网用。")
             .setNegativeButton("关闭") { _, _ -> stopLanServer() }
@@ -1622,13 +1630,53 @@ if (isTv()) applyTvFocus(nodeListView)
         try { lanServer?.close() } catch (_: Exception) {}
         lanServer = null
     }
-    private fun lanIpv4(): String? = try {
-        NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .flatMap { it.inetAddresses.toList() }
-            .firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }
-            ?.hostAddress
-    } catch (_: Exception) { null }
+    /**
+     * 枚举全部接口的 IPv4 候选并排序：排除 loopback/VPN/tun/链路本地，
+     * WiFi 与有线都列，当前默认网络且已验证能上网的排最前（LanIpPicker）。
+     */
+    private fun lanCandidates(): List<LanCandidate> = try {
+        // ConnectivityManager：每个接口的传输类型/是否默认网络/能否上网
+        data class NetInfo(val wifi: Boolean, val eth: Boolean, val vpn: Boolean,
+                           val active: Boolean, val internet: Boolean, val validated: Boolean)
+        val byIface = HashMap<String, NetInfo>()
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val active = cm?.activeNetwork
+            cm?.allNetworks?.forEach { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@forEach
+                val lp = cm.getLinkProperties(net) ?: return@forEach
+                val iface = lp.interfaceName ?: return@forEach
+                byIface[iface] = NetInfo(
+                    wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                    eth = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                    vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                    active = net == active,
+                    internet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                    validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+            }
+        } catch (_: Exception) {}
+        val list = NetworkInterface.getNetworkInterfaces().toList().flatMap { ni ->
+            val info = byIface[ni.name]
+            ni.inetAddresses.toList()
+                .filterIsInstance<java.net.Inet4Address>()
+                .map { addr ->
+                    LanCandidate(
+                        iface = ni.name,
+                        ip = addr.hostAddress ?: "",
+                        isUp = ni.isUp,
+                        isLoopback = ni.isLoopback || addr.isLoopbackAddress,
+                        isVirtual = ni.isVirtual,
+                        // CM 没报到时按接口名兜底识别 WiFi/有线
+                        isWifi = info?.wifi ?: ni.name.startsWith("wlan"),
+                        isEthernet = info?.eth ?: ni.name.startsWith("eth"),
+                        isVpn = info?.vpn ?: false,
+                        isActiveNetwork = info?.active ?: false,
+                        hasInternet = info?.internet ?: false,
+                        isValidated = info?.validated ?: false)
+                }
+        }
+        LanIpPicker.pick(list)
+    } catch (_: Exception) { emptyList() }
     private fun handleLanClient(sock: Socket, code: String, done: (Boolean) -> Unit) {
         sock.use { s ->
             s.soTimeout = 15000

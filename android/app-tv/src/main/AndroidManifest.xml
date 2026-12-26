@@ -4,8 +4,8 @@
      去掉通知/电池优化/安装包权限（TV ROM 上这些弹窗常无焦点卡住）。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hass.yamabiko.tv"
-    android:versionCode="1"
-    android:versionName="310.34-android-tv1">
+    android:versionCode="2"
+    android:versionName="310.34-android-tv2">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
