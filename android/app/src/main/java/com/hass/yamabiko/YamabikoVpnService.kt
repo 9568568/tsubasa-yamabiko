@@ -59,6 +59,7 @@ class YamabikoVpnService : VpnService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var capRetryPending = false
+    @Volatile private var restartStartedAtMs = 0L
 
     private fun isTv(): Boolean = try {
         packageName.endsWith(".tv") ||
@@ -349,7 +350,11 @@ class YamabikoVpnService : VpnService() {
             running = true
             status = "已连接"
             acquireLocks()
-            DiagLog.log("连接成功 节点=$serverLabel mtu=${s.optInt("mtu", 1380)}")
+            val reconMs = if (restartStartedAtMs > 0)
+                System.currentTimeMillis() - restartStartedAtMs else 0
+            restartStartedAtMs = 0
+            DiagLog.log("连接成功 节点=$serverLabel mtu=${s.optInt("mtu", 1380)}" +
+                if (reconMs > 0) " 重连耗时=${reconMs}ms" else "")
             startForegroundTyped(connectedNotification())
             startTicker(gen)
             snapshotUnderlyingNetworks()
@@ -388,22 +393,60 @@ class YamabikoVpnService : VpnService() {
         thread(name = "yamabiko-watchdog", isDaemon = true) {
             var failStreak = 0
             // 连接后宽限再开始判活，避免握手/路由未稳误判；
-            // TV 版插电常开、没人盯着，宽限与探测间隔都收紧，断流更快自愈
-            val graceMs = if (isTv()) 30_000L else 60_000L
-            val intervalMs = if (isTv()) 20_000L else 45_000L
+            // tv-v4：电视 IPv6 约 1 分钟路径全死，探测收紧到 10 秒一拍，
+            // 结合 paths 存活与下行增量提前自愈，不等全死。
+            val tv = isTv()
+            val graceMs = if (tv) 20_000L else 60_000L
+            val intervalMs = if (tv) 10_000L else 45_000L
+            var lastDown = downBytes.get()
+            var v6Snapshot = localGlobalIpv6()
+            if (tv && v6Snapshot.isNotEmpty())
+                DiagLog.log("本地IPv6 ${v6Snapshot.joinToString(",")}")
+            var lastPathSummary = ""
             try { Thread.sleep(graceMs) } catch (_: Exception) { return@thread }
             while (gen == generation && running) {
+                // IPv6 前缀/临时地址变化：旧 UDP 会话多半已死，主动重连
+                if (tv) {
+                    val nowV6 = localGlobalIpv6()
+                    if (WatchdogLogic.ipv6Changed(v6Snapshot, nowV6)) {
+                        DiagLog.log("本地IPv6变化 ${v6Snapshot.joinToString(",")} -> " +
+                            nowV6.joinToString(",").ifEmpty { "(无)" })
+                        val cfg = lastConfig ?: break
+                        autoRestart(cfg, "IPv6地址变化")
+                        break
+                    }
+                    if (nowV6.isNotEmpty()) v6Snapshot = nowV6
+                }
                 val ok = probeThroughTunnel()
                 if (gen != generation || !running) break
+                val downNow = downBytes.get()
+                val downDelta = (downNow - lastDown).coerceAtLeast(0)
+                lastDown = downNow
+                val paths = pathStats()
+                val dead = paths.count { it.dead }
+                val summary = paths.joinToString(" ") {
+                    "#${it.id}${if (it.dead) "死" else "活"} rtt=${it.rttMs}ms " +
+                        "loss=${it.loss?.let { l -> "%.1f%%".format(l * 100) } ?: "-"} " +
+                        "sent=${it.sent} recv=${it.received}"
+                }
+                if (tv && summary.isNotEmpty() && summary != lastPathSummary &&
+                    (dead > 0 || !ok)) {
+                    DiagLog.log("路径状态 $summary")
+                }
+                lastPathSummary = summary
                 if (ok) {
                     failStreak = 0
                 } else {
                     failStreak++
                     DiagLog.log("看门狗探测失败 $failStreak/2 " +
-                        "up=${upBytes.get()} down=${downBytes.get()} pathsDead=${allPathsDead()}")
-                    if (failStreak >= 2) {
+                        "up=${upBytes.get()} down=$downNow downDelta=$downDelta " +
+                        "pathsDead=${paths.isNotEmpty() && dead == paths.size} " +
+                        "deadPaths=$dead/${paths.size}")
+                    if (WatchdogLogic.shouldRestartNow(
+                            failStreak, dead, paths.size, downDelta)) {
                         val cfg = lastConfig ?: break
-                        autoRestart(cfg, "检测到断流")
+                        autoRestart(cfg, if (failStreak >= 2) "检测到断流"
+                            else "路径部分死亡提前自愈")
                         break
                     }
                 }
@@ -412,11 +455,48 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
+    private data class PathStat(val id: Int, val dead: Boolean, val rttMs: Long,
+        val loss: Double?, val sent: Long, val received: Long)
+
+    /** 核心 /status 的 paths 明细（paths>1 时才有）；取不到返回空表。 */
+    private fun pathStats(): List<PathStat> {
+        return try {
+            val body = JSONObject(Mobile.tunnelControl("GET", "/status", ""))
+                .optString("body")
+            val paths = JSONObject(body).optJSONArray("paths") ?: return emptyList()
+            (0 until paths.length()).map { i ->
+                val o = paths.getJSONObject(i)
+                PathStat(o.optInt("id"), o.optBoolean("dead"),
+                    o.optLong("rtt_ms"),
+                    if (o.has("loss")) o.optDouble("loss") else null,
+                    o.optLong("sent"), o.optLong("received"))
+            }
+        } catch (_: Exception) { emptyList() }
+    }
+
+    /** 物理网卡的全局 IPv6（排除 loopback/链路本地/ULA 含隧道 fd00::）。 */
+    private fun localGlobalIpv6(): Set<String> {
+        val out = mutableSetOf<String>()
+        try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return out
+            for (ni in ifaces) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (addr in ni.inetAddresses) {
+                    if (addr !is java.net.Inet6Address) continue
+                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+                        addr.isSiteLocalAddress) continue
+                    out.add(addr.hostAddress?.substringBefore('%') ?: continue)
+                }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
     /** 经隧道真实往返探测：本应用未被整包排除，境外地址路由进 TUN。
      *  连接+发 HTTP 请求+读到响应头，全程 8 秒内完成才算通；
      *  只连上不回数据（吞吐塌陷的典型表现）判不通。 */
     private fun probeThroughTunnel(): Boolean {
-        val deadline = System.currentTimeMillis() + if (isTv()) 6_000 else 8_000
+        val deadline = System.currentTimeMillis() + if (isTv()) 5_000 else 8_000
         try {
             Socket().use { sock ->
                 sock.connect(InetSocketAddress("1.1.1.1", 80), 5_000)
@@ -473,8 +553,8 @@ class YamabikoVpnService : VpnService() {
             attempt = autoRestartTimes.size
         }
         DiagLog.log("自动重连 第${attempt}次 原因=$reason")
-        val backoffMs = longArrayOf(2_000, 5_000, 10_000, 20_000, 30_000)[
-            (attempt - 1).coerceAtMost(4)]
+        val backoffMs = WatchdogLogic.backoffMs(attempt, isTv())
+        restartStartedAtMs = System.currentTimeMillis()
         status = "$reason，自动重连中（第 $attempt 次）…"
         try {
             getSystemService(NotificationManager::class.java)
