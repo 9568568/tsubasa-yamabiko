@@ -5,9 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v22"
-const val APP_VERSION_NAME = "310.34-android22"
-const val CORE_VERSION = "310.34"
+const val APP_VERSION = "v23"
+const val APP_VERSION_NAME = "312.25-android23"
+const val CORE_VERSION = "312.25"
 
 data class Node(
     var name: String,
@@ -27,6 +27,9 @@ data class Node(
     /** look 借用的站点域名（连接配置 look-name / 链接 sni），默认 www.intel.com。 */
     var lookName: String = "www.intel.com",
     /** 上次延迟测试结果：毫秒，-1=未测，-2=超时；latencyKind=ICMP/TCP/超时。 */
+    /** also 双地址（312 起）：逗号分隔的备用 IP[:端口]，如 IPv6 地址；
+     *  主地址不通时核心走备用路。空=单地址。 */
+    var also: String = "",
     var latencyMs: Long = -1,
     var latencyKind: String = ""
 ) {
@@ -34,7 +37,7 @@ data class Node(
         .put("name", name).put("server", server).put("port", port)
         .put("password", password).put("tunAddr", tunAddr).put("paths", paths)
         .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect).put("streams", streams)
-        .put("look", look).put("lookName", lookName)
+        .put("look", look).put("lookName", lookName).put("also", also)
         .put("latencyMs", latencyMs).put("latencyKind", latencyKind)
 
     companion object {
@@ -55,6 +58,7 @@ data class Node(
                 o.optBoolean("chinaDirect", true),
                 o.optBoolean("streams", true),
                 look, lookName,
+                o.optString("also", ""),
                 o.optLong("latencyMs", -1), o.optString("latencyKind", ""))
         }
     }
@@ -103,5 +107,5 @@ fun saveNodes(prefs: SharedPreferences, nodes: List<Node>, current: Int) {
 }
 
 /** Node <-> tsubasa:// 分享链接的中间模型转换（延迟结果不进链接）。 */
-fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName)
-fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName)
+fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName, also)
+fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName, also)

@@ -65,6 +65,7 @@ class MainActivity : Activity() {
     private lateinit var streams: Switch
     private lateinit var look: Switch
     private lateinit var lookName: EditText
+    private lateinit var also: EditText
     private lateinit var lanDirect: Switch
     private lateinit var statusView: TextView
     private lateinit var rateView: TextView
@@ -578,6 +579,7 @@ fec = switchRow(configBody, "FEC 前向纠错", cur.fec)
 obfs = switchRow(configBody, "obfs 混淆", cur.obfs && cur.look != "quic")
 look = switchRow(configBody, "look quic 伪装（与 obfs 互斥）", cur.look == "quic")
 lookName = field(configBody, "look 域名 (look-name / sni)", cur.lookName)
+also = field(configBody, "备用地址 also（双地址，逗号分隔 IP，可空）", cur.also)
 configBody.addView(note("look 与 obfs 互斥：开 look quic 自动关并禁用 obfs，服务端须开 -look quic 并去掉 -obfs；关 look 后 obfs 才可开。"))
 look.setOnCheckedChangeListener { _, _ -> syncLookUi() }
 syncLookUi()
@@ -1451,6 +1453,7 @@ logView.text = logBuf.toString()
         n.streams = streams.isChecked
         n.look = if (look.isChecked) "quic" else "none"
         n.lookName = lookName.text.toString().trim().ifEmpty { "www.intel.com" }
+        n.also = also.text.toString().trim()
         // look 与 obfs 互斥：look=quic 时 obfs 存值恒关。
         n.obfs = if (look.isChecked) false else obfs.isChecked
         saveNodes(prefs(), nodes, currentNode)
@@ -1462,7 +1465,7 @@ logView.text = logBuf.toString()
         password.setText(n.password); tunAddr.setText(n.tunAddr); paths.setText(n.paths)
         fec.isChecked = n.fec; chinaDirect.isChecked = n.chinaDirect
         streams.isChecked = n.streams
-        lookName.setText(n.lookName)
+        lookName.setText(n.lookName); also.setText(n.also)
         look.isChecked = n.look == "quic"
         obfs.isChecked = n.obfs && n.look != "quic"
         syncLookUi()
@@ -2218,6 +2221,7 @@ if (isTv()) applyTvFocus(nodeListView)
         val fObfs = switchRow("obfs 混淆", n.obfs && n.look != "quic")
         val fLook = switchRow("look quic 伪装（与 obfs 互斥）", n.look == "quic")
         val fLookName = field("look 域名 (look-name / sni)", n.lookName)
+        val fAlso = field("备用地址 also（双地址，逗号分隔 IP，可空）", n.also)
         body.addView(mutedText("look 与 obfs 互斥：开 look quic 自动关并禁用 obfs。", 12f))
         fun syncDialogLook() {
             if (fLook.isChecked) fObfs.isChecked = false
@@ -2235,7 +2239,7 @@ if (isTv()) applyTvFocus(nodeListView)
             .setPositiveButton("保存") { _, _ ->
                 val oldConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
                     n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString(),
-                    n.look, n.lookName)
+                    n.look, n.lookName, n.also)
                 n.name = fName.text.toString().trim().ifEmpty { "节点" }
                 n.server = fServer.text.toString().trim()
                 n.port = fPort.text.toString().trim()
@@ -2247,10 +2251,11 @@ if (isTv()) applyTvFocus(nodeListView)
                 n.streams = fStreams.isChecked
                 n.look = if (fLook.isChecked) "quic" else "none"
                 n.lookName = fLookName.text.toString().trim().ifEmpty { "www.intel.com" }
+                n.also = fAlso.text.toString().trim()
                 n.obfs = if (fLook.isChecked) false else fObfs.isChecked
                 val newConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
                     n.fec.toString(), n.obfs.toString(), n.chinaDirect.toString(), n.streams.toString(),
-                    n.look, n.lookName)
+                    n.look, n.lookName, n.also)
                 saveNodes(prefs(), nodes, currentNode)
                 if (index == currentNode) loadEditor()
                 refreshNodeList()
@@ -2315,9 +2320,31 @@ if (isTv()) applyTvFocus(nodeListView)
     private fun buildConfig(): String {
         val sb = StringBuilder()
         sb.append("password = \"").append(esc(password.text.toString())).append("\"\n")
-        sb.append("exits = [\"exit=").append(server.text.toString().trim())
-            .append(':').append(port.text.toString().trim()).append("\"]\n")
-        sb.append("tun-addr = \"").append(esc(tunAddr.text.toString().trim())).append("\"\n")
+        // 312 双地址：also 非空时 exits 形式带不了备用路，改用 nodes 链接形式
+        // （核心 ParseURI 解析 also=，主地址不通走备用 IP）；also 空保持 exits。
+        val alsoVal = also.text.toString().trim()
+        if (alsoVal.isNotEmpty()) {
+            val host = server.text.toString().trim().removeSurrounding("[", "]")
+            val hostPart = if (host.contains(':')) "[$host]" else host
+            val q = mutableListOf("also=" + ShareLink.pctEncode(alsoVal))
+            if (look.isChecked) {
+                q.add("look=quic")
+                q.add("sni=" + ShareLink.pctEncode(lookName.text.toString().trim().ifEmpty { "www.intel.com" }))
+            }
+            val link = "tsubasa://" + ShareLink.pctEncode(password.text.toString()) + "@" +
+                hostPart + ":" + port.text.toString().trim() + "?" + q.joinToString("&") +
+                "#" + ShareLink.pctEncode(nodeName.text.toString().trim().ifEmpty { "exit" })
+            sb.append("nodes = [\"").append(esc(link)).append("\"]\n")
+        } else {
+            sb.append("exits = [\"exit=").append(server.text.toString().trim())
+                .append(':').append(port.text.toString().trim()).append("\"]\n")
+        }
+        // 手机/TV 独立 tun-addr（312 -multi 同服务端多设备互抢）：手机
+        // 10.9.0.2/24、TV 10.9.0.3/24。TV 上导入的订阅 tun 多为 .2，
+        // 连接时自动改 .3，不改节点存储值。
+        var tunVal = tunAddr.text.toString().trim()
+        if (isTv() && tunVal == "10.9.0.2/24") tunVal = "10.9.0.3/24"
+        sb.append("tun-addr = \"").append(esc(tunVal)).append("\"\n")
         // tv-v4 电视 IPv6 抗丢包参数（实测 v6vps IPv6 约 1 分钟路径全死、
         // IPv4 稳定但无流量额度，只能把 IPv6 做稳）：keepalive 3s 防路由
         // 器/防火墙 UDP 状态超时；paths 3 路不同源端口冗余（单流被限速/

@@ -1,5 +1,5 @@
 #!/bin/bash
-# yamabiko TV 版构建（tv-v8）：与手机版同源码、同核心、同签名，
+# yamabiko TV 版构建（tv-v9）：与手机版同源码、同核心、同签名，
 # 独立包名 com.hass.yamabiko.tv + leanback 清单，运行时 isTv() 分支适配。
 set -e
 export JAVA_HOME=$HOME/workspace/tools/jdk-21.0.12.1+1
@@ -20,8 +20,8 @@ if [ -f ipv6-server.txt ]; then
   sed -i "s|__IPV6_SERVER__|$(cat ipv6-server.txt)|g" build-tv/src/*.kt
 fi
 # TV 版版本号注入（源码里是手机版 v22）
-sed -i 's|const val APP_VERSION = "v22"|const val APP_VERSION = "tv-v8"|' build-tv/src/Nodes.kt
-sed -i 's|const val APP_VERSION_NAME = "310.34-android22"|const val APP_VERSION_NAME = "310.34-android-tv8"|' build-tv/src/Nodes.kt
+sed -i 's|const val APP_VERSION = "v23"|const val APP_VERSION = "tv-v9"|' build-tv/src/Nodes.kt
+sed -i 's|const val APP_VERSION_NAME = "312.25-android23"|const val APP_VERSION_NAME = "312.25-android-tv9"|' build-tv/src/Nodes.kt
 $HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build-tv/classes -d build-tv/classes \
   build-tv/src/MainActivity.kt \
   build-tv/src/YamabikoVpnService.kt \
@@ -44,6 +44,6 @@ cd build-tv && zip -q app-unsigned.apk -j dex/classes*.dex && zip -q -r app-unsi
 $BT/zipalign -f 4 build-tv/app-unsigned.apk build-tv/app-aligned.apk
 mkdir -p $HOME/workspace/your_files/yamabiko
 $BT/apksigner sign --ks yamabiko.keystore --ks-pass pass:yamabiko123 --key-pass pass:yamabiko123 \
-  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v8.apk build-tv/app-aligned.apk
+  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v9.apk build-tv/app-aligned.apk
 echo BUILD_TV_OK
-ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v8.apk
+ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v9.apk

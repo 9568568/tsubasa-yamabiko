@@ -40,7 +40,9 @@ data class ShareNode(
     /** look 伪装："quic"（默认）/ "none"（关），与 obfs 互斥。 */
     var look: String = "quic",
     /** look 域名（链接 sni），默认 www.intel.com。 */
-    var lookName: String = "www.intel.com"
+    var lookName: String = "www.intel.com",
+    /** also 双地址（312 上游参数）：逗号分隔 IP[:端口]，空=无。 */
+    var also: String = ""
 )
 
 object ShareLink {
@@ -103,6 +105,7 @@ object ShareLink {
         q.add("chinaDirect=" + if (n.chinaDirect) "1" else "0")
         q.add("tun=" + pctEncode(n.tunAddr))
         q.add("streams=" + if (n.streams) "1" else "0")
+        if (n.also.isNotBlank()) q.add("also=" + pctEncode(n.also.trim()))
         sb.append('?').append(q.joinToString("&"))
         if (n.name.isNotEmpty()) sb.append('#').append(pctEncode(n.name))
         return sb.toString()
@@ -206,7 +209,8 @@ object ShareLink {
             chinaDirect = boolParam("chinadirect", "china-direct", "domestic", default = true),
             streams = boolParam("streams", default = true),
             look = look,
-            lookName = lookName
+            lookName = lookName,
+            also = params["also"]?.trim().orEmpty()
         )
     }
 
