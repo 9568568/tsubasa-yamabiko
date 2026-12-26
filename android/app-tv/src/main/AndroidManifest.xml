@@ -4,8 +4,8 @@
      去掉通知/电池优化权限；tv-v7 起加安装包权限支持 APP 内更新。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hass.yamabiko.tv"
-    android:versionCode="7"
-    android:versionName="310.34-android-tv7">
+    android:versionCode="8"
+    android:versionName="310.34-android-tv8">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />

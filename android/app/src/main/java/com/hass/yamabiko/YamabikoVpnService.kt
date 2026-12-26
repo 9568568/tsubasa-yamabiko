@@ -277,7 +277,10 @@ class YamabikoVpnService : VpnService() {
         connect(config)
     }
 
-    private fun connect(config: String, fallbackLevel: Int = 0) {
+    private fun connect(rawConfig: String, fallbackLevel: Int = 0) {
+        // tv-v8：旧持久化配置里的 fec min/harq 也去掉再连（见 ConfigFallback）
+        val config = ConfigFallback.stripFecRedundancy(rawConfig)
+        if (config != rawConfig) { lastConfig = config; persistSession(config, serverLabel) }
         val gen = synchronized(lifecycleLock) { ++generation }
         try {
             Mobile.setMemoryLimit(256)

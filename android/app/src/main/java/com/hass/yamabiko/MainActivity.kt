@@ -683,6 +683,15 @@ diagView.text = DiagLog.tail(60)
 diagView.visibility = if (diagView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
 })
 logCard.addView(diagView)
+val diagResult = TextView(this).apply {
+textSize = 13f; setTextColor(cInk); setLineSpacing(0f, 1.35f)
+visibility = View.GONE
+}
+logCard.addView(pillButton("一键诊断（DNS/海外连通/出口IP/路径）", false) {
+diagResult.visibility = View.VISIBLE
+runDiag(diagResult)
+})
+logCard.addView(diagResult)
 settings.addView(logCard)
 
 
@@ -917,6 +926,48 @@ logView.text = logBuf.toString()
         }
         val ms = (System.nanoTime() - t0) / 1_000_000
         return out.toByteArray() to ms.coerceAtLeast(1)
+    }
+
+    /** tv-v8 一键诊断：DNS 解析、海外 TCP/HTTPS、出口 IP、最近路径状态，
+     *  结果落诊断日志，遥控器一键跑完拍照即可定位。 */
+    private fun runDiag(view: TextView) {
+        view.text = "诊断中…（约 15 秒）"
+        thread(name = "yamabiko-diag") {
+            val lines = mutableListOf<String>()
+            lines += "连接状态：${YamabikoVpnService.status}"
+            for (host in listOf("www.google.com", "www.youtube.com")) {
+                val t0 = System.currentTimeMillis()
+                lines += try {
+                    val addrs = java.net.InetAddress.getAllByName(host)
+                        .joinToString(",") { it.hostAddress ?: "?" }
+                    "DNS $host → $addrs（${System.currentTimeMillis() - t0}ms）"
+                } catch (e: Exception) {
+                    "DNS $host 失败：${e.javaClass.simpleName}（${System.currentTimeMillis() - t0}ms）"
+                }
+            }
+            val t1 = System.currentTimeMillis()
+            lines += try {
+                java.net.Socket().use { it.connect(java.net.InetSocketAddress("1.1.1.1", 80), 6000) }
+                "海外TCP 1.1.1.1:80 通（${System.currentTimeMillis() - t1}ms）"
+            } catch (e: Exception) {
+                "海外TCP 1.1.1.1:80 失败：${e.javaClass.simpleName}（${System.currentTimeMillis() - t1}ms）"
+            }
+            val t2 = System.currentTimeMillis()
+            lines += try {
+                httpGet("https://www.google.com", direct = false)
+                "海外HTTPS google 通（${System.currentTimeMillis() - t2}ms）"
+            } catch (e: Exception) {
+                "海外HTTPS google 失败：${e.javaClass.simpleName}（${System.currentTimeMillis() - t2}ms）"
+            }
+            lines += "出口IPv4：${queryIp(direct = false, v6 = false).first}"
+            lines += "出口IPv6：${queryIp(direct = false, v6 = true).let { if (it.second) it.first + "（泄漏？）" else "无（已拦截，正常）" }}"
+            DiagLog.init(this@MainActivity)
+            val lastPath = DiagLog.tail(60).lines().lastOrNull { it.contains("路径状态") }
+            lines += "最近路径：${lastPath ?: "无记录（未断流或刚连接）"}"
+            val text = lines.joinToString("\n")
+            DiagLog.log("一键诊断\n$text")
+            handler.post { view.text = text }
+        }
     }
 
     @Volatile private var exitIp = "—"
@@ -2276,7 +2327,7 @@ if (isTv()) applyTvFocus(nodeListView)
         val tv = isTv()
         sb.append("keepalive = \"").append(if (tv) "3s" else "10s").append("\"\n")
         var pathsN = paths.text.toString().trim().toIntOrNull() ?: 1
-        if (tv) pathsN = pathsN.coerceIn(3, 4)
+        if (tv) pathsN = pathsN.coerceIn(2, 3)
         sb.append("paths = ").append(pathsN).append('\n')
         if (tv) sb.append("tun-mtu = 1280\n")
         // look/look-name 是顶层键，必须在任何 [section] 之前（上游口径）。
@@ -2285,9 +2336,11 @@ if (isTv()) applyTvFocus(nodeListView)
         val lookDomain = esc(lookName.text.toString().trim().ifEmpty { "www.intel.com" })
         if (look.isChecked) sb.append("look = \"quic\"\n")
         sb.append("look-name = \"").append(lookDomain).append("\"\n")
-        // tv-v4：电视强制 FEC 开 + min=2（每代至少 2 个冗余包）抗 IPv6
-        // 丢包，harq 显式开；节点里关了 FEC 在电视上也不生效（界面已标注）。
-        if (tv) sb.append("[fec]\nenabled = true\nmin = 2\nharq = true\n")
+        // tv-v8：去掉 tv-v4 的 fec min=2/harq。服务端日志实测修复开销
+        // 200%~1200%（peer asks 9~12），UDP 洪泛把电视/路由器会话打满，
+        // 路径约 1 分钟全死、海外打不开。电视 FEC 回到与手机版相同的
+        // 普通 enabled（自适应冗余），节点开关在电视上仍强制开。
+        if (tv) sb.append("[fec]\nenabled = true\n")
         else sb.append("[fec]\nenabled = ").append(fec.isChecked).append('\n')
         sb.append("[obfs]\nenabled = ").append(!look.isChecked && obfs.isChecked).append('\n')
         sb.append("[streams]\ntcp = ").append(streams.isChecked).append('\n')

@@ -33,6 +33,12 @@ object ConfigFallback {
         return out
     }
 
+    /** tv-v8：无条件去掉 fec min/harq（旧持久化配置也生效）。
+     *  服务端实测 min=2+harq 修复开销 200%~1200%，洪泛打满电视 UDP。 */
+    fun stripFecRedundancy(config: String): String =
+        config.replace(Regex("""(?m)^min\s*=\s*\d+\n?"""), "")
+            .replace(Regex("""(?m)^harq\s*=\s*\w+\n?"""), "")
+
     /** 日志用参数摘要（不含密码/地址）。 */
     fun summarize(config: String): String {
         fun grab(key: String): String =

@@ -33,5 +33,11 @@ fun main() {
     checkFb("clamp v6 1380 kept", ConfigFallback.clampMtu(1380, true) == 1380)
     checkFb("clamp v4 1180 kept", ConfigFallback.clampMtu(1180, false) == 1180)
     checkFb("summary", ConfigFallback.summarize(tv4).contains("mtu=1180"))
+    // tv-v8 stripFecRedundancy：无条件去 min/harq，其余不动
+    val stripped = ConfigFallback.stripFecRedundancy(tv4)
+    checkFb("strip min", !stripped.contains("min ="))
+    checkFb("strip harq", !stripped.contains("harq"))
+    checkFb("strip keeps fec enabled", stripped.contains("enabled = true"))
+    checkFb("strip idempotent", ConfigFallback.stripFecRedundancy(stripped) == stripped)
     println("ALL PASS")
 }
