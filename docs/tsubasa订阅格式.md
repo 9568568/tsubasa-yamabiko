@@ -26,10 +26,10 @@ tsubasa://example-password@[2001:db8::1]:15300?look=quic&sni=www.intel.com#IPv6�
 | `transport` | `udp` / `tcp` / `faketcp` / `faketcp-auto` | `udp` | 传输方式 |
 | `obfs` | `tls` / `none` | 关 | 外层混淆；`obfs=tls` 为开，缺省或 `none` 为关 |
 | `sni` | 域名 | 空 | look 的服务器名（安卓端 look=quic 时必填，默认 `www.intel.com`）；sni 单独出现无 look 时安卓端判失败 |
-| `look` | `quic` / `tls` | 空 | 伪装浏览器握手，须配 `sni`，与 obfs 互斥；安卓端只认 `quic`（`tls`/未知值判失败），无 look 的旧链接默认 quic + `www.intel.com`、obfs 关 |
+| `look` | `quic` / `tls` | 空 | 伪装浏览器握手，须配 `sni`，与 obfs 互斥；安卓端只认 `quic`（`tls`/未知值判失败），无 look 的旧链接默认 plain（look 关，v25 起），obfs 按写明的值保留；只有明确写 `look=quic`+`sni` 才开 look |
 | `via` | 中继链密码 | 空 | 经 tsubasa-middle 中继链连接，不可与 `transport=tcp` 同用 |
 
-安卓端目前只支持 UDP + look=quic：带 `transport=tcp/faketcp/faketcp-auto`、`look=tls`/未知 look、look 缺 sni、sni 单独出现、look 与 `obfs=tls` 同现、`via` 的链接导入时判失败跳过并报数，不静默降级。导出不带 `obfs=tls`。
+安卓端目前只支持 UDP + look=quic：带 `transport=tcp/faketcp/faketcp-auto`、`look=tls`/未知 look、look 缺 sni、sni 单独出现、look 与 `obfs=tls` 同现、`via` 的链接导入时判失败跳过并报数，不静默降级。quic 导出不带 `obfs=tls`（互斥）；plain+obfs 导出带 `obfs=tls`+`nolook=1`。JSON 导入同口径：无 `look` 字段默认 plain，明确 `"look":"quic"` 才开。
 
 ## 安卓端扩展参数
 

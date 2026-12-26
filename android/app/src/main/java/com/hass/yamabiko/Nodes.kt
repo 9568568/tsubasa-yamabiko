@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v24"
-const val APP_VERSION_NAME = "312.25-android24"
+const val APP_VERSION = "v25"
+const val APP_VERSION_NAME = "312.25-android25"
 const val CORE_VERSION = "312.25"
 
 data class Node(
@@ -21,9 +21,10 @@ data class Node(
     var chinaDirect: Boolean,
     /** streams（TCP 走流）：默认开，与 v20 恒开行为一致；旧配置无此字段迁移为开。 */
     var streams: Boolean = true,
-    /** look 伪装："quic"（默认）/ "none"（关）。与 obfs 互斥：look=quic 时 obfs 恒关。
-     *  旧配置无此字段迁移默认 quic 且 obfs 置关（v22 起服务端改 -look quic、去 -obfs）。 */
-    var look: String = "quic",
+    /** look 伪装："none"（默认，plain）/ "quic"。与 obfs 互斥：look=quic 时 obfs 恒关。
+     *  v25 起默认 plain：导入/迁移无 look 字段按关处理，obfs 不被顺带关掉；
+     *  已保存节点写明的 look 值原样保留。 */
+    var look: String = "none",
     /** look 借用的站点域名（连接配置 look-name / 链接 sni），默认 www.intel.com。 */
     var lookName: String = "www.intel.com",
     /** 上次延迟测试结果：毫秒，-1=未测，-2=超时；latencyKind=ICMP/TCP/超时。 */
@@ -42,14 +43,14 @@ data class Node(
 
     companion object {
         fun fromJson(o: JSONObject): Node {
-            // v22 迁移：旧配置无 look 字段 -> 默认 quic/www.intel.com 且 obfs 置关，
-            // 节点与密码原样保留。look 垃圾值按 quic；look=quic 时 obfs 恒关（互斥）。
-            val hasLook = o.has("look") && !o.isNull("look")
-            val look = if (o.optString("look", "quic").trim().lowercase() == "none") "none" else "quic"
+            // v25：无 look 字段/空值/垃圾值 -> plain（look 关），只有明确写
+            // look=quic 才开；已保存节点写明的 quic/none 原样保留。
+            // look=quic 时 obfs 恒关（互斥），plain 时 obfs 按写明的值保留。
+            val look = if (o.optString("look", "").trim().lowercase() == "quic") "quic" else "none"
             val lookName = o.optString("lookName", "").trim()
                 .ifEmpty { o.optString("sni", "").trim() }
                 .ifEmpty { "www.intel.com" }
-            val obfs = if (!hasLook || look == "quic") false else o.optBoolean("obfs", false)
+            val obfs = if (look == "quic") false else o.optBoolean("obfs", false)
             return Node(
                 o.optString("name", "节点"), o.optString("server", ""),
                 o.optString("port", "15300"), o.optString("password", ""),
@@ -92,8 +93,8 @@ fun loadNodes(prefs: SharedPreferences): Pair<MutableList<Node>, Int> {
         tunAddr = prefs.getString("tunAddr", "10.9.0.2/24")!!,
         paths = prefs.getString("paths", "4")!!,
         fec = prefs.getBoolean("fec", true),
-        // v22：look 默认 quic 与 obfs 互斥，旧单节点配置迁移 obfs 置关。
-        obfs = false,
+        // v25：迁移默认 plain（look 关），旧单节点 obfs 按原值保留。
+        obfs = prefs.getBoolean("obfs", false),
         chinaDirect = prefs.getBoolean("chinaDirect", true))
     val v6 = base.copy(name = "acck-IPv6", server = "__IPV6_SERVER__")
     val list = mutableListOf(base, v6)

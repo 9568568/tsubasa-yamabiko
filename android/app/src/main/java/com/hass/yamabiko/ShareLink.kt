@@ -13,7 +13,7 @@ import java.util.Base64
  * via(中继链密码)。本安卓端只支持 UDP + look=quic：transport 非 udp、
  * look=tls/未知值、look 缺 sni、sni 单独出现、look 与 obfs=tls 同现、
  * 带 via 的链接导入时判失败跳过，不静默降级连错（与上游口径一致）。
- * 无 look 的旧链接按 v22 迁移口径默认 look=quic、sni=www.intel.com、obfs 关。
+ * 无 look 的旧链接按 v25 口径默认 plain（look 关），obfs 按写明的值保留。
  *
  * 安卓端特有字段用扩展参数携带（上游解析器忽略未知参数，链接仍可被
  * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)、streams(1/0，缺省开)、
@@ -21,7 +21,8 @@ import java.util.Base64
  * 判坏链接，故关 look 用扩展参数，桌面端忽略后按无 look 导入，语义一致)、
  * lookName(look 关时保留的域名)。
  * 缺省值与 Node.fromJson 一致：paths=4、fec=开、chinaDirect=开、
- * tun=10.9.0.2/24；obfs 缺省关（与上游一致），导出不带 obfs=tls。
+ * tun=10.9.0.2/24、look 关（plain）；obfs 缺省关（与上游一致），
+ * plain+obfs 导出带 obfs=tls，quic 导出不带（互斥）。
  *
  * 订阅文本：一行一条链接；也接受上游的 base64 包裹形式。
  * 纯 Kotlin 无 Android 依赖，可独立编译做往返测试。
@@ -37,8 +38,8 @@ data class ShareNode(
     var obfs: Boolean,
     var chinaDirect: Boolean,
     var streams: Boolean = true,
-    /** look 伪装："quic"（默认）/ "none"（关），与 obfs 互斥。 */
-    var look: String = "quic",
+    /** look 伪装："none"（默认，plain）/ "quic"，与 obfs 互斥。 */
+    var look: String = "none",
     /** look 域名（链接 sni），默认 www.intel.com。 */
     var lookName: String = "www.intel.com",
     /** also 双地址（312 上游参数）：逗号分隔 IP[:端口]，空=无。 */
@@ -92,7 +93,9 @@ object ShareLink {
         if (n.password.isNotEmpty()) sb.append(pctEncode(n.password)).append('@')
         sb.append(hostPart).append(':').append(n.port.trim())
         val q = mutableListOf<String>()
-        // look 与 obfs 互斥，导出不带 obfs=tls（v22 口径）。
+        // look 与 obfs 互斥：quic 导出不带 obfs=tls；
+        // plain+obfs 必须带 obfs=tls，否则往返丢 obfs。
+        if (n.look != "quic" && n.obfs) q.add("obfs=tls")
         if (n.look == "quic") {
             q.add("look=quic")
             q.add("sni=" + pctEncode(n.lookName.trim().ifEmpty { "www.intel.com" }))
@@ -163,9 +166,10 @@ object ShareLink {
             "tls" -> true
             else -> return null
         }
-        // look 解析（v22）：显式 look 只认 quic 且须配 sni、不得与 obfs=tls 同现
+        // look 解析（v25）：显式 look 只认 quic 且须配 sni、不得与 obfs=tls 同现
         // （上游同口径）；look=tls/none/未知值判失败。无 look 时 sni 单独出现判失败；
-        // nolook=1 为安卓扩展的显式关；两者皆无的旧链接默认 quic/www.intel.com、obfs 关。
+        // nolook=1 为安卓扩展的显式关；两者皆无的旧链接默认 plain（look 关），
+        // obfs 按写明的值保留，不再默认开 quic。
         val lookParam = params["look"]?.trim()?.lowercase()
         val sni = params["sni"]?.trim().orEmpty()
         val look: String
@@ -184,7 +188,7 @@ object ShareLink {
                 lookName = params["lookname"]?.trim()?.ifEmpty { "www.intel.com" } ?: "www.intel.com"
                 obfs = obfsParam
             }
-            else -> { look = "quic"; lookName = "www.intel.com"; obfs = false }
+            else -> { look = "none"; lookName = "www.intel.com"; obfs = obfsParam }
         }
         fun boolParam(vararg keys: String, default: Boolean): Boolean {
             for (k in keys) params[k]?.let {
