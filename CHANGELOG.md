@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.4.1] - 2026-12-27
+
+### Fixed
+- **iOS Domain-Host Node Support (`PacketTunnelProvider`)**: Pre-resolve domain-name server endpoints (and `also=` fallback domains) into IPv4/IPv6 literals **before** calling `setTunnelNetworkSettings`, passing a guaranteed IP literal to `NEPacketTunnelNetworkSettings(tunnelRemoteAddress:)` (fixing iOS rejection of hostnames) and handing the resolved IP config to `TsubasaEngine` so neither Global mode nor Rule mode deadlocks DNS through a half-open TUN, while preserving explicit `tcpSNI` / `lookName`.
+- **Apple Reconnect DNS Resilience & `faketcp-auto` + `look=tls`**: Added a thread-safe last-known IP fallback cache in `UDPMultiPath.swift` (`ResolvedAddress.resolve`) for domain nodes during TUN reconnects, wired the missing `look=tls` direct-TCP guard in `TsubasaEngine.swift` (`case "faketcp-auto"`), and updated Apple UI cover-domain placeholders to non-Cloudflare `www.fastly.com`.
+- **Server `look=tls` Auto-Detection & Non-Cloudflare Installer**: Includes `bd4d9c1` simultaneous TCP `:15300` `StreamTLS` auto-detection (`look=tls` + standard `TCP/TLS` + HTTPS masquerade), non-Cloudflare default SNI `www.fastly.com` (`--sni`) in `scripts/install-node.sh`, and modernized bilingual GitHub README/SVG banners/templates.
+
+---
+
 ## [3.4.0] - 2026-12-27
 
 ### Upstream `v313.05` Protocol Parity Across All 4 Native Clients (Swift, Kotlin, Rust)

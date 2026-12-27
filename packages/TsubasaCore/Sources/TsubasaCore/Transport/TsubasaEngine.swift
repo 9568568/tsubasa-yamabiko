@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.4.0-swift"
+    public static let engineVersion = "3.4.1-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -463,6 +463,11 @@ public final class TsubasaEngine: @unchecked Sendable {
                     try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
                 }
             case "faketcp-auto":
+                if lookLower == "tls" {
+                    logger.log("look=tls is TCP-only -> connecting via TCP TLS mimicry")
+                    try establishStream(endpoint: endpoint, psk: psk, cfg: cfg)
+                    break
+                }
                 if !hasFakeTCPBackend {
                     logger.log("faketcp-auto: Fake-TCP backend unavailable (non-root or iOS sandbox); falling back to UDP/TCP-TLS auto")
                 }

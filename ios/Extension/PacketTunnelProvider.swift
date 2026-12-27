@@ -34,8 +34,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private let dataplaneFilterLock = OSAllocatedUnfairLock<(linkOnly: LinkOnlyFilter, allowHTTP3: Bool)>(
         initialState: (LinkOnlyFilter(tunAddrCIDR: "10.9.0.42/24"), false)
     )
+    private struct ResolvedTunnelEndpoints {
+        let remoteAddress: String
+        let engineConfig: TunnelConfig
+        let excludedV4: [String]
+        let excludedV6: [String]
+    }
+
     private var mesh: MeshManager?
     private var activeConfig: TunnelConfig?
+    private var resolvedEndpoints: ResolvedTunnelEndpoints?
     private var isMeshOnlyMode: Bool = false
     private var settingsRefreshWorkItem: DispatchWorkItem?
     private var pathObservation: NSKeyValueObservation?
@@ -114,8 +122,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 let mtu = self.activeConfig?.tunMTU ?? 1280
                 let settings = self.buildMeshOnlyNetworkSettings(tunAddr: tunAddr, mtu: mtu, meshCIDRs: meshCIDRs)
                 self.setTunnelNetworkSettings(settings) { _ in }
-            } else if let cfg = self.activeConfig, let ep = ServerEndpoint.parse(cfg.server) {
-                let settings = self.buildNetworkSettings(config: cfg, serverHost: ep.host, meshCIDRs: meshCIDRs)
+            } else if let cfg = self.activeConfig, let resolved = self.resolvedEndpoints {
+                let settings = self.buildNetworkSettings(config: cfg, resolved: resolved, meshCIDRs: meshCIDRs)
                 self.setTunnelNetworkSettings(settings) { _ in }
             }
         }
@@ -205,10 +213,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
         }
 
+        guard let resolved = resolveTunnelEndpoints(config: config, endpoint: endpoint) else {
+            completionHandler(makeError(code: 1005, message: "无法解析服务器域名：\(endpoint.host)"))
+            return
+        }
+
         self.isMeshOnlyMode = false
         self.activeConfig = config
-        let settings = buildNetworkSettings(config: config, serverHost: endpoint.host, meshCIDRs: meshCIDRs)
-        logger.info("startTunnel server=\(config.server, privacy: .private) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
+        self.resolvedEndpoints = resolved
+        let settings = buildNetworkSettings(config: config, resolved: resolved, meshCIDRs: meshCIDRs)
+        logger.info("startTunnel server=\(config.server, privacy: .private) remote=\(resolved.remoteAddress, privacy: .private) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
@@ -263,7 +277,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         self.dnsInterceptorLock.withLock { $0 = interceptor }
                     }
 
-                    try self.engine.start(config: config) { [weak self] packets in
+                    try self.engine.start(config: resolved.engineConfig) { [weak self] packets in
                         guard let self else { return }
                         let interceptor = self.dnsInterceptorLock.withLock { $0 }
                         let delivered = interceptor?.interceptInbound(packets) ?? packets
@@ -304,6 +318,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             self?.settingsRefreshWorkItem = nil
             self?.mesh?.stop()
             self?.mesh = nil
+            self?.resolvedEndpoints = nil
             self?.engine.stop()
             completionHandler()
         }
@@ -581,7 +596,96 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         return settings
     }
 
-    private func buildNetworkSettings(config: TunnelConfig, serverHost: String, meshCIDRs: [String] = []) -> NEPacketTunnelNetworkSettings {
+    private func formatHostPort(_ host: String, port: UInt16) -> String {
+        host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+
+    /// Pre-resolves domain-name server endpoints BEFORE `setTunnelNetworkSettings` installs TUN routes
+    /// and hijacks DNS, ensuring:
+    /// 1. `NEPacketTunnelNetworkSettings(tunnelRemoteAddress:)` ALWAYS receives a valid IP literal
+    ///    (iOS rejects domain hostnames in `tunnelRemoteAddress`).
+    /// 2. `engine.start()` dials the resolved IP directly without deadlocking `getaddrinfo` through
+    ///    a half-open TUN in Global or Rule mode, while preserving `tcpSNI` / `lookName` intact.
+    private func resolveTunnelEndpoints(config: TunnelConfig, endpoint: ServerEndpoint) -> ResolvedTunnelEndpoints? {
+        var excludedV4: [String] = []
+        var excludedV4Set = Set<String>()
+        var excludedV6: [String] = []
+        var excludedV6Set = Set<String>()
+
+        func appendV4(_ ip: String) {
+            if excludedV4Set.insert(ip).inserted { excludedV4.append(ip) }
+        }
+        func appendV6(_ ip: String) {
+            if excludedV6Set.insert(ip).inserted { excludedV6.append(ip) }
+        }
+
+        var engineCfg = config
+        let primaryIP: String
+        if isIPv4Literal(endpoint.host) {
+            primaryIP = endpoint.host
+            appendV4(primaryIP)
+        } else if isIPv6Literal(endpoint.host) {
+            primaryIP = endpoint.host
+            appendV6(primaryIP)
+        } else {
+            let (v4s, v6s) = resolveEndpointLiterals(endpoint.host)
+            for ip4 in v4s { appendV4(ip4) }
+            for ip6 in v6s { appendV6(ip6) }
+            if let firstV4 = v4s.first {
+                primaryIP = firstV4
+            } else if let firstV6 = v6s.first {
+                primaryIP = firstV6
+            } else {
+                return nil
+            }
+            engineCfg.server = formatHostPort(primaryIP, port: endpoint.port)
+            if !engineCfg.look.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               engineCfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               engineCfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                engineCfg.lookName = endpoint.host
+            }
+        }
+
+        if !config.also.isEmpty {
+            var resolvedAlso: [String] = []
+            resolvedAlso.reserveCapacity(config.also.count)
+            for extra in config.also {
+                guard let ep = ServerEndpoint.parseWithDefaultPort(extra, defaultPort: endpoint.port) else {
+                    continue
+                }
+                if isIPv4Literal(ep.host) {
+                    appendV4(ep.host)
+                    resolvedAlso.append(formatHostPort(ep.host, port: ep.port))
+                } else if isIPv6Literal(ep.host) {
+                    appendV6(ep.host)
+                    resolvedAlso.append(formatHostPort(ep.host, port: ep.port))
+                } else {
+                    let (v4s, v6s) = resolveEndpointLiterals(ep.host)
+                    for ip4 in v4s { appendV4(ip4) }
+                    for ip6 in v6s { appendV6(ip6) }
+                    if let firstV4 = v4s.first {
+                        resolvedAlso.append(formatHostPort(firstV4, port: ep.port))
+                    } else if let firstV6 = v6s.first {
+                        resolvedAlso.append(formatHostPort(firstV6, port: ep.port))
+                    }
+                }
+            }
+            engineCfg.also = resolvedAlso
+        }
+
+        return ResolvedTunnelEndpoints(
+            remoteAddress: primaryIP,
+            engineConfig: engineCfg,
+            excludedV4: excludedV4,
+            excludedV6: excludedV6
+        )
+    }
+
+    private func buildNetworkSettings(
+        config: TunnelConfig,
+        resolved: ResolvedTunnelEndpoints,
+        meshCIDRs: [String] = []
+    ) -> NEPacketTunnelNetworkSettings {
         let parts = config.tunAddr.split(separator: "/")
         let tunIP = parts.first.map(String.init) ?? "10.9.0.42"
         let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
@@ -590,7 +694,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let mtu = (config.tunMTU >= 1200 && config.tunMTU <= 1500) ? config.tunMTU : 1280
         let dnsServers = config.dns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : config.dns
 
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: serverHost)
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: resolved.remoteAddress)
         settings.mtu = NSNumber(value: mtu)
 
         let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
@@ -638,32 +742,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
             }
         }
-        var excludedV4Hosts = Set<String>()
-        var excludedV6Hosts = Set<String>()
-        let primaryPort = ServerEndpoint.parse(config.server)?.port ?? 15300
-        var endpointHosts: [String] = [serverHost]
-        for extra in config.also {
-            if let ep = ServerEndpoint.parseWithDefaultPort(extra, defaultPort: primaryPort) {
-                endpointHosts.append(ep.host)
-            }
+        for ip4 in resolved.excludedV4 {
+            excluded.append(NEIPv4Route(destinationAddress: ip4, subnetMask: "255.255.255.255"))
         }
-        for host in endpointHosts {
-            if isIPv4Literal(host) {
-                if excludedV4Hosts.insert(host).inserted {
-                    excluded.append(NEIPv4Route(destinationAddress: host, subnetMask: "255.255.255.255"))
-                }
-            } else if isIPv6Literal(host) {
-                excludedV6Hosts.insert(host)
-            } else {
-                let (v4s, v6s) = resolveEndpointLiterals(host)
-                for ip4 in v4s where excludedV4Hosts.insert(ip4).inserted {
-                    excluded.append(NEIPv4Route(destinationAddress: ip4, subnetMask: "255.255.255.255"))
-                }
-                for ip6 in v6s {
-                    excludedV6Hosts.insert(ip6)
-                }
-            }
-        }
+        let excludedV6Hosts = Set(resolved.excludedV6)
         if config.isRuleMode {
             // Zero-false-positive <= /18 prefix subset (~1,106 routes, 98.2% coverage) stays well within
             // iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling while keeping direct traffic native.

@@ -9,16 +9,22 @@ struct ResolvedAddress: Sendable {
     var length: socklen_t
     var family: Int32
 
+    private static let lastKnownCache = OSAllocatedUnfairLock<[String: ResolvedAddress]>(initialState: [:])
+
     static func resolve(host: String, port: UInt16) throws -> ResolvedAddress {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_DGRAM
         hints.ai_protocol = IPPROTO_UDP
 
+        let cacheKey = "\(host)|\(port)"
         var res: UnsafeMutablePointer<addrinfo>?
         let portStr = String(port)
         let rc = getaddrinfo(host, portStr, &hints, &res)
         guard rc == 0, let first = res else {
+            if let cached = lastKnownCache.withLock({ $0[cacheKey] }) {
+                return cached
+            }
             let errMsg = String(cString: gai_strerror(rc))
             throw TsubasaEngineError.dnsFailed("\(host):\(port) (\(errMsg))")
         }
@@ -40,7 +46,12 @@ struct ResolvedAddress: Sendable {
             throw TsubasaEngineError.dnsFailed("address length overflow")
         }
         memcpy(&storage, chosen.pointee.ai_addr, len)
-        return ResolvedAddress(storage: storage, length: socklen_t(len), family: chosen.pointee.ai_family)
+        let resolved = ResolvedAddress(storage: storage, length: socklen_t(len), family: chosen.pointee.ai_family)
+        lastKnownCache.withLock { cache in
+            if cache.count > 64 { cache.removeAll(keepingCapacity: true) }
+            cache[cacheKey] = resolved
+        }
+        return resolved
     }
 
     func withPort(_ newPort: UInt16) -> ResolvedAddress {

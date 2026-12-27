@@ -420,7 +420,7 @@ private struct NodeEditorSheet: View {
                             HStack {
                                 Text("伪装域名 (SNI)")
                                 Spacer()
-                                TextField("必填，如 www.cloudflare.com", text: coverDomainBinding)
+                                TextField("必填，如 www.fastly.com", text: coverDomainBinding)
                                     .multilineTextAlignment(.trailing)
                                     .keyboardType(.URL)
                                     .textInputAutocapitalization(.never)
