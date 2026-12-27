@@ -93,6 +93,8 @@ class MainActivity : Activity() {
     private lateinit var nodeCountView: TextView
     private lateinit var updateStatusView: TextView
     private lateinit var autoUpdateSwitch: Switch
+    private lateinit var autoSelectSwitch: Switch
+    @Volatile private var autoSelecting = false
 // ===== TV 版适配（tv-v1）：同一份代码，运行时检测电视 =====
 private var tvMode: Boolean? = null
 private fun isTv(): Boolean {
@@ -268,6 +270,10 @@ tab.background = if (selected) rounded(cTealLight, 24) else null
 
 override fun onCreate(savedInstanceState: Bundle?) {
 super.onCreate(savedInstanceState)
+// v26：手动选节点的「本次会话不自动切换」只管本次打开 App，
+// 重新打开恢复自动（开关本身持久化不变）。
+getSharedPreferences("config", MODE_PRIVATE).edit()
+.remove("autoSelectSessionOff").apply()
 // 主题：light / dark / system（默认跟随系统），建 UI 前定好
 val themeMode0 = getSharedPreferences("config", MODE_PRIVATE)
 .getString("themeMode", "system") ?: "system"
@@ -373,6 +379,11 @@ midLeft.addView(mutedText("点此切换节点 ▾", 12f).apply {
 setTextColor(cTealDark); setPadding(0, dp(6), 0, 0)})
 midLeft.isClickable = true
 midLeft.setOnClickListener { showNodePicker()}
+// v26：仪表盘当前节点长按编辑（电视遥控长按 OK 同样）；单击不变
+midLeft.setOnLongClickListener {
+if (currentNode in nodes.indices) editNodeDialog(currentNode)
+true
+}
 midRow.addView(midLeft)
 connectBtn = Button(this).apply {
 text = "▶"; textSize = 26f; setTextColor(Color.WHITE); isAllCaps = false
@@ -402,7 +413,7 @@ val nodeCol = LinearLayout(this).apply {
 orientation = LinearLayout.VERTICAL
 layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
 }
-nodeCol.addView(mutedText("节点"))
+nodeCol.addView(mutedText("节点（长按编辑）"))
 dashNodeLabel = TextView(this).apply {
 text = "—"; textSize = 16f; setTextColor(cInk)
 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -410,6 +421,10 @@ typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
 nodeCol.addView(dashNodeLabel)
 nodeCol.isClickable = true
 nodeCol.setOnClickListener { showNodePicker()}
+nodeCol.setOnLongClickListener {
+if (currentNode in nodes.indices) editNodeDialog(currentNode)
+true
+}
 bottomRow.addView(durCol); bottomRow.addView(nodeCol)
 statusCard.addView(bottomRow)
 dash.addView(statusCard)
@@ -550,6 +565,25 @@ val nodeBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTA
 nodeBtnRow.addView(halfButton("新增节点", filled = true) { addNode()})
 nodeBtnRow.addView(halfButton("删除当前节点", filled = false) { deleteNode()})
 proxy.addView(nodeBtnRow)
+// v26 自动选最快节点（可选项，默认关）：开时连接前并行测全部节点
+// 选延迟最低的连，断流自动切下一个最快可用节点（服务看门狗执行）。
+autoSelectSwitch = Switch(this).apply {
+text = "自动选最快节点（断流自动切换）"
+textSize = 15f; setTextColor(cInk)
+isChecked = prefs.getBoolean("autoSelectFastest", false)
+setOnCheckedChangeListener { _, checked ->
+prefs().edit().putBoolean("autoSelectFastest", checked)
+.remove("autoSelectSessionOff").apply()
+Toast.makeText(this@MainActivity,
+if (checked) "已开：连接前自动选最快，断流自动切换"
+else "已关：手动选哪个连哪个", Toast.LENGTH_SHORT).show()
+}
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+topMargin = dp(8); bottomMargin = dp(4)}
+}
+proxy.addView(autoSelectSwitch)
+proxy.addView(note("默认关。开后点连接会先快速测全部节点延迟、选最快的连；" +
+"连接中断流会自动切到下一个最快可用节点。手动点选节点后本次不再自动切换，下次打开 App 恢复。"))
 latencyBtn = pillButton("测试延迟（全部节点）", filled = false) { testLatencies()}
 proxy.addView(latencyBtn)
 val ioCard = card()
@@ -2275,7 +2309,14 @@ if (isTv()) applyTvFocus(nodeListView)
             .show()
     }
 
-    private fun selectNode(i: Int, restartIfRunning: Boolean) {
+    private fun selectNode(i: Int, restartIfRunning: Boolean, auto: Boolean = false) {
+        // v26：手动点选且自动开关开着 -> 本次会话不再自动切换（不打扰，
+        // 不关开关本身；下次打开 App 恢复）。自动选节点走 auto=true 不触发。
+        if (!auto && prefs().getBoolean("autoSelectFastest", false) &&
+            !prefs().getBoolean("autoSelectSessionOff", false)) {
+            prefs().edit().putBoolean("autoSelectSessionOff", true).apply()
+            Toast.makeText(this, "已手动选节点，本次不再自动切换", Toast.LENGTH_SHORT).show()
+        }
         if (i !in nodes.indices) return
         if (i == currentNode) { persistEditor(); refreshNodeList(); return }
         persistEditor()
@@ -2324,74 +2365,117 @@ if (isTv()) applyTvFocus(nodeListView)
             if (nodes.isEmpty()) "，暂无节点" else "", Toast.LENGTH_SHORT).show()
     }
 
-    private fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
-
+    /** 编辑区快照 -> 共享配置构建（与服务断流切换同一份逻辑）。 */
     private fun buildConfig(): String {
-        val sb = StringBuilder()
-        sb.append("password = \"").append(esc(password.text.toString())).append("\"\n")
-        // 312 双地址：also 非空时 exits 形式带不了备用路，改用 nodes 链接形式
-        // （核心 ParseURI 解析 also=，主地址不通走备用 IP）；also 空保持 exits。
-        val alsoVal = also.text.toString().trim()
-        if (alsoVal.isNotEmpty()) {
-            val host = server.text.toString().trim().removeSurrounding("[", "]")
-            val hostPart = if (host.contains(':')) "[$host]" else host
-            val q = mutableListOf("also=" + ShareLink.pctEncode(alsoVal))
-            if (look.isChecked) {
-                q.add("look=quic")
-                q.add("sni=" + ShareLink.pctEncode(lookName.text.toString().trim().ifEmpty { "www.intel.com" }))
+        val snapshot = Node(
+            name = nodeName.text.toString().trim().ifEmpty { "exit" },
+            server = server.text.toString(), port = port.text.toString(),
+            password = password.text.toString(), tunAddr = tunAddr.text.toString(),
+            paths = paths.text.toString(), fec = fec.isChecked,
+            obfs = obfs.isChecked, chinaDirect = chinaDirect.isChecked,
+            streams = streams.isChecked,
+            look = if (look.isChecked) "quic" else "none",
+            lookName = lookName.text.toString(), also = also.text.toString())
+        return buildNodeConfig(snapshot, isTv())
+    }
+
+    /** v26 连接前自动选最快：并行快速测全部节点（ping 1 包/TCP 1 次，
+     *  单节点约 2 秒内），选延迟最低且连通的切换后连接；
+     *  全失败用当前节点并提示。结果写回节点延迟供列表与断流切换排序。 */
+    private fun autoSelectThenConnect() {
+        if (autoSelecting) return
+        try { persistEditor() } catch (_: Exception) {}
+        autoSelecting = true
+        Toast.makeText(this, "正在测全部节点，选最快的…", Toast.LENGTH_SHORT).show()
+        val snapshot = nodes.toList()
+        thread(name = "yamabiko-autoselect") {
+            val lat = LongArray(snapshot.size) { -2L }
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(
+                snapshot.size.coerceIn(1, 12))
+            try {
+                val futures = snapshot.mapIndexed { i, n ->
+                    pool.submit {
+                        val (ms, kind) = try { measureLatencyQuick(n.server) }
+                            catch (_: Exception) { -2L to "超时" }
+                        lat[i] = ms; n.latencyMs = ms; n.latencyKind = kind
+                    }
+                }
+                futures.forEach {
+                    try { it.get(6, java.util.concurrent.TimeUnit.SECONDS) }
+                    catch (_: Exception) {}
+                }
+            } catch (_: Exception) {
+            } finally { pool.shutdownNow() }
+            val pick = AutoSelectLogic.pickFastest(lat.toList())
+            handler.post {
+                try {
+                    if (pick != null && pick in nodes.indices) {
+                        if (pick != currentNode) {
+                            currentNode = pick; loadEditor()
+                        }
+                        saveNodes(prefs(), nodes, currentNode)
+                        refreshNodeList()
+                        Toast.makeText(this,
+                            "已选最快节点 ${nodes[pick].name}（${lat[pick]}ms）",
+                            Toast.LENGTH_SHORT).show()
+                    } else {
+                        saveNodes(prefs(), nodes, currentNode)
+                        refreshNodeList()
+                        Toast.makeText(this, "全部节点测速失败，用当前节点连接",
+                            Toast.LENGTH_LONG).show()
+                    }
+                } catch (_: Exception) {}
+                // autoSelecting 保持 true 穿过 saveAndConnect 防递归选节点
+                try { saveAndConnect() } finally { autoSelecting = false }
             }
-            val link = "tsubasa://" + ShareLink.pctEncode(password.text.toString()) + "@" +
-                hostPart + ":" + port.text.toString().trim() + "?" + q.joinToString("&") +
-                "#" + ShareLink.pctEncode(nodeName.text.toString().trim().ifEmpty { "exit" })
-            sb.append("nodes = [\"").append(esc(link)).append("\"]\n")
-        } else {
-            sb.append("exits = [\"exit=").append(server.text.toString().trim())
-                .append(':').append(port.text.toString().trim()).append("\"]\n")
         }
-        // 手机/TV 独立 tun-addr（312 -multi 同服务端多设备互抢）：手机
-        // 10.9.0.2/24、TV 10.9.0.3/24。TV 上导入的订阅 tun 多为 .2，
-        // 连接时自动改 .3，不改节点存储值。
-        var tunVal = tunAddr.text.toString().trim()
-        if (isTv() && tunVal == "10.9.0.2/24") tunVal = "10.9.0.3/24"
-        sb.append("tun-addr = \"").append(esc(tunVal)).append("\"\n")
-        // tv-v4 电视 IPv6 抗丢包参数（实测 v6vps IPv6 约 1 分钟路径全死、
-        // IPv4 稳定但无流量额度，只能把 IPv6 做稳）：keepalive 3s 防路由
-        // 器/防火墙 UDP 状态超时；paths 3 路不同源端口冗余（单流被限速/
-        // 状态过期时其余路顶上，tv-v3 的 2 路全死过）；tun-mtu 1280 是
-        // IPv6 最小 MTU，tv-v4 曾降 1180 导致 VpnService 带 fd00::2 地址
-        // establish 报 Cannot set address 连不上，tv-v5 改回 1280。手机版不变。
-        val tv = isTv()
-        sb.append("keepalive = \"").append(if (tv) "3s" else "10s").append("\"\n")
-        var pathsN = paths.text.toString().trim().toIntOrNull() ?: 1
-        if (tv) pathsN = pathsN.coerceIn(2, 3)
-        sb.append("paths = ").append(pathsN).append('\n')
-        if (tv) sb.append("tun-mtu = 1280\n")
-        // look/look-name 是顶层键，必须在任何 [section] 之前（上游口径）。
-        // look=quic 写两行且 [obfs] 恒关（互斥）；look 关时不写 look、保留 look-name
-        // （与上游 compose 一致），obfs 按开关。
-        val lookDomain = esc(lookName.text.toString().trim().ifEmpty { "www.intel.com" })
-        if (look.isChecked) sb.append("look = \"quic\"\n")
-        sb.append("look-name = \"").append(lookDomain).append("\"\n")
-        // tv-v8：去掉 tv-v4 的 fec min=2/harq。服务端日志实测修复开销
-        // 200%~1200%（peer asks 9~12），UDP 洪泛把电视/路由器会话打满，
-        // 路径约 1 分钟全死、海外打不开。电视 FEC 回到与手机版相同的
-        // 普通 enabled（自适应冗余），节点开关在电视上仍强制开。
-        if (tv) sb.append("[fec]\nenabled = true\n")
-        else sb.append("[fec]\nenabled = ").append(fec.isChecked).append('\n')
-        sb.append("[obfs]\nenabled = ").append(!look.isChecked && obfs.isChecked).append('\n')
-        sb.append("[streams]\ntcp = ").append(streams.isChecked).append('\n')
-        sb.append("[route]\nchina-direct = ").append(chinaDirect.isChecked).append('\n')
-        sb.append("ipv6 = \"block\"\n")
-        sb.append("[names]\nenabled = ").append(chinaDirect.isChecked).append('\n')
-        if (chinaDirect.isChecked) {
-            sb.append("auto = true\ndomestic = [\"223.5.5.5\", \"119.29.29.29\"]\n")
-        }
-        return sb.toString()
+    }
+
+    /** 快速延迟：ping 1 包（1 秒超时），失败回退 TCP 1 次（1.5 秒）。
+     *  只为选最快排序，不追求精确；精确测走「测试延迟」按钮。 */
+    private fun measureLatencyQuick(serverRaw: String): Pair<Long, String> {
+        val host = serverRaw.trim().removePrefix("[").removeSuffix("]")
+        if (host.isEmpty()) return -2L to "超时"
+        val isV6 = host.contains(':')
+        val bin = if (isV6) "/system/bin/ping6" else "/system/bin/ping"
+        try {
+            val proc = ProcessBuilder(bin, "-c", "1", "-W", "1", host)
+                .redirectErrorStream(true).start()
+            val out = StringBuffer()
+            val reader = thread(name = "yamabiko-ping-quick") {
+                try { proc.inputStream.bufferedReader().forEachLine { out.append(it).append('\n') } }
+                catch (_: Exception) {}
+            }
+            if (!proc.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) proc.destroyForcibly()
+            reader.join(1000)
+            Regex("time[=<]([0-9.]+)\\s*ms").find(out)?.let {
+                return it.groupValues[1].toDouble().toLong().coerceAtLeast(1) to "ICMP"
+            }
+        } catch (_: Exception) {}
+        // TCP 回退：绑底层网络，连 443 一次
+        return try {
+            val net = directNetwork()
+            val addr = (if (net != null) net.getAllByName(host).firstOrNull()
+                else java.net.InetAddress.getByName(host)) ?: return -2L to "超时"
+            val sock: Socket = net?.socketFactory?.createSocket() ?: Socket()
+            val t0 = System.nanoTime()
+            sock.connect(InetSocketAddress(addr, 443), 1500)
+            val ms = ((System.nanoTime() - t0) / 1_000_000).coerceAtLeast(1)
+            sock.close()
+            ms to "TCP"
+        } catch (_: Exception) { -2L to "超时" }
     }
 
     private fun saveAndConnect() {
         if (nodes.getOrNull(currentNode) == null) {
             Toast.makeText(this, "暂无节点，先到代理页新增或导入", Toast.LENGTH_LONG).show(); return
+        }
+        // v26：自动开关开且本次未手动选过 -> 连接前并行快速测全部节点，
+        // 选最快的再连；关/手动过/单节点行为与 v25 完全一致。
+        if (prefs().getBoolean("autoSelectFastest", false) &&
+            !prefs().getBoolean("autoSelectSessionOff", false) &&
+            nodes.size > 1 && !YamabikoVpnService.running && !autoSelecting) {
+            autoSelectThenConnect(); return
         }
         persistEditor(); refreshNodeList()
         getSharedPreferences("config", MODE_PRIVATE).edit()

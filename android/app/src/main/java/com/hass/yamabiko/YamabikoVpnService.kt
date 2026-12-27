@@ -52,6 +52,9 @@ class YamabikoVpnService : VpnService() {
     @Volatile private var directDownRate = 0L
     // v12 看门狗：自动重连时间戳（10 分钟窗口限次）与底层网络句柄集合
     private val autoRestartTimes = mutableListOf<Long>()
+    // v26 断流自动切换：切换时间戳（防抖）与各节点失败时刻（冷却）
+    private val autoSwitchTimes = mutableListOf<Long>()
+    private val nodeFailedAtMs = mutableMapOf<Int, Long>()
     @Volatile private var underlyingNetworks: Set<Long> = emptySet()
     @Volatile private var netRestartPending = false
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -551,6 +554,58 @@ class YamabikoVpnService : VpnService() {
         } catch (_: Exception) { false }
     }
 
+    /** v26 断流自动切换：开关开、未手动选过、未超防抖上限时，
+     *  按节点延迟排序选下一个不在冷却期的候选，生成其配置并
+     *  更新当前节点/持久化会话；不满足任一条件返回 null
+     *  （调用方退回重启当前节点，行为与 v25 一致）。 */
+    private fun tryAutoSwitchConfig(): Pair<String, String>? {
+        return try {
+            val prefs = getSharedPreferences("config", MODE_PRIVATE)
+            if (!prefs.getBoolean("autoSelectFastest", false)) return null
+            if (prefs.getBoolean("autoSelectSessionOff", false)) return null
+            val now = System.currentTimeMillis()
+            synchronized(autoSwitchTimes) {
+                autoSwitchTimes.removeAll { now - it > AutoSelectLogic.SWITCH_WINDOW_MS }
+                if (!AutoSelectLogic.allowSwitch(autoSwitchTimes, now)) {
+                    DiagLog.log("自动切换防抖：10分钟内已切 ${autoSwitchTimes.size} 次，只重启当前节点")
+                    return null
+                }
+            }
+            val (nodes, storedCurrent) = loadNodes(prefs)
+            if (nodes.size <= 1) return null
+            // 当前节点：以存储下标为准，校验名字与连接标签一致，
+            // 不一致则按标签找（防下标漂移切错）。
+            var current = storedCurrent
+            if (current !in nodes.indices ||
+                !serverLabel.startsWith(nodes[current].name)) {
+                val byLabel = nodes.indexOfFirst { serverLabel.startsWith(it.name) }
+                if (byLabel >= 0) current = byLabel
+            }
+            if (current !in nodes.indices) return null
+            nodeFailedAtMs[current] = now
+            val next = AutoSelectLogic.nextAfterFailure(
+                nodes.map { it.latencyMs }, current, nodeFailedAtMs, now)
+                ?: run {
+                    DiagLog.log("自动切换无可用候选（全在冷却/超时），重启当前节点")
+                    return null
+                }
+            val target = nodes[next]
+            if (target.server.isBlank() || target.password.isBlank()) return null
+            val cfg = buildNodeConfig(target, isTv())
+            synchronized(autoSwitchTimes) { autoSwitchTimes.add(now) }
+            serverLabel = "${target.name} ${target.server}:${target.port}"
+            lastConfig = cfg
+            persistSession(cfg, serverLabel)
+            saveNodes(prefs, nodes, next)
+            DiagLog.log("断流自动切换：${nodes[current].name} -> ${target.name}" +
+                "（延迟 ${target.latencyMs}ms）")
+            cfg to target.name
+        } catch (e: Exception) {
+            DiagLog.log("自动切换失败，重启当前节点：$e")
+            null
+        }
+    }
+
     /** 自动重启：退避 2/5/10/20/30 秒，10 分钟内最多 5 次；
      *  超限则停止并在状态里说明，避免死循环耗电。 */
     private fun autoRestart(config: String, reason: String) {
@@ -581,14 +636,22 @@ class YamabikoVpnService : VpnService() {
         DiagLog.log("自动重连 第${attempt}次 原因=$reason")
         val backoffMs = WatchdogLogic.backoffMs(attempt, isTv())
         restartStartedAtMs = System.currentTimeMillis()
-        status = "$reason，自动重连中（第 $attempt 次）…"
+        // v26：自动开关开且本次未手动选过、且是断流类原因时，
+        // 切到下一个最快可用节点重连，而不是只重启同一节点；
+        // 网络变化/IPv6 变化是本地网络问题，仍重启当前节点。
+        val switchCfg = if (reason.contains("断流") || reason.contains("路径") ||
+            reason.contains("连接失败") || reason.contains("隧道断开"))
+            tryAutoSwitchConfig() else null
+        status = if (switchCfg != null)
+            "$reason，已自动切换到 ${switchCfg.second}，重连中…"
+        else "$reason，自动重连中（第 $attempt 次）…"
         try {
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIF_ID, notification(status))
         } catch (_: Exception) {}
         thread(name = "yamabiko-autorestart") {
             try { Thread.sleep(backoffMs) } catch (_: Exception) {}
-            restart(config)
+            restart(switchCfg?.first ?: config)
         }
     }
 
