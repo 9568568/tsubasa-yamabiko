@@ -5,8 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v27"
-const val APP_VERSION_NAME = "313.05-android27"
+const val APP_VERSION = "v28"
+const val APP_VERSION_NAME = "313.05-android28"
 const val CORE_VERSION = "313.05"
 
 data class Node(
@@ -71,9 +71,9 @@ data class Node(
 
 /**
  * 节点持久化：SharedPreferences "config" 里的 nodes(JSON 数组) + currentNode(下标)。
- * 首次（无 nodes）从 v2 单节点配置迁移：现有配置变第一个节点 acck（密码不丢），
- * 再预置 acck-IPv6（其余同 acck，密码运行时复制已填密码）。
- * __IPV6_SERVER__ 在本地构建时由 build.sh 从 ipv6-server.txt 注入，公开源码只有占位符。
+ * v28：不再预置任何节点。首次安装/无 nodes 返回空列表 + current=-1；
+ * 仅当旧版单节点配置里有用户自己填的真实地址时，才迁移那一个节点。
+ * 构建产物不含任何真实服务器地址/密码。
  */
 fun loadNodes(prefs: SharedPreferences): Pair<MutableList<Node>, Int> {
     val raw = prefs.getString("nodes", null)
@@ -82,28 +82,25 @@ fun loadNodes(prefs: SharedPreferences): Pair<MutableList<Node>, Int> {
             val arr = JSONArray(raw)
             val list = mutableListOf<Node>()
             for (i in 0 until arr.length()) list.add(Node.fromJson(arr.getJSONObject(i)))
-            // v24：允许删到零个。已存空数组是用户删空的结果，
-            // 直接返回空列表 + current=-1，不再走迁移把预置节点重建回来。
+            // 允许删到零个：已存空数组直接返回，不重建任何节点。
             if (list.isEmpty()) return list to -1
             val cur = prefs.getInt("currentNode", 0).coerceIn(0, list.size - 1)
             return list to cur
-        } catch (_: Exception) { /* 损坏则走迁移重建 */ }
+        } catch (_: Exception) { /* 损坏则按首次处理 */ }
     }
-    val base = Node(
-        name = "acck",
-        server = prefs.getString("server", "203.0.113.1")!!,
-        port = prefs.getString("port", "15300")!!,
-        password = prefs.getString("password", "")!!,
-        tunAddr = prefs.getString("tunAddr", "10.9.0.2/24")!!,
-        paths = prefs.getString("paths", "4")!!,
+    val legacy = legacyMigrationNode(
+        server = prefs.getString("server", null),
+        port = prefs.getString("port", null),
+        password = prefs.getString("password", null),
+        tunAddr = prefs.getString("tunAddr", null),
+        paths = prefs.getString("paths", null),
         fec = prefs.getBoolean("fec", true),
-        // v25：迁移默认 plain（look 关），旧单节点 obfs 按原值保留。
         obfs = prefs.getBoolean("obfs", false),
         chinaDirect = prefs.getBoolean("chinaDirect", true))
-    val v6 = base.copy(name = "acck-IPv6", server = "__IPV6_SERVER__")
-    val list = mutableListOf(base, v6)
-    saveNodes(prefs, list, 0)
-    return list to 0
+    val list = if (legacy == null) mutableListOf() else mutableListOf(legacy)
+    val cur = if (list.isEmpty()) -1 else 0
+    saveNodes(prefs, list, cur)
+    return list to cur
 }
 
 fun saveNodes(prefs: SharedPreferences, nodes: List<Node>, current: Int) {

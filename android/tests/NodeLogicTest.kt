@@ -20,5 +20,12 @@ fun main() {
     checkN("default node blank server", d.server.isEmpty() && d.password.isEmpty())
     checkN("default node port/paths", d.port == "55355" && d.paths == "4")
     checkN("default node look none", d.look == "none" && !d.obfs)
+    // v28 首次安装不预置：无旧配置/占位地址 -> 空列表
+    checkN("first install no preset", legacyMigrationNode(null, null, null, null, null, true, false, true) == null)
+    checkN("placeholder no preset", legacyMigrationNode("203.0.113.1", "15300", "", null, null, true, false, true) == null)
+    checkN("blank no preset", legacyMigrationNode("  ", null, null, null, null, true, false, true) == null)
+    // 旧单节点用户自填配置只迁移一个
+    val legacy = legacyMigrationNode("192.0.2.9", "55355", "pw", null, null, true, false, true)
+    checkN("legacy migrates one", legacy?.server == "192.0.2.9" && legacy.password == "pw" && legacy.look == "none")
     println("ALL PASS")
 }

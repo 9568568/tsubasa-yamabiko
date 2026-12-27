@@ -17,3 +17,19 @@ fun defaultNode(name: String) = Node(
     tunAddr = "10.9.0.2/24", paths = "4",
     fec = true, obfs = false, chinaDirect = true,
     streams = true, look = "none", lookName = "www.fastly.com", also = "")
+
+/** 旧版单节点迁移：只有用户自己填过真实地址才迁移为一个节点；
+ *  无地址/占位地址（首次安装）返回 null，即空列表、不预置。 */
+fun legacyMigrationNode(
+    server: String?, port: String?, password: String?, tunAddr: String?,
+    paths: String?, fec: Boolean, obfs: Boolean, chinaDirect: Boolean
+): Node? {
+    val addr = server?.trim().orEmpty()
+    if (addr.isEmpty() || addr == "203.0.113.1") return null
+    return Node(
+        name = "节点", server = addr, port = port?.ifBlank { "55355" } ?: "55355",
+        password = password ?: "", tunAddr = tunAddr?.ifBlank { "10.9.0.2/24" } ?: "10.9.0.2/24",
+        paths = paths?.ifBlank { "4" } ?: "4",
+        fec = fec, obfs = obfs, chinaDirect = chinaDirect,
+        streams = true, look = "none", lookName = "www.fastly.com", also = "")
+}
