@@ -34,8 +34,57 @@ impl ObfsMode {
             "dtls" => Self::Dtls,
             "tls" => Self::Tls,
             "none" | "plain" | "" => Self::Plain,
-            _ => Self::Quic,
+            _ => Self::Plain,
         }
+    }
+
+    /// Wire-adaptive `v313` obfuscation mode (`relay/obfswire.go:obfsMode`):
+    /// - Empty `""`: `ModePlain` over UDP, `ModeTLS` over Fake-TCP.
+    /// - Explicit `"tls"` / `"quic"` / `"dtls"` / `"none"` honored directly.
+    pub fn for_wire(prefix: &str, is_faketcp: bool) -> Self {
+        match prefix.trim().to_ascii_lowercase().as_str() {
+            "" => {
+                if is_faketcp {
+                    Self::Tls
+                } else {
+                    Self::Plain
+                }
+            }
+            "tls" => Self::Tls,
+            "quic" => Self::Quic,
+            "dtls" => Self::Dtls,
+            "none" | "plain" => Self::Plain,
+            _ => {
+                if is_faketcp {
+                    Self::Tls
+                } else {
+                    Self::Plain
+                }
+            }
+        }
+    }
+
+    pub fn for_transport(prefix: &str, transport: &str) -> Self {
+        let is_ftcp = transport.trim().eq_ignore_ascii_case("faketcp");
+        Self::for_wire(prefix, is_ftcp)
+    }
+
+    /// Returns a diagnostic warning if an explicit obfs prefix mismatches the wire (`relay/warn.go:PrefixWarning`).
+    pub fn prefix_warning(obfs_enabled: bool, prefix: &str, transport: &str) -> Option<&'static str> {
+        if !obfs_enabled {
+            return None;
+        }
+        let p = prefix.trim().to_ascii_lowercase();
+        let tr = transport.trim().to_ascii_lowercase();
+        if p == "tls" && matches!(tr.as_str(), "udp" | "auto" | "faketcp-auto") {
+            return Some("obfs-prefix=tls over UDP is fingerprintable; leave obfs-prefix empty for wire-adaptive Plain(UDP)/TLS(Fake-TCP)");
+        }
+        if matches!(p.as_str(), "none" | "plain")
+            && matches!(tr.as_str(), "faketcp" | "auto" | "faketcp-auto")
+        {
+            return Some("obfs-prefix=none over Fake-TCP lacks TLS record headers; leave obfs-prefix empty for wire-adaptive Plain(UDP)/TLS(Fake-TCP)");
+        }
+        None
     }
 
     pub fn as_str(self) -> &'static str {

@@ -19,6 +19,7 @@ public struct NodeProbeTarget: Codable, Equatable, Sendable {
     public var obfsEnabled: Bool
     public var obfsPrefix: String
     public var tcpSNI: String
+    public var hello: String
 
     enum CodingKeys: String, CodingKey {
         case id, name, server
@@ -28,6 +29,7 @@ public struct NodeProbeTarget: Codable, Equatable, Sendable {
         case obfsEnabled = "obfs_enabled"
         case obfsPrefix = "obfs_prefix"
         case tcpSNI = "tcp_sni"
+        case hello
     }
 
     public init(
@@ -39,8 +41,9 @@ public struct NodeProbeTarget: Codable, Equatable, Sendable {
         look: String = "",
         lookName: String = "",
         obfsEnabled: Bool = true,
-        obfsPrefix: String = "quic",
-        tcpSNI: String = ""
+        obfsPrefix: String = "",
+        tcpSNI: String = "",
+        hello: String = ""
     ) {
         self.id = id
         self.name = name
@@ -52,6 +55,22 @@ public struct NodeProbeTarget: Codable, Equatable, Sendable {
         self.obfsEnabled = obfsEnabled
         self.obfsPrefix = obfsPrefix
         self.tcpSNI = tcpSNI
+        self.hello = hello
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        server = try c.decode(String.self, forKey: .server)
+        pskHex = try c.decode(String.self, forKey: .pskHex)
+        transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "auto"
+        look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
+        lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        obfsEnabled = try c.decodeIfPresent(Bool.self, forKey: .obfsEnabled) ?? true
+        obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? ""
+        tcpSNI = try c.decodeIfPresent(String.self, forKey: .tcpSNI) ?? ""
+        hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
     }
 }
 
@@ -265,11 +284,14 @@ public enum TsubasaNodeProbe {
         let deadline = ContinuousClock.now + .milliseconds(Int(max(0.5, timeoutSeconds) * 1000.0))
 
         if look == "quic" && !cover.isEmpty {
+            let serverKey = "\(endpoint.host):\(endpoint.port)"
+            let useOneKey = HelloCapabilityCache.shared.useLegacyOneKey(server: serverKey, helloParam: target.hello)
             // Omit CapBack on throwaway latency probes so servers don't retain the probed session at rest.
             guard let (hs, firstFlight) = try? MimicClientHandshake.start(
                 psk: psk,
                 serverName: cover,
-                caps: TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack
+                caps: TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack,
+                oneKey: useOneKey
             ) else {
                 return nil
             }
@@ -317,9 +339,9 @@ public enum TsubasaNodeProbe {
             return nil
         }
 
-        // Standard Tsubasa UDP handshake (obfs or bare)
+        // Standard Tsubasa UDP handshake (obfs or bare) — v313.05 wire-adaptive prefix ("" -> .plain on UDP).
         let obfs: Obfuscator? = target.obfsEnabled
-            ? Obfuscator(psk: psk, mode: ObfsMode(fromWireName: target.obfsPrefix))
+            ? Obfuscator(psk: psk, mode: ObfsMode.resolve(prefix: target.obfsPrefix, isFakeTCP: false))
             : nil
         guard let initiator = try? TsubasaInitiator(psk: psk, caps: TsubasaCrypto.capStream | TsubasaCrypto.capDatagram),
               let rawHello = try? initiator.makeHello() else {

@@ -396,27 +396,43 @@ internal object StripeMath {
         if (reps < need) return 0.0
         if (p >= 1.0) return 0.0
 
-        val atLeast = binomRow(reps, 1.0 - p)
+        // v313 optimization (`stream/stripe.go:981`): when `cut == 1`, sources and repairs
+        // contribute 1 symbol each with identical survival probability (1 - p), avoiding the
+        // nested binomial convolution loop completely.
+        val effNeed: Int
+        val effSrcs: Int
+        val effReps: Int
+        if (cut == 1 && srcs > 0) {
+            effNeed = need + srcs
+            effSrcs = 0
+            effReps = reps + srcs
+        } else {
+            effNeed = need
+            effSrcs = srcs
+            effReps = reps
+        }
+
+        val atLeast = binomRow(effReps, 1.0 - p)
         var sum = 0.0
-        for (m in reps downTo 0) {
+        for (m in effReps downTo 0) {
             sum += atLeast[m]
             atLeast[m] = sum
         }
         fun at(m: Int): Double = when {
             m <= 0 -> 1.0
-            m > reps -> 0.0
+            m > effReps -> 0.0
             else -> atLeast[m]
         }
-        if (srcs == 0) {
-            return at(need)
+        if (effSrcs == 0) {
+            return at(effNeed)
         }
         var chance = 0.0
-        val srcLost = binomRow(srcs, p)
+        val srcLost = binomRow(effSrcs, p)
         for (y in srcLost.indices) {
-            if (need + cut * y > reps) break
+            if (effNeed + cut * y > effReps) break
             val py = srcLost[y]
             if (py > 0.0) {
-                chance += py * at(need + cut * y)
+                chance += py * at(effNeed + cut * y)
             }
         }
         return chance

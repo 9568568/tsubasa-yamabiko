@@ -10,6 +10,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.4.0] - 2026-12-27
+
+### Upstream `v313.05` Protocol Parity Across All 4 Native Clients (Swift, Kotlin, Rust)
+- **1-RTT Post-Quantum Handshake (`InPieces` / `CapPQ`)**: Implemented fragmented ML-KEM-768 + X25519 1-RTT client/server handshakes (`InPieces` datagram splitting/reassembly with `HelloCache` / `HellosCache` replay defense) while keeping reliable TCP/TLS stream handshakes unfragmented and backward-compatible with `v312.25` servers.
+- **`CapAlong` Streaming UDP FEC + `LinkFates` / `PathReach`**: Ported continuous sliding-window streaming UDP FEC (`CapAlong`), per-datagram fate tracking (`LinkFates`), and path reachability probing (`PathReach`) alongside `Cap312` multi-path stream striping across `packages/TsubasaCore`, `android/tsubasa-core`, and `windows/crates/tsubasa-core`.
+- **24-Hour `CapWaits` + `KeepOver` Session Lifecycle**: Negotiated `CapWaits` (bit 18) 24-hour idle stream retention and `KeepOver` seamless state preservation across Swift, Kotlin, and Rust.
+- **PR #45 Chrome 159 Browser Mimicry (`-look quic` / `-look tls`)**: Updated Chrome QUIC/TLS ClientHello fingerprinting to Chrome 159 with independent `0x001d` X25519 key shares and valid X25519 ECH `enc` encapsulation (with `<=312.25` fallback compatibility) plus wire-adaptive `obfs.prefix=""` (`ModePlain` on UDP, `ModeTLS` on Fake-TCP).
+- **ARMv8 `PMULL+EOR3` GF(256) SIMD & Windows Fake-TCP `v313`**: Added ARMv8 `PMULL`+`EOR3` accelerated GF(256) kernels (`CTsubasaGF` on Apple silicon / iOS) and upgraded Windows optional user-supplied WinDivert Fake-TCP to `v313` framing (keeping `WinDivert.dll`/`.sys` strictly unbundled).
+
+### Full Native Mesh Engine (`CRDT` / `DHT` / 1-Hop Blind Relay / `*.internal` / Remote Mgmt) & `Machines` UI
+- **Native Zero-Go Mesh Core (Swift, Kotlin, Rust)**: Implemented bit-exact Go `v313.05` Mesh wire compatibility (`tsubasa-{net,owner,join,share,cert}:`), Ed25519 owner/node certs & pairwise X25519+HKDF-SHA256 PSKs, deterministic rank-ordered `settle()` CRDT (privilege capping, `-2/-3` name dedup, 24h single-machine invites, scoped guest shares with 2-relay cap, cascading `putOut` revocation + 60-day tombstones), deterministic `10.a.b.c` Inside IPv4 allocation, daily-rotating Ed25519+AES-256-GCM DHT `Whereabouts`, read-only BEP 5 / BEP 43 (`2:roi1e`) / BEP 44 BitTorrent DHT client (`/24` Sybil cap, reflexive `seen()` voting), single lazy UDP `MeshDoor` with random knocks, `FieldHave`/`FieldFrom` reflexive consensus, strict 1-hop `TypeVia` blind relay, bidirectional `StreamConn` talks, and `NAME.internal` / `BY>NAME.internal` exit switching.
+- **Scoped `*.internal` DNS, OS Integration & Network Recovery**:
+  - **macOS**: `/etc/resolver/internal` + `search.internal` (`# yamabiko` guarded), Mesh-only `utun` support, gateway-change route recovery, and authenticated `/mesh` IPC.
+  - **iOS**: `PacketTunnelProvider` Mesh-only mode (`matchDomains = ["internal"]`), full/rule mode carving `10.a.b.c/32` out of `10.0.0.0/8` exclusion, `searchDomains = ["internal"]`, and strict Jetsam caps (`1 MiB` conn / `512 KiB` stream / 60s idle talk reaper).
+  - **Android**: `YamabikoVpnService` classic + Mesh overlay & Mesh-only `Direct` mode, `addSearchDomain("internal")`, `10.x.y.z` / `Behind` TUN routes, `VpnService.protect()` on `MeshDoor`, and `tsubasa-join:` / `tsubasa-share:` intent filters.
+  - **Windows**: `yamabiko-daemon` NRPT `.internal` registry rule (with GPO guard & clean teardown), `NotifyRouteChange2` / interface-change recovery, `YamabikoService` boot-start SCM hardening, and authenticated `/mesh` + `/service/boot` IPC.
+- **Native `Machines` UI (`macOS`, `iOS`, `Android`, `Windows`)**: Added `Machines` (`机器` / `设备`) tab across SwiftUI (macOS & iOS), Jetpack Compose Material 3 (Android), and `gpui` (Windows) with onboarding Create + one-time `tsubasa-owner:` backup prompt, Join/Share deep links & QR code generation (CoreImage on Apple, pure-Kotlin/pure-Rust ISO 18004 QR encoders on Android/Windows), live peer status/RTT/direct-vs-relayed board, Exit picker (`Direct` / `NAME.internal` / `BY>NAME.internal`), DHT `find` toggle, and Remote Linux Node Inspector (`Things`, flows, logs, 60-second `tryAfar` trial settings/update rollback, restart, and cascading revoke).
+
+### Linux Server (`313.05-yamabiko`) & Hardened `scripts/install-node.sh`
+- **Vendored `third_party/tsubasa` Upgraded to `v313.05` (`14fe23b`, `313.05-yamabiko`)**: Full `v313.05` server/mesh/kernel Fake-TCP upgrade with preserved TCP/TLS triple-stack overlay (`-tcp-listen`, bounded HTTP masquerade, `RunDualUDPFakeTCPServerWith` / `RunTripleTunServerWith`), PR #45 Chrome 159 `tlslook_stream.go`, `anew` `SIGHUP` + `Hold()`/`GoOn()` 0.2s live seamless reloads, custom-fork `-update` / `/v1/update` guard, and `interopserver -mesh`.
+- **Installer (`scripts/install-node.sh`)**: Added `--mesh`, `--mesh-join`, `--mesh-new`, `--out`, `--firewall` / `--no-firewall`, `systemctl reload` 0.2s live upgrade fast path, hardened systemd sandboxing, and `porthop.nft` (`nat prerouting priority -92` + `filter prerouting -150` `stranger` rate-limit). Fixed `configure_porthop_service` to validate `porthop.nft` with `nft -c -f` against a unique scratch table name (`tsubasa_hop_chk_$$`) so upgrading hosts with an active `priority -100` `inet tsubasa_hop` table never mis-fail validation or fall back without `stranger`.
+- **Versioning**: Bumped client releases to **`3.4.0`** (`3.4.0-swift`, `3.4.0-kotlin`, `3.4.0-rust`, build/versionCode **`38`**) and server baseline to **`313.05-yamabiko`**.
+
+---
+
 ## [3.3.2] - 2026-12-27
 
 ### Multi-Path `Cap312` High-Loss Stability & Deadlock Fixes (Swift & Windows Rust)

@@ -2,7 +2,8 @@
 
 use crate::crypto::{
     packet_path, PathJoin, TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312,
-    CAP_BACK, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
+    CAP_ALONG, CAP_ANY_CUT, CAP_BACK, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_PQ, CAP_PROBED,
+    CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS,
 };
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
 use crate::mimic::{
@@ -23,6 +24,285 @@ pub const CAP_BACK_FLOW_SAYS: Duration = Duration::from_secs(27);
 pub const CAP_BACK_FLOW_OVER: Duration = Duration::from_secs(29);
 pub const CAP_BACK_KEPT_FOR: Duration = Duration::from_secs(24 * 3600);
 pub const LOOK_DEFAULT_HOP_S: f64 = 15.0 * 60.0;
+
+/// 4-port 1-RTT PQ racing constants (`relay/askports.go`, `relay/relay.go`).
+pub const ASKS_FROM: usize = 4;
+pub const ASKS_MOST: usize = 8;
+pub const ASK_GAP: Duration = Duration::from_millis(4);
+pub const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
+
+/// Returns true when an I/O error is OS `EMSGSIZE` / `WSAEMSGSIZE` (PMTU DF violation).
+#[inline]
+pub fn is_emsgsize(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(40 | 90 | 10040))
+}
+
+#[cfg(windows)]
+mod plat_sock {
+    use std::os::windows::io::AsRawSocket;
+
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    const IPPROTO_IP: i32 = 0;
+    const IPPROTO_IPV6: i32 = 41;
+    const IP_DONTFRAGMENT: i32 = 14;
+    const IP_MTU_DISCOVER: i32 = 71;
+    const IP_MTU: i32 = 73;
+    const IPV6_DONTFRAG: i32 = 14;
+    const IPV6_MTU_DISCOVER: i32 = 71;
+    const IPV6_MTU: i32 = 72;
+    const IP_PMTUDISC_PROBE: i32 = 3;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn getsockopt(s: usize, level: i32, optname: i32, optval: *mut u8, optlen: *mut i32) -> i32;
+    }
+
+    pub fn set_df<S: AsRawSocket>(sock: &S, is_v6: bool) {
+        let raw = sock.as_raw_socket() as usize;
+        let probe: i32 = IP_PMTUDISC_PROBE;
+        let one: i32 = 1;
+        unsafe {
+            if is_v6 {
+                if setsockopt(raw, IPPROTO_IPV6, IPV6_MTU_DISCOVER, (&probe as *const i32).cast(), 4) != 0 {
+                    let _ = setsockopt(raw, IPPROTO_IPV6, IPV6_DONTFRAG, (&one as *const i32).cast(), 4);
+                }
+            } else if setsockopt(raw, IPPROTO_IP, IP_MTU_DISCOVER, (&probe as *const i32).cast(), 4) != 0 {
+                let _ = setsockopt(raw, IPPROTO_IP, IP_DONTFRAGMENT, (&one as *const i32).cast(), 4);
+            }
+        }
+    }
+
+    pub fn route_mtu<S: AsRawSocket>(sock: &S, is_v6: bool) -> Option<usize> {
+        let raw = sock.as_raw_socket() as usize;
+        let mut mtu: i32 = 0;
+        let mut len: i32 = 4;
+        let rc = unsafe {
+            if is_v6 {
+                getsockopt(raw, IPPROTO_IPV6, IPV6_MTU, (&mut mtu as *mut i32).cast(), &mut len)
+            } else {
+                getsockopt(raw, IPPROTO_IP, IP_MTU, (&mut mtu as *mut i32).cast(), &mut len)
+            }
+        };
+        if rc == 0 && (576..=65535).contains(&mtu) {
+            Some(mtu as usize)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_buffers<S: AsRawSocket>(sock: &S) {
+        let raw = sock.as_raw_socket() as usize;
+        for &sz in &[4 * 1024 * 1024i32, 2 * 1024 * 1024i32] {
+            let r = unsafe { setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&sz as *const i32).cast(), 4) };
+            let s = unsafe { setsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&sz as *const i32).cast(), 4) };
+            if r == 0 && s == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod plat_sock {
+    use std::os::fd::AsRawFd;
+
+    pub fn set_df<S: AsRawFd>(sock: &S, is_v6: bool) {
+        let fd = sock.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let probe: libc::c_int = libc::IP_PMTUDISC_PROBE;
+            let do_df: libc::c_int = libc::IP_PMTUDISC_DO;
+            if is_v6 {
+                if libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_MTU_DISCOVER,
+                    (&probe as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) != 0
+                {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_MTU_DISCOVER,
+                        (&do_df as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            } else if libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                (&probe as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) != 0
+            {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU_DISCOVER,
+                    (&do_df as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        unsafe {
+            let one: libc::c_int = 1;
+            if is_v6 {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_DONTFRAG,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            } else {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_DONTFRAG,
+                    (&one as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+
+    pub fn route_mtu<S: AsRawFd>(sock: &S, is_v6: bool) -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = sock.as_raw_fd();
+            let mut mtu: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                if is_v6 {
+                    libc::getsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_MTU,
+                        (&mut mtu as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                } else {
+                    libc::getsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_MTU,
+                        (&mut mtu as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                }
+            };
+            if rc == 0 && (576..=65535).contains(&mtu) {
+                return Some(mtu as usize);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (sock, is_v6);
+        }
+        None
+    }
+
+    pub fn set_buffers<S: AsRawFd>(sock: &S) {
+        let fd = sock.as_raw_fd();
+        for &sz in &[4 * 1024 * 1024 as libc::c_int, 2 * 1024 * 1024 as libc::c_int] {
+            let r = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&sz as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            let s = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&sz as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if r == 0 && s == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Sets IP "Don't Fragment" (`IP_DONTFRAG` / `IP_PMTUDISC_PROBE`) on a UDP socket (`relay/uncut_*.go`).
+pub fn set_udp_df(sock: &UdpSocket, is_v6: bool) {
+    plat_sock::set_df(sock, is_v6);
+}
+
+/// Queries OS route MTU for a connected UDP socket (`relay/mtu_*.go`), returning `None` if unsupported.
+pub fn route_mtu(sock: &UdpSocket, is_v6: bool) -> Option<usize> {
+    plat_sock::route_mtu(sock, is_v6)
+}
+
+/// Best-effort `SO_RCVBUF`/`SO_SNDBUF` sizing (4 MiB fallback 2 MiB, matching `relay/listen_*.go`).
+pub fn set_udp_buffers(sock: &UdpSocket) {
+    plat_sock::set_buffers(sock);
+}
+
+fn try_send_udp(sock: &UdpSocket, data: &[u8]) -> bool {
+    for _ in 0..4 {
+        match sock.try_send(data) {
+            Ok(_) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(e) if is_emsgsize(&e) => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+async fn send_udp_async(sock: &UdpSocket, data: &[u8]) -> bool {
+    for _ in 0..4 {
+        match sock.send(data).await {
+            Ok(_) => return true,
+            Err(e) if is_emsgsize(&e) => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[inline]
+fn v313_udp_caps(
+    enable_pq: bool,
+    allow_cap312: bool,
+    allow_cap_back: bool,
+    allow_cap_along: bool,
+) -> u64 {
+    let mut caps = (if enable_pq { CAP_PQ } else { 0 })
+        | CAP_STREAM
+        | CAP_DATAGRAM
+        | CAP_310
+        | (if allow_cap312 { CAP_312 } else { 0 })
+        | (if allow_cap_back { CAP_BACK } else { 0 })
+        | CAP_TWO_KEYS
+        | CAP_WAITS
+        | CAP_DATAGRAM_PACKET
+        | CAP_ANY_CUT
+        | CAP_PROBED;
+    if allow_cap_along {
+        caps |= CAP_ALONG;
+    }
+    caps
+}
 
 #[inline]
 fn unix_now_ns() -> u64 {
@@ -116,6 +396,29 @@ struct MultiPathState {
     closed: bool,
 }
 
+struct RaceSock {
+    sock: Arc<UdpSocket>,
+    host_idx: usize,
+    ip: IpAddr,
+    port: u16,
+    heard: usize,
+}
+
+struct RaceTry {
+    host_idx: usize,
+    init: TsubasaInitiator,
+    sent_at: Instant,
+    n: usize,
+}
+
+struct PartialState {
+    try_idx: usize,
+    host_idx: usize,
+    rtt: Duration,
+    due: Instant,
+    began: Instant,
+}
+
 /// Socket & endpoint metadata from path-0 handshake, passed to `start_multipath`
 /// after the session is moved into `TsubasaLink` and upgraded.
 pub struct Path0Socket {
@@ -124,12 +427,21 @@ pub struct Path0Socket {
     pub base_ip: IpAddr,
     pub base_port: u16,
     pub hs_rtt: Duration,
+    /// Promoted runner-up sockets from 4-port 1-RTT PQ racing (`relay/askports.go:keep`).
+    pub extra_socks: Vec<(Arc<UdpSocket>, IpAddr, u16)>,
+    /// OS route MTU reported for path-0 connected socket, if available.
+    pub route_mtu: Option<usize>,
+    /// Whether `CAP_ALONG` was announced on this handshake.
+    pub allow_cap_along: bool,
+    /// Whether legacy duplicate-X25519 `one_key` mode was used for look handshakes.
+    pub one_key: bool,
 }
 
 /// Multi-path async UDP wire with zero-drop make-before-break background port hopping,
 /// polymorphic `WireShaper` (`Obfuscator` / `ShortObfuscator` / `MimicDataShaper` / `.short()`),
 /// `also=` extra remote addresses, `CapBack` 29s idle flow retirement + 0-RTT `0xd0` early-data
-/// resume, synchronous path-0 `CapPQ` upgrade, and `-look quic` Chrome 158 1-RTT hybrid handshakes.
+/// resume, 1-RTT PQ `InPieces` 4-port racing, synchronous path-0 `CapPQ` fallback upgrade,
+/// and `-look quic` Chrome 159 1-RTT hybrid handshakes.
 pub struct UDPMultiPath {
     base_ip: IpAddr,
     base_port: u16,
@@ -139,6 +451,8 @@ pub struct UDPMultiPath {
     look_name: String,
     cap_312: bool,
     cap_back: bool,
+    allow_cap_along: bool,
+    one_key: bool,
     psk: Vec<u8>,
     session_id: u32,
     hs_rtt: Duration,
@@ -170,7 +484,10 @@ impl UDPMultiPath {
         })
     }
 
-    async fn bind_connected(remote: SocketAddr) -> Result<Arc<UdpSocket>, TsubasaEngineError> {
+    async fn bind_connected(
+        remote: SocketAddr,
+        set_df_now: bool,
+    ) -> Result<Arc<UdpSocket>, TsubasaEngineError> {
         let bind_addr = match remote {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -178,6 +495,10 @@ impl UDPMultiPath {
         let sock = UdpSocket::bind(bind_addr)
             .await
             .map_err(|e| TsubasaEngineError::SocketFailed(format!("UDP bind: {e}")))?;
+        set_udp_buffers(&sock);
+        if set_df_now {
+            set_udp_df(&sock, remote.is_ipv6());
+        }
         sock.connect(remote)
             .await
             .map_err(|e| TsubasaEngineError::SocketFailed(format!("UDP connect: {e}")))?;
@@ -185,7 +506,8 @@ impl UDPMultiPath {
     }
 
     /// Resolves `endpoint`, opens path-0 UDP socket, and completes either the `-look quic`
-    /// Chrome 158 1-RTT hybrid handshake or the standard X25519+PSK handshake.
+    /// Chrome 159 1-RTT hybrid handshake or the standard X25519+PSK handshake.
+    /// Kept backwards-compatible for `yamabiko-daemon` node probing (`Probe()`).
     #[allow(clippy::too_many_arguments)]
     pub async fn dial_path0(
         endpoint: &ServerEndpoint,
@@ -200,38 +522,124 @@ impl UDPMultiPath {
         timeout_s: f64,
         cancel_check: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(TsubasaSession, Path0Socket), TsubasaEngineError> {
+        Self::dial_path0_v313(
+            endpoint,
+            psk,
+            shaper,
+            hop_range,
+            enable_pq,
+            allow_cap312,
+            allow_cap_back,
+            false,
+            true,
+            1,
+            &[],
+            false,
+            look_quic,
+            look_name,
+            timeout_s,
+            cancel_check,
+        )
+        .await
+    }
+
+    /// Full `v313.05` UDP path-0 dialer supporting `CapTwoKeys` (`one_key`), `CapAlong`,
+    /// `CapWaits`, `CapDatagramPacket`, `CapAnyCut`, `CapProbed`, IP DF + route MTU,
+    /// and 4-port 1-RTT PQ `InPieces` racing with runner-up path promotion.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dial_path0_v313(
+        endpoint: &ServerEndpoint,
+        psk: &[u8],
+        shaper: Option<Arc<dyn WireShaper>>,
+        hop_range: Option<(u16, u16)>,
+        enable_pq: bool,
+        allow_cap312: bool,
+        allow_cap_back: bool,
+        allow_cap_along: bool,
+        one_key: bool,
+        max_paths: usize,
+        also_addrs: &[SocketAddr],
+        race_pieces: bool,
+        look_quic: bool,
+        look_name: &str,
+        timeout_s: f64,
+        cancel_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(TsubasaSession, Path0Socket), TsubasaEngineError> {
         let resolved = Self::resolve_endpoint(endpoint).await?;
         let base_ip = resolved.ip();
         let base_port = resolved.port();
-
-        let first_port = Self::pick_initial_port(base_port, hop_range);
-        let first_sock = Self::bind_connected(SocketAddr::new(base_ip, first_port)).await?;
         let within = Duration::from_secs_f64(timeout_s.max(1.0));
 
-        let (session, hs_rtt) = if look_quic {
-            Self::perform_look_quic_handshake(
+        if look_quic {
+            let first_port = Self::pick_initial_port(base_port, hop_range);
+            // Set IPv4 DF immediately; defer IPv6 DF until after the 1250B look handshake.
+            let first_sock =
+                Self::bind_connected(SocketAddr::new(base_ip, first_port), !base_ip.is_ipv6())
+                    .await?;
+            let (session, hs_rtt) = Self::perform_look_quic_handshake(
                 &first_sock,
                 psk,
                 look_name,
                 None,
                 allow_cap312,
                 allow_cap_back,
+                allow_cap_along,
+                one_key,
                 within,
                 &cancel_check,
             )
-            .await?
-        } else {
-            Self::perform_plain_handshake(
-                &first_sock,
+            .await?;
+            if base_ip.is_ipv6() {
+                set_udp_df(&first_sock, true);
+            }
+            let r_mtu = route_mtu(&first_sock, base_ip.is_ipv6());
+            return Ok((
+                session,
+                Path0Socket {
+                    sock: first_sock,
+                    first_port,
+                    base_ip,
+                    base_port,
+                    hs_rtt,
+                    extra_socks: Vec::new(),
+                    route_mtu: r_mtu,
+                    allow_cap_along,
+                    one_key,
+                },
+            ));
+        }
+
+        if race_pieces && enable_pq && allow_cap312 {
+            return Self::perform_pieces_racing_handshake(
+                base_ip,
+                base_port,
+                also_addrs,
                 psk,
                 shaper.as_deref(),
-                enable_pq,
-                allow_cap312,
+                hop_range,
+                allow_cap_along,
+                one_key,
+                max_paths.clamp(1, 8),
                 within,
                 &cancel_check,
             )
-            .await?
-        };
+            .await;
+        }
+
+        let first_port = Self::pick_initial_port(base_port, hop_range);
+        let first_sock = Self::bind_connected(SocketAddr::new(base_ip, first_port), true).await?;
+        let (session, hs_rtt) = Self::perform_plain_handshake(
+            &first_sock,
+            psk,
+            shaper.as_deref(),
+            enable_pq,
+            allow_cap312,
+            allow_cap_along,
+            within,
+            &cancel_check,
+        )
+        .await?;
+        let r_mtu = route_mtu(&first_sock, base_ip.is_ipv6());
 
         Ok((
             session,
@@ -241,8 +649,406 @@ impl UDPMultiPath {
                 base_ip,
                 base_port,
                 hs_rtt,
+                extra_socks: Vec::new(),
+                route_mtu: r_mtu,
+                allow_cap_along,
+                one_key,
             },
         ))
+    }
+
+    /// 1-RTT PQ `InPieces` handshake with 4-port racing (`asksFrom=4`, `asksMost=8`,
+    /// `askGap=4ms`, runner-up promotion to paths `1..N-1`, and seamless 2-RTT fallback
+    /// against `<=312.25` responders).
+    #[allow(clippy::too_many_arguments)]
+    async fn perform_pieces_racing_handshake(
+        base_ip: IpAddr,
+        base_port: u16,
+        also_addrs: &[SocketAddr],
+        psk: &[u8],
+        shaper: Option<&dyn WireShaper>,
+        hop_range: Option<(u16, u16)>,
+        allow_cap_along: bool,
+        one_key: bool,
+        max_paths: usize,
+        within: Duration,
+        cancel_check: &Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(TsubasaSession, Path0Socket), TsubasaEngineError> {
+        struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                for h in &self.0 {
+                    h.abort();
+                }
+            }
+        }
+
+        // Gather unique destination hosts (primary first, followed by distinct `also=` IPs).
+        let mut hosts: Vec<(IpAddr, u16)> = vec![(base_ip, base_port)];
+        for a in also_addrs {
+            if !hosts.iter().any(|(ip, _)| *ip == a.ip()) {
+                hosts.push((a.ip(), a.port()));
+            }
+        }
+        let target_total = (ASKS_FROM * hosts.len()).min(ASKS_MOST);
+        let mut race_socks: Vec<RaceSock> = Vec::with_capacity(target_total);
+        for k in 0..target_total {
+            let host_idx = k % hosts.len();
+            let (ip, hport) = hosts[host_idx];
+            let port = if host_idx == 0 {
+                if k == 0 {
+                    Self::pick_initial_port(hport, hop_range)
+                } else {
+                    Self::pick_port(hport, hop_range, None)
+                }
+            } else {
+                hport
+            };
+            if let Ok(sock) = Self::bind_connected(SocketAddr::new(ip, port), true).await {
+                race_socks.push(RaceSock {
+                    sock,
+                    host_idx,
+                    ip,
+                    port,
+                    heard: 0,
+                });
+            }
+        }
+        if race_socks.is_empty() {
+            return Err(TsubasaEngineError::SocketFailed(
+                "UDP bind: unable to open handshake socket".into(),
+            ));
+        }
+
+        let (rx_tx, mut rx_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(256);
+        let mut handles = Vec::with_capacity(race_socks.len());
+        for (idx, rs) in race_socks.iter().enumerate() {
+            let s = Arc::clone(&rs.sock);
+            let tx = rx_tx.clone();
+            handles.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    match s.recv(&mut buf).await {
+                        Ok(n) if n > 0 => {
+                            if tx.send((idx, buf[..n].to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => continue,
+                        Err(e) if is_emsgsize(&e) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+        drop(rx_tx);
+        let _guard = AbortOnDrop(handles);
+
+        let caps = v313_udp_caps(true, true, false, allow_cap_along);
+        let deadline = Instant::now() + within;
+        let mut retry_delay = HANDSHAKE_RETRY;
+        let mut tries: Vec<RaceTry> = Vec::new();
+        let mut part: Option<PartialState> = None;
+        let mut any_heard = false;
+
+        let launch_round = |tries: &mut Vec<RaceTry>,
+                            race_socks: &[RaceSock],
+                            any_heard: bool|
+         -> Result<Vec<(usize, Vec<Vec<u8>>, Duration)>, TsubasaEngineError> {
+            let mut host_try: Vec<Option<usize>> = vec![None; hosts.len()];
+            let now = Instant::now();
+            for h_idx in 0..hosts.len() {
+                if !race_socks.iter().any(|rs| rs.host_idx == h_idx) {
+                    continue;
+                }
+                let mut init = TsubasaInitiator::new(psk, caps)
+                    .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+                init.in_pieces();
+                let n = init.pieces_count().max(1);
+                if tries.len() >= 16 {
+                    tries.remove(0);
+                }
+                let t_idx = tries.len();
+                tries.push(RaceTry {
+                    host_idx: h_idx,
+                    init,
+                    sent_at: now,
+                    n,
+                });
+                host_try[h_idx] = Some(t_idx);
+            }
+            let mut plan = Vec::with_capacity(race_socks.len());
+            for (s_idx, rs) in race_socks.iter().enumerate() {
+                let Some(t_idx) = host_try[rs.host_idx] else {
+                    continue;
+                };
+                let tr = &mut tries[t_idx];
+                let count = if race_socks.len() == 1 {
+                    2 * tr.n + rand::thread_rng().gen_range(0..=4usize)
+                } else {
+                    tr.n
+                };
+                let mut pkts = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let hello = tr
+                        .init
+                        .make_hello()
+                        .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+                    let wire = match shaper {
+                        Some(s) => s.wrap(&hello),
+                        None => hello,
+                    };
+                    pkts.push(wire);
+                }
+                let stagger = if s_idx == 0 || any_heard {
+                    Duration::ZERO
+                } else {
+                    Duration::from_micros(
+                        rand::thread_rng().gen_range(0..=(ASK_GAP.as_micros() as u64)),
+                    )
+                };
+                plan.push((s_idx, pkts, stagger));
+            }
+            Ok(plan)
+        };
+
+        let mut next_retry = Instant::now();
+        let mut pending_sends: Vec<(usize, Vec<Vec<u8>>, Duration)> = Vec::new();
+
+        loop {
+            if cancel_check() {
+                return Err(TsubasaEngineError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(TsubasaEngineError::HandshakeTimeout);
+            }
+
+            // Expire stalled partial response after PQ_TIMEOUT.
+            if let Some(ref p) = part {
+                if now.saturating_duration_since(p.began) > PQ_TIMEOUT {
+                    part = None;
+                }
+            }
+
+            // Send more init pieces when waiting on a partial 1-RTT response (`part.due`).
+            if let Some(ref mut p) = part {
+                if now >= p.due {
+                    let best_sock = race_socks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, rs)| rs.host_idx == p.host_idx)
+                        .max_by_key(|(idx, rs)| (rs.heard, usize::MAX - *idx))
+                        .map(|(idx, _)| idx);
+                    if let (Some(s_idx), Some(tr)) = (best_sock, tries.get_mut(p.try_idx)) {
+                        for _ in 0..tr.n {
+                            if let Ok(hello) = tr.init.make_hello() {
+                                let wire = match shaper {
+                                    Some(s) => s.wrap(&hello),
+                                    None => hello,
+                                };
+                                let _ = send_udp_async(&race_socks[s_idx].sock, &wire).await;
+                            }
+                        }
+                    }
+                    p.due = Instant::now() + pq_wait(p.rtt);
+                }
+            } else if now >= next_retry && pending_sends.is_empty() {
+                pending_sends = launch_round(&mut tries, &race_socks, any_heard)?;
+                next_retry = Instant::now() + retry_delay;
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
+            }
+
+            // Emit queued ports one by one, stopping stagger early as soon as any packet arrives.
+            if !pending_sends.is_empty() {
+                let (s_idx, pkts, stagger) = pending_sends.remove(0);
+                if !stagger.is_zero() && !any_heard {
+                    let _ = tokio::time::sleep(stagger).await;
+                }
+                if !any_heard || s_idx == 0 {
+                    for pkt in pkts {
+                        let _ = send_udp_async(&race_socks[s_idx].sock, &pkt).await;
+                    }
+                }
+                if !pending_sends.is_empty() && !any_heard {
+                    // Drain any already-arrived responses before staggering next port.
+                    while let Ok((r_idx, raw)) = rx_rx.try_recv() {
+                        if let Some((sess, rtt)) = Self::process_race_reply(
+                            r_idx,
+                            &raw,
+                            shaper,
+                            &mut race_socks,
+                            &mut tries,
+                            &mut part,
+                            &mut any_heard,
+                        )? {
+                            return Ok(Self::build_race_result(
+                                sess,
+                                rtt,
+                                r_idx,
+                                race_socks,
+                                base_port,
+                                max_paths,
+                                allow_cap_along,
+                                one_key,
+                            ));
+                        }
+                    }
+                    if any_heard {
+                        pending_sends.clear();
+                    }
+                    continue;
+                }
+            }
+
+            let mut wake_at = deadline;
+            if let Some(ref p) = part {
+                wake_at = wake_at.min(p.due);
+            } else {
+                wake_at = wake_at.min(next_retry);
+            }
+            let wait = wake_at.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                continue;
+            }
+            match tokio::time::timeout(wait, rx_rx.recv()).await {
+                Ok(Some((r_idx, raw))) => {
+                    if let Some((sess, rtt)) = Self::process_race_reply(
+                        r_idx,
+                        &raw,
+                        shaper,
+                        &mut race_socks,
+                        &mut tries,
+                        &mut part,
+                        &mut any_heard,
+                    )? {
+                        return Ok(Self::build_race_result(
+                            sess,
+                            rtt,
+                            r_idx,
+                            race_socks,
+                            base_port,
+                            max_paths,
+                            allow_cap_along,
+                            one_key,
+                        ));
+                    }
+                    if any_heard {
+                        pending_sends.clear();
+                    }
+                }
+                Ok(None) => return Err(TsubasaEngineError::HandshakeTimeout),
+                Err(_) => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_race_reply(
+        sock_idx: usize,
+        raw: &[u8],
+        shaper: Option<&dyn WireShaper>,
+        race_socks: &mut [RaceSock],
+        tries: &mut [RaceTry],
+        part: &mut Option<PartialState>,
+        any_heard: &mut bool,
+    ) -> Result<Option<(TsubasaSession, Duration)>, TsubasaEngineError> {
+        let inner = match shaper {
+            Some(s) => match s.unwrap(raw) {
+                Ok(u) => u,
+                Err(_) => return Ok(None),
+            },
+            None => raw.to_vec(),
+        };
+        let Some(rs) = race_socks.get_mut(sock_idx) else {
+            return Ok(None);
+        };
+        let host_idx = rs.host_idx;
+        let now = Instant::now();
+        for t_idx in (0..tries.len()).rev() {
+            if tries[t_idx].host_idx != host_idx {
+                continue;
+            }
+            match tries[t_idx].init.finish(&inner) {
+                Ok(sess) => {
+                    rs.heard = rs.heard.saturating_add(1);
+                    *any_heard = true;
+                    let rtt = now
+                        .saturating_duration_since(tries[t_idx].sent_at)
+                        .max(Duration::from_millis(1));
+                    return Ok(Some((sess, rtt)));
+                }
+                Err(TsubasaCryptoError::More) => {
+                    rs.heard = rs.heard.saturating_add(1);
+                    *any_heard = true;
+                    let rtt = now
+                        .saturating_duration_since(tries[t_idx].sent_at)
+                        .max(Duration::from_millis(1));
+                    if part.as_ref().is_none_or(|p| p.try_idx < t_idx) {
+                        *part = Some(PartialState {
+                            try_idx: t_idx,
+                            host_idx,
+                            rtt,
+                            due: now + pq_wait(rtt),
+                            began: now,
+                        });
+                    }
+                    return Ok(None);
+                }
+                Err(TsubasaCryptoError::UnsupportedVersion {
+                    peer_min,
+                    peer_max,
+                }) => {
+                    return Err(TsubasaEngineError::UnsupportedVersion {
+                        peer_min,
+                        peer_max,
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_race_result(
+        sess: TsubasaSession,
+        hs_rtt: Duration,
+        winner_idx: usize,
+        mut race_socks: Vec<RaceSock>,
+        base_port: u16,
+        max_paths: usize,
+        allow_cap_along: bool,
+        one_key: bool,
+    ) -> (TsubasaSession, Path0Socket) {
+        let win_host = race_socks[winner_idx].host_idx;
+        let winner = race_socks.remove(winner_idx);
+        let mut same_host: Vec<RaceSock> = race_socks
+            .into_iter()
+            .filter(|rs| rs.host_idx == win_host)
+            .collect();
+        same_host.sort_by(|a, b| b.heard.cmp(&a.heard));
+        let keep_extra = max_paths.saturating_sub(1);
+        let extra_socks: Vec<(Arc<UdpSocket>, IpAddr, u16)> = same_host
+            .into_iter()
+            .take(keep_extra)
+            .map(|rs| (rs.sock, rs.ip, rs.port))
+            .collect();
+        let r_mtu = route_mtu(&winner.sock, winner.ip.is_ipv6());
+        (
+            sess,
+            Path0Socket {
+                sock: winner.sock,
+                first_port: winner.port,
+                base_ip: winner.ip,
+                base_port,
+                hs_rtt,
+                extra_socks,
+                route_mtu: r_mtu,
+                allow_cap_along,
+                one_key,
+            },
+        )
     }
 
     async fn perform_plain_handshake(
@@ -251,14 +1057,11 @@ impl UDPMultiPath {
         shaper: Option<&dyn WireShaper>,
         enable_pq: bool,
         allow_cap312: bool,
+        allow_cap_along: bool,
         within: Duration,
         cancel_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(TsubasaSession, Duration), TsubasaEngineError> {
-        let caps = (if enable_pq { CAP_PQ } else { 0 })
-            | CAP_STREAM
-            | CAP_DATAGRAM
-            | CAP_310
-            | (if allow_cap312 { CAP_312 } else { 0 });
+        let caps = v313_udp_caps(enable_pq, allow_cap312, false, allow_cap_along);
         let deadline = Instant::now() + within;
         let mut buf = vec![0u8; 4096];
         let mut attempts: Vec<(TsubasaInitiator, Instant)> = Vec::new();
@@ -279,7 +1082,7 @@ impl UDPMultiPath {
             };
             let attempt_start = Instant::now();
             attempts.push((initiator, attempt_start));
-            let _ = sock.send(&wire).await;
+            let _ = send_udp_async(sock, &wire).await;
 
             let attempt_end = (attempt_start + Duration::from_millis(500)).min(deadline);
             while Instant::now() < attempt_end {
@@ -322,6 +1125,7 @@ impl UDPMultiPath {
                             break;
                         }
                     }
+                    Ok(Err(e)) if is_emsgsize(&e) => continue,
                     _ => break,
                 }
             }
@@ -333,7 +1137,7 @@ impl UDPMultiPath {
         completed.ok_or(TsubasaEngineError::HandshakeTimeout)
     }
 
-    /// Chrome 158 QUIC Initial 1-RTT hybrid handshake with `300/600/1200/2400ms` resend backoff
+    /// Chrome 159 QUIC Initial 1-RTT hybrid handshake with `300/600/1200/2400ms` resend backoff
     /// and cosmetic `SecondFlight` (`relay/look.go:lookHandshake`).
     #[allow(clippy::too_many_arguments)]
     async fn perform_look_quic_handshake(
@@ -343,6 +1147,8 @@ impl UDPMultiPath {
         path: Option<PathJoin>,
         allow_cap312: bool,
         allow_cap_back: bool,
+        allow_cap_along: bool,
+        one_key: bool,
         within: Duration,
         cancel_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(TsubasaSession, Duration), TsubasaEngineError> {
@@ -352,23 +1158,24 @@ impl UDPMultiPath {
                 "QUIC 拟态模式需要配置伪装域名 (sni / look_name)".into(),
             ));
         }
-        let caps = CAP_PQ
-            | CAP_STREAM
-            | CAP_DATAGRAM
-            | CAP_310
-            | (if allow_cap312 { CAP_312 } else { 0 })
-            | (if allow_cap_back { CAP_BACK } else { 0 });
-        let (mut hs, flight) = match path {
-            Some(pj) => MimicClientHandshake::start_path(psk, name, caps, DEFAULT_SHAPE, pj),
-            None => MimicClientHandshake::start(psk, name, caps, DEFAULT_SHAPE),
-        }
+        let caps = v313_udp_caps(true, allow_cap312, allow_cap_back, allow_cap_along);
+        let returns = path.as_ref().is_some_and(|p| p.back);
+        let (mut hs, flight) = MimicClientHandshake::start_with_options(
+            psk,
+            name,
+            caps,
+            DEFAULT_SHAPE,
+            path,
+            returns,
+            one_key,
+        )
         .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
 
         let start = Instant::now();
         let mut last_send = start;
         let end = start + within;
         for d in &flight {
-            let _ = sock.send(d).await;
+            let _ = send_udp_async(sock, d).await;
         }
 
         let mut wait = Self::LOOK_RESEND;
@@ -391,7 +1198,7 @@ impl UDPMultiPath {
                         let took = last_send.elapsed();
                         if let Ok(second) = hs.second_flight() {
                             for d in &second {
-                                let _ = sock.send(d).await;
+                                let _ = send_udp_async(sock, d).await;
                             }
                         }
                         return Ok((sess, took));
@@ -411,6 +1218,7 @@ impl UDPMultiPath {
                     }
                 },
                 Ok(Ok(_)) => {}
+                Ok(Err(e)) if is_emsgsize(&e) => {}
                 Ok(Err(e)) => {
                     return Err(TsubasaEngineError::SocketFailed(format!("UDP recv: {e}")));
                 }
@@ -423,7 +1231,7 @@ impl UDPMultiPath {
                         .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
                     last_send = Instant::now();
                     for d in &resend_flight {
-                        let _ = sock.send(d).await;
+                        let _ = send_udp_async(sock, d).await;
                     }
                     wait = (wait * 2).min(Duration::from_secs(4));
                     next = last_send + wait;
@@ -453,7 +1261,7 @@ impl UDPMultiPath {
                     Some(s) => s.wrap(&w),
                     None => w,
                 };
-                let _ = sock.send(&pkt).await;
+                let _ = send_udp_async(sock, &pkt).await;
             }
         };
         send_all(first).await;
@@ -502,6 +1310,7 @@ impl UDPMultiPath {
                     }
                 }
                 Ok(Ok(_)) => {}
+                Ok(Err(e)) if is_emsgsize(&e) => {}
                 Ok(Err(e)) => {
                     return Err(TsubasaEngineError::SocketFailed(format!(
                         "post-quantum recv: {e}"
@@ -550,15 +1359,29 @@ impl UDPMultiPath {
             shaper.clone(),
         )));
 
+        let allow_cap_along = hs.allow_cap_along;
+        let one_key = hs.one_key;
         let mut extra_socks: Vec<(usize, Arc<UdpSocket>, IpAddr, u16)> = Vec::new();
-        for idx in 1..n_paths {
+        // Promote winning runner-up sockets from 4-port racing first (zero extra dial delay).
+        let mut next_idx = 1usize;
+        for (sock, remote_ip, p) in hs.extra_socks {
+            if next_idx >= n_paths {
+                break;
+            }
+            extra_socks.push((next_idx, sock, remote_ip, p));
+            next_idx += 1;
+        }
+        for idx in next_idx..n_paths {
             let (remote_ip, p) = if !also_addrs.is_empty() {
                 let extra = also_addrs[(idx - 1) % also_addrs.len()];
                 (extra.ip(), extra.port())
             } else {
                 (hs.base_ip, Self::pick_port(hs.base_port, hop_range, None))
             };
-            if let Ok(sock) = Self::bind_connected(SocketAddr::new(remote_ip, p)).await {
+            let set_df_now = !look_quic || !remote_ip.is_ipv6();
+            if let Ok(sock) =
+                Self::bind_connected(SocketAddr::new(remote_ip, p), set_df_now).await
+            {
                 extra_socks.push((idx, sock, remote_ip, p));
             }
         }
@@ -583,10 +1406,15 @@ impl UDPMultiPath {
                         }),
                         cap_312,
                         cap_back,
+                        allow_cap_along,
+                        one_key,
                         pj_timeout,
                         &cancel_c,
                     )
                     .await;
+                    if remote_ip.is_ipv6() {
+                        set_udp_df(&sock, true);
+                    }
                     (sock, remote_ip, port)
                 }));
             }
@@ -617,6 +1445,8 @@ impl UDPMultiPath {
             look_name,
             cap_312,
             cap_back,
+            allow_cap_along,
+            one_key,
             psk,
             session_id,
             hs_rtt: hs.hs_rtt,
@@ -727,23 +1557,29 @@ impl UDPMultiPath {
         let new_sock = {
             let _guard = self.rt.enter();
             match UdpSocket::from_std(std_sock) {
-                Ok(s) => Arc::new(s),
+                Ok(s) => {
+                    set_udp_buffers(&s);
+                    if !remote.is_ipv6() {
+                        set_udp_df(&s, false);
+                    }
+                    Arc::new(s)
+                }
                 Err(_) => return false,
             }
         };
-        let caps = CAP_PQ
-            | CAP_STREAM
-            | CAP_DATAGRAM
-            | CAP_310
-            | (if self.cap_312 { CAP_312 } else { 0 })
-            | CAP_BACK;
-        let Ok((hs, flight)) = MimicClientHandshake::start_back(
+        let caps = v313_udp_caps(true, self.cap_312, true, self.allow_cap_along);
+        let Ok((hs, flight)) = MimicClientHandshake::start_with_options(
             &self.psk,
             &self.look_name,
             caps,
             DEFAULT_SHAPE,
-            self.session_id,
-            path,
+            Some(PathJoin {
+                sid: self.session_id,
+                path,
+                back: true,
+            }),
+            true,
+            self.one_key,
         ) else {
             return false;
         };
@@ -752,7 +1588,7 @@ impl UDPMultiPath {
             ds = ds.short();
         }
         for d in &flight {
-            let _ = new_sock.try_send(d);
+            let _ = try_send_udp(&new_sock, d);
         }
         {
             let mut stop_g = slot.stop.lock();
@@ -879,11 +1715,7 @@ impl UDPMultiPath {
             };
             if let Some(wire) = early_wire {
                 slot.touch_now();
-                return match sock.try_send(&wire) {
-                    Ok(_) => true,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
-                    Err(_) => false,
-                };
+                return try_send_udp(&sock, &wire);
             }
         }
 
@@ -893,11 +1725,7 @@ impl UDPMultiPath {
             Some(s) => s.wrap(sealed),
             None => sealed.to_vec(),
         };
-        match sock.try_send(&wire) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
-            Err(_) => false,
-        }
+        try_send_udp(&sock, &wire)
     }
 
     pub fn close(&self) {
@@ -988,6 +1816,7 @@ impl UDPMultiPath {
                     res = sock.recv(&mut buf) => match res {
                         Ok(n) if n > 0 => n,
                         Ok(_) => continue,
+                        Err(e) if is_emsgsize(&e) => continue,
                         Err(_) => {
                             if slot.closed.load(Ordering::Acquire) {
                                 break;
@@ -1064,8 +1893,10 @@ impl UDPMultiPath {
             } else {
                 old_slot.port
             };
+            let set_df_now = !self.look_quic || !old_slot.remote_ip.is_ipv6();
             let Ok(new_sock) =
-                Self::bind_connected(SocketAddr::new(old_slot.remote_ip, next_port)).await
+                Self::bind_connected(SocketAddr::new(old_slot.remote_ip, next_port), set_df_now)
+                    .await
             else {
                 continue;
             };
@@ -1087,10 +1918,15 @@ impl UDPMultiPath {
                     }),
                     self.cap_312,
                     self.cap_back,
+                    self.allow_cap_along,
+                    self.one_key,
                     pj_timeout,
                     &cancel_fn,
                 )
                 .await;
+                if old_slot.remote_ip.is_ipv6() {
+                    set_udp_df(&new_sock, true);
+                }
             }
 
             let new_slot = Arc::new(Slot::new(

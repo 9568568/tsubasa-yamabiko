@@ -87,6 +87,7 @@ internal class TCPTLSStream private constructor(
             insecure: Boolean,
             look: String = "",
             lookName: String = "",
+            hello: String = "",
             pqEnabled: Boolean = true,
             protector: ((Socket) -> Boolean)?,
             makeLink: (TsubasaSession, Long) -> TsubasaLink,
@@ -109,8 +110,10 @@ internal class TCPTLSStream private constructor(
                 return dialMimicTLS(
                     addr = addr,
                     port = endpoint.port,
+                    serverKey = "${endpoint.host}:${endpoint.port}",
                     psk = psk,
                     serverName = effectiveName,
+                    hello = hello,
                     protector = protector,
                     makeLink = makeLink,
                     onMessage = onMessage,
@@ -146,8 +149,10 @@ internal class TCPTLSStream private constructor(
         private fun dialMimicTLS(
             addr: InetAddress,
             port: Int,
+            serverKey: String,
             psk: ByteArray,
             serverName: String,
+            hello: String,
             protector: ((Socket) -> Boolean)?,
             makeLink: (TsubasaSession, Long) -> TsubasaLink,
             onMessage: (ByteArray) -> Unit,
@@ -165,15 +170,22 @@ internal class TCPTLSStream private constructor(
                 raw.soTimeout = connectTimeoutMs
 
                 val hsStart = System.nanoTime()
-                val mimicStreamCaps = TsubasaCrypto.CAP_PQ or TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312
+                val mimicStreamCaps = TsubasaCrypto.CAP_PQ or TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312 or
+                    TsubasaCrypto.CAP_TWO_KEYS or TsubasaCrypto.CAP_WAITS or
+                    TsubasaCrypto.CAP_ANY_CUT or TsubasaCrypto.CAP_PROBED
+                val oneKey = HelloCache.shouldUseOneKey(serverKey, hello)
                 val res = try {
-                    MimicTLSClient.handshake(raw, psk, serverName, caps = mimicStreamCaps)
+                    MimicTLSClient.handshake(raw, psk, serverName, caps = mimicStreamCaps, oneKey = oneKey)
                 } catch (u: TsubasaCryptoException.UnsupportedVersion) {
                     throw TsubasaEngineException(
                         "协议版本不兼容：服务端支持 v${u.peerMin}..v${u.peerMax}，客户端需要 Wire v2（请同步更新服务端或客户端）",
                         u
                     )
+                } catch (e: Exception) {
+                    HelloCache.recordUnanswered(serverKey)
+                    throw e
                 }
+                HelloCache.recordSuccess(serverKey, res.session.peerAnnounced(TsubasaCrypto.CAP_TWO_KEYS))
                 val now = System.nanoTime()
                 val rttNanos = maxOf(1_000L, now - hsStart)
                 val link = makeLink(res.session, rttNanos)
@@ -243,7 +255,9 @@ internal class TCPTLSStream private constructor(
                 val inp = DataInputStream(BufferedInputStream(activeSock.getInputStream(), 131072))
 
                 val caps = (if (pqEnabled) TsubasaCrypto.CAP_PQ else 0L) or
-                    TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312
+                    TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312 or
+                    TsubasaCrypto.CAP_TWO_KEYS or TsubasaCrypto.CAP_WAITS or
+                    TsubasaCrypto.CAP_ANY_CUT or TsubasaCrypto.CAP_PROBED
                 val initiator = TsubasaInitiator(psk, caps = caps)
                 val hello = initiator.makeHello()
                 val hsSent = System.nanoTime()

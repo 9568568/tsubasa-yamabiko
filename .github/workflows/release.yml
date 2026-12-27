@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v3.3.2)"
+        description: "Release tag to build & publish (e.g. v3.4.0)"
         required: true
         type: string
 
@@ -522,20 +522,20 @@ jobs:
           changelog_body = extract_changelog_section(pathlib.Path("CHANGELOG.md"), version)
           if not changelog_body:
               changelog_body = textwrap.dedent("""\
-              - Native **Wire Protocol v2 (`min=2, max=2`)** clients across iOS, macOS, Android, and Windows, aligned with vendored server **`312.25-yamabiko`** (`AFK-in-RL/tsubasa v312.25`).
-              - End-to-end BBR + Stripe-FEC streams (`-streams` / `Cap312`), `CapBack` QUIC browser-lifecycle 0-RTT resume, `CapPQ` ML-KEM-768 hybrid handshake, multi-path UDP with port hopping (`inet tsubasa_hop`), preserved TCP/TLS triple-stack fallback, and MIT-licensed `gaoyifan/china-operator-ip` split-routing baseline.
+              - Native **Wire Protocol v2 (`min=2, max=2`)** clients across iOS, macOS, Android, and Windows, aligned with vendored server **`313.05-yamabiko`** (`AFK-in-RL/tsubasa v313.05`).
+              - Full `v313.05` protocol parity (1-RTT PQ `InPieces`, `CapAlong` streaming UDP FEC, 24h `CapWaits` + `KeepOver`, Chrome 159 `-look quic`/`-look tls`, ARMv8 `PMULL+EOR3`, Windows Fake-TCP `v313`) plus native Mesh (`Machines` UI, CRDT/DHT, 1-hop blind relay, `*.internal` DNS, remote management), preserved TCP/TLS triple-stack fallback, and MIT-licensed `gaoyifan/china-operator-ip` split-routing baseline.
               - See `CHANGELOG.md` for full version history.""")
 
           notes = textwrap.dedent(f"""\
           ## Yamabiko {tag}
 
-          > **Unofficial Native Multi-Platform Client** for [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) **Wire Protocol v2 (`312.25-yamabiko`)**, inspired by [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko). Not affiliated with, maintained by, or endorsed by `AFK-in-RL`.
+          > **Unofficial Native Multi-Platform Client** for [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) **Wire Protocol v2 (`313.05-yamabiko`)**, inspired by [`AFK-in-RL/yamabiko`](https://github.com/AFK-in-RL/yamabiko). Not affiliated with, maintained by, or endorsed by `AFK-in-RL`.
 
           ---
 
           ### Breaking Compatibility Notice (Wire Protocol v2)
           - All `v3.1.0+` clients strictly require **Wire Protocol v2 (`min=2, max=2`)** and refuse legacy Wire v1 servers.
-          - Fresh Linux VPS installs: run `sudo bash yamabiko-node-install.sh` (deploys `312.25-yamabiko` with server auto-disguise, UDP + Fake-TCP + preserved TCP/TLS triple-stack fallback, bounded HTTP masquerade, `inet tsubasa_hop`, and `-control` Unix socket).
+          - Fresh Linux VPS installs: run `sudo bash yamabiko-node-install.sh` (deploys `313.05-yamabiko` with server auto-disguise, UDP + kernel Fake-TCP + preserved TCP/TLS triple-stack fallback, optional `--mesh` / `--firewall`, `inet tsubasa_hop` priority `-92` + stranger rate-limit, `systemctl reload` live reloads, and `-control` Unix socket).
           - Upgrading an existing Wire v1 server: run `sudo bash yamabiko-node-install.sh --upgrade --allow-protocol-upgrade` after updating your clients. See [docs/server-setup.md](docs/server-setup.md) ([中文指南](docs/server-setup-guide.md)).
 
           ---

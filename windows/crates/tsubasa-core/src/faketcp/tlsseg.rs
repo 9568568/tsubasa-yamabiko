@@ -12,7 +12,7 @@ use crate::mimic::chrome_templates::{
     tls_finished_len, ClientHello, Fill, ECH_NONCE_LEN, ECH_PAYLOAD_LENS, GROUP_X25519_MLKEM768,
     HYBRID_SERVER_SHARE_LEN,
 };
-use crate::mimic::handshake::given_before;
+use crate::mimic::handshake::{fresh_x25519_public, given_before};
 use crate::mimic::{MimicError, WireShaper};
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Block};
@@ -21,6 +21,7 @@ use rand::{Rng, RngCore};
 use sha2::Sha256;
 
 pub const TLS_SEGMENT: usize = 1400;
+pub const HELLO_MOST: usize = 2800;
 pub const RECORD_OVERHEAD: usize = 5;
 
 const REC_CHANGE_CIPHER_SPEC: u8 = 20;
@@ -66,7 +67,7 @@ impl SegClient {
         server_name: &str,
         caps: u64,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
-        Self::start_tls_segments_with(psk, server_name, caps, None, false)
+        Self::start_tls_segments_v313(psk, server_name, caps, None, false, true)
     }
 
     pub fn start_tls_segments_with(
@@ -76,73 +77,105 @@ impl SegClient {
         path: Option<PathJoin>,
         returns: bool,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
-        let mut hi = HybridInitiator::new(psk, caps)?;
-        if let Some(pj) = path {
-            hi.for_path(pj);
-        }
+        Self::start_tls_segments_v313(psk, server_name, caps, path, returns, true)
+    }
+
+    /// `v313` Fake-TCP TLS look ClientHello builder (`tlsseg.go:StartTLSSegments`):
+    /// - When `!one_key` (`CapTwoKeys` / `CapAnyCut`): independent X25519 share + single-slice `[record]`
+    ///   (letting `FakeTcpEndpoint::say` segment at actual path MSS with `PSH` only on the last segment).
+    /// - When `one_key` (`<=312.25` compat): splits at `TLS_SEGMENT = 1400` and retries keygen if
+    ///   `record[1400..1404] == [0, 0, 0, 0]` (prevents `<=312.25` server `IsInit` collision).
+    pub fn start_tls_segments_v313(
+        psk: &[u8],
+        server_name: &str,
+        caps: u64,
+        path: Option<PathJoin>,
+        returns: bool,
+        one_key: bool,
+    ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
         let mut rng = rand::thread_rng();
-        let plen = ECH_PAYLOAD_LENS[rng.gen_range(0..ECH_PAYLOAD_LENS.len())];
-        let init = hi.init(plen - ECH_NONCE_LEN)?;
-
-        let mut random = [0u8; 32];
-        let mut session_id = [0u8; 32];
-        let mut enc = [0u8; 32];
-        let mut cfg = [0u8; 1];
-        rng.fill_bytes(&mut random);
-        rng.fill_bytes(&mut session_id);
-        rng.fill_bytes(&mut enc);
-        rng.fill_bytes(&mut cfg);
-
-        let ticket_buf = if returns {
-            let (mut n, more) = given_before(server_name);
-            if more > 0 {
-                n = n.saturating_sub(23);
+        for _attempt in 0..16 {
+            let mut hi = HybridInitiator::new(psk, caps)?;
+            if let Some(pj) = path {
+                hi.for_path(pj);
             }
-            let mut tb = vec![0u8; n];
-            rng.fill_bytes(&mut tb);
-            Some(tb)
-        } else {
-            None
-        };
+            let plen = ECH_PAYLOAD_LENS[rng.gen_range(0..ECH_PAYLOAD_LENS.len())];
+            let init = hi.init(plen - ECH_NONCE_LEN)?;
 
-        let mut payload = Vec::with_capacity(init.nonce.len() + init.sealed.len());
-        payload.extend_from_slice(&init.nonce);
-        payload.extend_from_slice(&init.sealed);
-        let mut hybrid_key = Vec::with_capacity(init.kem_key.len() + init.x25519.len());
-        hybrid_key.extend_from_slice(&init.kem_key);
-        hybrid_key.extend_from_slice(&init.x25519);
+            let mut random = [0u8; 32];
+            let mut session_id = [0u8; 32];
+            let mut cfg = [0u8; 1];
+            rng.fill_bytes(&mut random);
+            rng.fill_bytes(&mut session_id);
+            rng.fill_bytes(&mut cfg);
+            // PR #45 #2: real X25519 public key for ECH `enc`.
+            let enc = fresh_x25519_public();
+            let standalone_x25519 = if one_key {
+                init.x25519.clone()
+            } else {
+                fresh_x25519_public().to_vec()
+            };
 
-        let ech = ech_body(cfg[0], &enc, &payload);
-        let hello_bytes = chrome_tls_template().build(Fill {
-            random,
-            session_id: &session_id,
-            server_name,
-            hybrid_key: &hybrid_key,
-            x25519_key: &init.x25519,
-            quic_params: &[],
-            ech_payload: &ech,
-            ticket: ticket_buf.as_deref(),
-            early: false,
-        })?;
-        let (ch, _) = parse_client_hello(&hello_bytes)?;
+            let ticket_buf = if returns {
+                let (mut n, more) = given_before(server_name);
+                if more > 0 {
+                    n = n.saturating_sub(23);
+                }
+                let mut tb = vec![0u8; n];
+                rng.fill_bytes(&mut tb);
+                Some(tb)
+            } else {
+                None
+            };
 
-        let mut record = Vec::with_capacity(REC_HEADER_LEN + hello_bytes.len());
-        append_record(&mut record, REC_HANDSHAKE, 0x0301, &hello_bytes);
+            let mut payload = Vec::with_capacity(init.nonce.len() + init.sealed.len());
+            payload.extend_from_slice(&init.nonce);
+            payload.extend_from_slice(&init.sealed);
+            let mut hybrid_key = Vec::with_capacity(init.kem_key.len() + init.x25519.len());
+            hybrid_key.extend_from_slice(&init.kem_key);
+            hybrid_key.extend_from_slice(&init.x25519);
 
-        let mut hello = Vec::new();
-        for chunk in record.chunks(TLS_SEGMENT) {
-            hello.push(chunk.to_vec());
+            let ech = ech_body(cfg[0], &enc, &payload);
+            let hello_bytes = chrome_tls_template().build(Fill {
+                random,
+                session_id: &session_id,
+                server_name,
+                hybrid_key: &hybrid_key,
+                x25519_key: &standalone_x25519,
+                quic_params: &[],
+                ech_payload: &ech,
+                ticket: ticket_buf.as_deref(),
+                early: false,
+            })?;
+            let (ch, _) = parse_client_hello(&hello_bytes)?;
+
+            let mut record = Vec::with_capacity(REC_HEADER_LEN + hello_bytes.len());
+            append_record(&mut record, REC_HANDSHAKE, 0x0301, &hello_bytes);
+
+            if one_key
+                && record.len() >= TLS_SEGMENT + 4
+                && record[TLS_SEGMENT..TLS_SEGMENT + 4] == [0, 0, 0, 0]
+            {
+                continue;
+            }
+
+            let hello = if !one_key && record.len() <= HELLO_MOST {
+                vec![record]
+            } else {
+                record.chunks(TLS_SEGMENT).map(|c| c.to_vec()).collect()
+            };
+            let ret = hello.clone();
+            return Ok((
+                Self {
+                    hi,
+                    ch,
+                    hello,
+                    suite: 0,
+                },
+                ret,
+            ));
         }
-        let ret = hello.clone();
-        Ok((
-            Self {
-                hi,
-                ch,
-                hello,
-                suite: 0,
-            },
-            ret,
-        ))
+        Err(MimicError::BadHello)
     }
 
     pub fn gone(&self) -> bool {
@@ -154,6 +187,9 @@ impl SegClient {
     }
 
     pub fn receive(&mut self, seg: &[u8]) -> Result<Option<TsubasaSession>, MimicError> {
+        // v313 `SegClient.Receive`: clamp to `min(len, TLS_SEGMENT)` so GRO/LRO coalesced
+        // answer segments parse cleanly (`v313_proto_spec.md` §4.4).
+        let seg = &seg[..seg.len().min(TLS_SEGMENT)];
         let Some((typ, body, mut rest)) = cut_record(seg) else {
             return Ok(None);
         };
@@ -213,6 +249,23 @@ impl SegClient {
         append_record(&mut out, REC_APPLICATION_DATA, 0x0303, &fin);
         out
     }
+}
+
+/// Server-side `CapAnyCut` answer segmentation (`tlsseg.go:answerTLSSegments`):
+/// keeps the answer as a single slice when the peer announced `CapAnyCut` and `most == 1400`,
+/// otherwise splits at `most = clamp(peer_mss, front + 5 + TLS_REPLY_MIN, 1400)`.
+pub fn answer_tls_segments(
+    stream: &[u8],
+    peer_mss: usize,
+    front: usize,
+    peer_any_cut: bool,
+) -> Vec<Vec<u8>> {
+    let min_most = (front + REC_HEADER_LEN + TLS_REPLY_MIN).min(TLS_SEGMENT);
+    let most = peer_mss.clamp(min_most, TLS_SEGMENT);
+    if (peer_any_cut && most == TLS_SEGMENT) || stream.len() <= most {
+        return vec![stream.to_vec()];
+    }
+    vec![stream[..most].to_vec(), stream[most..].to_vec()]
 }
 
 /// 5-byte TLS application-data record shaper for Fake-TCP segments (`mimic.RecordShaper`).

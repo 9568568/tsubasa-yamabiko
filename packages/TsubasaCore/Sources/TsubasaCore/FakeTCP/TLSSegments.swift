@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+import CryptoKit
 import Foundation
 
 /// Fake-TCP `-look` TLS 1.3 segment handshake (`SegClient`) and 5-byte `RecordShaper`,
-/// matching `third_party/tsubasa/internal/mimic/tlsseg.go` bit-for-bit.
+/// matching `third_party/tsubasa/internal/mimic/tlsseg.go` (`v313.05`) bit-for-bit.
 public enum TLSSegmentsConstants {
     public static let tlsSegmentMax = 1400
+    public static let helloMost = 2800
     public static let recordOverhead = MimicTLSRecord.headerLen // 5
 }
 
-/// Client-side Fake-TCP `-look` Chrome 158 TLS 1.3 segment handshake (`SegClient`).
+/// Client-side Fake-TCP `-look` Chrome 159 TLS 1.3 segment handshake (`SegClient`).
 public final class TLSSegClient {
     private let psk: Data
     private let hi: HybridInitiator
@@ -20,44 +22,66 @@ public final class TLSSegClient {
         psk: Data,
         serverName: String,
         caps: UInt64 = TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capBack,
-        pathJoin: PathJoin? = nil
+        pathJoin: PathJoin? = nil,
+        oneKey: Bool = false
     ) throws -> (client: TLSSegClient, segments: [Data]) {
-        let hi = try HybridInitiator(psk: psk, caps: caps, pathJoin: pathJoin)
-        let payloadLen = MimicConstants.echPayloadLens.randomElement() ?? 176
-        let initMsg = try hi.makeInit(sealedLen: payloadLen - MimicConstants.echNonceLen)
+        for _ in 0..<8 {
+            let hi = try HybridInitiator(psk: psk, caps: caps, pathJoin: pathJoin)
+            let payloadLen = MimicConstants.echPayloadLens.randomElement() ?? 176
+            let initMsg = try hi.makeInit(sealedLen: payloadLen - MimicConstants.echNonceLen)
 
-        let random = TsubasaCrypto.randomBytes(32)
-        let sessionID = TsubasaCrypto.randomBytes(32)
-        let enc = TsubasaCrypto.randomBytes(32)
-        let cfg = TsubasaCrypto.randomBytes(1)[0]
+            let random = TsubasaCrypto.randomBytes(32)
+            let sessionID = TsubasaCrypto.randomBytes(32)
+            let enc = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let standaloneX25519 = oneKey
+                ? initMsg.x25519
+                : Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let cfg = TsubasaCrypto.randomBytes(1)[0]
 
-        var echPayload = Data(capacity: initMsg.nonce.count + initMsg.sealed.count)
-        echPayload.append(initMsg.nonce)
-        echPayload.append(initMsg.sealed)
-        var hybridKey = Data(capacity: initMsg.kemKey.count + initMsg.x25519.count)
-        hybridKey.append(initMsg.kemKey)
-        hybridKey.append(initMsg.x25519)
+            var echPayload = Data(capacity: initMsg.nonce.count + initMsg.sealed.count)
+            echPayload.append(initMsg.nonce)
+            echPayload.append(initMsg.sealed)
+            var hybridKey = Data(capacity: initMsg.kemKey.count + initMsg.x25519.count)
+            hybridKey.append(initMsg.kemKey)
+            hybridKey.append(initMsg.x25519)
 
-        let hello = try ChromeTemplates.tls.build(ClientHelloFill(
-            random: random,
-            sessionID: sessionID,
-            serverName: serverName,
-            hybridKey: hybridKey,
-            x25519Key: initMsg.x25519,
-            echPayload: ChromeTemplates.echBody(config: cfg, enc: enc, payload: echPayload)
-        ))
-        let (ch, _) = try ClientHello.parse(hello)
-        let record = MimicTLSRecord.build(type: MimicTLSRecord.handshake, version: 0x0301, body: hello)
+            let hello = try ChromeTemplates.tls.build(ClientHelloFill(
+                random: random,
+                sessionID: sessionID,
+                serverName: serverName,
+                hybridKey: hybridKey,
+                x25519Key: standaloneX25519,
+                echPayload: ChromeTemplates.echBody(config: cfg, enc: enc, payload: echPayload)
+            ))
+            let (ch, _) = try ClientHello.parse(hello)
+            let record = MimicTLSRecord.build(type: MimicTLSRecord.handshake, version: 0x0301, body: hello)
 
-        var segs: [Data] = []
-        var off = 0
-        while off < record.count {
-            let take = min(TLSSegmentsConstants.tlsSegmentMax, record.count - off)
-            segs.append(Data(record[record.startIndex.advanced(by: off)..<record.startIndex.advanced(by: off + take)]))
-            off += take
+            // v313.05 §4.4: for legacy `<=312.25` servers (`oneKey == true`), retry if record[1400..<1404] == 0x00000000
+            // (prevents 1-in-600 false `IsInit` classification of the second segment) and split at 1400B.
+            if oneKey {
+                let sMax = TLSSegmentsConstants.tlsSegmentMax
+                if record.count >= sMax + 4
+                    && record[sMax] == 0 && record[sMax + 1] == 0
+                    && record[sMax + 2] == 0 && record[sMax + 3] == 0
+                {
+                    continue
+                }
+                var segs: [Data] = []
+                var off = 0
+                while off < record.count {
+                    let take = min(sMax, record.count - off)
+                    segs.append(Data(record[record.startIndex.advanced(by: off)..<record.startIndex.advanced(by: off + take)]))
+                    off += take
+                }
+                let cli = TLSSegClient(psk: psk, hi: hi, ch: ch, helloSegments: segs)
+                return (cli, segs)
+            }
+
+            // v313.05 `CapAnyCut`: send entire ClientHello record as 1 slice (<= 2800B) so FakeTCP segments at path MSS.
+            let cli = TLSSegClient(psk: psk, hi: hi, ch: ch, helloSegments: [record])
+            return (cli, [record])
         }
-        let cli = TLSSegClient(psk: psk, hi: hi, ch: ch, helloSegments: segs)
-        return (cli, segs)
+        throw MimicError.protocolError("TLSSegClient failed to build non-zero-split ClientHello")
     }
 
     private init(psk: Data, hi: HybridInitiator, ch: ClientHello, helloSegments: [Data]) {
@@ -67,7 +91,11 @@ public final class TLSSegClient {
         self.helloSegments = helloSegments
     }
 
-    public func receive(_ seg: Data) throws -> TsubasaSession? {
+    public func receive(_ rawSeg: Data) throws -> TsubasaSession? {
+        // v313.05 `CapAnyCut`: truncate coalesced GRO/LRO answer segments to `tlsSegmentMax` (1400B).
+        let seg = rawSeg.count > TLSSegmentsConstants.tlsSegmentMax
+            ? Data(rawSeg.prefix(TLSSegmentsConstants.tlsSegmentMax))
+            : rawSeg
         guard let (typ, body, rest) = Self.cutRecord(seg), typ == MimicTLSRecord.handshake else {
             return nil
         }

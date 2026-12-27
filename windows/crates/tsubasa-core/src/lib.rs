@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod faketcp;
 pub mod fec;
 pub mod link;
+pub mod mesh;
 pub mod mimic;
 pub mod node;
 pub mod obfs;
@@ -12,31 +13,40 @@ pub mod stream;
 pub mod transport;
 pub mod wire;
 
+#[cfg(test)]
+mod v313_tests;
+
 pub use crypto::{
-    derive_psk, derive_psk_hex, packet_path, sha256_hex, DecapsulationKey768, EncapsulationKey768,
-    HybridInit, HybridInitiator, HybridReply, MlkemError, PathJoin, ReplayVerdict, ReplayWindow,
-    TsubasaCryptoError, TsubasaInitiator, TsubasaPacketHeader, TsubasaResponder, TsubasaSession,
-    CAPABILITIES, CAP_310, CAP_312, CAP_BACK, CAP_CARRY, CAP_DATAGRAM, CAP_HOPS, CAP_PQ,
-    CAP_STREAM, CIPHERTEXT_SIZE_768, ENCAPSULATION_KEY_SIZE_768, HEADER_SIZE, HYBRID_INIT_MIN,
-    HYBRID_KEM_CIPHER_SIZE, HYBRID_KEM_KEY_SIZE, HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION,
+    derive_psk, derive_psk_hex, dht_sha1_target, mesh_derive_node_keys, mesh_ed25519_sign,
+    mesh_ed25519_verify, mesh_node_id, mesh_pairwise_psk, packet_path, sha256_hex, CutIn,
+    DecapsulationKey768, EncapsulationKey768, HybridInit, HybridInitiator, HybridReply, MlkemError,
+    PathJoin, PieceCollector, ReplayVerdict, ReplayWindow, TsubasaCryptoError, TsubasaInitiator,
+    TsubasaPacketHeader, TsubasaResponder, TsubasaSession, CAPABILITIES, CAP_310, CAP_312,
+    CAP_ALONG, CAP_ANY_CUT, CAP_BACK, CAP_CARRY, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_HOPS,
+    CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS, CIPHERTEXT_SIZE_768,
+    ENCAPSULATION_KEY_SIZE_768, FIELD_PIECE, HEADER_SIZE, HYBRID_INIT_MIN, HYBRID_KEM_CIPHER_SIZE,
+    HYBRID_KEM_KEY_SIZE, HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION, PIECES_LEAST, PIECES_MOST,
     PROTOCOL_VERSION, PSK_SIZE, SHORT_HEADER_SIZE, SHORT_OVERHEAD,
 };
 pub use faketcp::{
-    AutoAct, AutoIn, AutoPhase, AutoTick, AutoWire, FakeTcpEndpoint, FakeTcpError, FakeTcpSegment,
-    LinuxLook, RecordShaper, SegClient, SynGate,
+    answer_tls_segments, AutoAct, AutoIn, AutoPhase, AutoTick, AutoWire, FakeTcpEndpoint,
+    FakeTcpError, FakeTcpSegment, LinuxLook, RecordShaper, SegClient, SynGate, AGAIN_MOST,
 };
 pub use fec::{
-    fec_rebuild, gf_add_mul_scalar, gf_coeffs_for, gf_gen_coeffs, gf_gen_coeffs_mixed,
-    gf_kernel_name, gf_scale_scalar, BlockRepair, FECBlock, FECDecoder, FECEncoder, FECMath,
+    along_pick, fec_enough, fec_rebuild, gf_add_mul_scalar, gf_coeffs_for, gf_gen_coeffs,
+    gf_gen_coeffs_mixed, gf_kernel_name, gf_scale_scalar, how_encode, how_for, how_id, how_reach,
+    how_thin, AlongCame, AlongSent, BlockRepair, FECBlock, FECDecoder, FECEncoder, FECMath,
     FECShortfall, RecoveredSymbol, RepairMeta,
 };
 pub use link::{
-    pq_wait, HARQConfig, LinkEvent, PathStat, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
-    PQ_TIMEOUT, REPORT_EVERY,
+    came_has, came_mark, pq_wait, Fates, HARQConfig, LinkEvent, PathStat, Reach, ReorderBuffer,
+    SizeWindowCalibrator, TsubasaLink, Weather, LONG_SILENCE, PQ_TIMEOUT, REACH_MIN, REACH_NEAR,
+    REACH_ROOM, REACH_RUN, REACH_SURE, REPORT_EVERY, WAY_LOSS_COST_S, WAY_ROOM,
 };
 pub use mimic::{
-    MimicClientHandshake, MimicDataShaper, MimicError, MimicServer, MimicShape, MimicTlsStream,
-    WireShaper, DATA_OVERHEAD_CLIENT, DATA_OVERHEAD_SERVER, DEFAULT_SHAPE,
+    ack_frame, fresh_x25519_public, number_len, HellosCache, MimicClientHandshake, MimicDataShaper,
+    MimicError, MimicServer, MimicShape, MimicTlsStream, WireShaper, DATA_OVERHEAD_CLIENT,
+    DATA_OVERHEAD_SERVER, DEFAULT_SHAPE, HELLOS_UNANSWERED,
 };
 pub use node::{
     parse_also_endpoints, AppConfig, AppearancePreference, NodeConfig, RoutingPolicy, Scorecard,
@@ -45,9 +55,12 @@ pub use node::{
 pub use obfs::{ObfsError, ObfsMode, Obfuscator, ShortObfuscator};
 pub use routing::{no_http3, IPv4CIDR, LinkOnlyFilter, PacketDNSInterceptor, Refuser6, SplitRules};
 pub use stream::{
-    LocalTCPBridge, MaxPacketFn, NonBlockingReadResult, PathEstimator, PathProviderFn, PathView,
-    ReportingFn, SendBatchFn, SendPacketFn, StreamConfig, StreamConn, StreamError, StreamResume,
-    StreamStats, TsubasaStream,
+    encode_datagram_packet, parse_datagram_packet, too_long_quic_datagram, LocalTCPBridge,
+    MaxPacketFn, MeshDatagramCodec, MeshDatagramReassembler, NonBlockingReadResult, OwedFn,
+    PacketKind, PathEstimator, PathProviderFn, PathView, ReportingFn, SendBatchFn,
+    SendDatagramPacketFn, SendPacketFn, StreamConfig, StreamConn, StreamError, StreamResume,
+    StreamStats, TsubasaStream, DATAGRAM_PACKET_TAG, MAX_DATAGRAMS_IN_BYTES,
+    MAX_DATAGRAMS_YET_BYTES, RESET_NOT_GIVEN,
 };
 pub use transport::{
     decode_hex, encode_hex, parse_duration_seconds, parse_port_range, FakeTcpDialError,
@@ -58,6 +71,7 @@ pub use transport::{
 };
 pub use wire::{
     AckPayload, DropWindow, FrameCodec, FrameError, FrameType, HopStatus, KemKind, NackEntry,
-    ParsedFrame, ProbeSpec, SizingChunk, SizingError, SizingParams, SizingPolicy, FLAG_FIELDS,
-    FLAG_WANT, KEM_CIPHER_REPAIR, KEM_CIPHER_SOURCE, KEM_HAVE, KEM_KEY_REPAIR, KEM_KEY_SOURCE,
+    ParsedFrame, ProbeSpec, SizingChunk, SizingError, SizingParams, SizingPolicy, ACK_CAME_LEN,
+    FIELD_FROM, FIELD_HAVE, FLAG_FIELDS, FLAG_WANT, KEEP_OVER, KEM_CIPHER_REPAIR,
+    KEM_CIPHER_SOURCE, KEM_HAVE, KEM_KEY_REPAIR, KEM_KEY_SOURCE, VIA_PASSED_ON, VIA_TO_MAKER,
 };

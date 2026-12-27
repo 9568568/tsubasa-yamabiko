@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-use crate::crypto::{TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_PQ};
+use crate::crypto::{
+    TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_ANY_CUT,
+    CAP_DATAGRAM_PACKET, CAP_PQ, CAP_PROBED, CAP_TWO_KEYS, CAP_WAITS,
+};
 use crate::link::{jittered_duration, LinkEvent, TsubasaLink};
 use crate::mimic::{MimicError, MimicTlsStream};
 use crate::transport::{ServerEndpoint, TsubasaEngineError};
@@ -97,6 +100,36 @@ impl TCPTLSStream {
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
+        Self::dial_and_handshake_v313(
+            endpoint,
+            psk,
+            sni,
+            insecure,
+            enable_pq,
+            look,
+            look_name,
+            true,
+            rt,
+            on_message,
+            on_disconnect,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dial_and_handshake_v313(
+        endpoint: &ServerEndpoint,
+        psk: &[u8],
+        sni: &str,
+        insecure: bool,
+        enable_pq: bool,
+        look: &str,
+        look_name: &str,
+        one_key: bool,
+        rt: &tokio::runtime::Handle,
+        on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
         if !look.trim().is_empty() {
             let eff_name = if !look_name.trim().is_empty() {
                 look_name.trim()
@@ -112,6 +145,7 @@ impl TCPTLSStream {
                 endpoint,
                 psk,
                 eff_name,
+                one_key,
                 rt,
                 on_message,
                 on_disconnect,
@@ -173,6 +207,7 @@ impl TCPTLSStream {
         endpoint: &ServerEndpoint,
         psk: &[u8],
         look_name: &str,
+        one_key: bool,
         rt: &tokio::runtime::Handle,
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
@@ -186,10 +221,18 @@ impl TCPTLSStream {
         .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TCP connect: {e}")))?;
         let _ = tcp.set_nodelay(true);
 
+        let caps = CAP_PQ
+            | CAP_310
+            | CAP_312
+            | CAP_TWO_KEYS
+            | CAP_WAITS
+            | CAP_DATAGRAM_PACKET
+            | CAP_ANY_CUT
+            | CAP_PROBED;
         let hs_start = Instant::now();
         let (mimic_io, session) = tokio::time::timeout(
             Self::HS_TIMEOUT,
-            MimicTlsStream::client_handshake(tcp, psk, look_name, CAP_PQ | CAP_310 | CAP_312),
+            MimicTlsStream::client_handshake_with_options(tcp, psk, look_name, caps, one_key),
         )
         .await
         .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
@@ -280,7 +323,14 @@ impl TCPTLSStream {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let caps = (if enable_pq { CAP_PQ } else { 0 }) | CAP_310 | CAP_312;
+        let caps = (if enable_pq { CAP_PQ } else { 0 })
+            | CAP_310
+            | CAP_312
+            | CAP_TWO_KEYS
+            | CAP_WAITS
+            | CAP_DATAGRAM_PACKET
+            | CAP_ANY_CUT
+            | CAP_PROBED;
         let initiator = TsubasaInitiator::new(psk, caps)
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
         let hello = initiator

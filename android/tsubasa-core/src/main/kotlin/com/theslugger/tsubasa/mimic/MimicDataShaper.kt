@@ -179,7 +179,8 @@ class MimicDataShaper private constructor(
         for (i in 0 until inner) {
             out[extra + i] = ((out[extra + i].toInt() and 0xFF) xor (mask[i].toInt() and 0xFF)).toByte()
         }
-        out[0] = (0x40 or (mask[inner].toInt() and 0x3F)).toByte()
+        // PR #45: clear QUIC short-header spin bit (bit 5 = 0; Chrome never sets spin bit)
+        out[0] = (0x40 or (mask[inner].toInt() and 0x1F)).toByte()
         return out
     }
 

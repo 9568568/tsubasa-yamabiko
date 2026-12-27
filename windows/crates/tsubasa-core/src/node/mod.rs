@@ -188,6 +188,8 @@ pub struct NodeConfig {
     pub fake_tcp_port: u16,
     #[serde(default)]
     pub also: String,
+    #[serde(default)]
+    pub hello_browser: bool,
 }
 
 fn default_mtu() -> usize { 1280 }
@@ -233,6 +235,7 @@ impl fmt::Debug for NodeConfig {
             .field("enable_pq", &self.enable_pq)
             .field("fake_tcp_port", &self.fake_tcp_port)
             .field("also", &self.also)
+            .field("hello_browser", &self.hello_browser)
             .finish()
     }
 }
@@ -271,6 +274,7 @@ impl NodeConfig {
             enable_pq: true,
             fake_tcp_port: 0,
             also: String::new(),
+            hello_browser: false,
         }
     }
 
@@ -340,6 +344,9 @@ impl NodeConfig {
         let also = self.also.trim();
         if !also.is_empty() {
             q.push(format!("also={}", url_encode_component(also)));
+        }
+        if self.hello_browser {
+            q.push("hello=browser".into());
         }
         if !q.is_empty() {
             out.push('?');
@@ -439,6 +446,11 @@ impl NodeConfig {
                         parse_also_endpoints(val, port)?;
                         n.also = val.to_string();
                     }
+                    "hello" if !val.is_empty() => {
+                        if val.eq_ignore_ascii_case("browser") {
+                            n.hello_browser = true;
+                        }
+                    }
                     "pq" if !val.is_empty() => {
                         n.enable_pq = !matches!(
                             val.to_ascii_lowercase().as_str(),
@@ -535,6 +547,13 @@ impl NodeConfig {
         routing_policy: RoutingPolicy,
     ) -> TunnelConfig {
         let addr = resolve_effective_tun_addr(&self.tun_addr, device_tun_addr);
+        // v313 §4.3: `?obfs=tls` in a URI means "obfs enabled, wire-adaptive prefix" (`""`),
+        // letting `ObfsMode::for_wire` select Plain on UDP and TLS on Fake-TCP.
+        let obfs_prefix = if self.obfs_prefix.trim().eq_ignore_ascii_case("tls") {
+            String::new()
+        } else {
+            self.obfs_prefix.clone()
+        };
         TunnelConfig {
             name: self.name.clone(),
             server: self.server.clone(),
@@ -548,7 +567,7 @@ impl NodeConfig {
             port_hop_interval: self.port_hop_interval.clone(),
             paths: self.paths.clamp(1, 8),
             obfs_enabled: self.obfs_enabled,
-            obfs_prefix: self.obfs_prefix.clone(),
+            obfs_prefix,
             fec_enabled: self.fec_enabled,
             fec_gen: self.fec_gen,
             fec_min: self.fec_min,
@@ -570,6 +589,7 @@ impl NodeConfig {
             fake_tcp_port: self.fake_tcp_port,
             also: self.also.clone(),
             allow_http3: false,
+            hello_browser: self.hello_browser,
         }
     }
 }
@@ -734,6 +754,16 @@ pub struct Scorecard {
     pub delta_recovered: u64,
     pub delta_delivered: u64,
     pub p95_jitter_ms: i32,
+    /// PR #59: measured active duration (rounded to nearest second).
+    pub measured_secs: u64,
+}
+
+impl Scorecard {
+    /// PR #59 (`internal/report/card.go`): measured active time `round((up_s + down_s) * 1s)`.
+    pub fn measured_duration(up_s: f64, down_s: f64) -> std::time::Duration {
+        let secs = (up_s.max(0.0) + down_s.max(0.0)).round();
+        std::time::Duration::from_secs(secs as u64)
+    }
 }
 
 struct SamplePoint {
@@ -840,6 +870,7 @@ impl ScorecardEvaluator {
             delta_recovered: dr,
             delta_delivered: dd,
             p95_jitter_ms: jitter_ms.round() as i32,
+            measured_secs: self.ring.len() as u64,
         }
     }
 }

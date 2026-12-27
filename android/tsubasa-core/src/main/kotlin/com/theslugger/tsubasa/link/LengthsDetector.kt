@@ -18,6 +18,7 @@ internal class LengthsDetector {
         const val BUCKETS = 64
         const val LENGTH_DOUBT = 1e-9
         const val LENGTH_REPORTS = 3
+        const val LENGTH_FEW = 4
 
         private fun xlog(x: Double, y: Double): Double =
             if (x == 0.0) 0.0 else x * ln(x / y)
@@ -84,6 +85,8 @@ internal class LengthsDetector {
         private set
     var drops: Int = 0
         private set
+    var suspect: Int = 0
+        private set
 
     fun add(bytes: Int, isEarly: Boolean) {
         val k = (bytes / LENGTH_STEP).coerceIn(0, BUCKETS - 1)
@@ -105,6 +108,26 @@ internal class LengthsDetector {
         }
         if (bytes > passes) passes = bytes
         if (bytes >= drops) drops = 0
+        if (bytes >= suspect) suspect = 0
+    }
+
+    /**
+     * Fast single-report suspicion check (`cc/lengths.go:doubt()`):
+     * fires `suspect` immediately when `>= LENGTH_FEW (4)` packets of the longest size bucket
+     * all vanish in a single report while shorter packets arrive and no packet that long has passed yet.
+     */
+    private fun checkDoubt(lost: Int, lostBytes: Int) {
+        if (lost < LENGTH_FEW || lost >= totalN || some == 0L) return
+        val topK = 63 - java.lang.Long.numberOfLeadingZeros(some)
+        if (topK <= 0) return
+        val floorBytes = topK * LENGTH_STEP
+        if (passes >= floorBytes) return
+        val tk = tells[topK]
+        if (tk.n < LENGTH_FEW) return
+        val (_, least) = among(topK, lost, lostBytes)
+        if (least == tk.n) {
+            suspect = floorBytes
+        }
     }
 
     /**
@@ -112,8 +135,10 @@ internal class LengthsDetector {
      * Returns the shortest length of a step nothing comes of any more (`> 0`), or `0` for none.
      */
     fun judge(lost: Int, lostBytes: Int): Int {
+        suspect = 0
         var vanished = 0
         if (lost >= 0 && some != 0L) {
+            checkDoubt(lost, lostBytes)
             vanished = tooLong(lost, lostBytes)
         }
         var left = some
@@ -262,5 +287,6 @@ internal class LengthsDetector {
         totalN = 0
         passes = 0
         drops = 0
+        suspect = 0
     }
 }

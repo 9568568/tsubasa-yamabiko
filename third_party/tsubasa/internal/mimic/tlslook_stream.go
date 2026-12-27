@@ -21,7 +21,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 )
 
-// Stream-oriented Chrome 158 TLS 1.3 mimicry over a real TCP connection,
+// Stream-oriented Chrome 159 TLS 1.3 mimicry over a real TCP connection,
 // carried forward as a Yamabiko overlay for mobile/non-root TCP fallback where
 // raw Fake-TCP sockets are unavailable.
 
@@ -205,18 +205,22 @@ func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName st
 		return nil, nil, err
 	}
 	var random [32]byte
-	sessionID, enc, cfg := make([]byte, 32), make([]byte, 32), make([]byte, 1)
-	for _, b := range [][]byte{random[:], sessionID, enc, cfg} {
+	sessionID, cfg := make([]byte, 32), make([]byte, 1)
+	for _, b := range [][]byte{random[:], sessionID, cfg} {
 		if _, err := rand.Read(b); err != nil {
 			return nil, nil, err
 		}
+	}
+	alone, enc, err := shares(init.X25519, false)
+	if err != nil {
+		return nil, nil, err
 	}
 	hello, err := tmpl.Build(Fill{
 		Random:     random,
 		SessionID:  sessionID,
 		ServerName: serverName,
 		HybridKey:  append(append([]byte(nil), init.KEMKey...), init.X25519...),
-		X25519Key:  init.X25519,
+		X25519Key:  alone,
 		ECHPayload: echBody(cfg[0], enc, append(append([]byte(nil), init.Nonce...), init.Sealed...)),
 	})
 	if err != nil {

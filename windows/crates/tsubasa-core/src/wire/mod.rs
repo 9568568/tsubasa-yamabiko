@@ -22,9 +22,20 @@ pub const FIELD_ADDRS4: u8 = 0x14;
 pub const FIELD_ADDRS6: u8 = 0x15;
 pub const FIELD_PLACE: u8 = 0x16;
 pub const FIELD_EVERY: u8 = 0x17;
+pub const FIELD_HAVE: u8 = 0x18;
+pub const FIELD_FROM: u8 = 0x19;
 
 pub const FIELD_DECL_LO: u8 = 0x10;
-pub const FIELD_DECL_HI: u8 = 0x17;
+pub const FIELD_DECL_HI: u8 = 0x19;
+
+/// `TypeVia` (`0x12`) routing flags (`v313` mesh blind relay).
+pub const VIA_TO_MAKER: u8 = 1 << 0;
+pub const VIA_PASSED_ON: u8 = 1 << 1;
+
+/// `KEEPALIVE` subtype signaling graceful reload (`anew=1`) or shutdown (`anew=0`).
+pub const KEEP_OVER: u8 = 0x02;
+/// Extended `FieldReport` length (`37B` base + `16B` `Came` bitmap).
+pub const ACK_CAME_LEN: usize = 53;
 
 /// `FIELD_CARRY` flag bits (`link/fields.go`).
 pub const CARRY_ALONE: u8 = 0x80;
@@ -44,10 +55,14 @@ pub enum FrameType {
     Nack = 0x0D,
     Kem = 0x0E,
     Stream = 0x0F,
+    Map = 0x11,
+    Via = 0x12,
     StreamShort = 0x13,
     DataShort = 0x14,
     FecDataShort = 0x15,
     FecRepairShort = 0x16,
+    Source = 0x17,
+    Repair = 0x18,
 }
 
 impl FrameType {
@@ -64,10 +79,14 @@ impl FrameType {
             0x0D => Some(Self::Nack),
             0x0E => Some(Self::Kem),
             0x0F => Some(Self::Stream),
+            0x11 => Some(Self::Map),
+            0x12 => Some(Self::Via),
             0x13 => Some(Self::StreamShort),
             0x14 => Some(Self::DataShort),
             0x15 => Some(Self::FecDataShort),
             0x16 => Some(Self::FecRepairShort),
+            0x17 => Some(Self::Source),
+            0x18 => Some(Self::Repair),
             _ => None,
         }
     }
@@ -143,8 +162,9 @@ pub struct NackEntry {
     pub try_num: u8,
 }
 
-/// Receiver report carried inside `FIELD_REPORT` (37 bytes, no type byte).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Receiver report carried inside `FIELD_REPORT` (37B standard, or 53B with 16B `came` bitmap
+/// under `CapAlong` / `CapProbed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AckPayload {
     pub path: u8,
     pub ctr: u64,
@@ -152,6 +172,9 @@ pub struct AckPayload {
     pub bytes: u64,
     pub recv_at_micros: u64,
     pub hold_micros: u32,
+    /// Trailing 128-bit wire-packet arrival bitmap (`came[0]` bit `d` = `N - d` for `0..64`,
+    /// `came[1]` bit `d-64` = `N - d` for `64..128`); `[0, 0]` when omitted.
+    pub came: [u64; 2],
 }
 
 /// Per-hop status entry carried inside `FIELD_HOPS` (13 bytes each).
@@ -175,8 +198,10 @@ pub struct ParsedFrame {
     pub off: u16,
     pub total: u16,
 
-    // Keepalive moved notification (KEEP_MOVED)
+    // Keepalive moved / graceful reload notifications (`KEEP_MOVED`, `KEEP_OVER`)
     pub moved_sid: u32,
+    pub keep_over: bool,
+    pub keep_anew: bool,
 
     // Probe
     pub gen: u32,
@@ -191,6 +216,11 @@ pub struct ParsedFrame {
     pub fec_seed: u32,
     pub nacks: Vec<NackEntry>,
 
+    // Interleaved streaming UDP FEC (`CapAlong`: `TypeSource = 0x17`, `TypeRepair = 0x18`)
+    pub along_num: u32,
+    pub along_last: u16,
+    pub along_how: u16,
+
     // KEM (TypeKEM = 0x0E)
     pub kem_kind: u8,
     pub kem_n: u8,
@@ -199,6 +229,11 @@ pub struct ParsedFrame {
 
     // STREAM
     pub token: u32,
+
+    // Mesh (`TypeMap = 0x11`, `TypeVia = 0x12`)
+    pub map_msgs: Vec<Vec<u8>>,
+    pub via_node: [u8; 8],
+    pub via_how: u8,
 }
 
 impl ParsedFrame {
@@ -212,6 +247,8 @@ impl ParsedFrame {
             off: 0,
             total: 0,
             moved_sid: 0,
+            keep_over: false,
+            keep_anew: false,
             gen: 0,
             probe_size: 0,
             specs: Vec::new(),
@@ -221,11 +258,17 @@ impl ParsedFrame {
             fec_e: 0,
             fec_seed: 0,
             nacks: Vec::new(),
+            along_num: 0,
+            along_last: 0,
+            along_how: 0,
             kem_kind: 0,
             kem_n: 0,
             kem_idx: 0,
             kem_seed: 0,
             token: 0,
+            map_msgs: Vec::new(),
+            via_node: [0u8; 8],
+            via_how: 0,
         }
     }
 }
@@ -250,8 +293,18 @@ impl FrameCodec {
     pub const FEC_DATA_SHORT_HDR: usize = 4;
     pub const FEC_REPAIR_SHORT_HDR: usize = 5;
 
-    /// Length of a `FIELD_REPORT` value (37 bytes: path(1) + ctr(8) + pkts(8) + bytes(8) + recv_at(8) + hold(4)).
+    /// `CapAlong` streaming FEC frame headers (`TypeSource = 0x17`, `TypeRepair = 0x18`).
+    pub const SOURCE_HDR: usize = 4;
+    pub const REPAIR_HDR: usize = 5;
+
+    /// Mesh wire frame constants (`TypeMap = 0x11`, `TypeVia = 0x12`).
+    pub const MAP_ROOM: usize = 1100;
+    pub const VIA_HDR: usize = 12;
+
+    /// Length of a standard `FIELD_REPORT` value (37 bytes) and 16-byte `Came` extension (53 bytes total).
     pub const ACK_LEN: usize = 37;
+    pub const CAME_LEN: usize = 16;
+    pub const ACK_CAME_LEN: usize = Self::ACK_LEN + Self::CAME_LEN;
     /// Length of a single `HopStatus` entry inside `FIELD_HOPS`.
     pub const HOP_LEN: usize = 13;
     pub const MAX_PORTS: usize = 64;
@@ -263,6 +316,8 @@ impl FrameCodec {
 
     pub const KEEP_MOVED: u8 = 1;
     pub const KEEP_MOVED_LEN: usize = 6;
+    pub const KEEP_OVER: u8 = 2;
+    pub const KEEP_OVER_LEN: usize = 3;
 
     /// Splits the leading flags (`FLAG_WANT`, `FLAG_FIELDS`) and any trailing TLV fields
     /// from an outer packet plaintext. Returns `(bare_type, body, fields, want)`.
@@ -348,10 +403,25 @@ impl FrameCodec {
         out
     }
 
+    pub fn encode_ack_with_came(a: AckPayload) -> [u8; Self::ACK_CAME_LEN] {
+        let mut out = [0u8; Self::ACK_CAME_LEN];
+        out[..Self::ACK_LEN].copy_from_slice(&Self::encode_ack(a));
+        out[37..45].copy_from_slice(&a.came[0].to_be_bytes());
+        out[45..53].copy_from_slice(&a.came[1].to_be_bytes());
+        out
+    }
+
     pub fn parse_ack(val: &[u8]) -> Result<AckPayload, FrameError> {
-        if val.len() != Self::ACK_LEN {
+        if val.len() < Self::ACK_LEN {
             return Err(FrameError::MalformedFields);
         }
+        let came = if val.len() >= Self::ACK_CAME_LEN {
+            [read_be64(val, 37), read_be64(val, 45)]
+        } else if val.len() == Self::ACK_LEN {
+            [0, 0]
+        } else {
+            return Err(FrameError::MalformedFields);
+        };
         Ok(AckPayload {
             path: val[0],
             ctr: read_be64(val, 1),
@@ -359,6 +429,7 @@ impl FrameCodec {
             bytes: read_be64(val, 17),
             recv_at_micros: read_be64(val, 25),
             hold_micros: read_be32(val, 33),
+            came,
         })
     }
 
@@ -454,6 +525,73 @@ impl FrameCodec {
         out[1] = Self::KEEP_MOVED;
         out[2..6].copy_from_slice(&sid.to_be_bytes());
         out
+    }
+
+    /// Graceful session termination / live-reload frame (`KeepOver = 0x02`, `v313`).
+    pub fn build_keep_over(anew: bool, pad_to: usize) -> Vec<u8> {
+        let mut out = vec![0u8; Self::KEEP_OVER_LEN.max(pad_to)];
+        out[0] = FrameType::Keepalive as u8;
+        out[1] = Self::KEEP_OVER;
+        out[2] = u8::from(anew);
+        out
+    }
+
+    /// Interleaved streaming UDP FEC source packet (`TypeSource = 0x17`, 4B header).
+    pub fn build_source(num: u32, inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::SOURCE_HDR + inner.len());
+        out.push(FrameType::Source as u8);
+        out.push((num >> 16) as u8);
+        out.push((num >> 8) as u8);
+        out.push(num as u8);
+        out.extend_from_slice(inner);
+        out
+    }
+
+    /// Interleaved streaming UDP FEC repair packet (`TypeRepair = 0x18`, 5B header).
+    pub fn build_repair(last: u16, how: u16, coded: &[u8], pad_to: usize) -> Vec<u8> {
+        let need = Self::REPAIR_HDR + coded.len();
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::Repair as u8;
+        out[1..3].copy_from_slice(&last.to_be_bytes());
+        out[3..5].copy_from_slice(&how.to_be_bytes());
+        out[Self::REPAIR_HDR..need].copy_from_slice(coded);
+        out
+    }
+
+    /// Mesh gossip frame (`TypeMap = 0x11`): `0x11 | (len u16 BE | msg[len])... | [zero pad...]`.
+    pub fn build_map(msgs: &[&[u8]], pad_to: usize) -> Result<Vec<u8>, FrameError> {
+        let mut need = 1usize;
+        for m in msgs {
+            if m.is_empty() || m.len() > 0xFFFF {
+                return Err(FrameError::OutOfBounds);
+            }
+            need = need.checked_add(2 + m.len()).ok_or(FrameError::OutOfBounds)?;
+        }
+        let mut out = vec![0u8; need.max(pad_to)];
+        out[0] = FrameType::Map as u8;
+        let mut off = 1usize;
+        for m in msgs {
+            out[off..off + 2].copy_from_slice(&(m.len() as u16).to_be_bytes());
+            off += 2;
+            out[off..off + m.len()].copy_from_slice(m);
+            off += m.len();
+        }
+        Ok(out)
+    }
+
+    /// Mesh blind-relay frame (`TypeVia = 0x12`, `ViaHdr = 12`):
+    /// `0x12 | len u16 BE | node[8] | how u8 | datagram[len]`.
+    pub fn build_via(node: [u8; 8], how: u8, datagram: &[u8]) -> Result<Vec<u8>, FrameError> {
+        if datagram.len() > 0xFFFF {
+            return Err(FrameError::OutOfBounds);
+        }
+        let mut out = Vec::with_capacity(Self::VIA_HDR + datagram.len());
+        out.push(FrameType::Via as u8);
+        out.extend_from_slice(&(datagram.len() as u16).to_be_bytes());
+        out.extend_from_slice(&node);
+        out.push(how);
+        out.extend_from_slice(datagram);
+        Ok(out)
     }
 
     pub fn build_probe_req(
@@ -658,6 +796,9 @@ impl FrameCodec {
                 let mut f = ParsedFrame::new(FrameType::Keepalive);
                 if plain.len() >= Self::KEEP_MOVED_LEN && plain[1] == Self::KEEP_MOVED {
                     f.moved_sid = read_be32(plain, 2);
+                } else if plain.len() >= Self::KEEP_OVER_LEN && plain[1] == Self::KEEP_OVER {
+                    f.keep_over = true;
+                    f.keep_anew = plain[2] != 0;
                 }
                 Ok(f)
             }
@@ -810,6 +951,57 @@ impl FrameCodec {
                 f.fec_idx = plain[4] as u16;
                 f.fec_e = (plain.len() - Self::FEC_REPAIR_SHORT_HDR) as u16;
                 f.data = plain[Self::FEC_REPAIR_SHORT_HDR..].to_vec();
+                Ok(f)
+            }
+            FrameType::Source => {
+                if plain.len() < Self::SOURCE_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::Source);
+                f.along_num =
+                    ((plain[1] as u32) << 16) | ((plain[2] as u32) << 8) | (plain[3] as u32);
+                f.data = plain[Self::SOURCE_HDR..].to_vec();
+                Ok(f)
+            }
+            FrameType::Repair => {
+                if plain.len() < Self::REPAIR_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let mut f = ParsedFrame::new(FrameType::Repair);
+                f.along_last = read_be16(plain, 1);
+                f.along_how = read_be16(plain, 3);
+                f.data = plain[Self::REPAIR_HDR..].to_vec();
+                Ok(f)
+            }
+            FrameType::Map => {
+                let mut f = ParsedFrame::new(FrameType::Map);
+                let mut off = 1usize;
+                while off + 2 <= plain.len() {
+                    let n = read_be16(plain, off) as usize;
+                    if n == 0 {
+                        break;
+                    }
+                    off += 2;
+                    if off + n > plain.len() {
+                        return Err(FrameError::OutOfBounds);
+                    }
+                    f.map_msgs.push(plain[off..off + n].to_vec());
+                    off += n;
+                }
+                Ok(f)
+            }
+            FrameType::Via => {
+                if plain.len() < Self::VIA_HDR {
+                    return Err(FrameError::Truncated);
+                }
+                let n = read_be16(plain, 1) as usize;
+                if Self::VIA_HDR + n > plain.len() {
+                    return Err(FrameError::OutOfBounds);
+                }
+                let mut f = ParsedFrame::new(FrameType::Via);
+                f.via_node.copy_from_slice(&plain[3..11]);
+                f.via_how = plain[11];
+                f.data = plain[Self::VIA_HDR..Self::VIA_HDR + n].to_vec();
                 Ok(f)
             }
         }
@@ -1174,6 +1366,7 @@ mod tests {
             bytes: 88888,
             recv_at_micros: 1_700_000_000_000,
             hold_micros: 420,
+            came: [0, 0],
         };
         FrameCodec::append_field(&mut fields, FIELD_REPORT, &FrameCodec::encode_ack(ack)).unwrap();
         FrameCodec::append_field(&mut fields, FIELD_WANT_HOPS, &[]).unwrap();

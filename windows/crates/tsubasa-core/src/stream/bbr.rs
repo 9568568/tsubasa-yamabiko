@@ -194,6 +194,7 @@ const CR_CEILING: f64 = 0.9;
 const LENGTH_STEP: usize = 32;
 const LENGTH_DOUBT: f64 = 1e-9;
 const LENGTH_REPORTS: usize = 3;
+const LENGTH_FEW: usize = 4;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Alike {
@@ -302,9 +303,27 @@ impl Lengths {
         }
     }
 
-    fn judge(&mut self, lost: isize, lost_bytes: isize) -> usize {
+    fn doubt(&self, lost: usize, lost_bytes: isize) -> usize {
+        if self.some == 0 || lost < LENGTH_FEW || lost >= self.n {
+            return 0;
+        }
+        let k = (63 - self.some.leading_zeros()) as usize;
+        let own = self.tells[k];
+        if own.n < LENGTH_FEW || self.passes >= own.least {
+            return 0;
+        }
+        let (most, least) = self.among(k, lost, lost_bytes);
+        if most >= 0 && least as usize == own.n {
+            return (k * LENGTH_STEP).max(1);
+        }
+        0
+    }
+
+    fn judge(&mut self, lost: isize, lost_bytes: isize) -> (usize, usize) {
         let mut vanished = 0usize;
+        let mut suspect = 0usize;
         if lost >= 0 && self.some != 0 {
+            suspect = self.doubt(lost as usize, lost_bytes);
             vanished = self.too_long(lost as usize, lost_bytes);
         }
         let mut left = self.some;
@@ -352,7 +371,7 @@ impl Lengths {
         self.some = 0;
         self.some_e = 0;
         self.n = 0;
-        vanished
+        (vanished, suspect)
     }
 
     fn among(&self, k: usize, lost: usize, lost_bytes: isize) -> (isize, isize) {
@@ -458,6 +477,71 @@ impl Lengths {
             self.drops = from;
         }
         from
+    }
+}
+
+// MARK: - Calls/Games Beside Downloads (`internal/cc/beside.go`)
+
+/// Traffic kind reported to `PathEstimator::on_send_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketKind {
+    /// Paced stream / offered traffic.
+    Offered,
+    /// Unpaced UDP datagrams (calls, games) when the tunnel does not pace them.
+    Unsaid,
+    /// Control filler (keepalives, reports, probes).
+    Filler,
+}
+
+const BESIDE_OFTEN: f64 = 15.0; // pkt/s threshold to switch startup to BESIDE_GAIN
+const BESIDE_GAIN: f64 = 2.0;
+const BESIDE_TAU_S: f64 = 1.0;
+const BESIDE_REPORTS: usize = 4;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Beside {
+    rate: f64,
+    at: Option<Instant>,
+    base: Duration,
+    over: usize,
+}
+
+impl Beside {
+    fn saw(&mut self, now: Instant) {
+        if let Some(prev) = self.at {
+            let dt = now.saturating_duration_since(prev).as_secs_f64();
+            self.rate *= (-dt / BESIDE_TAU_S).exp();
+        }
+        self.rate += 1.0;
+        self.at = Some(now);
+    }
+
+    fn lately(&self, now: Instant) -> f64 {
+        let Some(prev) = self.at else {
+            return 0.0;
+        };
+        let dt = now.saturating_duration_since(prev).as_secs_f64();
+        self.rate * (-dt / BESIDE_TAU_S).exp()
+    }
+
+    fn report(&mut self, queue: Duration, min_rtt: Duration) {
+        let thresh = min_rtt / 50 + Duration::from_millis(2);
+        if self.over == 0 {
+            self.base = queue;
+            if queue > thresh {
+                self.over = 1;
+            }
+        } else if queue > self.base + thresh {
+            self.over += 1;
+        } else {
+            self.base = queue;
+            self.over = 0;
+        }
+    }
+
+    #[inline]
+    fn full(&self) -> bool {
+        self.over >= BESIDE_REPORTS
     }
 }
 
@@ -853,7 +937,15 @@ impl Rate {
         self.cwnd_gain = BBR_HIGH_GAIN;
     }
 
-    fn on_ack(&mut self, now: Instant, delivered: u64, rs: RateSample, inflight: usize) {
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        delivered: u64,
+        rs: RateSample,
+        inflight: usize,
+        beside_active: bool,
+        beside_full: bool,
+    ) {
         if rs.out > Duration::ZERO
             && (self.round_min_rtt.is_zero() || rs.out < self.round_min_rtt)
         {
@@ -1004,6 +1096,16 @@ impl Rate {
 
         match self.mode {
             BbrMode::Startup => {
+                if beside_active && !self.hold {
+                    self.pacing_gain = BESIDE_GAIN;
+                    self.cwnd_gain = BESIDE_GAIN;
+                    if beside_full {
+                        self.filled = true;
+                    }
+                } else if !self.hold {
+                    self.pacing_gain = BBR_HIGH_GAIN;
+                    self.cwnd_gain = BBR_HIGH_GAIN;
+                }
                 if self.filled {
                     self.mode = BbrMode::Drain;
                     self.pacing_gain = 1.0 / BBR_HIGH_GAIN;
@@ -1857,6 +1959,8 @@ pub struct Sample {
     pub rtt: Duration,
     pub queue: Duration,
     pub vanished: usize,
+    pub suspect: usize,
+    pub drops: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2017,9 +2121,13 @@ struct EstimatorState {
     fated: u64,
     lost: u64,
     late: u64,
-    lengths: Lengths,
+    lengths: Option<Box<Lengths>>,
+    longest: usize,
+    beside: Beside,
+    last_send_inst: Option<Instant>,
     went_at_us: i64,
     vanished: usize,
+    suspect: usize,
     rate: Rate,
     held_at: Option<Instant>,
 
@@ -2063,8 +2171,10 @@ impl Default for PathEstimator {
 }
 
 impl PathEstimator {
+    pub const SEND_LEAST: usize = 64;
     pub const SEND_RING: usize = 1 << 14; // 16384
     pub const MAX_SEND_RING: usize = 1 << 16; // 65536
+    pub const REST_AFTER: Duration = Duration::from_secs(5);
 
     pub fn new() -> Self {
         Self::new_with_epoch(None)
@@ -2095,9 +2205,13 @@ impl PathEstimator {
                 fated: 0,
                 lost: 0,
                 late: 0,
-                lengths: Lengths::default(),
+                lengths: None,
+                longest: 0,
+                beside: Beside::default(),
+                last_send_inst: None,
                 went_at_us: 0,
                 vanished: 0,
+                suspect: 0,
                 rate: Rate::new(1200),
                 held_at: None,
                 epoch,
@@ -2147,19 +2261,72 @@ impl PathEstimator {
         }
     }
 
+    /// Sets the maximum wire length considered valid for loss statistics (`cc.Estimator.Longest`).
+    /// Packets larger than `n` are excluded from loss stats so PMTU blackholes do not poison CC.
+    pub fn longest(&self, n: usize) {
+        let mut st = self.state.lock();
+        st.longest = n;
+    }
+
+    /// Reclaims send/tag ring memory after `REST_AFTER` (5s) idle (`cc.Estimator.Rest`).
+    pub fn rest(&self, now: Instant) -> bool {
+        let mut st = self.state.lock();
+        if st.sent.is_empty() && st.lengths.is_none() {
+            return false;
+        }
+        if st.sum != st.ack_sum {
+            return false;
+        }
+        let last_act = match (st.heard, st.last_send_inst) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if last_act.is_some_and(|t| now.saturating_duration_since(t) < Self::REST_AFTER) {
+            return false;
+        }
+        st.sent = Vec::new();
+        st.tags = Vec::new();
+        st.tag = SentTag::default();
+        st.retag = true;
+        st.lengths = None;
+        true
+    }
+
     pub fn on_send(&self, ctr: u64, bytes: usize, now: Instant, filler: bool) {
+        self.on_send_kind(
+            ctr,
+            bytes,
+            now,
+            if filler {
+                PacketKind::Filler
+            } else {
+                PacketKind::Offered
+            },
+        );
+    }
+
+    pub fn on_send_kind(&self, ctr: u64, bytes: usize, now: Instant, kind: PacketKind) {
         let mut st = self.state.lock();
         self.bump();
         let epoch = *st.epoch.get_or_insert(now);
+        st.last_send_inst = Some(now);
         if st.sent.is_empty() {
-            st.sent.resize(Self::SEND_RING, SendInfo::default());
-            st.tags.resize(Self::SEND_RING / TAG_SHARE, SentTag::default());
+            st.sent.resize(Self::SEND_LEAST, SendInfo::default());
+            st.tags.resize(Self::SEND_LEAST / TAG_SHARE, SentTag::default());
+        }
+        let filler = kind == PacketKind::Filler;
+        if kind == PacketKind::Unsaid {
+            st.beside.saw(now);
         }
         let at_us = now.saturating_duration_since(epoch).as_micros() as i64;
         let idle = st.sum == st.ack_sum;
         let still = st.rate.still.is_some_and(|s| now < s);
-        let limited =
-            filler || st.limited_until > 0 || st.rate.mode == BbrMode::ProbeRtt || still;
+        let unsaid_limited = kind == PacketKind::Unsaid && !st.beside.full();
+        let limited = filler
+            || unsaid_limited
+            || st.limited_until > 0
+            || st.rate.mode == BbrMode::ProbeRtt
+            || still;
         let (mut phase, cycle) = if filler {
             (st.rate.phase(true), 0u8)
         } else {
@@ -2230,9 +2397,10 @@ impl PathEstimator {
 
         let mut idx = (ctr as usize) & (st.sent.len() - 1);
         let inflight = st.sum.saturating_sub(st.ack_sum) as usize;
+        let can_grow = st.sent.len() < Self::SEND_RING || inflight <= 2 * st.rate.cwnd();
         if st.sent[idx].set
             && st.sent[idx].sum > st.ack_sum
-            && inflight <= 2 * st.rate.cwnd()
+            && can_grow
             && st.sent.len() < Self::MAX_SEND_RING
         {
             Self::lengthen_locked(&mut st);
@@ -2359,6 +2527,8 @@ impl PathEstimator {
                     };
                     rs.out = least + sample.queue;
                     rs.queue = sample.queue;
+                    let min_rtt_for_beside = st.rate.min_rtt;
+                    st.beside.report(sample.queue, min_rtt_for_beside);
                     st.rate.cr_rtt(rs.out);
                 }
             }
@@ -2411,12 +2581,20 @@ impl PathEstimator {
             if sent > 0 {
                 Self::decay_loss_locked(&mut st, now);
                 let recv = a.packets.saturating_sub(st.last.packets);
-                st.loss_sent += sent as f64;
-                st.loss_counted += sent as f64;
-                st.loss_recv += recv as f64;
-                let own = Self::span_locked(&mut st, a);
+                let (own, excluded) = Self::span_locked(&mut st, a);
+                let eff_sent = sent.saturating_sub(excluded);
+                let eff_recv = recv.min(eff_sent);
+                st.loss_sent += eff_sent as f64;
+                st.loss_counted += eff_sent as f64;
+                st.loss_recv += eff_recv as f64;
                 sample.vanished = st.vanished;
-                let got = own * (recv as f64) / (sent as f64);
+                sample.drops = st.vanished;
+                sample.suspect = st.suspect;
+                let got = if eff_sent > 0 {
+                    own * (eff_recv as f64) / (eff_sent as f64)
+                } else {
+                    0.0
+                };
                 st.own_sent += own;
                 st.own_recv += got;
                 st.own_fated += own;
@@ -2426,7 +2604,17 @@ impl PathEstimator {
                     sm.recv += got;
                 }
             } else {
-                st.late = st.late.wrapping_add(a.packets.saturating_sub(st.last.packets));
+                // PR #29: credit late packets back to loss_recv, own_recv, and since[].recv.
+                let late = a.packets.saturating_sub(st.last.packets);
+                if late > 0 {
+                    st.late = st.late.wrapping_add(late);
+                    let lf = late as f64;
+                    st.loss_recv = (st.loss_recv + lf).min(st.loss_sent);
+                    st.own_recv = (st.own_recv + lf).min(st.own_sent);
+                    for sm in &mut st.since {
+                        sm.recv = (sm.recv + lf).min(sm.sent);
+                    }
+                }
             }
         } else {
             Self::decay_loss_locked(&mut st, now);
@@ -2450,30 +2638,33 @@ impl PathEstimator {
         st.retag = true;
         if advanced {
             let inflight = st.sum.saturating_sub(st.ack_sum) as usize;
-            st.rate.on_ack(now, a.bytes, rs, inflight);
+            let beside_active = st.beside.lately(now) >= BESIDE_OFTEN;
+            let beside_full = st.beside.full();
+            st.rate
+                .on_ack(now, a.bytes, rs, inflight, beside_active, beside_full);
         }
         sample
     }
 
-    fn span_locked(st: &mut EstimatorState, a: AckReport) -> f64 {
+    fn span_locked(st: &mut EstimatorState, a: AckReport) -> (f64, u64) {
         let mut from = st.last.number;
         let to = a.number;
         let sent = to.saturating_sub(from);
         if sent == 0 {
-            return 0.0;
+            return (0.0, 0);
         }
         let owed = st.late;
         let got = a.packets.saturating_sub(st.last.packets).saturating_add(st.late);
         let arrived = got.min(sent);
         st.late = got - arrived;
         st.vanished = 0;
-        st.fated = st.fated.wrapping_add(sent);
-        st.lost = st.lost.wrapping_add(sent - arrived);
-        let share = (arrived as f64) / (sent as f64);
+        st.suspect = 0;
 
         let mut own = sent as f64;
         if st.sent.is_empty() {
-            return own;
+            st.fated = st.fated.wrapping_add(sent);
+            st.lost = st.lost.wrapping_add(sent - arrived);
+            return (own, 0);
         }
         let ring = st.sent.len() as u64;
         if sent > ring {
@@ -2488,7 +2679,10 @@ impl PathEstimator {
         } else {
             -1
         };
+        let lengths = st.lengths.get_or_insert_with(|| Box::new(Lengths::default()));
+        let longest = st.longest;
         let mut known = 0u64;
+        let mut excluded = 0u64;
         let mut total_bytes = 0usize;
         let mut kinds: Vec<(u8, u8, f64)> = Vec::with_capacity(8);
         for n in (from + 1)..=to {
@@ -2497,9 +2691,15 @@ impl PathEstimator {
             if !si.set || si.ctr != ctr {
                 continue;
             }
-            st.lengths.add(si.bytes as usize, si.at_us <= told_us);
             known += 1;
             total_bytes += si.bytes as usize;
+            let oversized = longest > 0 && (si.bytes as usize) > longest;
+            if oversized {
+                excluded += 1;
+                own = (own - 1.0).max(0.0);
+                continue;
+            }
+            lengths.add(si.bytes as usize, si.at_us <= told_us);
             let (phase, cycle) = if let Some(g) = Self::tag_of(&st.tags, si.tag) {
                 if g.pushed {
                     own = (own - 1.0).max(0.0);
@@ -2516,16 +2716,27 @@ impl PathEstimator {
             }
             kinds.push((phase, cycle, si.bytes as f64));
         }
+        let eff_sent = sent.saturating_sub(excluded);
+        let eff_arrived = arrived.min(eff_sent);
+        st.fated = st.fated.wrapping_add(eff_sent);
+        st.lost = st.lost.wrapping_add(eff_sent - eff_arrived);
+        let share = if eff_sent > 0 {
+            (eff_arrived as f64) / (eff_sent as f64)
+        } else {
+            1.0
+        };
         let lost_bytes = (total_bytes as isize) - (a.bytes.saturating_sub(st.last.bytes) as isize);
         let mut lost: isize = -1;
-        if known == sent && owed == 0 {
+        if known == sent && owed == 0 && excluded == 0 {
             if got <= sent {
                 lost = (sent - got) as isize;
             } else if got == sent + 1 && lost_bytes < 0 {
-                st.lengths.came((-lost_bytes) as usize);
+                lengths.came((-lost_bytes) as usize);
             }
         }
-        st.vanished = st.lengths.judge(lost, lost_bytes);
+        let (vanished, suspect) = lengths.judge(lost, lost_bytes);
+        st.vanished = vanished;
+        st.suspect = suspect;
         for (phase, cycle, bytes) in kinds {
             let delivered = bytes * share;
             let lost_b = bytes - delivered;
@@ -2535,7 +2746,7 @@ impl PathEstimator {
                 st.rate.cr_fate(delivered, lost_b);
             }
         }
-        own
+        (own, excluded)
     }
 
     fn decay_loss_locked(st: &mut EstimatorState, now: Instant) {
@@ -2594,8 +2805,8 @@ impl PathEstimator {
             lost: st.lost,
             own_fated: st.own_fated,
             own_lost: st.own_lost,
-            passes: st.lengths.passes,
-            drops: st.lengths.drops,
+            passes: st.lengths.as_ref().map_or(0, |l| l.passes),
+            drops: st.lengths.as_ref().map_or(0, |l| l.drops),
             mode: r.mode.as_str(),
             round: r.round,
             filled: r.filled,
@@ -3071,7 +3282,14 @@ mod tests {
         r.top_open = false;
 
         // With 200_000 B in flight (> raw BDP 100_000 B, <= scaled 333_333 B), Drain MUST exit to ProbeBw!
-        r.on_ack(t0 + Duration::from_millis(100), 100_000, RateSample::default(), 200_000);
+        r.on_ack(
+            t0 + Duration::from_millis(100),
+            100_000,
+            RateSample::default(),
+            200_000,
+            false,
+            false,
+        );
         assert_eq!(r.mode, BbrMode::ProbeBw);
     }
 
@@ -3119,7 +3337,7 @@ mod tests {
                 l.add(300, false);
                 l.add(1300, false);
             }
-            let v = l.judge(5, 5 * 1300);
+            let (v, _suspect) = l.judge(5, 5 * 1300);
             if v > 0 {
                 vanished = v;
             }

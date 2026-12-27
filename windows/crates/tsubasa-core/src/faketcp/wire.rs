@@ -23,9 +23,11 @@ pub const TCP_HDR_LEN: usize = 20;
 pub const HDR_OVERHEAD: usize = IPV4_HDR_LEN + TCP_HDR_LEN; // 40 (+12 vs IPv4+UDP)
 pub const HDR_OVERHEAD_V6: usize = IPV6_HDR_LEN + TCP_HDR_LEN; // 60 (+12 vs IPv6+UDP)
 pub const MAX_PAYLOAD: usize = 0xFFFF - HDR_OVERHEAD; // 65495
+pub const AGAIN_MOST: usize = 1400;
 
 const MSS_V4: u16 = 1460;
 const MSS_V6: u16 = 1440;
+const MIN_MSS: u16 = 536;
 const SYN_WINDOW: u16 = 64240;
 
 const DIALER_TTL: u8 = 128;
@@ -323,6 +325,7 @@ pub fn parse_packet(b: &[u8]) -> Result<FakeTcpSegment, FakeTcpError> {
 
 #[derive(Clone, Copy)]
 struct Offer {
+    mss: u16,
     scale: i8, // -1 = none
     sack: bool,
     ts: bool,
@@ -330,6 +333,7 @@ struct Offer {
 
 fn parse_offer(opts: &[u8]) -> Offer {
     let mut o = Offer {
+        mss: 0,
         scale: -1,
         sack: false,
         ts: false,
@@ -351,7 +355,9 @@ fn parse_offer(opts: &[u8]) -> Offer {
         if n < 2 || i + n > opts.len() {
             break;
         }
-        if kind == 3 && n == 3 {
+        if kind == 2 && n == 4 {
+            o.mss = u16::from_be_bytes([opts[i + 2], opts[i + 3]]);
+        } else if kind == 3 && n == 3 {
             o.scale = opts[i + 2].min(14) as i8;
         } else if kind == 4 && n == 2 {
             o.sack = true;
@@ -377,6 +383,13 @@ struct EndpointInner {
     snd_seq: u32,
     rcv_seq: u32,
     syn_seq: u32,
+    first_rcv: u32,
+    mss: u16,
+    most: usize,
+    no: bool,
+    ahead: bool,
+    syn_sent_at: Option<Instant>,
+    rtt: Duration,
     peer: Offer,
     win: u32,
     unread: u32,
@@ -405,10 +418,13 @@ impl FakeTcpEndpoint {
         isn: u32,
         is_server: bool,
     ) -> Self {
+        let local_ip = local_ip.into();
+        let remote_ip = remote_ip.into();
+        let default_mss = if local_ip.is_ipv6() { MSS_V6 } else { MSS_V4 };
         let label = ((isn.wrapping_mul(2_654_435_769)) >> 12) | 1;
         Self {
-            local_ip: local_ip.into(),
-            remote_ip: remote_ip.into(),
+            local_ip,
+            remote_ip,
             local_port,
             remote_port,
             is_server,
@@ -417,7 +433,15 @@ impl FakeTcpEndpoint {
                 snd_seq: isn,
                 rcv_seq: 0,
                 syn_seq: isn,
+                first_rcv: 0,
+                mss: default_mss,
+                most: default_mss as usize,
+                no: false,
+                ahead: false,
+                syn_sent_at: None,
+                rtt: Duration::ZERO,
                 peer: Offer {
+                    mss: 0,
                     scale: -1,
                     sack: false,
                     ts: false,
@@ -432,7 +456,7 @@ impl FakeTcpEndpoint {
     }
 
     #[inline]
-    fn mss(&self) -> u16 {
+    fn default_mss(&self) -> u16 {
         if self.local_ip.is_ipv6() {
             MSS_V6
         } else {
@@ -440,8 +464,63 @@ impl FakeTcpEndpoint {
         }
     }
 
+    /// Configures dynamic local MSS derived from OS route/interface MTU (`faketcp/dial.go:mssIn`).
+    pub fn set_mtu(&self, mtu: usize) {
+        let hdr = if self.local_ip.is_ipv6() {
+            HDR_OVERHEAD_V6
+        } else {
+            HDR_OVERHEAD
+        };
+        if mtu <= hdr + MIN_MSS as usize {
+            return;
+        }
+        let mss = ((mtu - hdr).min(self.default_mss() as usize) as u16).max(MIN_MSS);
+        let mut st = self.inner.lock();
+        st.mss = mss;
+        st.most = (mss as usize).min(if st.peer.mss >= MIN_MSS {
+            st.peer.mss as usize
+        } else {
+            mss as usize
+        });
+    }
+
+    #[inline]
+    pub fn most(&self) -> usize {
+        self.inner.lock().most
+    }
+
+    #[inline]
+    pub fn rtt(&self) -> Duration {
+        self.inner.lock().rtt
+    }
+
+    /// `v313` RTT-adaptive Fake-TCP handshake retransmit delay: `min(most, 2*RTT + 20ms)`.
+    pub fn due_again(&self, most: Duration) -> Duration {
+        let rtt = self.rtt();
+        if rtt.is_zero() {
+            most
+        } else {
+            most.min(rtt * 2 + Duration::from_millis(20))
+        }
+    }
+
+    /// Reports whether the peer sent a valid RST in `SynSent` (server restarting / port closed).
+    #[inline]
+    pub fn refused(&self) -> bool {
+        self.inner.lock().no
+    }
+
+    /// Reports (and clears) whether a server segment arrived ahead of `first_rcv` (`faketcp.Ahead`).
+    #[inline]
+    pub fn take_ahead(&self) -> bool {
+        let mut st = self.inner.lock();
+        let a = st.ahead;
+        st.ahead = false;
+        a
+    }
+
     fn syn_options(&self, st: &EndpointInner) -> Vec<u8> {
-        let mss = self.mss();
+        let mss = st.mss;
         if !self.is_server {
             // Windows desktop SYN options: MSS, NOP, WScale=8, NOP, NOP, SACKPerm (12B)
             return vec![
@@ -537,7 +616,14 @@ impl FakeTcpEndpoint {
         }
     }
 
-    fn make_seg(&self, st: &mut EndpointInner, flags: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    fn make_seg_at(
+        &self,
+        st: &mut EndpointInner,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
         let window = self.window_field(st, flags);
         let id = self.ident(st, flags);
         let options = if (flags & FLAG_SYN) != 0 {
@@ -560,8 +646,8 @@ impl FakeTcpEndpoint {
             dst_addr: Some(self.remote_ip),
             src_port: self.local_port,
             dst_port: self.remote_port,
-            seq: st.snd_seq,
-            ack: st.rcv_seq,
+            seq,
+            ack,
             flags,
             payload: payload.to_vec(),
             options,
@@ -570,6 +656,12 @@ impl FakeTcpEndpoint {
             label: st.label,
             ttl: self.ttl(),
         })
+    }
+
+    fn make_seg(&self, st: &mut EndpointInner, flags: u8, payload: &[u8]) -> Option<Vec<u8>> {
+        let seq = st.snd_seq;
+        let ack = st.rcv_seq;
+        self.make_seg_at(st, seq, ack, flags, payload)
     }
 
     /// Dialer: emits a SYN segment while not yet established/closed (idempotent for retries).
@@ -583,7 +675,75 @@ impl FakeTcpEndpoint {
         }
         st.st = ConnState::SynSent;
         st.snd_seq = st.syn_seq;
+        if st.syn_sent_at.is_none() {
+            st.syn_sent_at = Some(Instant::now());
+        }
         self.make_seg(&mut st, FLAG_SYN, &[])
+    }
+
+    /// `v313` segmented send (`faketcp.Conn.Say`): splits `data` at negotiated path MSS (`st.most`)
+    /// with `FLAG_ACK` on interior segments and `FLAG_PSH | FLAG_ACK` ONLY on the final segment.
+    pub fn say(&self, data: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let mut st = self.inner.lock();
+        if st.st != ConnState::Estab || data.is_empty() {
+            return None;
+        }
+        let chunk_sz = st.most.max(MIN_MSS as usize);
+        let chunks: Vec<&[u8]> = data.chunks(chunk_sz).collect();
+        let last = chunks.len() - 1;
+        let mut out = Vec::with_capacity(chunks.len());
+        for (i, c) in chunks.into_iter().enumerate() {
+            let flags = if i == last {
+                FLAG_PSH | FLAG_ACK
+            } else {
+                FLAG_ACK
+            };
+            let pkt = self.make_seg(&mut st, flags, c)?;
+            st.snd_seq = st.snd_seq.wrapping_add(c.len() as u32);
+            out.push(pkt);
+        }
+        Some(out)
+    }
+
+    /// `v313` hello retransmission (`faketcp.Conn.Again`): resends `data` from `syn_seq + 1` at
+    /// `st.most`, and on `try_num >= 2` (if `st.most != AGAIN_MOST`) also emits at `AGAIN_MOST = 1400`.
+    pub fn again(&self, data: &[u8], try_num: usize) -> Option<Vec<Vec<u8>>> {
+        let mut st = self.inner.lock();
+        if st.st != ConnState::Estab || data.is_empty() {
+            return None;
+        }
+        let base_seq = st.syn_seq.wrapping_add(1);
+        let mut sizes = vec![st.most.max(MIN_MSS as usize)];
+        if try_num >= 2 && sizes[0] != AGAIN_MOST {
+            sizes.push(AGAIN_MOST);
+        }
+        let mut out = Vec::new();
+        for chunk_sz in sizes {
+            let chunks: Vec<&[u8]> = data.chunks(chunk_sz).collect();
+            let last = chunks.len() - 1;
+            let mut seq = base_seq;
+            for (i, c) in chunks.into_iter().enumerate() {
+                let flags = if i == last {
+                    FLAG_PSH | FLAG_ACK
+                } else {
+                    FLAG_ACK
+                };
+                let ack = st.rcv_seq;
+                let pkt = self.make_seg_at(&mut st, seq, ack, flags, c)?;
+                seq = seq.wrapping_add(c.len() as u32);
+                out.push(pkt);
+            }
+        }
+        Some(out)
+    }
+
+    /// `v313` pure TCP ACK covering all received server bytes (`faketcp.Conn.Arrived`).
+    pub fn arrived_ack(&self) -> Option<Vec<u8>> {
+        let mut st = self.inner.lock();
+        if st.st != ConnState::Estab {
+            return None;
+        }
+        self.make_seg(&mut st, FLAG_ACK, &[])
     }
 
     pub fn established(&self) -> bool {
@@ -669,11 +829,30 @@ impl FakeTcpEndpoint {
             && (s.flags & FLAG_ACK) != 0
         {
             st.peer = parse_offer(&s.options);
+            if st.peer.mss >= MIN_MSS {
+                st.most = (st.mss as usize).min(st.peer.mss as usize);
+            }
+            if let Some(sent_at) = st.syn_sent_at {
+                st.rtt = Instant::now().saturating_duration_since(sent_at);
+            }
             st.rcv_seq = s.seq.wrapping_add(1);
+            st.first_rcv = st.rcv_seq;
             st.snd_seq = st.syn_seq.wrapping_add(1);
+            st.no = false;
             st.st = ConnState::Estab;
             let ack = self.make_seg(&mut st, FLAG_ACK, &[]);
             return (ack.into_iter().collect(), Vec::new());
+        }
+
+        // v313 §5.4: stray ACK (without SYN) in SynSent with wrong ack -> RFC 5961 RST(seq=s.ack, ack=0).
+        if !self.is_server
+            && st.st == ConnState::SynSent
+            && (s.flags & FLAG_ACK) != 0
+            && (s.flags & FLAG_SYN) == 0
+            && s.ack != st.syn_seq.wrapping_add(1)
+        {
+            let rst = self.make_seg_at(&mut st, s.ack, 0, FLAG_RST, &[]);
+            return (rst.into_iter().collect(), Vec::new());
         }
 
         if self.is_server && st.st == ConnState::SynRcvd && (s.flags & FLAG_ACK) != 0 {
@@ -682,8 +861,16 @@ impl FakeTcpEndpoint {
         if st.st != ConnState::Estab {
             return (Vec::new(), Vec::new());
         }
+        // v313 §5.4: stray SYN in Estab -> reply with ACK.
+        if (s.flags & FLAG_SYN) != 0 {
+            let ack = self.make_seg(&mut st, FLAG_ACK, &[]);
+            return (ack.into_iter().collect(), Vec::new());
+        }
         let mut deliver = Vec::new();
         if !s.payload.is_empty() {
+            if !self.is_server && st.rcv_seq == st.first_rcv && s.seq != st.first_rcv {
+                st.ahead = true;
+            }
             let end = s.seq.wrapping_add(s.payload.len() as u32);
             if (end.wrapping_sub(st.rcv_seq) as i32) > 0 {
                 st.rcv_seq = end;
@@ -695,11 +882,13 @@ impl FakeTcpEndpoint {
     }
 
     /// RFC 5961 RST resistance (`conn.go:onReset`).
+    /// v313 §5.4: in `SynSent`, marks `no = true` WITHOUT closing so `Dial()` keeps retrying SYNs
+    /// while a restarting server comes back up (<1s recovery).
     fn on_reset(&self, st: &mut EndpointInner, s: &FakeTcpSegment) -> Vec<Vec<u8>> {
         match st.st {
             ConnState::SynSent => {
                 if (s.flags & FLAG_ACK) != 0 && s.ack == st.syn_seq.wrapping_add(1) {
-                    st.st = ConnState::Closed;
+                    st.no = true;
                 }
             }
             ConnState::SynRcvd => {

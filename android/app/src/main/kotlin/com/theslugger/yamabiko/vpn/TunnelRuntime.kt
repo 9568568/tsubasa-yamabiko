@@ -1,5 +1,6 @@
 package com.theslugger.yamabiko.vpn
 
+import com.theslugger.tsubasa.mesh.runtime.MeshSnapshot
 import com.theslugger.tsubasa.transport.LogsSnapshot
 import com.theslugger.tsubasa.transport.TelemetrySnapshot
 import com.theslugger.yamabiko.model.ScorecardSample
@@ -25,7 +26,9 @@ data class RuntimeUiState(
     val currentUpMbps: Double = 0.0,
     val logs: LogsSnapshot = LogsSnapshot(),
     val lastError: String? = null,
-    val rootAvailable: Boolean = false
+    val rootAvailable: Boolean = false,
+    val mesh: MeshSnapshot = MeshSnapshot(),
+    val meshOnlyVpn: Boolean = false
 )
 
 /** Process-wide live tunnel state shared between `YamabikoVpnService`, `YamabikoTileService`, and Compose UI. */
@@ -41,6 +44,14 @@ object TunnelRuntime {
 
     fun setRootAvailable(avail: Boolean) {
         _state.value = _state.value.copy(rootAvailable = avail)
+    }
+
+    fun onMeshSnapshot(snap: MeshSnapshot) {
+        _state.value = _state.value.copy(mesh = snap)
+    }
+
+    fun setMeshOnlyVpn(meshOnly: Boolean) {
+        _state.value = _state.value.copy(meshOnlyVpn = meshOnly)
     }
 
     fun setError(msg: String?) {

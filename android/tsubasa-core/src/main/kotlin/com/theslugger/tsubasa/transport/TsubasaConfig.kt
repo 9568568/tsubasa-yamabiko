@@ -25,9 +25,10 @@ data class TunnelConfig(
     @SerialName("port_hop_interval") val portHopInterval: String = "120s",
     val paths: Int = 4,
     @SerialName("obfs_enabled") val obfsEnabled: Boolean = true,
-    @SerialName("obfs_prefix") val obfsPrefix: String = "quic",
+    @SerialName("obfs_prefix") val obfsPrefix: String = "",
     val look: String = "",
     @SerialName("look_name") val lookName: String = "",
+    val hello: String = "",
     @SerialName("pq_enabled") val pqEnabled: Boolean = true,
     @SerialName("fec_enabled") val fecEnabled: Boolean = true,
     @SerialName("fec_gen") val fecGen: Int = 16,
@@ -49,7 +50,7 @@ data class TunnelConfig(
         "TunnelConfig(name=$name, server=$server, pskHex=***, tunAddr=$tunAddr, " +
             "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
             "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
-            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, " +
+            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, hello=$hello, " +
             "pqEnabled=$pqEnabled, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecMax=$fecMax, fecTarget=$fecTarget, " +
             "fecHARQ=$fecHARQ, reorder=$reorder, keepalive=$keepalive, dns=$dns, " +

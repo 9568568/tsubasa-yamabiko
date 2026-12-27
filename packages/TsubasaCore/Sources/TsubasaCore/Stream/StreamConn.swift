@@ -75,6 +75,16 @@ public struct StreamConfig: Sendable {
     public static let iosDefaultMaxRecvSets: Int = 512
     public static let macDefaultMaxRecvSpan: Int = 1 << 18
     public static let macDefaultMaxRecvSets: Int = 1 << 12
+    /// Byte-bounded datagram receive queue ceilings (`CapDatagramPacket`, v313.05).
+    /// iOS strictly capped to preserve the 50 MiB NEPacketTunnelProvider Jetsam ceiling!
+    public static let iosMaxDatagramsInBytes: Int = 512 << 10   // 512 KiB once readDatagram() called
+    public static let iosMaxDatagramsYetBytes: Int = 64 << 10   // 64 KiB before first readDatagram()
+    public static let macMaxDatagramsInBytes: Int = 4 << 20     // 4 MiB (Go desktop parity)
+    public static let macMaxDatagramsYetBytes: Int = 128 << 10  // 128 KiB before first readDatagram()
+    /// Stream idle timeouts (`CapWaits`, bit 18, v313.05).
+    public static let idleTimeoutWaitsSeconds: Double = 24.0 * 3600.0
+    public static let idleTimeoutDefaultSeconds: Double = 120.0
+    public static let restAfterSeconds: Double = 1.0
 
     public var client: Bool
     /// Transmits one stream packet; `filler` is true for reports/pings/window-updates carrying no user payload.
@@ -97,6 +107,15 @@ public struct StreamConfig: Sendable {
     public var reads312: (@Sendable () -> Bool)?
     /// Called immediately before `maxPacket()` when a stream report is due (`again` = repeating with no new arrivals).
     public var reporting: (@Sendable (Bool) -> Void)?
+    /// Bytes owed for tunnel-layer `FieldReport` TLVs (`link.owedBytes()`, v313.05).
+    /// Reserved once per send turn on the first cuttable data packet.
+    public var owed: (@Sendable () -> Int)?
+    /// Direct tunnel-packet datagram sender (`CapDatagramPacket`, bit 19, v313.05).
+    /// When set, `TsubasaStream.sendDatagram` sends `[0x01|token|stream_uvarint|payload]` directly
+    /// over tunnel DATA/SOURCE frames instead of `fDatagram (0x0A)` inside `TypeStream`.
+    public var sendDatagramPacket: (@Sendable (_ streamID: UInt64, _ payload: Data) -> Bool)?
+    /// Optional maximum datagram payload size override when `sendDatagramPacket` is active.
+    public var maxDatagramPacket: (@Sendable () -> Int)?
     public var maxPacket: @Sendable () -> Int
     public var resume: CCResume?
     public var streamWindow: UInt64
@@ -105,6 +124,8 @@ public struct StreamConfig: Sendable {
     public var maxRecvSpan: Int
     public var maxRecvSets: Int
     public var maxStreams: Int
+    public var maxDatagramsInBytes: Int
+    public var maxDatagramsYetBytes: Int
     public var maxAckDelaySeconds: Double
     public var initialRTTSeconds: Double
     public var initialMSS: Int
@@ -125,6 +146,9 @@ public struct StreamConfig: Sendable {
         reads310: (@Sendable () -> Bool)? = nil,
         reads312: (@Sendable () -> Bool)? = nil,
         reporting: (@Sendable (Bool) -> Void)? = nil,
+        owed: (@Sendable () -> Int)? = nil,
+        sendDatagramPacket: (@Sendable (_ streamID: UInt64, _ payload: Data) -> Bool)? = nil,
+        maxDatagramPacket: (@Sendable () -> Int)? = nil,
         maxPacket: @escaping @Sendable () -> Int,
         resume: CCResume? = nil,
         streamWindow: UInt64? = nil,
@@ -133,6 +157,8 @@ public struct StreamConfig: Sendable {
         maxRecvSpan: Int? = nil,
         maxRecvSets: Int? = nil,
         maxStreams: Int? = nil,
+        maxDatagramsInBytes: Int? = nil,
+        maxDatagramsYetBytes: Int? = nil,
         initialRTTSeconds: Double = 0.250,
         initialMSS: Int = 1200,
         tailRepair: Bool = true,
@@ -158,11 +184,14 @@ public struct StreamConfig: Sendable {
         self.reads310 = reads310
         self.reads312 = reads312
         self.reporting = reporting
+        self.owed = owed
+        self.sendDatagramPacket = sendDatagramPacket
+        self.maxDatagramPacket = maxDatagramPacket
         self.maxPacket = maxPacket
         self.resume = resume
         // Keep iOS safely under the 50 MiB NEPacketTunnelProvider Jetsam ceiling:
-        // 6 MiB connWindow / 4 MiB streamWindow / 32768 maxRecvSpan / 512 maxRecvSets / 1 MiB sendBuffer.
-        // On macOS v312.25: 32 MiB connWindow / 16 MiB streamWindow / 262144 maxRecvSpan / 4096 maxRecvSets.
+        // 6 MiB connWindow / 4 MiB streamWindow / 32768 maxRecvSpan / 512 maxRecvSets / 1 MiB sendBuffer / 512 KiB dgram rx.
+        // On macOS v313.05: 32 MiB connWindow / 16 MiB streamWindow / 262144 maxRecvSpan / 4096 maxRecvSets / 4 MiB dgram rx.
         #if os(iOS)
         self.connWindow = connWindow ?? Self.iosDefaultConnWindow
         self.streamWindow = streamWindow ?? Self.iosDefaultStreamWindow
@@ -171,6 +200,8 @@ public struct StreamConfig: Sendable {
         self.sendBuffer = sendBuffer ?? (1 << 20)
         self.keepaliveSeconds = keepaliveSeconds ?? 25.0
         self.maxStreams = max(1, maxStreams ?? 1024)
+        self.maxDatagramsInBytes = maxDatagramsInBytes ?? Self.iosMaxDatagramsInBytes
+        self.maxDatagramsYetBytes = maxDatagramsYetBytes ?? Self.iosMaxDatagramsYetBytes
         #else
         let effConnWin = connWindow ?? Self.protocolInitialConnWindow
         self.connWindow = effConnWin
@@ -180,6 +211,8 @@ public struct StreamConfig: Sendable {
         self.sendBuffer = sendBuffer ?? (8 << 20)
         self.keepaliveSeconds = keepaliveSeconds ?? 20.0
         self.maxStreams = max(1, maxStreams ?? 4096)
+        self.maxDatagramsInBytes = maxDatagramsInBytes ?? Self.macMaxDatagramsInBytes
+        self.maxDatagramsYetBytes = maxDatagramsYetBytes ?? Self.macMaxDatagramsYetBytes
         #endif
         self.maxAckDelaySeconds = 0.005
         self.initialRTTSeconds = rttSeed
@@ -219,6 +252,8 @@ public final class TsubasaStream: @unchecked Sendable {
     private let sendBufferLimit: Int
     private let streamWindowLimit: UInt64
     private let initialMSS: Int
+    private let maxDatagramsInBytes: Int
+    private let maxDatagramsYetBytes: Int
 
     var remoteAddr: String
     var accepted: Bool = false
@@ -257,6 +292,8 @@ public final class TsubasaStream: @unchecked Sendable {
     var finRecv: Bool = false
     var recvFinOff: UInt64 = 0
     private var datagramsIn: [Data] = []
+    private var datagramsInBytes: Int = 0
+    private var dgRead: Bool = false
 
     // Terminal state (guarded by `cond`)
     var resetSent: Bool = false
@@ -290,6 +327,8 @@ public final class TsubasaStream: @unchecked Sendable {
         self.sendBufferLimit = conn.cfg.sendBuffer
         self.streamWindowLimit = conn.cfg.streamWindow
         self.initialMSS = conn.cfg.initialMSS
+        self.maxDatagramsInBytes = conn.cfg.maxDatagramsInBytes
+        self.maxDatagramsYetBytes = conn.cfg.maxDatagramsYetBytes
         self.peerMax = initialPeerWindow
         self.recvMax = conn.cfg.streamWindow
         self.step = max(conn.cfg.connWindow / StreamConn.creditStep, 1)
@@ -431,15 +470,24 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.unlock()
         if let err { throw err }
         if gone { throw StreamError.closed }
+        if let direct = c.cfg.sendDatagramPacket {
+            if !direct(id, data) {
+                throw StreamError.closed
+            }
+            c.recordDirectDatagramSent()
+            return
+        }
         try c.enqueueDatagram(stream: self, payload: data)
     }
 
     public func readDatagram(timeoutSeconds: Double? = nil) throws -> Data {
         let deadline: Date? = timeoutSeconds.map { Date().addingTimeInterval($0) }
         cond.lock()
+        dgRead = true
         while true {
             if !datagramsIn.isEmpty {
                 let d = datagramsIn.removeFirst()
+                datagramsInBytes = max(0, datagramsInBytes - d.count)
                 cond.unlock()
                 return d
             }
@@ -469,6 +517,13 @@ public final class TsubasaStream: @unchecked Sendable {
                 waiterCount -= 1
             }
         }
+    }
+
+    /// Current buffered inbound datagram bytes on this stream (for testing/telemetry).
+    public var bufferedDatagramBytes: Int {
+        cond.lock()
+        defer { cond.unlock() }
+        return datagramsInBytes
     }
 
     // MARK: - Non-Blocking API (LocalTCPBridge)
@@ -596,6 +651,7 @@ public final class TsubasaStream: @unchecked Sendable {
         segs.removeAll(keepingCapacity: false)
         segBytes = 0
         datagramsIn.removeAll(keepingCapacity: false)
+        datagramsInBytes = 0
         observer = nil
         signalWaitersLocked()
         let targetConn = conn
@@ -661,9 +717,9 @@ public final class TsubasaStream: @unchecked Sendable {
     func announceOpenIfNeeded(addr newAddr: String) -> Bool {
         cond.lock()
         defer { cond.unlock() }
-        let announce = remoteAddr.isEmpty && !accepted
+        let announce = !accepted
         remoteAddr = newAddr
-        accepted = accepted || announce
+        accepted = true
         return announce
     }
 
@@ -672,13 +728,20 @@ public final class TsubasaStream: @unchecked Sendable {
         var overrun = false
         var notify: (@Sendable () -> Void)?
         if !resetRecv && !resetSent && !readClosed {
-            if datagramsIn.count >= StreamWireConstants.maxDatagramsIn {
-                datagramsIn.removeFirst()
+            let limit = dgRead ? maxDatagramsInBytes : maxDatagramsYetBytes
+            while !datagramsIn.isEmpty && datagramsInBytes + payload.count > limit {
+                let dropped = datagramsIn.removeFirst()
+                datagramsInBytes = max(0, datagramsInBytes - dropped.count)
                 overrun = true
             }
-            datagramsIn.append(payload)
-            signalWaitersLocked()
-            notify = observer
+            if payload.count <= limit {
+                datagramsIn.append(payload)
+                datagramsInBytes += payload.count
+                signalWaitersLocked()
+                notify = observer
+            } else {
+                overrun = true
+            }
         }
         cond.unlock()
         return (overrun, notify)
@@ -808,8 +871,11 @@ public final class TsubasaStream: @unchecked Sendable {
         return sendDone && recvDone
     }
 
-    func ingestData(off: UInt64, data: Data, fin: Bool) -> (deltaHigh: UInt64, resetCode: UInt8?, notify: (@Sendable () -> Void)?, accepted: Bool) {
-        let end = off &+ UInt64(data.count)
+    func ingestData(off: UInt64, data: Data, fin: Bool, connRemaining: UInt64 = .max) -> (deltaHigh: UInt64, resetCode: UInt8?, notify: (@Sendable () -> Void)?, accepted: Bool) {
+        let (end, overflow) = off.addingReportingOverflow(UInt64(data.count))
+        if overflow {
+            return (0, StreamResetCode.flowControl, nil, false)
+        }
         cond.lock()
         if resetRecv || resetSent {
             var deltaHigh: UInt64 = 0
@@ -824,7 +890,13 @@ public final class TsubasaStream: @unchecked Sendable {
         let grace = max(StreamConfig.protocolInitialStreamWindow, streamWindowLimit) - streamWindowLimit
         if end > recvMax &+ grace {
             cond.unlock()
-            return (0, 2, nil, true)
+            return (0, StreamResetCode.flowControl, nil, false)
+        }
+        let prospectiveDelta: UInt64 = end > recvHigh ? (end - recvHigh) : 0
+        // PR #41: enforce connection-level receive window BEFORE buffering or advancing recvHigh.
+        if prospectiveDelta > connRemaining {
+            cond.unlock()
+            return (0, StreamResetCode.flowControl, nil, false)
         }
         // PR #26: always credit recvHigh/connRecvd BEFORE the readClosed reset branch so
         // trailing data after local Close() never permanently leaks connection window.
@@ -836,7 +908,7 @@ public final class TsubasaStream: @unchecked Sendable {
         if readClosed && end > recvNext && !data.isEmpty {
             writeOffLocked()
             cond.unlock()
-            return (deltaHigh, 4, nil, true) // resetStopped
+            return (deltaHigh, StreamResetCode.stopped, nil, true) // resetStopped
         }
         var delivered = false
         if end > recvNext && !data.isEmpty {
@@ -1212,6 +1284,13 @@ public final class StreamConn: @unchecked Sendable {
     }
     private var forgotten: [UInt64: GoneStream] = [:]
 
+    private struct EarlyDatagram {
+        let streamID: UInt64
+        let payload: Data
+        let at: ContinuousClock.Instant
+    }
+    private var earlyDatagrams: [EarlyDatagram] = []
+
     public init(config: StreamConfig) {
         self.cfg = config
         self.ackDelay = config.maxAckDelaySeconds
@@ -1250,9 +1329,108 @@ public final class StreamConn: @unchecked Sendable {
         step(inbound: [], kind: .timer)
     }
 
+    public var isClient: Bool { cfg.client }
     public var isClosed: Bool { sharedLock.withLock { $0.closed } }
     public var openStreamCount: Int { sharedLock.withLock { $0.streams.count } }
     public var stats: StreamStats { sharedLock.withLock { $0.stats } }
+
+    /// Builds an immediate standalone `fGone (0x0F)` farewell packet (`stream.Farewell`, v313.05).
+    public static func farewell() -> Data {
+        StreamWireCodec.reportPart([StreamFrameType.gone.rawValue])
+    }
+
+    /// Reports whether `packet` carries an `fOpen (0x05)` frame (opening a new stream on a new/reloaded connection).
+    public static func begins(_ packet: Data) -> Bool {
+        guard let parsed = StreamWireCodec.parsePacket(packet) else { return false }
+        return parsed.frames.contains { $0.type == .open }
+    }
+
+    /// Post-sleep / post-roam wake recovery (`stream.Conn.Astray`, v313.05):
+    /// resets PTO backoff and immediately schedules a probe ping so dead connections or
+    /// restarted servers recover in 1 RTT instead of waiting for exponential PTO.
+    public func astray() {
+        guard !isClosed else { return }
+        connQueue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+            self.ptoCount = 0
+            self.pingDue = true
+            self.heldAt = nil
+            self.nextSend = .now
+            self.step(inbound: [], kind: .signal)
+        }
+    }
+
+    /// Idle memory reclamation (`stream.Conn.Rest`, v313.05): frees scratch buffers and
+    /// calls `path.rest(now:)` after `restAfterSeconds (1s)` of inactivity.
+    public func rest(now: ContinuousClock.Instant = .now) {
+        guard !isClosed else { return }
+        connQueue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+            guard self.listed == 0,
+                  self.openStreamCount == 0,
+                  durationSeconds(now - self.lastSendAt) >= StreamConfig.restAfterSeconds,
+                  durationSeconds(now - self.lastRecv) >= StreamConfig.restAfterSeconds else {
+                return
+            }
+            if self.unackedHead == self.unacked.count {
+                self.unacked.removeAll(keepingCapacity: false)
+                self.unackedHead = 0
+            }
+            self.stripes.removeAll(keepingCapacity: false)
+            self.briefs.removeAll(keepingCapacity: false)
+            self.touchedStripes.removeAll(keepingCapacity: false)
+            self.supply.removeAll(keepingCapacity: false)
+            self.sets.removeAll(keepingCapacity: false)
+            self.outq.removeAll(keepingCapacity: false)
+            self.outFiller.removeAll(keepingCapacity: false)
+            self.rxFrames.removeAll(keepingCapacity: false)
+            self.rebuiltFrames.removeAll(keepingCapacity: false)
+            self.earlyDatagrams.removeAll(keepingCapacity: false)
+            let cutoff = now - .seconds(60)
+            self.forgotten = self.forgotten.filter { $0.value.at >= cutoff }
+            self.path.rest(now: now)
+            for lane in self.lanes.values {
+                lane.path?.rest(now: now)
+            }
+        }
+    }
+
+    /// Delivers an inbound `CapDatagramPacket` (`0x01|token|stream_uvarint|payload`) directly
+    /// to `streamID`, buffering up to 64 early datagrams if `OPEN` has not yet arrived.
+    public func deliverDatagram(streamID: UInt64, payload: Data) {
+        guard !isClosed else { return }
+        connQueue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+            let now: ContinuousClock.Instant = .now
+            self.lastRecv = now
+            self.sharedLock.withLock { $0.lastActivityAt = now }
+            if let s = self.existingStream(for: streamID) {
+                let (overrun, notify) = s.pushDatagram(payload)
+                if overrun { self.dgOverrun &+= 1 }
+                self.dgRecv &+= 1
+                notify?()
+                return
+            }
+            // Buffer early datagrams arriving before the stream's OPEN frame.
+            let cutoff = now - streamDurationFromSeconds(StreamWireConstants.earlyDatagramMaxAgeSec)
+            if !self.earlyDatagrams.isEmpty {
+                self.earlyDatagrams.removeAll { $0.at < cutoff }
+            }
+            if self.earlyDatagrams.count >= StreamWireConstants.maxEarlyDatagrams {
+                self.earlyDatagrams.removeFirst()
+                self.dgOverrun &+= 1
+            }
+            self.earlyDatagrams.append(EarlyDatagram(streamID: streamID, payload: payload, at: now))
+        }
+    }
+
+    func recordDirectDatagramSent() {
+        let now: ContinuousClock.Instant = .now
+        sharedLock.withLock { st in
+            st.dgSent &+= 1
+            st.lastActivityAt = now
+        }
+    }
 
     public var packetLoss: Double {
         let permille = sharedLock.withLock { $0.lossPermille }
@@ -1274,7 +1452,10 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     public var maxDatagram: Int {
-        cfg.maxPacket() - StreamWireConstants.datagramOverhead
+        if let override = cfg.maxDatagramPacket {
+            return max(0, override())
+        }
+        return cfg.maxPacket() - StreamWireConstants.datagramOverhead
     }
 
     /// Wakes the connection loop when the tunnel path receives a `FieldReport` (Contract #3).
@@ -1617,7 +1798,8 @@ public final class StreamConn: @unchecked Sendable {
                 reporting()
                 let mp = cfg.maxPacket()
                 if mp >= Self.minPacketBytes {
-                    _ = sendPacket(now: now, maxPacket: mp, withData: false)
+                    var zeroOwed = 0
+                    _ = sendPacket(now: now, maxPacket: mp, withData: false, owedLeft: &zeroOwed)
                 }
             }
         }
@@ -1933,7 +2115,15 @@ public final class StreamConn: @unchecked Sendable {
 
             case .stream:
                 if let s = peerStream(for: f.id, now: now) {
-                    let (deltaHigh, resetCode, notify, _) = s.ingestData(off: f.off, data: f.data, fin: f.fin)
+                    let connGrace = max(StreamConfig.protocolInitialConnWindow, cfg.connWindow) - cfg.connWindow
+                    let connLimit = connRecvMax &+ connGrace
+                    let connRemaining = connLimit > connRecvd ? (connLimit - connRecvd) : 0
+                    let (deltaHigh, resetCode, notify, _) = s.ingestData(
+                        off: f.off,
+                        data: f.data,
+                        fin: f.fin,
+                        connRemaining: connRemaining
+                    )
                     connRecvd &+= deltaHigh
                     if f.fin { needReap = true }
                     if let code = resetCode { resetStream(s, code: code) }
@@ -1945,6 +2135,7 @@ public final class StreamConn: @unchecked Sendable {
             case .open:
                 if let s = peerStream(for: f.id, now: now) {
                     if s.announceOpenIfNeeded(addr: f.addr) {
+                        drainEarlyDatagrams(for: s, now: now, notifyByStream: &notifyByStream)
                         acceptCond.lock()
                         let canAccept = !acceptClosed && acceptQueue.count < 64
                         if canAccept {
@@ -1952,7 +2143,7 @@ public final class StreamConn: @unchecked Sendable {
                             acceptCond.signal()
                         }
                         acceptCond.unlock()
-                        if !canAccept { resetStream(s, code: 1) }
+                        if !canAccept { resetStream(s, code: StreamResetCode.dialFailed) }
                     }
                 }
 
@@ -2039,6 +2230,29 @@ public final class StreamConn: @unchecked Sendable {
             st.streams[id] = created
             return created
         }
+    }
+
+    private func drainEarlyDatagrams(
+        for s: TsubasaStream,
+        now: ContinuousClock.Instant,
+        notifyByStream: inout [UInt64: @Sendable () -> Void]
+    ) {
+        guard !earlyDatagrams.isEmpty else { return }
+        let cutoff = now - streamDurationFromSeconds(StreamWireConstants.earlyDatagramMaxAgeSec)
+        var kept: [EarlyDatagram] = []
+        kept.reserveCapacity(earlyDatagrams.count)
+        for item in earlyDatagrams {
+            if item.at < cutoff { continue }
+            if item.streamID == s.id {
+                let (overrun, notify) = s.pushDatagram(item.payload)
+                if overrun { dgOverrun &+= 1 }
+                dgRecv &+= 1
+                if let notify { notifyByStream[s.id] = notify }
+            } else {
+                kept.append(item)
+            }
+        }
+        earlyDatagrams = kept
     }
 
     private func allStreamsSnapshot() -> [TsubasaStream] {
@@ -3085,7 +3299,8 @@ public final class StreamConn: @unchecked Sendable {
             quiet(now: now, held: false)
             haste.end(view: pv)
         }
-        if listed == 0 && backlog > 0 && backlog <= UInt64(Self.maxShortBurst) && burstLeft <= 0 {
+        let idleOrLone = listed == 0 || ((unacked.count - unackedHead) == 1 && pv.inFlight < StreamHaste.firstBurst / 2)
+        if idleOrLone && backlog > 0 && backlog <= UInt64(Self.maxShortBurst) && burstLeft <= 0 {
             burstLeft = Int(backlog)
             let firstRate = Double(backlog) / max(0.001, rttSeconds() / 4.0)
             if reads312() {
@@ -3099,6 +3314,7 @@ public final class StreamConn: @unchecked Sendable {
         let waiting = backlog &+ UInt64(supply.count) &* UInt64(maxPkt)
         limited = path.offer(waiting: Int(min(waiting, 1 << 30)), now: now)
 
+        var owedLeft = cfg.owed?() ?? 0
         for _ in 0..<1024 {
             reporting()
             let mp = cfg.maxPacket()
@@ -3107,7 +3323,8 @@ public final class StreamConn: @unchecked Sendable {
             let cwndOK = windowOpen(size: mp)
             if !probe && !(cwndOK && paceMaySend(now: now)) {
                 if ackNow {
-                    _ = sendPacket(now: now, maxPacket: mp, withData: false)
+                    var zeroOwed = 0
+                    _ = sendPacket(now: now, maxPacket: mp, withData: false, owedLeft: &zeroOwed)
                 }
                 if !wantSend() {
                     quiet(now: now, held: false)
@@ -3118,7 +3335,7 @@ public final class StreamConn: @unchecked Sendable {
                 }
                 return
             }
-            let (sent, eliciting) = sendPacket(now: now, maxPacket: mp, withData: true)
+            let (sent, eliciting) = sendPacket(now: now, maxPacket: mp, withData: true, owedLeft: &owedLeft)
             if !sent {
                 if cwndOK && !hasUnsent() {
                     path.dry()
@@ -3147,7 +3364,8 @@ public final class StreamConn: @unchecked Sendable {
     private func sendPacket(
         now: ContinuousClock.Instant,
         maxPacket: Int,
-        withData initialWithData: Bool
+        withData initialWithData: Bool,
+        owedLeft: inout Int
     ) -> (sent: Bool, eliciting: Bool) {
         var withData = initialWithData
         stripeFull(now: now)
@@ -3252,7 +3470,16 @@ public final class StreamConn: @unchecked Sendable {
             }
             frames.append(SentFrame(type: .repair))
         } else if withData {
-            fill(into: &b, maxPacket: maxPacket - StreamWireConstants.memberRoom, frames: &frames)
+            // v313.05: reserve tunnel FieldReport room (`owedLeft`) ONLY on the first cuttable
+            // data packet of a send turn so max-size repairs and datagrams stay unshrunk.
+            var cutReserve = 0
+            if owedLeft > 0 && needDgRoom == 0 {
+                cutReserve = min(owedLeft, max(0, maxPacket - StreamWireConstants.memberRoom - Self.minPacketBytes))
+            }
+            fill(into: &b, maxPacket: maxPacket - StreamWireConstants.memberRoom - cutReserve, frames: &frames)
+            if cutReserve > 0 && !frames.isEmpty {
+                owedLeft = 0
+            }
             if frames.isEmpty && (pingDue || probesDue > 0) {
                 b.append(StreamFrameType.ping.rawValue)
                 frames.append(SentFrame(type: .ping))

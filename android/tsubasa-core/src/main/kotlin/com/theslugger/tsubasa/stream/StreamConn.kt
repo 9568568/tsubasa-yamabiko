@@ -68,6 +68,8 @@ class StreamConfig(
     val reportingOnPath: ((Int, Boolean) -> Unit)? = null,
     val reads312: (() -> Boolean)? = null,
     val reads310: (() -> Boolean)? = null,
+    val owedBytes: (() -> Int)? = null,
+    val sendDatagramPacket: ((Long, ByteArray) -> Boolean)? = null,
     val overhead: Int = 0,
     val resume: CCResume? = null,
     val streamWindow: Long = PROTOCOL_INITIAL_STREAM_WINDOW,
@@ -81,8 +83,10 @@ class StreamConfig(
     val idleTimeoutSeconds: Double = 120.0,
     val keepaliveSeconds: Double = 20.0,
     val log: ((String) -> Unit)? = null,
-    internal val onAccept: ((TsubasaStream) -> Unit)? = null,
-    val client: Boolean = (onAccept == null)
+    val onAccept: ((TsubasaStream) -> Unit)? = null,
+    val client: Boolean = (onAccept == null),
+    val isClient: Boolean = client,
+    val acceptPeerStreams: Boolean = true
 ) {
     companion object {
         const val PROTOCOL_INITIAL_STREAM_WINDOW: Long = 8L shl 20
@@ -162,8 +166,10 @@ class TsubasaStream internal constructor(
     internal var finRecv: Boolean = false
     internal var recvFinOff: Long = 0L
 
-    // Datagram receive queue
+    // Datagram receive queue (byte-bounded: 4 MiB once read, 128 KiB before first read)
     private val dgIn = ArrayDeque<ByteArray>()
+    private var dgBytes: Int = 0
+    private var dgRead: Boolean = false
 
     // Terminal state (`stream.go:73-79`)
     internal var resetSent: Boolean = false
@@ -292,6 +298,19 @@ class TsubasaStream internal constructor(
     // MARK: - Datagram API
 
     fun sendDatagram(payload: ByteArray) {
+        val directSend = conn.cfg.sendDatagramPacket
+        if (directSend != null) {
+            lock.withLock {
+                streamErr?.let { throw it }
+                if (resetSent || resetRecv || writeClosed) {
+                    throw StreamException.Closed()
+                }
+            }
+            if (!directSend(id, payload)) {
+                throw StreamException.DatagramTooLarge()
+            }
+            return
+        }
         if (payload.size > conn.maxDatagram()) {
             throw StreamException.DatagramTooLarge()
         }
@@ -307,9 +326,12 @@ class TsubasaStream internal constructor(
     fun readDatagram(timeoutSeconds: Double? = null): ByteArray {
         val deadlineNanos: Long? = timeoutSeconds?.let { System.nanoTime() + (maxOf(0.0, it) * 1e9).toLong() }
         return lock.withLock {
+            dgRead = true
             while (true) {
                 if (dgIn.isNotEmpty()) {
-                    return@withLock dgIn.removeFirst()
+                    val item = dgIn.removeFirst()
+                    dgBytes = maxOf(0, dgBytes - item.size)
+                    return@withLock item
                 }
                 if (finRecv) return@withLock EMPTY_BYTES
                 streamErr?.let { throw it }
@@ -422,6 +444,7 @@ class TsubasaStream internal constructor(
             }
             readQ.reset()
             dgIn.clear()
+            dgBytes = 0
             observer = null
             signalWaitersLocked()
         }
@@ -580,11 +603,17 @@ class TsubasaStream internal constructor(
         var overrun = false
         val obs = lock.withLock {
             if (!resetRecv && !resetSent && !readClosed) {
-                if (dgIn.size >= StreamConn.MAX_DATAGRAMS_IN) {
-                    dgIn.removeFirst()
+                val cap = if (dgRead) StreamConn.MAX_DATAGRAMS_IN_BYTES else StreamConn.MAX_DATAGRAMS_YET_BYTES
+                while (dgIn.isNotEmpty() && dgBytes + payload.size > cap) {
+                    dgBytes = maxOf(0, dgBytes - dgIn.removeFirst().size)
                     overrun = true
                 }
-                dgIn.addLast(payload)
+                if (payload.size <= cap) {
+                    dgIn.addLast(payload)
+                    dgBytes += payload.size
+                } else {
+                    overrun = true
+                }
                 signalWaitersLocked()
                 observer
             } else null
@@ -595,24 +624,30 @@ class TsubasaStream internal constructor(
 
     internal data class IngestResult(val deltaHigh: Long, val resetCode: Int?, val notify: (() -> Unit)?)
 
-    internal fun ingestData(off: Long, data: ByteArray, fin: Boolean): IngestResult {
+    internal fun ingestData(off: Long, data: ByteArray, fin: Boolean, connRoom: Long = Long.MAX_VALUE): IngestResult {
         val end = off + data.size.toLong()
+        // PR #41: reject uint64 offset + length wraparound BEFORE touching recvHigh or buffering.
+        if (uLT(end, off)) {
+            return IngestResult(0L, 2, null)
+        }
         return lock.withLock {
             if (data.isNotEmpty()) {
                 answer = 0L
             }
-            var deltaHigh = 0L
-            if (uGT(end, recvHigh)) {
-                deltaHigh = end - recvHigh
-                recvHigh = end
-            }
+            val newHigh = uGT(end, recvHigh)
+            val deltaHigh = if (newHigh) (end - recvHigh) else 0L
             if (resetRecv || resetSent) {
+                if (newHigh) recvHigh = end
                 writeOffLocked()
                 return@withLock IngestResult(deltaHigh, null, null)
             }
+            // PR #41: enforce both per-stream AND connection-level receive windows BEFORE buffering.
             val grace = maxOf(StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW, conn.cfg.streamWindow) - conn.cfg.streamWindow
-            if (uGT(end, recvMax + grace)) {
-                return@withLock IngestResult(deltaHigh, 2, null)
+            if (uGT(end, recvMax + grace) || uGT(deltaHigh, connRoom)) {
+                return@withLock IngestResult(0L, 2, null)
+            }
+            if (newHigh) {
+                recvHigh = end
             }
             if (readClosed && uGT(end, recvNext) && data.isNotEmpty()) {
                 // Drain written bytes before sending RESET (`conn.go:1089`).
@@ -692,7 +727,9 @@ class StreamConn(val cfg: StreamConfig) {
         internal const val MAX_PTO_PROBES = 2
         internal const val RESET_ENDED = 3
         internal const val RESET_STOPPED = 4
+        internal const val RESET_NOT_GIVEN = 5
         private const val MAX_BATCH = 64
+        internal const val MAX_PENDING_ACCEPTS = 128
         internal const val PACING_QUANTUM_NANOS = 1_000_000L // 1ms
         internal const val MIN_PACKET_BYTES = 256
         private const val NO_PACKET_POLL_NANOS = 20_000_000L
@@ -700,9 +737,13 @@ class StreamConn(val cfg: StreamConfig) {
         internal const val CREDIT_STEP = 32L
         private const val COPY_ROOM = 4
         private const val OLD_NEWS_NANOS = 1_000_000_000L
+        internal const val REST_AFTER_NANOS = 1_000_000_000L // 1s idle memory reclamation
 
         internal const val MAX_DATAGRAMS_OUT = 64
         internal const val MAX_DATAGRAMS_IN = 64
+        internal const val MAX_DATAGRAMS_IN_BYTES = 4 shl 20      // 4 MiB once readDatagram() is called
+        internal const val MAX_DATAGRAMS_YET_BYTES = 128 shl 10   // 128 KiB before first readDatagram()
+        internal const val MAX_EARLY_DATAGRAMS = 64
         private const val DATAGRAM_MAX_AGE_NANOS = 50_000_000L // 50ms
         private const val PUBLISH_INTERVAL_NANOS = 50_000_000L // 50ms
 
@@ -711,6 +752,7 @@ class StreamConn(val cfg: StreamConfig) {
         private fun secondsToNanos(sec: Double): Long = (maxOf(0.0, sec) * 1e9).toLong()
 
         fun isFarewell(packet: ByteArray): Boolean = StreamWireCodec.isFarewell(packet)
+        fun begins(packet: ByteArray): Boolean = StreamWireCodec.begins(packet)
 
         private fun firstIndexAtOrAbove(list: List<SentPacket>, targetPN: Long): Int {
             var lo = 0
@@ -783,12 +825,15 @@ class StreamConn(val cfg: StreamConfig) {
         val atNanos: Long
     )
 
+    val isClient: Boolean get() = cfg.isClient
+
     private val sharedLock = ReentrantLock()
     private val streams = LinkedHashMap<Long, TsubasaStream>()
-    private var nextID: Long = if (cfg.client) 1L else 2L
+    private var nextID: Long = if (cfg.isClient) 1L else 2L
     private var peerWindow: Long = StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW
     private var closed: Boolean = false
     private val dgOut = ArrayDeque<OutDatagram>()
+    private val earlyDatagrams = ArrayDeque<Pair<Long, ByteArray>>()
     private val dgWait = AtomicBoolean(false)
     private var dgSent: Long = 0L
     private var dgDropped: Long = 0L
@@ -797,6 +842,20 @@ class StreamConn(val cfg: StreamConfig) {
     private var pingPending: Boolean = false
     private val astrayPending = AtomicBoolean(false)
     private val lossPermille = AtomicInteger(0)
+
+    // Peer-to-peer incoming stream accept queue (used when cfg.onAccept == null && cfg.acceptPeerStreams)
+    private val acceptLock = ReentrantLock()
+    private val acceptCond = acceptLock.newCondition()
+    private val acceptQueue = ArrayDeque<TsubasaStream>()
+
+    // P2 bounded inbound queue (capped at cfg.connWindow bytes, coalesced batch drain on connExec)
+    private val inboundLock = ReentrantLock()
+    private val inboundQueue = ArrayDeque<Pair<Int, ByteArray>>()
+    private var inboundBytes: Long = 0L
+    private var inboundScheduled: Boolean = false
+    private val inboundCapBytes: Long = maxOf(cfg.connWindow, 4L shl 20)
+    internal var inboundDropped: Long = 0L
+        private set
 
     private val defaultPath = PathEstimator().apply {
         sizes(cfg.initialMSS)
@@ -898,6 +957,7 @@ class StreamConn(val cfg: StreamConfig) {
     private var headLen: Int = 0
     private var shorts: Boolean = false
     private var lastFramePos: Int = 0
+    private var turnOwed: Int = 0
 
     // Loss & stream scheduling
     private var back = LossShare()
@@ -990,16 +1050,98 @@ class StreamConn(val cfg: StreamConfig) {
         if (addr.toByteArray(Charsets.UTF_8).size > 255) {
             throw StreamException.AddressTooLong()
         }
-        val s = sharedLock.withLock {
+        val (s, early) = sharedLock.withLock {
             if (closed) throw StreamException.Closed()
             val id = nextID
             nextID += 2L
             val stream = TsubasaStream(this, id, addr, local = true, initialPeerMax = peerWindow)
             streams[id] = stream
-            stream
+            stream to drainEarlyDatagramsLocked(id)
         }
+        for (dg in early) s.pushDatagram(dg)
         signal()
         return s
+    }
+
+    /**
+     * Blocks until a peer-opened incoming stream arrives (for peer-to-peer mesh transports where
+     * `onAccept` is not provided), or throws [StreamException.Closed] / [StreamException.Timeout].
+     */
+    fun accept(timeoutSeconds: Double? = null): TsubasaStream {
+        val deadlineNanos = timeoutSeconds?.let { System.nanoTime() + (maxOf(0.0, it) * 1e9).toLong() }
+        return acceptLock.withLock {
+            while (true) {
+                if (acceptQueue.isNotEmpty()) {
+                    return@withLock acceptQueue.removeFirst()
+                }
+                if (isClosed) {
+                    throw StreamException.Closed()
+                }
+                if (deadlineNanos != null) {
+                    val rem = deadlineNanos - System.nanoTime()
+                    if (rem <= 0L) throw StreamException.Timeout()
+                    try {
+                        acceptCond.awaitNanos(rem)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw StreamException.Closed()
+                    }
+                } else {
+                    try {
+                        acceptCond.await()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw StreamException.Closed()
+                    }
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            throw StreamException.Closed()
+        }
+    }
+
+    /** Non-blocking poll for a peer-opened incoming stream. */
+    fun acceptNonBlocking(): TsubasaStream? = acceptLock.withLock {
+        if (acceptQueue.isEmpty()) null else acceptQueue.removeFirst()
+    }
+
+    /**
+     * Delivers a `CapDatagramPacket` payload (`0x01 | token | stream_uvarint | payload`) directly
+     * to the target stream, buffering up to [MAX_EARLY_DATAGRAMS] datagrams if the packet arrives
+     * before the stream's `OPEN` frame.
+     */
+    fun deliverDatagram(streamId: Long, payload: ByteArray) {
+        if (isClosed) return
+        val copy = payload.copyOf()
+        val target = sharedLock.withLock {
+            if (closed) return@withLock null
+            val existing = streams[streamId]
+            if (existing != null) {
+                existing
+            } else {
+                if (earlyDatagrams.size >= MAX_EARLY_DATAGRAMS) {
+                    earlyDatagrams.removeFirst()
+                }
+                earlyDatagrams.addLast(streamId to copy)
+                null
+            }
+        }
+        target?.pushDatagram(copy)
+    }
+
+    private fun drainEarlyDatagramsLocked(streamId: Long): List<ByteArray> {
+        if (earlyDatagrams.isEmpty()) return emptyList()
+        var out: ArrayList<ByteArray>? = null
+        val it = earlyDatagrams.iterator()
+        while (it.hasNext()) {
+            val pair = it.next()
+            if (pair.first == streamId) {
+                val list = out ?: ArrayList<ByteArray>(2).also { out = it }
+                list.add(pair.second)
+                it.remove()
+            }
+        }
+        return out ?: emptyList()
     }
 
     internal fun enqueueDatagram(stream: TsubasaStream, payload: ByteArray) {
@@ -1027,16 +1169,68 @@ class StreamConn(val cfg: StreamConfig) {
 
     fun receiveOn(path: Int, packet: ByteArray) {
         if (isClosed) return
-        try {
-            connExec.execute { safeStep(listOf(path to packet)) }
-        } catch (_: RejectedExecutionException) {}
+        enqueueInbound(listOf(path to packet))
     }
 
     fun receiveBatchOn(packets: List<Pair<Int, ByteArray>>) {
         if (packets.isEmpty() || isClosed) return
-        try {
-            connExec.execute { safeStep(packets) }
-        } catch (_: RejectedExecutionException) {}
+        enqueueInbound(packets)
+    }
+
+    private fun enqueueInbound(packets: List<Pair<Int, ByteArray>>) {
+        val shouldSchedule = inboundLock.withLock {
+            if (isClosed) return@withLock false
+            for (i in packets.indices) {
+                val pair = packets[i]
+                val sz = pair.second.size.toLong()
+                while (inboundQueue.isNotEmpty() && inboundBytes + sz > inboundCapBytes) {
+                    val dropped = inboundQueue.removeFirst()
+                    inboundBytes = maxOf(0L, inboundBytes - dropped.second.size.toLong())
+                    inboundDropped += 1L
+                }
+                inboundQueue.addLast(pair)
+                inboundBytes += sz
+            }
+            if (!inboundScheduled) {
+                inboundScheduled = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldSchedule) {
+            try {
+                connExec.execute { drainInbound() }
+            } catch (_: RejectedExecutionException) {
+                inboundLock.withLock { inboundScheduled = false }
+            }
+        }
+    }
+
+    private fun drainInbound() {
+        val batch = ArrayList<Pair<Int, ByteArray>>(MAX_BATCH)
+        var moreRemaining = false
+        inboundLock.withLock {
+            while (batch.size < MAX_BATCH && inboundQueue.isNotEmpty()) {
+                val item = inboundQueue.removeFirst()
+                inboundBytes = maxOf(0L, inboundBytes - item.second.size.toLong())
+                batch.add(item)
+            }
+            moreRemaining = inboundQueue.isNotEmpty() && !isClosed
+            if (!moreRemaining) {
+                inboundScheduled = false
+            }
+        }
+        if (batch.isNotEmpty()) {
+            safeStep(batch)
+        }
+        if (moreRemaining) {
+            try {
+                connExec.execute { drainInbound() }
+            } catch (_: RejectedExecutionException) {
+                inboundLock.withLock { inboundScheduled = false }
+            }
+        }
     }
 
     fun ping() {
@@ -1082,11 +1276,21 @@ class StreamConn(val cfg: StreamConfig) {
             if (closed) return@withLock null
             closed = true
             dgOut.clear()
+            earlyDatagrams.clear()
             dgWait.set(false)
             val list = ArrayList(streams.values)
             streams.clear()
             list
         } ?: return
+        inboundLock.withLock {
+            inboundQueue.clear()
+            inboundBytes = 0L
+            inboundScheduled = false
+        }
+        acceptLock.withLock {
+            acceptQueue.clear()
+            acceptCond.signalAll()
+        }
         for (s in toFail) {
             s.fail(StreamException.Closed())
         }
@@ -1153,6 +1357,7 @@ class StreamConn(val cfg: StreamConfig) {
         sendAll(turnNow)
         if (isClosed) return
         reap(turnNow)
+        rest(turnNow)
         publish(turnNow)
         rescheduleTimer(System.nanoTime())
     }
@@ -1902,7 +2107,10 @@ class StreamConn(val cfg: StreamConfig) {
                 StreamFrameType.STREAM -> {
                     val s = peerStream(f.id)
                     if (s != null) {
-                        val res = s.ingestData(f.off, f.data, f.fin)
+                        val connGrace = maxOf(StreamConfig.PROTOCOL_INITIAL_CONN_WINDOW, cfg.connWindow) - cfg.connWindow
+                        val connLimit = connRecvMax + connGrace
+                        val connRoom = if (uGE(connLimit, connRecvd)) connLimit - connRecvd else 0L
+                        val res = s.ingestData(f.off, f.data, f.fin, connRoom)
                         connRecvd += res.deltaHigh
                         if (res.resetCode != null) {
                             resetStream(s, res.resetCode)
@@ -1917,7 +2125,7 @@ class StreamConn(val cfg: StreamConfig) {
 
                 StreamFrameType.OPEN -> {
                     val acceptor = cfg.onAccept
-                    if (acceptor != null) {
+                    if (acceptor != null || cfg.acceptPeerStreams) {
                         val st = peerStream(f.id)
                         if (st != null) {
                             val announce = st.withLock<Boolean> {
@@ -1927,7 +2135,22 @@ class StreamConn(val cfg: StreamConfig) {
                                 first
                             }
                             if (announce) {
-                                notifyList.add { acceptor(st) }
+                                if (acceptor != null) {
+                                    notifyList.add { acceptor(st) }
+                                } else {
+                                    var overflow = false
+                                    acceptLock.withLock {
+                                        if (acceptQueue.size >= MAX_PENDING_ACCEPTS) {
+                                            overflow = true
+                                        } else {
+                                            acceptQueue.addLast(st)
+                                            acceptCond.signalAll()
+                                        }
+                                    }
+                                    if (overflow) {
+                                        resetStream(st, RESET_NOT_GIVEN)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1985,7 +2208,7 @@ class StreamConn(val cfg: StreamConfig) {
 
     private fun givenUp(id: Long, nowNanos: Long) {
         sharedLock.withLock {
-            val isPeer = ((id and 1L) == 1L) != cfg.client
+            val isPeer = ((id and 1L) == 1L) != cfg.isClient
             if (isPeer && !forgotten.containsKey(id)) {
                 forgotten[id] = GoneStream(nowNanos, 0L)
             }
@@ -1999,14 +2222,14 @@ class StreamConn(val cfg: StreamConfig) {
     private fun streamFor(id: Long): TsubasaStream? = sharedLock.withLock { streams[id] }
 
     private fun peerStream(id: Long): TsubasaStream? {
-        return sharedLock.withLock {
-            streams[id]?.let { return@withLock it }
-            val peerOdd = !cfg.client
+        val (created, early) = sharedLock.withLock {
+            streams[id]?.let { return@withLock it to emptyList<ByteArray>() }
+            val peerOdd = !cfg.isClient
             if (closed || id == 0L || ((id and 1L) == 1L) != peerOdd) {
-                return@withLock null
+                return@withLock null to emptyList<ByteArray>()
             }
-            if (forgotten.containsKey(id)) return@withLock null
-            if (cfg.onAccept == null) return@withLock null
+            if (forgotten.containsKey(id)) return@withLock null to emptyList<ByteArray>()
+            if (cfg.onAccept == null && !cfg.acceptPeerStreams) return@withLock null to emptyList<ByteArray>()
             var peerCount = 0
             for (sid in streams.keys) {
                 if (((sid and 1L) == 1L) == peerOdd) peerCount += 1
@@ -2014,12 +2237,16 @@ class StreamConn(val cfg: StreamConfig) {
             if (peerCount >= cfg.maxStreams) {
                 forgotten[id] = GoneStream(System.nanoTime(), 0L)
                 ctrl.addLast(CtrlFrame(StreamFrameType.RESET, id = id, code = 1))
-                return@withLock null
+                return@withLock null to emptyList<ByteArray>()
             }
             val st = TsubasaStream(this, id, "", local = false, initialPeerMax = peerWindow)
             streams[id] = st
-            st
+            st to drainEarlyDatagramsLocked(id)
         }
+        if (created != null && early.isNotEmpty()) {
+            for (dg in early) created.pushDatagram(dg)
+        }
+        return created
     }
 
     private fun allStreamsSnapshot(): List<TsubasaStream> = sharedLock.withLock { ArrayList(streams.values) }
@@ -2307,7 +2534,7 @@ class StreamConn(val cfg: StreamConfig) {
     }
 
     private fun unmarked(): Boolean =
-        cfg.client && liveStripes == 0 && uGE(lastMember, peerMark + StreamStripeConstants.MARK_LEAST)
+        cfg.isClient && liveStripes == 0 && uGE(lastMember, peerMark + StreamStripeConstants.MARK_LEAST)
 
     private fun markTimer(nowNanos: Long) {
         val due = markDueNanos ?: return
@@ -3386,6 +3613,7 @@ class StreamConn(val cfg: StreamConfig) {
 
     private fun sendAll(initialNow: Long) {
         var now = initialNow
+        turnOwed = maxOf(0, cfg.owedBytes?.invoke() ?: 0)
         queueWindowUpdates(now)
         queueAckFrequency()
         try {
@@ -3544,6 +3772,11 @@ class StreamConn(val cfg: StreamConfig) {
 
         val need = if (allowData && rep == null && !behind) datagramHead() else 0
         var room = maxPacket - StreamWireConstants.MEMBER_ROOM
+        if (allowData && turnOwed > 0 && rep == null && need == 0) {
+            val reserved = minOf(turnOwed, maxOf(0, room - 64))
+            room -= reserved
+            turnOwed = 0
+        }
         if (whole(lane)) {
             room -= headLen + 1 + StreamWireCodec.repairHead(curPN, shorts)
         }
@@ -3704,7 +3937,10 @@ class StreamConn(val cfg: StreamConfig) {
         }
         rate *= yields(lane)
         val h = lane.haste
-        if (carries && lane.pvInFlight == 0 && !longFlow && (!h.on || h.over)) {
+        val firstW = if (lane.pv.first > 0) lane.pv.first else lane.pv.window
+        val hasteIdle = lane.pvInFlight == 0 ||
+            ((unacked.size - unackedHead) == 1 && lane.pvInFlight < firstW / 2)
+        if (carries && hasteIdle && !longFlow && (!h.on || h.over)) {
             val firstBurstBytes = minOf(backlog + pktData.size.toLong(), HastePacer.FIRST_BURST.toLong())
             val firstRate = 4.0 * firstBurstBytes.toDouble() / maxOf(0.001, rttNanos() * 1e-9)
             h.begin(rate, firstRate, nowNanos)
@@ -4119,6 +4355,19 @@ class StreamConn(val cfg: StreamConfig) {
                     }
                 }
             }
+        }
+    }
+
+    /** Reclaims idle buffers & calls `PathEstimator.rest()` after `1s` idle (`stream/conn.go:1069`). */
+    internal fun rest(nowNanos: Long) {
+        if (listed > 0 || wantSend()) return
+        if ((nowNanos - lastRecvNanos) < REST_AFTER_NANOS || (nowNanos - lastSendAtNanos) < REST_AFTER_NANOS) return
+        compactUnacked()
+        readyStreams.clear()
+        outq.clear()
+        outFiller.clear()
+        for (i in lanes.indices) {
+            lanes[i].path?.rest(nowNanos)
         }
     }
 

@@ -319,6 +319,7 @@ final class CCRate {
 
     static let initialRTTNs: Int64 = 300_000_000
     static let bbrHighGain: Double = 2.885
+    static let besideGain: Double = 2.0
     static let lossRoundPackets: Int = 32
     static let lossRoundsOver: Int = 2
     static let alikeShare: Double = 0.6
@@ -580,7 +581,23 @@ final class CCRate {
 
     // MARK: - Core BBR Ack Processing
 
-    func onAck(now: ContinuousClock.Instant, delivered: UInt64, rs: CCRateSample, inflight: Int) {
+    func onAck(
+        now: ContinuousClock.Instant,
+        delivered: UInt64,
+        rs: CCRateSample,
+        inflight: Int,
+        besideActive: Bool = false,
+        besideFull: Bool = false
+    ) {
+        if mode == .startup && !hold {
+            if besideActive {
+                pacingGain = min(pacingGain, Self.besideGain)
+                cwndGain = min(cwndGain, Self.besideGain)
+                if besideFull {
+                    filled = true
+                }
+            }
+        }
         if rs.outNs > 0 && (roundMinRTTNs == 0 || rs.outNs < roundMinRTTNs) {
             roundMinRTTNs = rs.outNs
         }
@@ -1155,4 +1172,57 @@ final class CCRate {
 func durationNanos(_ d: Duration) -> Int64 {
     let (s, a) = d.components
     return s &* 1_000_000_000 &+ (a / 1_000_000_000)
+}
+
+/// Calls/games-beside-downloads detector (`internal/cc/beside.go`, v313.05).
+/// Tracks unpaced (`Unsaid`) UDP datagram packet rate (`besideOften = 15 pkt/s`) and
+/// 4-report queue growth (`queue > minRTT/50 + 2ms`) to lower BBR startup gain to `2.0`
+/// and exit startup immediately on queue buildup.
+public struct CCBeside: Sendable {
+    public static let besideOften: Double = 15.0
+    public static let besideGain: Double = CCRate.besideGain
+    public static let besideReports = 4
+    private static let tauSec: Double = 1.0
+
+    private var rate: Double = 0
+    private var lastSentAt: ContinuousClock.Instant? = nil
+    private var queuedReports: Int = 0
+
+    public init() {}
+
+    public var isFull: Bool { queuedReports >= Self.besideReports }
+
+    public mutating func sent(now: ContinuousClock.Instant) {
+        if let prev = lastSentAt {
+            let dt = durationSeconds(now - prev)
+            if dt > 0 {
+                rate = rate * exp(-dt / Self.tauSec) + 1.0 / Self.tauSec
+            } else {
+                rate += 1.0 / Self.tauSec
+            }
+        } else {
+            rate = 1.0
+        }
+        lastSentAt = now
+    }
+
+    public func lately(now: ContinuousClock.Instant) -> Double {
+        guard let prev = lastSentAt else { return 0 }
+        let dt = durationSeconds(now - prev)
+        guard dt >= 0 else { return rate }
+        return rate * exp(-dt / Self.tauSec)
+    }
+
+    public func isActive(now: ContinuousClock.Instant) -> Bool {
+        lately(now: now) >= Self.besideOften
+    }
+
+    public mutating func report(queueNs: Int64, minRTTNs: Int64, now: ContinuousClock.Instant) {
+        let thresh = (minRTTNs > 0 ? minRTTNs / 50 : 0) + 2_000_000
+        if queueNs > thresh {
+            queuedReports = min(queuedReports + 1, Self.besideReports + 2)
+        } else {
+            queuedReports = 0
+        }
+    }
 }

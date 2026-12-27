@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tsubasa_core::mesh::{Ask, MeshManager, MeshStatusView};
 use tsubasa_core::node::parse_also_endpoints;
 use tsubasa_core::transport::udp_multipath::UDPMultiPath;
 use tsubasa_core::{
@@ -19,9 +20,39 @@ use tsubasa_core::{
     TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
 };
 
-pub const DAEMON_VERSION: &str = "3.3.2-rust";
+pub const DAEMON_VERSION: &str = "3.4.0-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns the platform-appropriate Mesh data directory (`mesh/` + `shared/`).
+pub fn mesh_data_dir(is_service: bool) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if is_service {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            base.join("Yamabiko").join("mesh-data")
+        } else {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("Yamabiko").join("mesh-data")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".yamabiko-preview"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/yamabiko-preview"));
+        let name = if is_service {
+            "service-mesh-data"
+        } else {
+            "mesh-data"
+        };
+        base.join(name)
+    }
+}
 
 /// Returns the platform-appropriate control authentication token file path:
 /// - Windows Service mode: `%ProgramData%\Yamabiko\control.token`
@@ -272,6 +303,61 @@ struct DaemonHttp3Request {
     allow_http3: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct MeshNewRequest {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshJoinRequest {
+    line: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshLeaveRequest {
+    #[serde(default)]
+    shared_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshFindRequest {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshExitRequest {
+    #[serde(default)]
+    exit: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteInspectRequest {
+    target: String,
+    /// `"about"` | `"settings"` | `"connections"` | `"logs"` | `"things"` | `"update_check"`
+    kind: String,
+    #[serde(default)]
+    after: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteSetRequest {
+    target: String,
+    settings: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteTargetRequest {
+    target: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceBootRequest {
+    enabled: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NodeCheckSpec {
     #[serde(default)]
@@ -342,6 +428,8 @@ pub struct DaemonStatusResponse {
     http_port: u16,
     #[serde(rename = "isService")]
     is_service: bool,
+    #[serde(rename = "bootStart")]
+    boot_start: bool,
     version: String,
     telemetry: TelemetrySnapshot,
 }
@@ -368,6 +456,7 @@ pub struct DaemonController {
     is_service: bool,
     engine: Arc<TsubasaEngine>,
     proxy: Arc<LocalProxyServer>,
+    mesh: Arc<MeshManager>,
     op_lock: tokio::sync::Mutex<()>,
     state: Mutex<ControllerState>,
 }
@@ -376,11 +465,18 @@ impl DaemonController {
     pub fn new(rt: tokio::runtime::Handle, is_service: bool) -> Arc<Self> {
         let engine = TsubasaEngine::new(rt.clone());
         let proxy = LocalProxyServer::new();
-        Arc::new(Self {
+        let mesh = MeshManager::new(
+            mesh_data_dir(is_service),
+            rt.clone(),
+            format!("yamabiko-win {DAEMON_VERSION}"),
+        );
+        proxy.set_mesh(Some(Arc::clone(&mesh)));
+        let ctrl = Arc::new(Self {
             rt,
             is_service,
             engine,
             proxy,
+            mesh,
             op_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(ControllerState {
                 running: false,
@@ -392,7 +488,193 @@ impl DaemonController {
                 netstack: None,
                 tun_dev: None,
             }),
-        })
+        });
+        let ctrl_weak = Arc::downgrade(&ctrl);
+        ctrl.mesh.set_on_topology_change(Some(Arc::new(move || {
+            if let Some(c) = ctrl_weak.upgrade() {
+                c.sync_mesh_to_tun();
+            }
+        })));
+        ctrl
+    }
+
+    pub fn sync_mesh_to_tun(&self) {
+        let (tun_opt, local_ip) = {
+            let st = self.state.lock();
+            let ip = st
+                .active_tunnel
+                .as_ref()
+                .and_then(|t| parse_strict_tun_cidr(&t.tun_addr).ok())
+                .map(|(ip, _)| ip);
+            (st.tun_dev.clone(), ip)
+        };
+        if let Some(tun) = tun_opt {
+            let hosts = self.mesh.internal_dns_hosts(local_ip);
+            let routes = self.mesh.inside_ipv4_routes();
+            let active = self.mesh.has_any_network();
+            tun.update_mesh_state(hosts, routes, active, &self.rt);
+        }
+    }
+
+    pub fn mesh_status(&self) -> MeshStatusView {
+        self.mesh.status_view()
+    }
+
+    pub fn mesh_create(&self, name: &str) -> Result<(String, MeshStatusView), String> {
+        let (owner, status) = self
+            .mesh
+            .create_network(name)
+            .map_err(|e| e.to_string())?;
+        self.engine.log(format!(
+            "mesh: created new network {} as {}.internal",
+            status.network, status.self_name
+        ));
+        Ok((owner.to_line(), status))
+    }
+
+    pub fn mesh_join(&self, line: &str, name: &str) -> Result<MeshStatusView, String> {
+        let status = self
+            .mesh
+            .join_line(line, name)
+            .map_err(|e| e.to_string())?;
+        self.engine
+            .log(format!("mesh: joined via token (state={})", status.state));
+        Ok(status)
+    }
+
+    pub fn mesh_leave(&self, shared_id: Option<&str>) -> Result<MeshStatusView, String> {
+        let status = self.mesh.leave(shared_id).map_err(|e| e.to_string())?;
+        self.engine.log("mesh: left network / removed share");
+        Ok(status)
+    }
+
+    pub fn mesh_ask(&self, ask: Ask) -> Result<(tsubasa_core::mesh::Answer, MeshStatusView), String> {
+        let ans = self.mesh.do_ask(ask).map_err(|e| e.to_string())?;
+        Ok((ans, self.mesh.status_view()))
+    }
+
+    pub fn mesh_set_find(&self, enabled: bool) -> MeshStatusView {
+        self.mesh.set_find_enabled(enabled);
+        self.engine.log(format!(
+            "mesh: BitTorrent DHT find -> {}",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+        self.mesh.status_view()
+    }
+
+    pub fn mesh_set_exit(&self, exit_spec: &str) -> Result<(String, MeshStatusView), String> {
+        let normalized = self.mesh.set_active_exit(exit_spec)?;
+        self.engine.log(format!(
+            "mesh: active exit -> {}",
+            if normalized.is_empty() {
+                "Direct (no mesh exit)"
+            } else {
+                normalized.as_str()
+            }
+        ));
+        Ok((normalized, self.mesh.status_view()))
+    }
+
+    pub async fn mesh_remote_inspect(
+        &self,
+        target: &str,
+        kind: &str,
+        after: u64,
+    ) -> Result<serde_json::Value, String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        let timeout = std::time::Duration::from_secs(12);
+        match kind {
+            "about" => {
+                let about = rt.remote_about(peer_id).await?;
+                serde_json::to_value(about).map_err(|e| e.to_string())
+            }
+            "things" => {
+                let things = rt.remote_things(peer_id).await?;
+                serde_json::to_value(things).map_err(|e| e.to_string())
+            }
+            "update_check" => {
+                let info = rt.remote_check_update(peer_id).await?;
+                serde_json::to_value(info).map_err(|e| e.to_string())
+            }
+            "settings" => {
+                let resp = rt
+                    .remote_http(peer_id, "GET", "/v1/settings", None, &[], timeout)
+                    .await?;
+                if resp.status >= 400 {
+                    return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+                }
+                Ok(serde_json::from_slice(&resp.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": resp.body_text() })))
+            }
+            "connections" => {
+                let resp = rt
+                    .remote_http(peer_id, "GET", "/v1/flows", None, &[], timeout)
+                    .await?;
+                if resp.status >= 400 {
+                    return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+                }
+                Ok(serde_json::from_slice(&resp.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": resp.body_text() })))
+            }
+            "logs" => {
+                let path = format!("/v1/logs?after={after}");
+                let resp = rt.remote_http(peer_id, "GET", &path, None, &[], timeout).await?;
+                if resp.status >= 400 {
+                    return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+                }
+                Ok(serde_json::from_slice(&resp.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "lines": resp.body_text() })))
+            }
+            other => Err(format!("不支持的远程检查类型: {other}")),
+        }
+    }
+
+    pub async fn mesh_remote_set(
+        &self,
+        target: &str,
+        settings: serde_json::Value,
+    ) -> Result<tsubasa_core::mesh::RemoteTrialResult, String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        let body = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
+        rt.remote_try_set(peer_id, &body).await
+    }
+
+    pub async fn mesh_remote_update(
+        &self,
+        target: &str,
+    ) -> Result<tsubasa_core::mesh::RemoteTrialResult, String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        rt.remote_try_update(peer_id).await
+    }
+
+    pub async fn mesh_remote_restart(&self, target: &str) -> Result<(), String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        let resp = rt
+            .remote_http(
+                peer_id,
+                "POST",
+                "/v1/restart",
+                None,
+                &[],
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        if resp.status >= 400 {
+            return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+        }
+        Ok(())
     }
 
     pub async fn connect(&self, req: DaemonConnectRequest) -> Result<(), String> {
@@ -430,7 +712,7 @@ impl DaemonController {
                 .into_iter()
                 .map(|sa| sa.ip().to_string())
                 .collect();
-            // TUN mode: WinTun + iphlpapi routes + Smart-DNS interceptor
+            // TUN mode: WinTun + iphlpapi routes + Smart-DNS interceptor + Mesh NRPT/.internal
             let tun = WindowsTunDevice::start(
                 &req.tunnel.tun_addr,
                 req.tunnel.tun_mtu,
@@ -439,6 +721,8 @@ impl DaemonController {
                 &req.tunnel.dns,
                 rule_mode,
                 req.tunnel.allow_http3,
+                true,
+                Some(Arc::clone(&self.mesh)),
                 Arc::clone(&self.engine),
                 &self.rt,
             )?;
@@ -708,6 +992,7 @@ impl DaemonController {
             socks_port: st.socks_port,
             http_port: st.http_port,
             is_service: self.is_service,
+            boot_start: crate::service_win::is_service_boot_start(),
             version: DAEMON_VERSION.to_string(),
             telemetry: self.engine.telemetry_snapshot(),
         }
@@ -1265,8 +1550,288 @@ async fn handle_http_conn(
                 .await
             }
         },
+        ("GET", "/mesh") => {
+            write_json(
+                &mut stream,
+                200,
+                &serde_json::json!({ "ok": true, "mesh": ctrl.mesh_status() }),
+            )
+            .await;
+        }
+        ("POST", "/mesh/new") => match serde_json::from_slice::<MeshNewRequest>(body) {
+            Ok(req) => match ctrl.mesh_create(&req.name) {
+                Ok((owner_key, mesh)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "owner_key": owner_key,
+                            "mesh": mesh,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/join") => match serde_json::from_slice::<MeshJoinRequest>(body) {
+            Ok(req) => match ctrl.mesh_join(&req.line, &req.name) {
+                Ok(mesh) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "mesh": mesh }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/leave") => {
+            let req = serde_json::from_slice::<MeshLeaveRequest>(body)
+                .unwrap_or(MeshLeaveRequest { shared_id: None });
+            match ctrl.mesh_leave(req.shared_id.as_deref()) {
+                Ok(mesh) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "mesh": mesh }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            }
+        }
+        ("POST", "/mesh/ask") => match serde_json::from_slice::<Ask>(body) {
+            Ok(ask) => match ctrl.mesh_ask(ask) {
+                Ok((answer, mesh)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "answer": answer, "mesh": mesh }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/find") => match serde_json::from_slice::<MeshFindRequest>(body) {
+            Ok(req) => {
+                let mesh = ctrl.mesh_set_find(req.enabled);
+                write_json(
+                    &mut stream,
+                    200,
+                    &serde_json::json!({ "ok": true, "find_enabled": req.enabled, "mesh": mesh }),
+                )
+                .await;
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/exit") => match serde_json::from_slice::<MeshExitRequest>(body) {
+            Ok(req) => match ctrl.mesh_set_exit(&req.exit) {
+                Ok((active_exit, mesh)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "active_exit": active_exit,
+                            "mesh": mesh
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/remote/inspect") => {
+            match serde_json::from_slice::<MeshRemoteInspectRequest>(body) {
+                Ok(req) => match ctrl.mesh_remote_inspect(&req.target, &req.kind, req.after).await {
+                    Ok(data) => {
+                        write_json(
+                            &mut stream,
+                            200,
+                            &serde_json::json!({ "ok": true, "data": data }),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                    }
+                },
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid json: {e}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/mesh/remote/set") => match serde_json::from_slice::<MeshRemoteSetRequest>(body) {
+            Ok(req) => match ctrl.mesh_remote_set(&req.target, req.settings).await {
+                Ok(trial) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "trial": trial }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/remote/update") => {
+            match serde_json::from_slice::<MeshRemoteTargetRequest>(body) {
+                Ok(req) => match ctrl.mesh_remote_update(&req.target).await {
+                    Ok(trial) => {
+                        write_json(
+                            &mut stream,
+                            200,
+                            &serde_json::json!({ "ok": true, "trial": trial }),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                    }
+                },
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid json: {e}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/mesh/remote/restart") => {
+            match serde_json::from_slice::<MeshRemoteTargetRequest>(body) {
+                Ok(req) => match ctrl.mesh_remote_restart(&req.target).await {
+                    Ok(()) => {
+                        write_json(&mut stream, 200, &serde_json::json!({ "ok": true })).await;
+                    }
+                    Err(e) => {
+                        write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                    }
+                },
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid json: {e}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/service/boot") => match serde_json::from_slice::<ServiceBootRequest>(body) {
+            Ok(req) => match crate::service_win::set_service_boot_start(req.enabled) {
+                Ok(boot_start) => {
+                    let mut prof = crate::service_win::load_boot_profile(ctrl.is_service);
+                    prof.auto_start_mesh = boot_start;
+                    let _ = crate::service_win::save_boot_profile(ctrl.is_service, &prof);
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "boot_start": boot_start }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
         ("POST", "/shutdown") => {
             ctrl.disconnect().await;
+            ctrl.mesh.stop_all();
             write_json(&mut stream, 200, &serde_json::json!({ "ok": true })).await;
             stop_notify.notify_waiters();
         }
@@ -1597,6 +2162,34 @@ mod tests {
         let r_h3 = raw_http(port, &req_h3).await;
         assert!(r_h3.starts_with("HTTP/1.1 200"), "got: {r_h3}");
         assert!(r_h3.contains("\"allow_http3\":true"));
+
+        // 13. Mesh IPC endpoints enforce Bearer auth and respond cleanly
+        let r_mesh_unauth = raw_http(
+            port,
+            &format!("GET /mesh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(r_mesh_unauth.starts_with("HTTP/1.1 401"), "got: {r_mesh_unauth}");
+
+        let r_mesh = raw_http(
+            port,
+            &format!("GET /mesh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r_mesh.starts_with("HTTP/1.1 200"), "got: {r_mesh}");
+        assert!(r_mesh.contains("\"mesh\""));
+
+        let find_body = r#"{"enabled":false}"#;
+        let r_find = raw_http(
+            port,
+            &format!(
+                "POST /mesh/find HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{find_body}",
+                find_body.len()
+            ),
+        )
+        .await;
+        assert!(r_find.starts_with("HTTP/1.1 200"), "got: {r_find}");
+        assert!(r_find.contains("\"find_enabled\":false"));
 
         stop.notify_waiters();
         let _ = srv.await;

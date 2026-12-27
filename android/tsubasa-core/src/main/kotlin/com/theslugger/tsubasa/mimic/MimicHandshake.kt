@@ -8,6 +8,7 @@ import com.theslugger.tsubasa.crypto.PathJoin
 import com.theslugger.tsubasa.crypto.TsubasaCrypto
 import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.crypto.TsubasaSession
+import com.theslugger.tsubasa.crypto.X25519
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
@@ -36,6 +37,7 @@ class MimicClientHandshake private constructor(
     private val dcid: ByteArray,
     private val token: ByteArray,
     private val returns: Boolean,
+    private val front: Int,
     private val hello: ByteArray,
     private val ch: ClientHello,
     private val x25519: ByteArray,
@@ -45,6 +47,7 @@ class MimicClientHandshake private constructor(
     private var nextPN = 1L
     private var serverSCID: ByteArray? = null
     private var serverPN = 0L
+    private val heard = ArrayList<Long>()
     private var suite = 0
     private var hpSpec: SecretKeySpec? = null
 
@@ -59,12 +62,22 @@ class MimicClientHandshake private constructor(
         const val MAX_HELD_HANDSHAKE = 16
         val ECH_PAYLOAD_LENS = intArrayOf(144, 176, 208, 240)
 
+        private fun freshX25519Pub(): ByteArray {
+            val priv = X25519.generatePrivateKey()
+            return try {
+                X25519.publicFromPrivate(priv)
+            } finally {
+                priv.fill(0)
+            }
+        }
+
         fun start(
             psk: ByteArray,
             serverName: String,
             caps: Long = TsubasaCrypto.CAPABILITIES,
             pathJoin: PathJoin? = null,
             returns: Boolean = false,
+            oneKey: Boolean = false,
             datagramSize: Int = DEFAULT_DATAGRAM_SIZE,
             rng: Random = Random.Default,
             tmpl: ClientHelloTemplate = ChromeTemplates.chromeQUIC
@@ -73,9 +86,13 @@ class MimicClientHandshake private constructor(
             val payloadLen = ECH_PAYLOAD_LENS[rng.nextInt(ECH_PAYLOAD_LENS.size)]
             val init = hi.init(payloadLen - ECH_NONCE_LEN)
             val random = TsubasaCrypto.randomBytes(32)
-            val enc = TsubasaCrypto.randomBytes(32)
+            // PR #45 fix #2: real Curve25519 public key in ECH `enc` (not random non-point bytes)
+            val enc = freshX25519Pub()
+            // PR #45 fix #1: independent X25519 key in group 0x001d when `!oneKey` (`CapTwoKeys`)
+            val standaloneX25519 = if (oneKey) init.x25519 else freshX25519Pub()
             val cfg = TsubasaCrypto.randomBytes(1)[0]
             val dcid = TsubasaCrypto.randomBytes(8)
+            val front = 55 + rng.nextInt(32)
             val ticket: ByteArray?
             val token: ByteArray
             if (returns) {
@@ -95,7 +112,7 @@ class MimicClientHandshake private constructor(
                     sessionID = ByteArray(0),
                     serverName = serverName,
                     hybridKey = hybridKey,
-                    x25519Key = init.x25519,
+                    x25519Key = standaloneX25519,
                     quicParams = ChromeTemplates.chromeTransportParams(rng),
                     echPayload = echPayload,
                     ticket = ticket,
@@ -104,7 +121,7 @@ class MimicClientHandshake private constructor(
                 rng
             )
             val (ch, _) = ClientHello.parse(hello)
-            val c = MimicClientHandshake(psk, datagramSize, dcid, token, returns, hello, ch, init.x25519, hi, rng)
+            val c = MimicClientHandshake(psk, datagramSize, dcid, token, returns, front, hello, ch, init.x25519, hi, rng)
             val flight = c.resend()
             return c to flight
         }
@@ -228,11 +245,18 @@ class MimicClientHandshake private constructor(
             datagramSize = datagramSize,
             firstPacket = nextPN,
             rng = rng,
-            token = token
+            token = token,
+            front = front
         )
         nextPN += flight.size.toLong()
         return flight
     }
+
+    /** Exposes the built ClientHello bytes for inspection/testing. */
+    internal val clientHelloBytes: ByteArray get() = hello.copyOf()
+
+    /** Exposes the chosen head-split offset `front in 55..86` for testing. */
+    internal val frontSplit: Int get() = front
 
     /** Wraps `pkt` as a QUIC v1 0-RTT early-data packet (`0xd0`) going behind this returning ClientHello. */
     fun early(shaper: MimicDataShaper, pkt: ByteArray): ByteArray = shaper.wrapEarly(dcid, pkt)
@@ -298,6 +322,12 @@ class MimicClientHandshake private constructor(
             QUICInitial.openInitial(listOf(inPkt), dcid, pickServer = true)
         } catch (_: Exception) {
             return null to false
+        }
+        for (n in opened.numbers) {
+            if (!heard.contains(n)) {
+                if (heard.size >= MAX_HELD_INITIALS) heard.removeAt(0)
+                heard.add(n)
+            }
         }
         val stream = opened.stream
         if (stream.size < 4 || stream[0] != 2.toByte()) {
@@ -377,28 +407,46 @@ class MimicClientHandshake private constructor(
         return null to true
     }
 
-    /** Cosmetic QUIC client second flight (Initial ACK + Handshake ACK + Handshake Finished). */
+    /**
+     * Cosmetic Chrome 159 QUIC client second flight (`carrier.go:1029-1076`, PR #45):
+     * - Non-returning (`!returns`): **3 datagrams**:
+     *   `[Initial(1250B, ackFrame(heard)), HS_ack(39B, pn=0), HS_fin(73B AES-128 / 89B AES-256, pn=1)]`.
+     * - Returning (`returns`): **1 datagram (1250B)**:
+     *   `Initial(1250 - len(fin), ackFrame(heard)) || HS_fin(78B AES-128 / 94B AES-256, pn=0)`.
+     */
     fun secondFlight(): List<ByteArray> {
         val hp = hpSpec ?: return emptyList()
         val scid = serverSCID ?: return emptyList()
         val secrets = QUICInitial.deriveInitialSecrets(dcid)
-        val ackOut = ByteArrayOutputStream(16)
-        ackOut.write(QUICInitial.FRAME_ACK.toInt())
-        QUICInitial.appendVarint(ackOut, serverPN, 0)
-        ackOut.write(0); ackOut.write(0); ackOut.write(0)
-        val ack = ackOut.toByteArray()
-
+        val ackNums = if (heard.isNotEmpty()) heard else listOf(serverPN)
+        val ack = QUICInitial.ackFrame(ackNums)
         val hdrLen = handshakeHeaderLen(scid.size, 0)
-        val ackBody = TsubasaCrypto.randomBytes(8 + rng.nextInt(12) + 16)
-        val hsAck = handshakePacket(hp, scid, ByteArray(0), 0, ackBody, hdrLen + ackBody.size)
+        val isAes256 = suite == ChromeTemplates.SUITE_AES256_GCM_SHA384
+
+        if (returns) {
+            val finSize = maxOf(if (isAes256) 94 else 78, hdrLen + 16)
+            val finBody = TsubasaCrypto.randomBytes(finSize - hdrLen)
+            val fin = handshakePacket(hp, scid, ByteArray(0), 0, finBody, finSize)
+            val initPkt = QUICInitial.initialPacket(
+                secrets.client, scid, ByteArray(0), nextPN, ack, datagramSize - fin.size
+            )
+            nextPN += 1L
+            return listOf(TsubasaCrypto.concat(initPkt, fin))
+        }
+
         val initPkt = QUICInitial.initialPacket(
-            secrets.client, scid, ByteArray(0), nextPN, ack, datagramSize - hsAck.size
+            secrets.client, scid, ByteArray(0), nextPN, ack, datagramSize
         )
         nextPN += 1L
 
-        val finBody = TsubasaCrypto.randomBytes(4 + ChromeTemplates.tlsFinishedLen(suite) - 1)
-        val fin = handshakePacket(hp, scid, ByteArray(0), 1, finBody, hdrLen + finBody.size)
-        return listOf(TsubasaCrypto.concat(initPkt, hsAck), fin)
+        val ackSize = maxOf(39, hdrLen + 16)
+        val ackBody = TsubasaCrypto.randomBytes(ackSize - hdrLen)
+        val hsAck = handshakePacket(hp, scid, ByteArray(0), 0, ackBody, ackSize)
+
+        val finSize = maxOf(if (isAes256) 89 else 73, hdrLen + 16)
+        val finBody = TsubasaCrypto.randomBytes(finSize - hdrLen)
+        val hsFin = handshakePacket(hp, scid, ByteArray(0), 1, finBody, finSize)
+        return listOf(initPkt, hsAck, hsFin)
     }
 
     fun destroy() {
@@ -432,6 +480,7 @@ object MimicTLSClient {
         psk: ByteArray,
         serverName: String,
         caps: Long = TsubasaCrypto.CAPABILITIES,
+        oneKey: Boolean = false,
         rng: Random = Random.Default,
         tmpl: ClientHelloTemplate = ChromeTemplates.chromeTLS
     ): HandshakeResult {
@@ -444,7 +493,14 @@ object MimicTLSClient {
             val init = hi.init(payloadLen - MimicClientHandshake.ECH_NONCE_LEN)
             val random = TsubasaCrypto.randomBytes(32)
             val sessionID = TsubasaCrypto.randomBytes(32)
-            val enc = TsubasaCrypto.randomBytes(32)
+            // PR #45: real Curve25519 public key in ECH `enc` + independent X25519 share when `!oneKey`
+            val encPriv = X25519.generatePrivateKey()
+            val enc = X25519.publicFromPrivate(encPriv)
+            encPriv.fill(0)
+            val standaloneX25519 = if (oneKey) init.x25519 else {
+                val p = X25519.generatePrivateKey()
+                try { X25519.publicFromPrivate(p) } finally { p.fill(0) }
+            }
             val cfg = TsubasaCrypto.randomBytes(1)[0]
 
             val hello = tmpl.build(
@@ -453,7 +509,7 @@ object MimicTLSClient {
                     sessionID = sessionID,
                     serverName = serverName,
                     hybridKey = TsubasaCrypto.concat(init.kemKey, init.x25519),
-                    x25519Key = init.x25519,
+                    x25519Key = standaloneX25519,
                     echPayload = ChromeTemplates.echBody(cfg, enc, TsubasaCrypto.concat(init.nonce, init.sealed))
                 ),
                 rng

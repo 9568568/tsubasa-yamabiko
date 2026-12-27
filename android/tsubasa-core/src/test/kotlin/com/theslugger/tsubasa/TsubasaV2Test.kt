@@ -125,17 +125,19 @@ class TsubasaV2Test {
             "KeepaliveOn must set KEEPALIVE | FLAG_WANT (0x43)"
         )
 
-        // Decoding a real KeepaliveOn on srvLink triggers Answer(0) and marks path 0 owed -> maxStreamPayload shrinks by 41B!
+        // Decoding a real KeepaliveOn on srvLink triggers Answer(0) and marks path 0 owed ->
+        // v313.05: maxStreamPayload() stays full-size (so MaxDatagram isn't shrunk) while owedBytes() reports 41B!
         val baseMaxStream = srvLink.maxStreamPayload()
         val kaWire2 = cliLink.keepaliveOn(0)
         val evsOnSrv = srvLink.decode(kaWire2)
         assertTrue(evsOnSrv.any { it is LinkEvent.Answer && it.path == 0 })
-        assertEquals(baseMaxStream - 41, srvLink.maxStreamPayload(), "maxStreamPayload must reserve 41B when report owed")
+        assertEquals(baseMaxStream, srvLink.maxStreamPayload(), "v313.05 maxStreamPayload must stay full-size")
+        assertEquals(41, srvLink.owedBytes(), "owedBytes() must report 41B when a 37B FieldReport is owed")
 
         // Server answers with TellOn(0) -> FrameType.NONE carrying FieldReport + FieldSeen
         val ansWire = srvLink.tellOn(0)
         assertNotNull(ansWire)
-        assertEquals(baseMaxStream, srvLink.maxStreamPayload(), "maxStreamPayload restores once report is sent")
+        assertEquals(0, srvLink.owedBytes(), "owedBytes() clears to 0 once report is sent")
         val ansEvs = cliLink.decode(ansWire)
         assertTrue(ansEvs.any { it is LinkEvent.Reported && it.path == 0 }, "Client must receive FieldReport")
         assertTrue(cliLink.ctl.isDeclarationSeen(FrameCodec.FIELD_EVERY), "FieldSeen must mark FieldEvery as seen")
@@ -264,7 +266,7 @@ class TsubasaV2Test {
         estBig.onSend(1L, 1200, t0)
         estBig.onAck(PathEstimator.AckReport(1L, 1L, 1L, 1200L, 500_000L, 0L), t0 + 500_000_000L)
         estBig.offer(20_000_000, t0 + 500_000_000L)
-        assertEquals(PathEstimator.SEND_RING, estBig.sendRingCapacity)
+        assertEquals(PathEstimator.SEND_LEAST, estBig.sendRingCapacity)
         assertTrue(estBig.view().window > 25_000 * 1200, "Expected high BDP cwnd, got ${estBig.view().window}")
         for (ctr in 2L..20_000L) {
             estBig.onSend(ctr, 1200, t0 + 500_000_000L + ctr * 10_000L)

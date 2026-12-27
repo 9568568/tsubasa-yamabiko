@@ -49,6 +49,17 @@ enum StreamFrameType: UInt8, Sendable {
     }
 }
 
+/// Stream reset reason codes (`v313.05`).
+public enum StreamResetCode {
+    public static let normal: UInt8 = 0
+    public static let dialFailed: UInt8 = 1
+    public static let flowControl: UInt8 = 2
+    public static let cut: UInt8 = 3
+    public static let stopped: UInt8 = 4
+    /// Peer-to-peer mesh authorization denied (`resetNotGiven = 5`, `v313_mesh_spec.md`).
+    public static let notGiven: UInt8 = 5
+}
+
 enum StreamWireConstants {
     static let flagFIN: UInt8 = 0x01
     static let flagUncut: UInt8 = 0x01
@@ -61,7 +72,141 @@ enum StreamWireConstants {
     static let datagramOverhead = 64
     static let maxDatagramsOut = 64
     static let maxDatagramsIn = 64
+    static let datagramPacketPrefix: UInt8 = 0x01
     static let datagramMaxAgeSec: Double = 0.050
+    static let maxEarlyDatagrams = 64
+    static let earlyDatagramMaxAgeSec: Double = 2.0
+    static let quicFixedBit: UInt8 = 0x40
+    static let quicAlwaysBytes = 1200
+    static let quicIPHeadBytes = 28
+}
+
+/// Wire helpers for `CapDatagramPacket` (bit 19, `v313.05`) and Mesh UDP stream datagram chunking.
+public enum DatagramPacketCodec {
+    public static let prefix: UInt8 = StreamWireConstants.datagramPacketPrefix
+
+    /// Encodes `[0x01] [token u32 BE] [stream_id uvarint] [payload...]`.
+    public static func encode(token: UInt32, streamID: UInt64, payload: Data) -> Data {
+        var out: [UInt8] = []
+        out.reserveCapacity(1 + 4 + StreamWireCodec.uvLen(streamID) + payload.count)
+        out.append(prefix)
+        StreamWireCodec.appendBE32(&out, token)
+        StreamWireCodec.appendUvarint(&out, streamID)
+        out.append(contentsOf: payload)
+        return Data(out)
+    }
+
+    /// Decodes `[0x01] [token u32 BE] [stream_id uvarint] [payload...]`.
+    public static func decode(_ data: Data) -> (token: UInt32, streamID: UInt64, payload: Data)? {
+        guard data.count >= 6, data[data.startIndex] == prefix else { return nil }
+        return data.withUnsafeBytes { raw -> (UInt32, UInt64, Data)? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let token = (UInt32(base[1]) << 24)
+                | (UInt32(base[2]) << 16)
+                | (UInt32(base[3]) << 8)
+                | UInt32(base[4])
+            var r = StreamWireReader(base: base, count: raw.count, idx: 5, failed: false)
+            let streamID = r.readUv()
+            guard !r.failed else { return nil }
+            let rem = raw.count - r.idx
+            let payload = rem > 0 ? Data(bytes: base.advanced(by: r.idx), count: rem) : Data()
+            return (token, streamID, payload)
+        }
+    }
+
+    /// RFC 9000 §14 QUIC PMTU guard (`relay/streams.go:tooLong`, `v313.05`):
+    /// returns `true` when `payload` is a `>1200B` QUIC packet (`p[0] & 0x40 != 0`) that would
+    /// require fragmentation under the current link MTU (`!whole(payload.count + 28)`).
+    public static func shouldDropQUIC(_ payload: Data, fitsWhole: (_ appLen: Int) -> Bool) -> Bool {
+        guard payload.count > StreamWireConstants.quicAlwaysBytes,
+              (payload[payload.startIndex] & StreamWireConstants.quicFixedBit) != 0 else {
+            return false
+        }
+        return !fitsWhole(payload.count + StreamWireConstants.quicIPHeadBytes)
+    }
+}
+
+/// Mesh node-to-node UDP/IP stream datagram fragmentation (`relay/datagrams.go`, `v313_mesh_spec.md`).
+/// - Whole: `[0x00] || payload`
+/// - Fragmented (`1..255` pieces): `[msgSeq (1..255)] [pieceIdx (0..count-1)] [count] || slice`
+public enum MeshDatagramCodec {
+    public static let pieceHeader = 3
+
+    public static func encode(_ payload: Data, maxDatagram: Int, nextSeq: inout UInt8) -> [Data]? {
+        guard maxDatagram > pieceHeader else { return nil }
+        if payload.count + 1 <= maxDatagram {
+            var whole = Data(capacity: 1 + payload.count)
+            whole.append(0x00)
+            whole.append(payload)
+            return [whole]
+        }
+        let chunkMax = maxDatagram - pieceHeader
+        let count = (payload.count + chunkMax - 1) / chunkMax
+        guard count >= 1 && count <= 255 else { return nil }
+        nextSeq &+= 1
+        if nextSeq == 0 { nextSeq = 1 }
+        let seq = nextSeq
+        var out: [Data] = []
+        out.reserveCapacity(count)
+        let base = payload.startIndex
+        for idx in 0..<count {
+            let off = idx * chunkMax
+            let end = min(off + chunkMax, payload.count)
+            var piece = Data(capacity: pieceHeader + (end - off))
+            piece.append(seq)
+            piece.append(UInt8(idx))
+            piece.append(UInt8(count))
+            piece.append(payload[(base + off)..<(base + end)])
+            out.append(piece)
+        }
+        return out
+    }
+
+    public struct Reassembler: Sendable {
+        private var currentSeq: UInt8 = 0
+        private var expectedCount: Int = 0
+        private var pieces: [Data?] = []
+        private var received: Int = 0
+
+        public init() {}
+
+        public mutating func push(_ frame: Data) -> Data? {
+            guard !frame.isEmpty else { return nil }
+            let base = frame.startIndex
+            let tag = frame[base]
+            if tag == 0x00 {
+                return Data(frame[(base + 1)..<frame.endIndex])
+            }
+            guard frame.count >= pieceHeader else { return nil }
+            let idx = Int(frame[base + 1])
+            let count = Int(frame[base + 2])
+            guard count >= 1, idx < count else { return nil }
+            if tag != currentSeq || count != expectedCount {
+                currentSeq = tag
+                expectedCount = count
+                pieces = [Data?](repeating: nil, count: count)
+                received = 0
+            }
+            if pieces[idx] == nil {
+                pieces[idx] = Data(frame[(base + pieceHeader)..<frame.endIndex])
+                received += 1
+            }
+            if received == expectedCount {
+                var total = 0
+                for p in pieces { total += p?.count ?? 0 }
+                var joined = Data(capacity: total)
+                for p in pieces {
+                    if let p { joined.append(p) }
+                }
+                currentSeq = 0
+                expectedCount = 0
+                pieces.removeAll(keepingCapacity: true)
+                received = 0
+                return joined
+            }
+            return nil
+        }
+    }
 }
 
 @inline(__always)

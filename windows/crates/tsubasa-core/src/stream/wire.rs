@@ -77,6 +77,12 @@ impl StreamFrameType {
 pub const FLAG_FIN: u8 = 0x01;
 pub const FLAG_UNCUT: u8 = 0x01;
 pub const FLAG_BRIEF: u8 = 0x02;
+pub const RESET_NOT_GIVEN: u8 = 5;
+pub const DATAGRAM_PACKET_TAG: u8 = 0x01;
+pub const QUIC_FIXED_BIT: u8 = 0x40;
+pub const QUIC_ALWAYS_MTU: usize = 1200;
+pub const QUIC_IP_HEAD: usize = 28;
+pub const MESH_DGRAM_PIECE_HEAD: usize = 3;
 pub const LAST_TAIL: usize = 3; // index u8 | off u16
 pub const LAST_MORE: usize = 1 + 2 + MEMBER_ROOM - LAST_TAIL;
 pub const STREAM_FRAME_OVERHEAD: usize = 1 + 1 + 10 + 10 + 10; // 32 bytes worst-case
@@ -399,6 +405,41 @@ impl StreamWireCodec {
             return None;
         }
         Some(&pkt[idx + n..])
+    }
+
+    /// Reports whether `pkt` opens a fresh stream connection (`pn - below == 1`, `stream/wire.go:Begins`).
+    /// Used by servers to reject woken clients whose sleeping stream connection was evicted.
+    pub fn begins(pkt: &[u8]) -> bool {
+        let Some(own) = Self::own_part(pkt) else {
+            return false;
+        };
+        if own.is_empty() {
+            return false;
+        }
+        let mut idx = 0usize;
+        let Some(pn) = read_uvarint(own, &mut idx) else {
+            return false;
+        };
+        let Some(below) = read_uvarint(own, &mut idx) else {
+            return false;
+        };
+        pn > 0 && below < pn && (pn - below) == 1
+    }
+
+    /// Builds a report-only `fGone` (`0x0F`) farewell stream packet of `n` (`1..=40`) `fGone` bytes.
+    pub fn farewell_len(n: usize) -> Vec<u8> {
+        let count = n.clamp(1, 40);
+        let reports = vec![StreamFrameType::Gone as u8; count];
+        let mut out = Vec::with_capacity(2 + count);
+        Self::report_part(&mut out, &reports);
+        out
+    }
+
+    /// Builds a report-only `fGone` (`0x0F`) farewell stream packet with random `1..=40` length.
+    pub fn farewell() -> Vec<u8> {
+        use rand::Rng;
+        let n = rand::thread_rng().gen_range(1..=40);
+        Self::farewell_len(n)
     }
 
     /// Parses an `rc.3` stream packet into `(pn, below, frames)`.
@@ -831,6 +872,143 @@ impl StreamByteQueue {
         self.chunks.shrink_to_fit();
         self.head_offset = 0;
         self.count = 0;
+    }
+}
+
+// MARK: - CapDatagramPacket (`0x01 | token u32 BE | stream_id uvarint | payload`)
+
+/// Encodes a `CapDatagramPacket` payload carried inside `TypeData`/`TypeSource`/`TypeFrag`.
+/// Leading byte `0x01` demuxes cleanly from IPv4 (`0x4x`) and IPv6 (`0x6x`) packets.
+pub fn encode_datagram_packet(token: u32, stream_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + StreamWireCodec::uv_len(stream_id) + payload.len());
+    out.push(DATAGRAM_PACKET_TAG);
+    out.extend_from_slice(&token.to_be_bytes());
+    StreamWireCodec::append_uvarint(&mut out, stream_id);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes a `CapDatagramPacket` payload into `(token, stream_id, payload)`.
+pub fn parse_datagram_packet(pkt: &[u8]) -> Option<(u32, u64, &[u8])> {
+    if pkt.len() < 6 || pkt[0] != DATAGRAM_PACKET_TAG {
+        return None;
+    }
+    let token = u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+    let mut idx = 5usize;
+    let stream_id = read_uvarint(pkt, &mut idx)?;
+    Some((token, stream_id, &pkt[idx..]))
+}
+
+/// QUIC RFC 9000 §14 PMTU guard (`relay/streams.go:tooLong`):
+/// returns `true` when an oversized QUIC packet (`>1200B`, fixed bit `0x40` set) would
+/// require tunnel fragmentation instead of fitting whole, so the caller should drop it
+/// and let QUIC PMTU discovery find the exact ceiling.
+#[inline]
+pub fn too_long_quic_datagram(payload: &[u8], fits_whole: impl FnOnce(usize) -> bool) -> bool {
+    payload.len() > QUIC_ALWAYS_MTU
+        && (payload[0] & QUIC_FIXED_BIT) != 0
+        && !fits_whole(payload.len() + QUIC_IP_HEAD)
+}
+
+// MARK: - Mesh Node-to-Node Datagram Framing (`relay/datagrams.go`)
+
+/// Encodes/decodes mesh node-to-node UDP/`ip:` stream datagrams:
+/// - Whole (`len(p) + 1 <= max_dg`): `[0x00] || p`
+/// - Fragmented (`<= 255` pieces): `[seq u8 (1..=255)] [idx u8] [count u8] || slice`
+pub struct MeshDatagramCodec;
+
+impl MeshDatagramCodec {
+    pub fn encode(seq: &mut u8, payload: &[u8], max_dg: usize) -> Option<Vec<Vec<u8>>> {
+        if max_dg <= MESH_DGRAM_PIECE_HEAD {
+            return None;
+        }
+        if payload.len() + 1 <= max_dg {
+            let mut pkt = Vec::with_capacity(1 + payload.len());
+            pkt.push(0x00);
+            pkt.extend_from_slice(payload);
+            return Some(vec![pkt]);
+        }
+        let chunk = max_dg - MESH_DGRAM_PIECE_HEAD;
+        let count = payload.len().div_ceil(chunk);
+        if count > 255 {
+            return None;
+        }
+        *seq = seq.wrapping_add(1);
+        if *seq == 0 {
+            *seq = 1;
+        }
+        let s = *seq;
+        let mut out = Vec::with_capacity(count);
+        for (i, part) in payload.chunks(chunk).enumerate() {
+            let mut pkt = Vec::with_capacity(MESH_DGRAM_PIECE_HEAD + part.len());
+            pkt.push(s);
+            pkt.push(i as u8);
+            pkt.push(count as u8);
+            pkt.extend_from_slice(part);
+            out.push(pkt);
+        }
+        Some(out)
+    }
+}
+
+/// Single-message reassembler for `MeshDatagramCodec` (`relay/datagrams.go`).
+#[derive(Debug, Default)]
+pub struct MeshDatagramReassembler {
+    seq: u8,
+    count: usize,
+    got: usize,
+    pieces: Vec<Option<Vec<u8>>>,
+}
+
+impl MeshDatagramReassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.is_empty() {
+            return None;
+        }
+        if frame[0] == 0x00 {
+            return Some(frame[1..].to_vec());
+        }
+        if frame.len() < MESH_DGRAM_PIECE_HEAD {
+            return None;
+        }
+        let seq = frame[0];
+        let idx = frame[1] as usize;
+        let count = frame[2] as usize;
+        if count == 0 || idx >= count {
+            return None;
+        }
+        if seq != self.seq || count != self.count {
+            self.seq = seq;
+            self.count = count;
+            self.got = 0;
+            self.pieces = vec![None; count];
+        }
+        if self.pieces[idx].is_none() {
+            self.pieces[idx] = Some(frame[MESH_DGRAM_PIECE_HEAD..].to_vec());
+            self.got += 1;
+        }
+        if self.got == self.count {
+            let total: usize = self
+                .pieces
+                .iter()
+                .map(|p| p.as_ref().map_or(0, Vec::len))
+                .sum();
+            let mut out = Vec::with_capacity(total);
+            for p in self.pieces.drain(..) {
+                if let Some(chunk) = p {
+                    out.extend_from_slice(&chunk);
+                }
+            }
+            self.seq = 0;
+            self.count = 0;
+            self.got = 0;
+            return Some(out);
+        }
+        None
     }
 }
 

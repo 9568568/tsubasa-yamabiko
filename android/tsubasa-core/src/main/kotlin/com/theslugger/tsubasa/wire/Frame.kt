@@ -20,10 +20,14 @@ enum class FrameType(val code: Byte) {
     NACK(0x0D),
     KEM(0x0E),
     STREAM(0x0F),
+    MAP(0x11),
+    VIA(0x12),
     STREAM_SHORT(0x13),
     DATA_SHORT(0x14),
     FEC_DATA_SHORT(0x15),
-    FEC_REPAIR_SHORT(0x16);
+    FEC_REPAIR_SHORT(0x16),
+    SOURCE(0x17),
+    REPAIR(0x18);
 
     companion object {
         private val byCode = entries.associateBy { it.code }
@@ -49,7 +53,10 @@ data class AckPayload(
     val packets: Long,
     val bytes: Long,
     val recvAtMicros: Long,
-    val holdMicros: Long
+    val holdMicros: Long,
+    val came0: Long = 0L,
+    val came1: Long = 0L,
+    val hasCame: Boolean = false
 )
 
 data class SplitFieldsResult(
@@ -85,11 +92,22 @@ class ParsedFrame(val type: FrameType) {
 
     var token: Long = 0L // UInt32
     var keep: Int = 0
+    var anew: Boolean = false
 
     var kemKind: Int = 0
     var kemN: Int = 0
     var kemIdx: Int = 0
     var kemSeed: Long = 0L
+
+    // CapAlong (`0x17` SOURCE, `0x18` REPAIR)
+    var sourceNum: Long = 0L
+    var repairLast: Int = 0
+    var repairHow: Int = 0
+
+    // Mesh (`0x11` MAP, `0x12` VIA)
+    var mapMessages: List<ByteArray> = emptyList()
+    var viaNode: ByteArray = ByteArray(0)
+    var viaHow: Int = 0
 }
 
 object FrameCodec {
@@ -112,12 +130,16 @@ object FrameCodec {
     const val FIELD_ADDRS6: Int = 0x15
     const val FIELD_PLACE: Int = 0x16
     const val FIELD_EVERY: Int = 0x17
+    const val FIELD_HAVE: Int = 0x18
+    const val FIELD_FROM: Int = 0x19
 
     const val FIELD_DECL_LO: Int = FIELD_FEC
-    const val FIELD_DECL_HI: Int = FIELD_EVERY
+    const val FIELD_DECL_HI: Int = FIELD_FROM
 
     const val HOP_LEN = 13
     const val ACK_LEN = 37 // path(1) + ctr(8) + pkts(8) + bytes(8) + recvAt(8) + hold(4)
+    const val CAME_LEN = 16 // came[0] u64 BE + came[1] u64 BE
+    const val ACK_CAME_LEN = ACK_LEN + CAME_LEN // 53
 
     // Inner frame header lengths
     const val DATA_HDR = 7
@@ -130,12 +152,22 @@ object FrameCodec {
     const val NACK_ENTRY_LEN = 7
     const val KEM_HDR = 9
     const val STREAM_HDR = 7
+    const val VIA_HDR = 12 // 0x12 | len u16 | node[8] | how u8
+    const val MAP_ROOM = 1100
 
     // Cap312 short-frame header lengths
     const val STREAM_SHORT_HDR = 2
     const val DATA_SHORT_HDR = 4
     const val FEC_DATA_SHORT_HDR = 4
     const val FEC_REPAIR_SHORT_HDR = 5
+
+    // CapAlong streaming FEC header lengths
+    const val SOURCE_HDR = 4 // 0x17 | n[23:0]
+    const val REPAIR_HDR = 5 // 0x18 | last[15:0] | how[15:0]
+
+    // TypeVia `how` flags (`v313_mesh_spec.md` §1.4.1)
+    const val VIA_TO_MAKER = 1 shl 0
+    const val VIA_PASSED_ON = 1 shl 1
 
     // FieldCarry flags (`link/fields.go`)
     const val CARRY_ALONE = 0x80
@@ -147,6 +179,7 @@ object FrameCodec {
     const val FEC_CFG_WIDE = 1 shl 3
 
     const val KEEP_MOVED = 1
+    const val KEEP_OVER = 2
     const val MAX_PORTS = 64
 
     // KEM frame kinds (`frame.go`: CapPQ ML-KEM-768 two-step exchange)
@@ -208,25 +241,34 @@ object FrameCodec {
     }
 
     fun encodeAck(a: AckPayload): ByteArray {
-        val out = ByteArray(ACK_LEN)
+        val withCame = a.hasCame || a.came0 != 0L || a.came1 != 0L
+        val out = ByteArray(if (withCame) ACK_CAME_LEN else ACK_LEN)
         out[0] = a.path.toByte()
         putBE64(out, 1, a.ctr)
         putBE64(out, 9, a.packets)
         putBE64(out, 17, a.bytes)
         putBE64(out, 25, a.recvAtMicros)
         putBE32(out, 33, a.holdMicros)
+        if (withCame) {
+            putBE64(out, 37, a.came0)
+            putBE64(out, 45, a.came1)
+        }
         return out
     }
 
     fun parseAck(v: ByteArray): AckPayload? {
         if (v.size < ACK_LEN) return null
+        val hasCame = v.size >= ACK_CAME_LEN
         return AckPayload(
             path = v[0].toInt() and 0xFF,
             ctr = readBE64(v, 1),
             packets = readBE64(v, 9),
             bytes = readBE64(v, 17),
             recvAtMicros = readBE64(v, 25),
-            holdMicros = readBE32(v, 33)
+            holdMicros = readBE32(v, 33),
+            came0 = if (hasCame) readBE64(v, 37) else 0L,
+            came1 = if (hasCame) readBE64(v, 45) else 0L,
+            hasCame = hasCame
         )
     }
 
@@ -281,6 +323,68 @@ object FrameCodec {
         out[0] = FrameType.KEEPALIVE.code
         out[1] = KEEP_MOVED.toByte()
         putBE32(out, 2, sid)
+        return out
+    }
+
+    /** Builds `KEEPALIVE` with `KeepOver = 0x02 | anew u8 | zero pad`. */
+    fun buildKeepOver(anew: Boolean, pad: Int = 0): ByteArray {
+        val out = ByteArray(3 + maxOf(0, pad))
+        out[0] = FrameType.KEEPALIVE.code
+        out[1] = KEEP_OVER.toByte()
+        out[2] = if (anew) 1 else 0
+        return out
+    }
+
+    /** Builds `TypeSource (0x17)` streaming FEC source frame (`[0x17][n23..0][inner]`). */
+    fun buildSource(n: Long, inner: ByteArray): ByteArray {
+        val out = ByteArray(SOURCE_HDR + inner.size)
+        out[0] = FrameType.SOURCE.code
+        out[1] = (n ushr 16).toByte()
+        out[2] = (n ushr 8).toByte()
+        out[3] = n.toByte()
+        if (inner.isNotEmpty()) System.arraycopy(inner, 0, out, SOURCE_HDR, inner.size)
+        return out
+    }
+
+    /** Builds `TypeRepair (0x18)` streaming FEC repair frame (`[0x18][last16][how16][coded][zero pad]`). */
+    fun buildRepair(last: Int, how: Int, coded: ByteArray, padTo: Int = 0): ByteArray {
+        val need = REPAIR_HDR + coded.size
+        val out = ByteArray(maxOf(padTo, need))
+        out[0] = FrameType.REPAIR.code
+        putBE16(out, 1, last and 0xFFFF)
+        putBE16(out, 3, how and 0xFFFF)
+        if (coded.isNotEmpty()) System.arraycopy(coded, 0, out, REPAIR_HDR, coded.size)
+        return out
+    }
+
+    /** Builds `TypeMap (0x11)` mesh gossip frame: `0x11 | (len u16 | msg[len])... | [0x0000 pad]`. */
+    fun buildMap(messages: List<ByteArray>, padTo: Int = 0): ByteArray {
+        var total = 1
+        for (m in messages) {
+            if (m.isEmpty() || m.size > 0xFFFF) throw FrameException("frame: map message out of bounds")
+            total += 2 + m.size
+        }
+        val out = ByteArray(maxOf(padTo, total))
+        out[0] = FrameType.MAP.code
+        var off = 1
+        for (m in messages) {
+            putBE16(out, off, m.size)
+            System.arraycopy(m, 0, out, off + 2, m.size)
+            off += 2 + m.size
+        }
+        return out
+    }
+
+    /** Builds `TypeVia (0x12)` mesh blind-relay frame: `0x12 | len u16 | node[8] | how u8 | datagram[len]`. */
+    fun buildVia(nodeId: ByteArray, how: Int, datagram: ByteArray, padTo: Int = 0): ByteArray {
+        if (nodeId.size != 8 || datagram.size > 0xFFFF) throw FrameException("frame: via out of bounds")
+        val need = VIA_HDR + datagram.size
+        val out = ByteArray(maxOf(padTo, need))
+        out[0] = FrameType.VIA.code
+        putBE16(out, 1, datagram.size)
+        System.arraycopy(nodeId, 0, out, 3, 8)
+        out[11] = (how and 0xFF).toByte()
+        if (datagram.isNotEmpty()) System.arraycopy(datagram, 0, out, VIA_HDR, datagram.size)
         return out
     }
 
@@ -455,7 +559,10 @@ object FrameCodec {
                 }
             }
             FrameType.KEEPALIVE -> ParsedFrame(FrameType.KEEPALIVE).apply {
-                if (count >= 6 && (plain[1].toInt() and 0xFF) == KEEP_MOVED) {
+                if (count >= 3 && (plain[1].toInt() and 0xFF) == KEEP_OVER) {
+                    keep = KEEP_OVER
+                    anew = (plain[2].toInt() and 0xFF) != 0
+                } else if (count >= 6 && (plain[1].toInt() and 0xFF) == KEEP_MOVED) {
                     keep = KEEP_MOVED
                     token = readBE32(plain, 2)
                 }
@@ -570,6 +677,45 @@ object FrameCodec {
                     fecIdx = plain[4].toInt() and 0xFF
                     fecE = count - FEC_REPAIR_SHORT_HDR
                     data = plain.copyOfRange(FEC_REPAIR_SHORT_HDR, count)
+                }
+            }
+            FrameType.SOURCE -> {
+                if (count < SOURCE_HDR) throw FrameException("frame: truncated")
+                ParsedFrame(FrameType.SOURCE).apply {
+                    sourceNum = ((plain[1].toLong() and 0xFFL) shl 16) or
+                        ((plain[2].toLong() and 0xFFL) shl 8) or
+                        (plain[3].toLong() and 0xFFL)
+                    data = plain.copyOfRange(SOURCE_HDR, count)
+                }
+            }
+            FrameType.REPAIR -> {
+                if (count < REPAIR_HDR) throw FrameException("frame: truncated")
+                ParsedFrame(FrameType.REPAIR).apply {
+                    repairLast = readBE16(plain, 1)
+                    repairHow = readBE16(plain, 3)
+                    data = plain.copyOfRange(REPAIR_HDR, count)
+                }
+            }
+            FrameType.MAP -> {
+                val msgs = ArrayList<ByteArray>()
+                var off = 1
+                while (off + 2 <= count) {
+                    val mlen = readBE16(plain, off)
+                    if (mlen == 0) break
+                    if (off + 2 + mlen > count) throw FrameException("frame: out of bounds")
+                    msgs.add(plain.copyOfRange(off + 2, off + 2 + mlen))
+                    off += 2 + mlen
+                }
+                ParsedFrame(FrameType.MAP).apply { mapMessages = msgs }
+            }
+            FrameType.VIA -> {
+                if (count < VIA_HDR) throw FrameException("frame: truncated")
+                val n = readBE16(plain, 1)
+                if (VIA_HDR + n > count) throw FrameException("frame: out of bounds")
+                ParsedFrame(FrameType.VIA).apply {
+                    viaNode = plain.copyOfRange(3, 11)
+                    viaHow = plain[11].toInt() and 0xFF
+                    data = plain.copyOfRange(VIA_HDR, VIA_HDR + n)
                 }
             }
         }

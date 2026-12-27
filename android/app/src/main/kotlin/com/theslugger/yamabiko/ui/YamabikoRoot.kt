@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Settings
@@ -44,6 +45,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.theslugger.tsubasa.mesh.MeshAnswer
+import com.theslugger.tsubasa.mesh.MeshAsk
+import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
+import com.theslugger.tsubasa.mesh.runtime.MeshHttpClient
 import com.theslugger.tsubasa.transport.NodeProbeResult
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.yamabiko.data.RuleStatusInfo
@@ -82,10 +87,26 @@ fun YamabikoRoot(
     onSetThemeLine: (Int) -> Unit,
     onSetAppearance: (AppearancePreference) -> Unit,
     onClearLogs: () -> Unit,
-    onRootGrantVpn: () -> Unit
+    onRootGrantVpn: () -> Unit,
+    pendingJoinLine: String? = null,
+    onConsumePendingJoinLine: () -> Unit = {},
+    onCreateMeshNetwork: (String) -> Result<String> = { Result.failure(IllegalStateException("unavailable")) },
+    onJoinMeshLine: (String, String) -> Result<Unit> = { _, _ -> Result.failure(IllegalStateException("unavailable")) },
+    onLeaveMeshNetwork: (String?) -> Unit = {},
+    onDoMeshAsk: (MeshAsk) -> Result<MeshAnswer> = { Result.failure(IllegalStateException("unavailable")) },
+    onSelectMeshExit: (MeshExitSpec?, Boolean) -> Unit = { _, _ -> },
+    onSetMeshFindEnabled: (Boolean) -> Unit = {},
+    meshHttpClientProvider: () -> MeshHttpClient = { throw IllegalStateException("mesh unavailable") },
+    onShowMessage: (String) -> Unit = {}
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(pendingJoinLine) {
+        if (!pendingJoinLine.isNullOrBlank()) {
+            selectedTab = 2
+        }
+    }
 
     LaunchedEffect(toastMessage) {
         if (!toastMessage.isNullOrEmpty()) {
@@ -110,6 +131,7 @@ fun YamabikoRoot(
                     val title = when (selectedTab) {
                         0 -> "Yamabiko"
                         1 -> "节点"
+                        2 -> "设备"
                         else -> "设置"
                     }
                     Text(title, fontWeight = FontWeight.Bold)
@@ -151,6 +173,12 @@ fun YamabikoRoot(
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Rounded.Devices, contentDescription = null) },
+                    label = { Text("设备") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                     label = { Text("设置") }
                 )
@@ -176,6 +204,19 @@ fun YamabikoRoot(
                     onSelectNode = onSelectNode,
                     onUpsertNode = onUpsertNode,
                     onDeleteNode = onDeleteNode
+                )
+                2 -> MachinesScreen(
+                    runtime = runtime,
+                    pendingJoinLine = pendingJoinLine,
+                    onConsumePendingJoinLine = onConsumePendingJoinLine,
+                    onCreateNetwork = onCreateMeshNetwork,
+                    onJoinLine = onJoinMeshLine,
+                    onLeaveNetwork = onLeaveMeshNetwork,
+                    onDoAsk = onDoMeshAsk,
+                    onSelectMeshExit = onSelectMeshExit,
+                    onSetFindEnabled = onSetMeshFindEnabled,
+                    httpClientProvider = meshHttpClientProvider,
+                    onNotify = onShowMessage
                 )
                 else -> SettingsScreen(
                     appConfig = appConfig,

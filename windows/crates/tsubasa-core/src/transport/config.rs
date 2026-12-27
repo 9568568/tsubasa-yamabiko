@@ -66,6 +66,8 @@ pub struct TunnelConfig {
     pub also: String,
     #[serde(default)]
     pub allow_http3: bool,
+    #[serde(default)]
+    pub hello_browser: bool,
 }
 
 fn default_tun_addr() -> String { "10.9.0.42/24".into() }
@@ -117,6 +119,7 @@ impl fmt::Debug for TunnelConfig {
             .field("fake_tcp_port", &self.fake_tcp_port)
             .field("also", &self.also)
             .field("allow_http3", &self.allow_http3)
+            .field("hello_browser", &self.hello_browser)
             .finish()
     }
 }

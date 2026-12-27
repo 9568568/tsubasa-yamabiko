@@ -20,7 +20,22 @@ public enum ObfsMode: String, Codable, CaseIterable, Sendable {
         case "dtls": self = .dtls
         case "tls": self = .tls
         case "none", "plain", "": self = .plain
-        default: self = .quic
+        default: self = .plain
+        }
+    }
+
+    /// v313.05 wire-adaptive prefix resolver (`relay/obfswire.go:obfsMode`):
+    /// - Explicit `"quic"` / `"dtls"` / `"tls"` / `"none"` are respected.
+    /// - Empty `""` (wire-adaptive default, and `?obfs=tls` links) chooses `.tls` under Fake-TCP and `.plain` over UDP.
+    public static func resolve(prefix: String, isFakeTCP: Bool) -> ObfsMode {
+        let p = prefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch p {
+        case "quic": return .quic
+        case "dtls": return .dtls
+        case "tls": return .tls
+        case "none", "plain": return .plain
+        case "": return isFakeTCP ? .tls : .plain
+        default: return isFakeTCP ? .tls : .plain
         }
     }
 }

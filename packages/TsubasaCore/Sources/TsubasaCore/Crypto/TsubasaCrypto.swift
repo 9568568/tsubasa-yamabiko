@@ -17,6 +17,7 @@ public enum TsubasaCryptoError: Error, LocalizedError, Equatable {
     case invalidPublicKey
     case noUpgrade
     case invalidKEMKey
+    case needMore
 
     public var errorDescription: String? {
         switch self {
@@ -33,6 +34,7 @@ public enum TsubasaCryptoError: Error, LocalizedError, Equatable {
         case .invalidPublicKey: return "crypto: invalid X25519 public key"
         case .noUpgrade: return "crypto: the session takes no upgrade"
         case .invalidKEMKey: return "crypto: invalid ML-KEM-768 key"
+        case .needMore: return "crypto: waiting for more handshake pieces"
         }
     }
 }
@@ -59,7 +61,18 @@ public enum TsubasaCrypto {
     public static let cap310: UInt64 = (1 << 7) | (1 << 8)
     public static let capBack: UInt64 = 1 << 12
     public static let cap312: UInt64 = 1 << 15
-    public static let allCapabilities: UInt64 = capPQ | capStream | capDatagram | cap310 | capBack | cap312
+    // v313.05 capability bits 16..21 (`crypto/crypto.go`)
+    public static let capTwoKeys: UInt64 = 1 << 16
+    /// Interleaved streaming UDP FEC; NOT in default `allCapabilities` (added only when FEC is enabled).
+    public static let capAlong: UInt64 = 1 << 17
+    public static let capWaits: UInt64 = 1 << 18
+    public static let capDatagramPacket: UInt64 = 1 << 19
+    public static let capAnyCut: UInt64 = 1 << 20
+    public static let capProbed: UInt64 = 1 << 21
+    /// Default `crypto.Capabilities` (`0x003D_9199`); add `capAlong` (`0x003F_9199`) when FEC is enabled.
+    public static let allCapabilities: UInt64 =
+        capPQ | capStream | capDatagram | cap310 | capBack | cap312
+        | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed
 
     static let pubSize = 32
     static let nonceSize = 12
@@ -87,6 +100,7 @@ public enum TsubasaCrypto {
     static let fieldCaps: UInt8 = 2
     static let fieldPath: UInt8 = 3
     static let fieldHere: UInt8 = 4
+    static let fieldPiece: UInt8 = 5
 
     /// Reconstructs a 56-bit packet number from its low 24 bits (`Cap312` `ShortHeader`),
     /// choosing the candidate nearest to `next` (matching `third_party/tsubasa/crypto/crypto.go:nearest`).
@@ -154,14 +168,16 @@ public enum TsubasaCrypto {
         return Data(bytes)
     }
 
-    static func randHandshakeLen() -> Int {
-        let span = hsPadMax - hsPadMin + 1
+    static func randHandshakeLen(atLeast least: Int = hsPadMin) -> Int {
+        let lo = min(max(hsPadMin, least), hsPadMax)
+        let span = max(1, hsPadMax - lo + 1)
         let rb = randomBytes(2)
         let v = (Int(rb[0]) << 8) | Int(rb[1])
-        return hsPadMin + (v % span)
+        return lo + (v % span)
     }
 
-    static func putFields(into buf: inout [UInt8], offset: Int, versions: [UInt8], caps: UInt64) {
+    @discardableResult
+    static func putFields(into buf: inout [UInt8], offset: Int, versions: [UInt8], caps: UInt64, piece: [UInt8]? = nil) -> Int {
         var off = offset
         buf[off] = fieldVersions
         buf[off + 1] = UInt8(versions.count)
@@ -179,18 +195,30 @@ public enum TsubasaCrypto {
                 buf[off + i] = raw[i]
             }
         }
+        off += 8
+        if let piece, piece.count <= 255 {
+            buf[off] = fieldPiece
+            buf[off + 1] = UInt8(piece.count)
+            off += 2
+            for b in piece {
+                buf[off] = b
+                off += 1
+            }
+        }
+        return off
     }
 
-    static func parseFields(_ slice: ArraySlice<UInt8>) -> (versions: [UInt8], caps: UInt64, ok: Bool) {
+    static func parseFields(_ slice: ArraySlice<UInt8>) -> (versions: [UInt8], caps: UInt64, piece: [UInt8]?, ok: Bool) {
         var versions: [UInt8] = []
         var caps: UInt64 = 0
+        var piece: [UInt8]? = nil
         var idx = slice.startIndex
         let end = slice.endIndex
         while end - idx >= 2 && slice[idx] != fieldEnd {
             let t = slice[idx]
             let l = Int(slice[idx + 1])
             if idx + 2 + l > end {
-                return ([], 0, false)
+                return ([], 0, nil, false)
             }
             let vStart = idx + 2
             let vEnd = vStart + l
@@ -208,12 +236,14 @@ public enum TsubasaCrypto {
                     val |= UInt64(cBytes[i]) << UInt64(i * 8)
                 }
                 caps = val
+            case fieldPiece:
+                piece = Array(slice[vStart..<vEnd])
             default:
                 break
             }
             idx = vEnd
         }
-        return (versions, caps, true)
+        return (versions, caps, piece, true)
     }
 
     public static func isInit(_ pkt: Data) -> Bool {
@@ -605,7 +635,7 @@ public final class TsubasaSession: @unchecked Sendable {
     }
 }
 
-// MARK: - Handshake: Initiator (Client, 1-RTT X25519 + PSK)
+// MARK: - Handshake: Initiator (Client, 1-RTT X25519 + PSK or 1-RTT PQ `InPieces`)
 
 public final class TsubasaInitiator {
     private let psk: Data
@@ -614,13 +644,23 @@ public final class TsubasaInitiator {
     private let maxVer: UInt8
     private let caps: UInt64
 
-    /// `caps = 0` performs the clean 1-RTT X25519+PSK handshake (omitting `CapPQ`,
-    /// avoiding the 28-packet ML-KEM-768 burst on mobile 5G/CGNAT).
+    // 1-RTT ML-KEM-768 `InPieces` state (`crypto/pieces.go`, v313.05)
+    private var dk: MLKEM768.DecapsulationKey?
+    private var outPieces: HandshakePieceCutter?
+    private var inPieces: HandshakePieceCollector?
+    private var respEphS: Data?
+
+    public var isInPieces: Bool { outPieces != nil }
+    public var piecesCount: Int { outPieces?.n ?? 1 }
+
+    /// `caps = 0` performs the clean 1-RTT X25519+PSK handshake (omitting `CapPQ`).
+    /// Pass `inPieces: true` (or call `enableInPieces()`) with `capPQ | cap312` for v313 1-RTT PQ.
     public init(
         psk: Data,
         caps: UInt64 = 0,
         minVersion: UInt8 = TsubasaCrypto.minProtocolVersion,
-        maxVersion: UInt8 = TsubasaCrypto.protocolVersion
+        maxVersion: UInt8 = TsubasaCrypto.protocolVersion,
+        inPieces: Bool = false
     ) throws {
         guard psk.count == TsubasaCrypto.pskSize else {
             throw TsubasaCryptoError.invalidPSKLength
@@ -630,6 +670,27 @@ public final class TsubasaInitiator {
         self.minVer = minVersion
         self.maxVer = maxVersion
         self.caps = caps
+        if inPieces {
+            try enableInPieces()
+        }
+    }
+
+    /// Enables v313.05 1-RTT PQ `InPieces` (`fieldPiece = 0x05`) when `capPQ | cap312` are announced.
+    /// Safe to call unconditionally: does nothing if either capability is absent.
+    public func enableInPieces(pieceCount forcedN: Int? = nil) throws {
+        guard (caps & (TsubasaCrypto.capPQ | TsubasaCrypto.cap312)) == (TsubasaCrypto.capPQ | TsubasaCrypto.cap312) else {
+            return
+        }
+        if outPieces != nil { return }
+        let decapsKey = try MLKEM768.generateKey()
+        let n: Int
+        if let forcedN, forcedN >= 1 && forcedN <= HandshakePiecesConstants.maxPieces {
+            n = forcedN
+        } else {
+            n = Int.random(in: HandshakePiecesConstants.piecesLeast...HandshakePiecesConstants.piecesMost)
+        }
+        self.dk = decapsKey
+        self.outPieces = HandshakePieceCutter(blob: decapsKey.encapsulationKey.bytes, n: n)
     }
 
     public func makeHello(nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) throws -> Data {
@@ -638,17 +699,20 @@ public final class TsubasaInitiator {
         let nonceData = TsubasaCrypto.randomBytes(TsubasaCrypto.nonceSize)
         let nonce = try AES.GCM.Nonce(data: nonceData)
 
-        let targetLen = TsubasaCrypto.randHandshakeLen()
-        let ptLen = targetLen - TsubasaCrypto.hsInitHead - TsubasaCrypto.tagSize
+        let pieceField = outPieces?.nextFieldValue()
+        let fieldsMin = 8 + (2 + 2) + (2 + 8) + (pieceField.map { 2 + $0.count } ?? 0)
+        let leastWire = TsubasaCrypto.hsInitHead + fieldsMin + TsubasaCrypto.tagSize
+        let targetLen = TsubasaCrypto.randHandshakeLen(atLeast: leastWire)
+        let ptLen = max(fieldsMin, targetLen - TsubasaCrypto.hsInitHead - TsubasaCrypto.tagSize)
         var pt = [UInt8](repeating: 0, count: ptLen)
         let ts = UInt64(bitPattern: nowUnix)
         for i in 0..<8 {
             pt[i] = UInt8(truncatingIfNeeded: ts >> UInt64((7 - i) * 8))
         }
-        TsubasaCrypto.putFields(into: &pt, offset: 8, versions: [minVer, maxVer], caps: caps)
+        TsubasaCrypto.putFields(into: &pt, offset: 8, versions: [minVer, maxVer], caps: caps, piece: pieceField)
 
         let sealed = try AES.GCM.seal(pt, using: key, nonce: nonce, authenticating: ephC)
-        var out = Data(capacity: targetLen)
+        var out = Data(capacity: TsubasaCrypto.hsInitHead + ptLen + TsubasaCrypto.tagSize)
         out.append(contentsOf: [0, 0, 0, 0])
         out.append(ephC)
         out.append(nonceData)
@@ -720,6 +784,58 @@ public final class TsubasaInitiator {
             throw TsubasaCryptoError.malformedHandshake
         }
 
+        // 1-RTT PQ `fieldPiece` response collection (v313.05); if absent, fall through to legacy phase-0 session!
+        if let pieceVal = parsed.piece, let dk = self.dk {
+            guard pieceVal.count >= 2 else {
+                throw TsubasaCryptoError.malformedHandshake
+            }
+            let pieceN = pieceVal[0]
+            let which = pieceVal[1]
+            let pieceData = Data(pieceVal[2...])
+            guard pieceN > 0 && Int(pieceN) <= HandshakePiecesConstants.maxPieces else {
+                throw TsubasaCryptoError.malformedHandshake
+            }
+            if respEphS != ephS || inPieces == nil || inPieces!.n != Int(pieceN) {
+                respEphS = ephS
+                inPieces = HandshakePieceCollector(size: TsubasaCrypto.hybridKEMCipherSize, n: Int(pieceN))
+            }
+            let res = inPieces!.take(n: pieceN, which: which, piece: pieceData)
+            if res == .invalid {
+                throw TsubasaCryptoError.malformedHandshake
+            }
+            guard let kemCT = inPieces!.whole() else {
+                throw TsubasaCryptoError.needMore
+            }
+            let peerPub: Curve25519.KeyAgreement.PublicKey
+            do {
+                peerPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephS)
+            } catch {
+                throw TsubasaCryptoError.invalidPublicKey
+            }
+            let sharedSecret = try privKey.sharedSecretFromKeyAgreement(with: peerPub)
+            let dh = sharedSecret.withUnsafeBytes { Data($0) }
+            let sharedPQ: Data
+            do {
+                sharedPQ = try dk.decapsulate(ciphertext: kemCT)
+            } catch {
+                throw TsubasaCryptoError.authFailed
+            }
+            return try HybridInitiator.makeHybridSession(
+                psk: psk,
+                dh: dh,
+                ephC: ephC,
+                ephS: ephS,
+                sid: sid,
+                initiator: true,
+                version: parsed.versions[0],
+                mine: caps,
+                peer: parsed.caps,
+                shared: sharedPQ,
+                kemKey: dk.encapsulationKey.bytes,
+                kemCipher: kemCT
+            )
+        }
+
         let peerPub: Curve25519.KeyAgreement.PublicKey
         do {
             peerPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephS)
@@ -743,14 +859,33 @@ public final class TsubasaInitiator {
     }
 }
 
-// MARK: - Handshake: Responder (Server-side 1-RTT X25519 + PSK, for tests & loopback)
+// MARK: - Handshake: Responder (Server-side 1-RTT X25519 + PSK & 1-RTT PQ `InPieces`, for tests & loopback)
 
 public final class TsubasaResponder: @unchecked Sendable {
+    private final class BeganPieces {
+        let from: String
+        let collector: HandshakePieceCollector
+        var out: HandshakePieceCutter?
+        var ephS: Data = Data()
+        var sid: UInt32 = 0
+        var chosenVer: UInt8 = TsubasaCrypto.protocolVersion
+
+        init(from: String, n: Int) {
+            self.from = from
+            self.collector = HandshakePieceCollector(size: TsubasaCrypto.hybridKEMKeySize, n: n)
+        }
+    }
+
+    private struct SeenEntry {
+        var at: Int64
+        var began: BeganPieces?
+    }
+
     private let psk: Data
     private let minVer: UInt8
     private let maxVer: UInt8
     private let caps: UInt64
-    private let seenLock = OSAllocatedUnfairLock<[Data: Int64]>(initialState: [:])
+    private let seenLock = OSAllocatedUnfairLock<[Data: SeenEntry]>(initialState: [:])
     /// Optional lookup reporting whether a returning `PathJoin(back: true)` session ID is still live
     /// (writes `fieldHere = 1` if true / unset, or `0` if false).
     public var hasSession: (@Sendable (UInt32) -> Bool)?
@@ -770,7 +905,55 @@ public final class TsubasaResponder: @unchecked Sendable {
         self.caps = caps
     }
 
-    public func accept(hello pkt: Data, nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) throws -> (response: Data, session: TsubasaSession) {
+    private func sealPieceResponse(
+        ephC: Data,
+        ephS: Data,
+        sid: UInt32,
+        chosenVer: UInt8,
+        pieceField: [UInt8],
+        nowUnix: Int64
+    ) throws -> Data {
+        let respNonceData = TsubasaCrypto.randomBytes(TsubasaCrypto.nonceSize)
+        let respNonce = try AES.GCM.Nonce(data: respNonceData)
+        let fieldsMin = 12 + (2 + 1) + (2 + 8) + (2 + pieceField.count)
+        let leastWire = TsubasaCrypto.hsRespHead + fieldsMin + TsubasaCrypto.tagSize
+        let targetLen = TsubasaCrypto.randHandshakeLen(atLeast: leastWire)
+        let respPtLen = max(fieldsMin, targetLen - TsubasaCrypto.hsRespHead - TsubasaCrypto.tagSize)
+        var respPt = [UInt8](repeating: 0, count: respPtLen)
+        let nowU = UInt64(bitPattern: nowUnix)
+        for i in 0..<8 {
+            respPt[i] = UInt8(truncatingIfNeeded: nowU >> UInt64((7 - i) * 8))
+        }
+        respPt[8] = UInt8(truncatingIfNeeded: sid >> 24)
+        respPt[9] = UInt8(truncatingIfNeeded: sid >> 16)
+        respPt[10] = UInt8(truncatingIfNeeded: sid >> 8)
+        respPt[11] = UInt8(truncatingIfNeeded: sid)
+        TsubasaCrypto.putFields(into: &respPt, offset: 12, versions: [chosenVer], caps: caps, piece: pieceField)
+
+        var bind = Data(capacity: ephC.count + ephS.count)
+        bind.append(ephC)
+        bind.append(ephS)
+        let respKey = TsubasaCrypto.handshakeKey(psk: psk, bind: bind)
+        let sealed = try AES.GCM.seal(respPt, using: respKey, nonce: respNonce, authenticating: ephS)
+
+        var respOut = Data(capacity: TsubasaCrypto.hsRespHead + respPtLen + TsubasaCrypto.tagSize)
+        respOut.append(ephS)
+        respOut.append(respNonceData)
+        respOut.append(sealed.ciphertext)
+        respOut.append(sealed.tag)
+        return respOut
+    }
+
+    /// Accepts either a plain 1-packet Init OR a v313.05 1-RTT PQ `fieldPiece` Init datagram.
+    /// - Returns `([], nil)` (or throws `needMore` via `accept`) while waiting for more init pieces.
+    /// - Returns `(n responses, session)` on the `n`-th independent init piece.
+    /// - Returns `([1 more response], nil)` on subsequent valid new-`which` init pieces from the same `from` IP.
+    /// - Throws `replayDuplicate` on any replayed `which` or mismatched `from` IP.
+    public func acceptPieces(
+        hello pkt: Data,
+        from: String = "",
+        nowUnix: Int64 = Int64(Date().timeIntervalSince1970)
+    ) throws -> (responses: [Data], session: TsubasaSession?) {
         guard pkt.count >= TsubasaCrypto.hsInitMin else {
             throw TsubasaCryptoError.shortPacket
         }
@@ -815,19 +998,151 @@ public final class TsubasaResponder: @unchecked Sendable {
             throw TsubasaCryptoError.malformedHandshake
         }
 
+        let chosenVer = min(parsed.versions[1], maxVer)
+        guard chosenVer >= parsed.versions[0], chosenVer >= minVer else {
+            throw TsubasaCryptoError.unsupportedVersion(peerMin: parsed.versions[0], peerMax: parsed.versions[1])
+        }
+
+        // Handle v313.05 `fieldPiece` 1-RTT PQ handshake when responder announces `capPQ | cap312`.
+        if let pieceVal = parsed.piece,
+           (caps & (TsubasaCrypto.capPQ | TsubasaCrypto.cap312)) == (TsubasaCrypto.capPQ | TsubasaCrypto.cap312)
+        {
+            guard pieceVal.count >= 2 else {
+                throw TsubasaCryptoError.malformedHandshake
+            }
+            let pieceN = pieceVal[0]
+            let which = pieceVal[1]
+            let pieceBytes = Data(pieceVal[2...])
+            guard pieceN > 0 && Int(pieceN) <= HandshakePiecesConstants.maxPieces else {
+                throw TsubasaCryptoError.malformedHandshake
+            }
+
+            enum PieceOutcome {
+                case waitMore
+                case replay
+                case invalid
+                case completed(ek: Data, began: BeganPieces)
+                case extraPiece(ephS: Data, sid: UInt32, ver: UInt8, field: [UInt8])
+            }
+
+            let outcome: PieceOutcome = seenLock.withLock { seen in
+                // Evict stale replay entries (>240s) and clear expired `began` state (>30s).
+                for k in Array(seen.keys) {
+                    guard var e = seen[k] else { continue }
+                    if nowUnix - e.at > 2 * TsubasaCrypto.maxSkewSeconds {
+                        seen.removeValue(forKey: k)
+                    } else if e.began != nil && nowUnix - e.at > HandshakePiecesConstants.answeredForSeconds {
+                        e.began = nil
+                        seen[k] = e
+                    }
+                }
+                let began: BeganPieces
+                if let existing = seen[ephC] {
+                    guard let b = existing.began, b.from == from else {
+                        return .replay
+                    }
+                    began = b
+                } else {
+                    began = BeganPieces(from: from, n: Int(pieceN))
+                    seen[ephC] = SeenEntry(at: nowUnix, began: began)
+                }
+
+                let takeRes = began.collector.take(n: pieceN, which: which, piece: pieceBytes)
+                switch takeRes {
+                case .replay: return .replay
+                case .invalid: return .invalid
+                case .accepted: break
+                }
+
+                if let out = began.out {
+                    return .extraPiece(ephS: began.ephS, sid: began.sid, ver: began.chosenVer, field: out.nextFieldValue())
+                }
+                guard let ek = began.collector.whole() else {
+                    return .waitMore
+                }
+                return .completed(ek: ek, began: began)
+            }
+
+            switch outcome {
+            case .replay:
+                throw TsubasaCryptoError.replayDuplicate
+            case .invalid:
+                throw TsubasaCryptoError.malformedHandshake
+            case .waitMore:
+                return ([], nil)
+            case .extraPiece(let ephS, let sid, let ver, let field):
+                let resp = try sealPieceResponse(ephC: ephC, ephS: ephS, sid: sid, chosenVer: ver, pieceField: field, nowUnix: nowUnix)
+                return ([resp], nil)
+            case .completed(let ekBytes, let began):
+                let ek: MLKEM768.EncapsulationKey
+                do {
+                    ek = try MLKEM768.EncapsulationKey(bytes: ekBytes)
+                } catch {
+                    throw TsubasaCryptoError.malformedHandshake
+                }
+                let privKey = Curve25519.KeyAgreement.PrivateKey()
+                let ephS = privKey.publicKey.rawRepresentation
+                let peerPub: Curve25519.KeyAgreement.PublicKey
+                do {
+                    peerPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephC)
+                } catch {
+                    throw TsubasaCryptoError.invalidPublicKey
+                }
+                let dh = try privKey.sharedSecretFromKeyAgreement(with: peerPub).withUnsafeBytes { Data($0) }
+                let (sharedPQ, kemCT) = try ek.encapsulate()
+
+                var sid: UInt32 = 0
+                while sid == 0 {
+                    let rb = TsubasaCrypto.randomBytes(4)
+                    sid = (UInt32(rb[0]) << 24) | (UInt32(rb[1]) << 16) | (UInt32(rb[2]) << 8) | UInt32(rb[3])
+                }
+
+                let finalSid = sid
+                let sess = try HybridInitiator.makeHybridSession(
+                    psk: psk,
+                    dh: dh,
+                    ephC: ephC,
+                    ephS: ephS,
+                    sid: finalSid,
+                    initiator: false,
+                    version: chosenVer,
+                    mine: caps,
+                    peer: parsed.caps,
+                    shared: sharedPQ,
+                    kemKey: ekBytes,
+                    kemCipher: kemCT
+                )
+                let outCutter = HandshakePieceCutter(blob: kemCT, n: began.collector.n)
+                let fieldsToSend: [[UInt8]] = seenLock.withLock { _ in
+                    began.collector.releasePayloads()
+                    began.out = outCutter
+                    began.ephS = ephS
+                    began.sid = finalSid
+                    began.chosenVer = chosenVer
+                    var out: [[UInt8]] = []
+                    out.reserveCapacity(outCutter.n)
+                    for _ in 0..<outCutter.n {
+                        out.append(outCutter.nextFieldValue())
+                    }
+                    return out
+                }
+                var resps: [Data] = []
+                resps.reserveCapacity(fieldsToSend.count)
+                for f in fieldsToSend {
+                    resps.append(try sealPieceResponse(ephC: ephC, ephS: ephS, sid: finalSid, chosenVer: chosenVer, pieceField: f, nowUnix: nowUnix))
+                }
+                return (resps, sess)
+            }
+        }
+
         let isDup = seenLock.withLock { seen -> Bool in
-            seen = seen.filter { nowUnix - $0.value <= 2 * TsubasaCrypto.maxSkewSeconds }
+            seen = seen.filter { nowUnix - $0.value.at <= 2 * TsubasaCrypto.maxSkewSeconds }
             if seen[ephC] != nil { return true }
-            seen[ephC] = nowUnix
+            seen[ephC] = SeenEntry(at: nowUnix, began: nil)
             return false
         }
         if isDup {
             throw TsubasaCryptoError.replayDuplicate
-        }
-
-        let chosenVer = min(parsed.versions[1], maxVer)
-        guard chosenVer >= parsed.versions[0], chosenVer >= minVer else {
-            throw TsubasaCryptoError.unsupportedVersion(peerMin: parsed.versions[0], peerMax: parsed.versions[1])
         }
 
         let privKey = Curve25519.KeyAgreement.PrivateKey()
@@ -885,7 +1200,15 @@ public final class TsubasaResponder: @unchecked Sendable {
         respOut.append(respNonceData)
         respOut.append(sealed.ciphertext)
         respOut.append(sealed.tag)
-        return (respOut, sess)
+        return ([respOut], sess)
+    }
+
+    public func accept(hello pkt: Data, nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) throws -> (response: Data, session: TsubasaSession) {
+        let (resps, sess) = try acceptPieces(hello: pkt, from: "", nowUnix: nowUnix)
+        guard let first = resps.first, let sess else {
+            throw TsubasaCryptoError.needMore
+        }
+        return (first, sess)
     }
 
     /// Like `accept(hello:nowUnix:)`, but on protocol version mismatch returns an authenticated
@@ -975,9 +1298,9 @@ public final class TsubasaResponder: @unchecked Sendable {
         let pathJoin = HybridInitiator.parsePathJoin(pt[8...])
 
         let isDup = seenLock.withLock { seen -> Bool in
-            seen = seen.filter { nowUnix - $0.value <= 2 * TsubasaCrypto.maxSkewSeconds }
+            seen = seen.filter { nowUnix - $0.value.at <= 2 * TsubasaCrypto.maxSkewSeconds }
             if seen[initMsg.x25519] != nil { return true }
-            seen[initMsg.x25519] = nowUnix
+            seen[initMsg.x25519] = SeenEntry(at: nowUnix, began: nil)
             return false
         }
         if isDup { throw TsubasaCryptoError.replayDuplicate }

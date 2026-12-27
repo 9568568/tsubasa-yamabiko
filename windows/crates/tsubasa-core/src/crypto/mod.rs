@@ -2,10 +2,15 @@
 
 pub mod keccak;
 pub mod mlkem768;
+pub mod pieces;
 
 pub use mlkem768::{
     DecapsulationKey768, EncapsulationKey768, MlkemError, CIPHERTEXT_SIZE_768,
     ENCAPSULATION_KEY_SIZE_768, SEED_SIZE as MLKEM_SEED_SIZE, SHARED_KEY_SIZE as MLKEM_SHARED_SIZE,
+};
+pub use pieces::{
+    CutIn, PieceCollector, ANSWERED_FOR_SECS, FIELD_PIECE, PIECES_LEAST, PIECES_MAX_N,
+    PIECES_MOST, REPLAY_FOR_SECS,
 };
 
 use crate::crypto::keccak::volatile_zeroize;
@@ -14,10 +19,14 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use parking_lot::Mutex;
 use rand::{Rng, RngCore};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -41,8 +50,24 @@ pub const CAP_HOPS: u64 = 1 << 6;
 pub const CAP_310: u64 = (1 << 7) | (1 << 8);
 pub const CAP_BACK: u64 = 1 << 12;
 pub const CAP_312: u64 = 1 << 15;
-pub const CAPABILITIES: u64 =
-    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_310 | CAP_BACK | CAP_312;
+pub const CAP_TWO_KEYS: u64 = 1 << 16;
+pub const CAP_ALONG: u64 = 1 << 17;
+pub const CAP_WAITS: u64 = 1 << 18;
+pub const CAP_DATAGRAM_PACKET: u64 = 1 << 19;
+pub const CAP_ANY_CUT: u64 = 1 << 20;
+pub const CAP_PROBED: u64 = 1 << 21;
+/// Default capabilities (`0x003D_9199`); `CAP_ALONG` is added explicitly when FEC is enabled.
+pub const CAPABILITIES: u64 = CAP_PQ
+    | CAP_STREAM
+    | CAP_DATAGRAM
+    | CAP_310
+    | CAP_BACK
+    | CAP_312
+    | CAP_TWO_KEYS
+    | CAP_WAITS
+    | CAP_DATAGRAM_PACKET
+    | CAP_ANY_CUT
+    | CAP_PROBED;
 
 const SHORT_NUMBERS: u64 = 1 << 24;
 
@@ -98,6 +123,10 @@ pub enum TsubasaCryptoError {
     InvalidPublicKey,
     #[error("crypto: the session takes no upgrade")]
     NoUpgrade,
+    #[error("crypto: more handshake pieces needed")]
+    More,
+    #[error("crypto: replayed handshake piece")]
+    Replay,
 }
 
 /// Matches Go `tsubasa/crypto.DerivePSK(password)` bit-for-bit:
@@ -137,6 +166,79 @@ pub fn handshake_key(psk: &[u8], bind: &[u8]) -> [u8; 32] {
 
 pub fn is_init(pkt: &[u8]) -> bool {
     pkt.len() >= 4 && pkt[0] == 0 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0
+}
+
+/// Derives a mesh Node ID (`SHA-256(ed25519_pub)[..8]`, `v313_mesh_spec.md` §1.2.1).
+pub fn mesh_node_id(ed25519_pub: &[u8; 32]) -> [u8; 8] {
+    let h = Sha256::digest(ed25519_pub);
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&h[..8]);
+    id
+}
+
+/// Derives a mesh node's Ed25519 signing seed+pubkey and X25519 agreement privkey+pubkey
+/// from its 32-byte random node seed (`mesh/identity.go`, `v313_mesh_spec.md` §1.2.1).
+pub fn mesh_derive_node_keys(seed: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+    let hk = Hkdf::<Sha256>::new(None, seed);
+    let mut sign_seed = [0u8; 32];
+    let mut agree_priv = [0u8; 32];
+    let _ = hk.expand(b"tsubasa node sign 1", &mut sign_seed);
+    let _ = hk.expand(b"tsubasa node agree 1", &mut agree_priv);
+    let signing = SigningKey::from_bytes(&sign_seed);
+    let sign_pub = signing.verifying_key().to_bytes();
+    let agree_pub = PublicKey::from(&StaticSecret::from(agree_priv)).to_bytes();
+    (sign_seed, sign_pub, agree_priv, agree_pub)
+}
+
+/// Signs `msg` with a 32-byte Ed25519 seed (used by Wave 2 Mesh certs, records & BEP 44).
+pub fn mesh_ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    SigningKey::from_bytes(seed).sign(msg).to_bytes()
+}
+
+/// Verifies a 64-byte Ed25519 signature under a 32-byte Ed25519 public key.
+pub fn mesh_ed25519_verify(pub_key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(pub_key) else {
+        return false;
+    };
+    let s = Signature::from_bytes(sig);
+    vk.verify(msg, &s).is_ok()
+}
+
+/// Derives the symmetric 32-byte pairwise Tsubasa PSK between two mesh nodes (`mesh/identity.go`).
+pub fn mesh_pairwise_psk(
+    owner_pub: &[u8; 32],
+    my_id: [u8; 8],
+    my_agree_priv: &[u8; 32],
+    peer_id: [u8; 8],
+    peer_agree_pub: &[u8; 32],
+) -> [u8; 32] {
+    let secret =
+        StaticSecret::from(*my_agree_priv).diffie_hellman(&PublicKey::from(*peer_agree_pub));
+    let (lo, hi) = if my_id <= peer_id {
+        (my_id, peer_id)
+    } else {
+        (peer_id, my_id)
+    };
+    let mut info = Vec::with_capacity(20 + 16);
+    info.extend_from_slice(b"tsubasa node pair 1|");
+    info.extend_from_slice(&lo);
+    info.extend_from_slice(&hi);
+    let hk = Hkdf::<Sha256>::new(Some(owner_pub), secret.as_bytes());
+    let mut psk = [0u8; 32];
+    let _ = hk.expand(&info, &mut psk);
+    psk
+}
+
+/// Computes a 20-byte SHA-1 target hash over concatenated slices (BEP 44 `SHA-1(pub || salt)`).
+pub fn dht_sha1_target(parts: &[&[u8]]) -> [u8; 20] {
+    let mut h = Sha1::new();
+    for p in parts {
+        h.update(p);
+    }
+    let out = h.finalize();
+    let mut res = [0u8; 20];
+    res.copy_from_slice(&out);
+    res
 }
 
 fn unix_now() -> i64 {
@@ -630,13 +732,22 @@ impl TsubasaSession {
     }
 }
 
-/// 1-RTT X25519 + PSK client handshake initiator.
+struct InitiatorPieces {
+    dk: DecapsulationKey768,
+    ek: Vec<u8>,
+    out: CutIn,
+    by: Option<[u8; PUB_SIZE]>,
+    in_col: Option<PieceCollector>,
+}
+
+/// 1-RTT X25519 + PSK (and `v313` `InPieces` 1-RTT ML-KEM-768) client handshake initiator.
 pub struct TsubasaInitiator {
     psk: [u8; PSK_SIZE],
     secret: StaticSecret,
     min_ver: u8,
     max_ver: u8,
     caps: u64,
+    pieces: Mutex<Option<InitiatorPieces>>,
 }
 
 impl TsubasaInitiator {
@@ -654,7 +765,40 @@ impl TsubasaInitiator {
             min_ver: MIN_PROTOCOL_VERSION,
             max_ver: PROTOCOL_VERSION,
             caps,
+            pieces: Mutex::new(None),
         })
+    }
+
+    /// Enables the `v313` 1-RTT ML-KEM-768 `fieldPiece = 0x05` handshake (`Initiator.InPieces`),
+    /// splitting `ek` (`1184B`) into `n` (`8..=10`) systematic + GF(256) repair pieces.
+    pub fn in_pieces(&mut self) -> &mut Self {
+        let n = rand::thread_rng().gen_range(PIECES_LEAST..=PIECES_MOST);
+        self.in_pieces_n(n)
+    }
+
+    /// Deterministic variant of `in_pieces` with explicit `n` (`8..=10`), useful in tests.
+    pub fn in_pieces_n(&mut self, n: usize) -> &mut Self {
+        let dk = DecapsulationKey768::generate();
+        let ek = dk.encapsulation_key_bytes();
+        let out = CutIn::new(&ek, n);
+        *self.pieces.lock() = Some(InitiatorPieces {
+            dk,
+            ek,
+            out,
+            by: None,
+            in_col: None,
+        });
+        self
+    }
+
+    /// Number of pieces per flight (`8..=10` when `in_pieces()` enabled, else `1`).
+    pub fn pieces_count(&self) -> usize {
+        self.pieces.lock().as_ref().map_or(1, |p| p.out.n())
+    }
+
+    /// Reports whether 1-RTT PQ `InPieces` mode is enabled on this initiator.
+    pub fn is_in_pieces(&self) -> bool {
+        self.pieces.lock().is_some()
     }
 
     /// Overrides the protocol version range offered in the hello (for tests / interop checks).
@@ -677,11 +821,32 @@ impl TsubasaInitiator {
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let target_len = rand_handshake_len();
+        let piece_opt = self
+            .pieces
+            .lock()
+            .as_mut()
+            .map(|p| p.out.next_piece());
+
+        let fields_len = 2 + 2 + 2 + 8; // FIELD_VERSIONS(2) + FIELD_CAPS(8) = 14
+        let piece_tlv_len = piece_opt
+            .as_ref()
+            .map_or(0, |(_, _, d)| 2 + 2 + d.len());
+        let least = HS_INIT_MIN + fields_len + piece_tlv_len;
+        let lo = HS_PAD_MIN.max(least);
+        let hi = HS_PAD_MAX.max(lo);
+        let target_len = rand::thread_rng().gen_range(lo..=hi);
         let pt_len = target_len - HS_INIT_HEAD - TAG_SIZE;
         let mut pt = vec![0u8; pt_len];
         pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
         put_fields(&mut pt, 8, &[self.min_ver, self.max_ver], self.caps);
+        if let Some((n, which, data)) = piece_opt {
+            let at = 8 + fields_len;
+            pt[at] = FIELD_PIECE;
+            pt[at + 1] = (2 + data.len()) as u8;
+            pt[at + 2] = n;
+            pt[at + 3] = which;
+            pt[at + 4..at + 4 + data.len()].copy_from_slice(&data);
+        }
 
         let ct_and_tag = cipher
             .encrypt(
@@ -766,6 +931,53 @@ impl TsubasaInitiator {
             return Err(TsubasaCryptoError::InvalidPublicKey);
         }
 
+        // Check if responder replied with `FIELD_PIECE` (1-RTT PQ `InPieces`).
+        // If absent (e.g. `<=312.25` peer), finish with phase-0 session so 2-RTT `link/pq` runs.
+        if let Some(pv) = find_field(&pt[12..], FIELD_PIECE) {
+            if pv.len() < 3 {
+                return Err(TsubasaCryptoError::MalformedHandshake);
+            }
+            let n = pv[0];
+            let which = pv[1];
+            let piece = &pv[2..];
+
+            let mut pg = self.pieces.lock();
+            let Some(ref mut ip) = *pg else {
+                return Err(TsubasaCryptoError::MalformedHandshake);
+            };
+            if ip.by != Some(eph_s) {
+                ip.by = Some(eph_s);
+                ip.in_col = Some(PieceCollector::new(CIPHERTEXT_SIZE_768, n as usize)?);
+            }
+            let col = ip
+                .in_col
+                .as_mut()
+                .ok_or(TsubasaCryptoError::MalformedHandshake)?;
+            let Some(ct) = col.take(n, which, piece, false)? else {
+                return Err(TsubasaCryptoError::More);
+            };
+            let mut shared = ip
+                .dk
+                .decapsulate(&ct)
+                .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+            let res = hybrid_session(
+                &self.psk,
+                dh.as_bytes(),
+                &eph_c,
+                &eph_s,
+                sid,
+                true,
+                versions[0],
+                self.caps,
+                peer_caps,
+                &shared,
+                &ip.ek,
+                &ct,
+            );
+            volatile_zeroize(&mut shared);
+            return res;
+        }
+
         Ok(TsubasaSession::new(
             &self.psk,
             dh.as_bytes(),
@@ -780,12 +992,27 @@ impl TsubasaInitiator {
     }
 }
 
-/// 1-RTT X25519 + PSK responder (used for loopback / legacy capability fallback verification).
+struct ResponderBegan {
+    from: IpAddr,
+    version: u8,
+    sid: u32,
+    eph_s: [u8; PUB_SIZE],
+    in_col: PieceCollector,
+    out: Option<CutIn>,
+}
+
+struct ResponderTaken {
+    at: i64,
+    began: Option<ResponderBegan>,
+}
+
+/// 1-RTT X25519 + PSK (and `v313` `InPieces` 1-RTT ML-KEM-768) responder.
 pub struct TsubasaResponder {
     psk: [u8; PSK_SIZE],
     min_ver: u8,
     max_ver: u8,
     caps: u64,
+    seen: Mutex<HashMap<[u8; PUB_SIZE], ResponderTaken>>,
 }
 
 impl TsubasaResponder {
@@ -800,6 +1027,7 @@ impl TsubasaResponder {
             min_ver: MIN_PROTOCOL_VERSION,
             max_ver: PROTOCOL_VERSION,
             caps,
+            seen: Mutex::new(HashMap::new()),
         })
     }
 
@@ -812,6 +1040,250 @@ impl TsubasaResponder {
 
     pub fn accept(&self, pkt: &[u8]) -> Result<(Vec<u8>, TsubasaSession), TsubasaCryptoError> {
         self.accept_at(pkt, unix_now())
+    }
+
+    /// Accepts either a plain handshake init or a `v313` `fieldPiece = 0x05` piece from `from`
+    /// (same IP, any source port for 4-port racing).
+    /// - Before `ek` is complete: returns `Err(TsubasaCryptoError::More)` (0 bytes sent).
+    /// - On `n`-th independent piece: returns `Ok((n_responses, Some(pq_session)))` with phase-0 erased.
+    /// - On subsequent valid piece (`which` not seen): returns `Ok((vec![1_extra_resp], None))`.
+    /// - On replayed `which`: returns `Err(TsubasaCryptoError::Replay)` (0 bytes sent).
+    /// - On legacy init without `fieldPiece`: returns `Ok((vec![resp], Some(session)))` (or refusal).
+    pub fn accept_pieces(
+        &self,
+        pkt: &[u8],
+        from: IpAddr,
+    ) -> Result<(Vec<Vec<u8>>, Option<TsubasaSession>), TsubasaCryptoError> {
+        self.accept_pieces_at(pkt, from, unix_now())
+    }
+
+    pub fn accept_pieces_at(
+        &self,
+        pkt: &[u8],
+        from: IpAddr,
+        now_unix: i64,
+    ) -> Result<(Vec<Vec<u8>>, Option<TsubasaSession>), TsubasaCryptoError> {
+        if pkt.len() < HS_INIT_MIN {
+            return Err(TsubasaCryptoError::ShortPacket);
+        }
+        if !is_init(pkt) {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let mut eph_c = [0u8; PUB_SIZE];
+        eph_c.copy_from_slice(&pkt[4..4 + PUB_SIZE]);
+        let nonce_bytes = &pkt[4 + PUB_SIZE..HS_INIT_HEAD];
+        let ct_and_tag = &pkt[HS_INIT_HEAD..];
+
+        let init_key = handshake_key(&self.psk, &eph_c);
+        let init_cipher =
+            Aes256Gcm::new_from_slice(&init_key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let pt = init_cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ct_and_tag,
+                    aad: &eph_c,
+                },
+            )
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        if pt.len() < 8 {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let raw_ts = u64::from_be_bytes([pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7]]);
+        if raw_ts > i64::MAX as u64 {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let ts = raw_ts as i64;
+        if ts < now_unix - MAX_SKEW_SECONDS || ts > now_unix + MAX_SKEW_SECONDS {
+            return Err(TsubasaCryptoError::StaleTimestamp);
+        }
+        let (versions, peer_caps) =
+            parse_fields(&pt[8..]).ok_or(TsubasaCryptoError::MalformedHandshake)?;
+        if versions.len() != 2 || versions[0] > versions[1] {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+
+        let version = versions[1].min(self.max_ver);
+        if version < versions[0] || version < self.min_ver {
+            let (refusal, _) = self.accept_or_refuse_at(pkt, now_unix)?;
+            return Ok((vec![refusal], None));
+        }
+
+        let supports_pieces = (self.caps & (CAP_PQ | CAP_312)) == (CAP_PQ | CAP_312);
+        let Some(pv) = find_field(&pt[8..], FIELD_PIECE).filter(|_| supports_pieces) else {
+            let (resp, sess) = self.accept_or_refuse_at(pkt, now_unix)?;
+            return Ok((vec![resp], sess));
+        };
+        if pv.len() < 3 {
+            return Err(TsubasaCryptoError::MalformedHandshake);
+        }
+        let n = pv[0];
+        let which = pv[1];
+        let piece = &pv[2..];
+
+        let mut seen = self.seen.lock();
+        // Sweep stale replay / began entries (`answeredFor = 30s`, `2*maxSkew = 240s`).
+        seen.retain(|_, t| {
+            let age = now_unix.saturating_sub(t.at);
+            if age > ANSWERED_FOR_SECS {
+                t.began = None;
+            }
+            age <= REPLAY_FOR_SECS
+        });
+
+        let entry = seen.entry(eph_c).or_insert_with(|| ResponderTaken {
+            at: now_unix,
+            began: None,
+        });
+        if entry.began.is_none() {
+            if now_unix.saturating_sub(entry.at) > ANSWERED_FOR_SECS {
+                return Err(TsubasaCryptoError::Replay);
+            }
+            let col = PieceCollector::new(ENCAPSULATION_KEY_SIZE_768, n as usize)?;
+            entry.began = Some(ResponderBegan {
+                from,
+                version,
+                sid: 0,
+                eph_s: [0u8; PUB_SIZE],
+                in_col: col,
+                out: None,
+            });
+        }
+        let b = entry.began.as_mut().unwrap();
+        if b.from != from {
+            return Err(TsubasaCryptoError::Replay);
+        }
+
+        // If already answered, accept new `which` to elicit 1 more `ct` repair piece.
+        if let Some(ref mut out_cut) = b.out {
+            if (n as usize) != b.in_col.n() {
+                return Err(TsubasaCryptoError::MalformedHandshake);
+            }
+            let w = which as usize;
+            let expected_len = if w < b.in_col.n() {
+                ENCAPSULATION_KEY_SIZE_768.div_ceil(b.in_col.n())
+            } else {
+                ENCAPSULATION_KEY_SIZE_768.div_ceil(b.in_col.n()) + 2
+            };
+            if piece.len() != expected_len {
+                return Err(TsubasaCryptoError::MalformedHandshake);
+            }
+            if !b.in_col.mark_seen(which) {
+                return Err(TsubasaCryptoError::Replay);
+            }
+            let (rn, rwhich, rpiece) = out_cut.next_piece();
+            let resp = self.seal_piece_resp(
+                &eph_c,
+                &b.eph_s,
+                now_unix,
+                b.sid,
+                b.version,
+                (rn, rwhich, &rpiece),
+            )?;
+            return Ok((vec![resp], None));
+        }
+
+        let Some(ek_bytes) = b.in_col.take(n, which, piece, true)? else {
+            return Err(TsubasaCryptoError::More);
+        };
+
+        // Reconstructed complete ML-KEM-768 encapsulation key: encapsulate & build PQ session!
+        let ek = EncapsulationKey768::from_bytes(&ek_bytes)
+            .map_err(|_| TsubasaCryptoError::MalformedHandshake)?;
+        let mut raw_secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut raw_secret);
+        let secret = StaticSecret::from(raw_secret);
+        let eph_s = PublicKey::from(&secret).to_bytes();
+        let dh = secret.diffie_hellman(&PublicKey::from(eph_c));
+        if !dh.was_contributory() {
+            return Err(TsubasaCryptoError::InvalidPublicKey);
+        }
+        let (mut shared, ct) = ek.encapsulate();
+        let sid: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
+        let sess = hybrid_session(
+            &self.psk,
+            dh.as_bytes(),
+            &eph_c,
+            &eph_s,
+            sid,
+            false,
+            version,
+            self.caps,
+            peer_caps,
+            &shared,
+            &ek_bytes,
+            &ct,
+        )?;
+        volatile_zeroize(&mut shared);
+
+        let mut out_cut = CutIn::new(&ct, n as usize);
+        let mut resps = Vec::with_capacity(n as usize);
+        for _ in 0..(n as usize) {
+            let (rn, rwhich, rpiece) = out_cut.next_piece();
+            resps.push(self.seal_piece_resp(
+                &eph_c,
+                &eph_s,
+                now_unix,
+                sid,
+                version,
+                (rn, rwhich, &rpiece),
+            )?);
+        }
+        b.sid = sid;
+        b.eph_s = eph_s;
+        b.out = Some(out_cut);
+        Ok((resps, Some(sess)))
+    }
+
+    fn seal_piece_resp(
+        &self,
+        eph_c: &[u8; PUB_SIZE],
+        eph_s: &[u8; PUB_SIZE],
+        now_unix: i64,
+        sid: u32,
+        version: u8,
+        (n, which, piece): (u8, u8, &[u8]),
+    ) -> Result<Vec<u8>, TsubasaCryptoError> {
+        let mut resp_nonce = [0u8; NONCE_SIZE];
+        rand::thread_rng().fill_bytes(&mut resp_nonce);
+        let fields_len = 2 + 1 + 2 + 8; // FIELD_VERSIONS(1) + FIELD_CAPS(8) = 13
+        let piece_tlv_len = 2 + 2 + piece.len();
+        let least = HS_RESP_MIN + fields_len + piece_tlv_len;
+        let lo = HS_PAD_MIN.max(least);
+        let hi = HS_PAD_MAX.max(lo);
+        let target_len = rand::thread_rng().gen_range(lo..=hi);
+        let resp_pt_len = target_len - HS_RESP_HEAD - TAG_SIZE;
+        let mut resp_pt = vec![0u8; resp_pt_len];
+        resp_pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
+        resp_pt[8..12].copy_from_slice(&sid.to_be_bytes());
+        put_fields(&mut resp_pt, 12, &[version], self.caps);
+        let at = 12 + fields_len;
+        resp_pt[at] = FIELD_PIECE;
+        resp_pt[at + 1] = (2 + piece.len()) as u8;
+        resp_pt[at + 2] = n;
+        resp_pt[at + 3] = which;
+        resp_pt[at + 4..at + 4 + piece.len()].copy_from_slice(piece);
+
+        let mut bind = [0u8; 64];
+        bind[0..32].copy_from_slice(eph_c);
+        bind[32..64].copy_from_slice(eph_s);
+        let resp_key = handshake_key(&self.psk, &bind);
+        let resp_cipher =
+            Aes256Gcm::new_from_slice(&resp_key).map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let resp_ct = resp_cipher
+            .encrypt(
+                Nonce::from_slice(&resp_nonce),
+                Payload {
+                    msg: &resp_pt,
+                    aad: eph_s,
+                },
+            )
+            .map_err(|_| TsubasaCryptoError::AuthFailed)?;
+        let mut resp = Vec::with_capacity(target_len);
+        resp.extend_from_slice(eph_s);
+        resp.extend_from_slice(&resp_nonce);
+        resp.extend_from_slice(&resp_ct);
+        Ok(resp)
     }
 
     /// Accepts an init packet; if versions do not overlap, returns `Ok((refusal_wire, None))`

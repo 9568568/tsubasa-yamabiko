@@ -121,6 +121,9 @@ pub fn covered_cut(p: f64, cut: usize, need: isize, srcs: usize, reps: usize) ->
     if (reps as isize) < need {
         return 0.0;
     }
+    if cut <= 1 && srcs > 0 {
+        return covered_cut(p, 1, need + (srcs as isize), 0, reps + srcs);
+    }
     let mut at_least = binom_row(reps, 1.0 - p);
     let mut sum = 0.0;
     for m in (0..=reps).rev() {

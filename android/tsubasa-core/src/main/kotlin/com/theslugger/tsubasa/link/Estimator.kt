@@ -22,15 +22,66 @@ class PathEstimator(
     epochNanosInit: Long? = null,
     private val minLossPackets: Double = MIN_LOSS_PACKETS
 ) {
+    enum class SendKind { OFFERED, UNSAID, FILLER }
+
     companion object {
         const val MARKS = 16
+        const val SEND_LEAST = 64
         const val SEND_RING = 4096
         const val MAX_SEND_RING = 16384
         const val TAG_SHARE = 8
         const val MIN_LOSS_PACKETS = 50.0
+        const val REST_AFTER_NANOS = 5_000_000_000L // 5s idle before freeing send ring (`cc.go:405`)
+        const val BESIDE_OFTEN = 15.0 // pkt/s threshold for unpaced call/game beside download
         private const val LOSS_TAU_SECONDS = 15.0
         private const val OWD_WINDOW_NANOS = 10_000_000_000L
         private const val MAX_HOLD_MICROS = 0xFFFF_FFFFL
+    }
+
+    /**
+     * Tracks unpaced UDP datagram flows (`SendKind.UNSAID`) running beside downloads (`cc/beside.go`):
+     * prevents low-rate voice/game flows from shrinking a concurrent page's initial CWND, and caps
+     * BBR startup gain to `2.0` (`BESIDE_GAIN`) once `>= 15 pkt/s`, exiting startup immediately on
+     * 4 consecutive queue-growth reports (`> minRTT/50 + 2ms`).
+     */
+    internal class BesideTracker {
+        private var emaRate: Double = 0.0
+        private var lastNanos: Long = 0L
+        private var queueGrowReports: Int = 0
+
+        fun onUnsaid(nowNanos: Long) {
+            if (lastNanos != 0L && nowNanos > lastNanos) {
+                val dt = (nowNanos - lastNanos) * 1e-9
+                val decay = exp(-dt / 1.0)
+                emaRate = emaRate * decay + 1.0
+            } else {
+                emaRate += 1.0
+            }
+            lastNanos = nowNanos
+        }
+
+        fun lately(nowNanos: Long): Double {
+            if (lastNanos == 0L) return 0.0
+            val dt = maxOf(0.0, (nowNanos - lastNanos) * 1e-9)
+            return emaRate * exp(-dt / 1.0)
+        }
+
+        fun onQueue(queueNanos: Long, minRttNanos: Long) {
+            val thresh = (minRttNanos / 50L) + 2_000_000L
+            if (queueNanos > thresh) {
+                queueGrowReports = minOf(queueGrowReports + 1, 8)
+            } else {
+                queueGrowReports = 0
+            }
+        }
+
+        fun full(): Boolean = queueGrowReports >= 4
+
+        fun reset() {
+            emaRate = 0.0
+            lastNanos = 0L
+            queueGrowReports = 0
+        }
     }
 
     data class AckReport(
@@ -45,7 +96,9 @@ class PathEstimator(
     data class Sample(
         val rttNanos: Long = 0L,
         val queueNanos: Long = 0L,
-        val vanished: Int = 0
+        val vanished: Int = 0,
+        val suspect: Int = 0,
+        val drops: Int = 0
     ) {
         val rttSeconds: Double get() = rttNanos * 1e-9
         val queueSeconds: Double get() = queueNanos * 1e-9
@@ -150,9 +203,14 @@ class PathEstimator(
     private var fatedCount: Long = 0L
     private var lostCount: Long = 0L
     private var lateCount: Long = 0L
-    private val lengths = LengthsDetector()
+    private var lengths: LengthsDetector? = null
+    private var longestCap: Int = 0
+    private val beside = BesideTracker()
+    private var lastWallSentNanos: Long = 0L
     private var wentAtNanos: Long = 0L
     private var vanishedLen: Int = 0
+    private var suspectLen: Int = 0
+    private var dropsLen: Int = 0
 
     internal var rate: StreamBBR = StreamBBR(1200)
         private set
@@ -198,9 +256,15 @@ class PathEstimator(
         }
     }
 
-    fun onSend(ctr: Long, bytes: Int, nowNanos: Long = System.nanoTime(), filler: Boolean = false) {
+    fun onSend(ctr: Long, bytes: Int, nowNanos: Long = System.nanoTime(), filler: Boolean = false) =
+        onSendKind(ctr, bytes, nowNanos, if (filler) SendKind.FILLER else SendKind.OFFERED)
+
+    fun onSendKind(ctr: Long, bytes: Int, nowNanos: Long = System.nanoTime(), kind: SendKind = SendKind.OFFERED) {
+        val filler = kind == SendKind.FILLER
+        val unsaid = kind == SendKind.UNSAID
         lock.withLock {
             changesCounter.incrementAndGet()
+            lastWallSentNanos = nowNanos
             if (!hasEpoch) {
                 epochNanos = nowNanos
                 hasEpoch = true
@@ -208,16 +272,22 @@ class PathEstimator(
             var curSent = sent
             var curTags = tags
             if (curSent == null || curTags == null) {
-                curSent = Array(SEND_RING) { SendInfo() }
-                curTags = Array(SEND_RING / TAG_SHARE) { SentTag() }
+                curSent = Array(SEND_LEAST) { SendInfo() }
+                curTags = Array(maxOf(8, SEND_LEAST / TAG_SHARE)) { SentTag() }
                 sent = curSent
                 tags = curTags
+            }
+            if (unsaid) {
+                beside.onUnsaid(nowNanos)
             }
             val at = nowNanos - epochNanos
             val r = rate
             val idle = sumBytes == ackSumBytes
             val still = r.stillUntilNanos != 0L && nowNanos < r.stillUntilNanos
-            val limited = filler || limitedUntil > 0L || r.mode == StreamBBR.Mode.PROBE_RTT || still
+            val unsaidLimited = unsaid && !beside.full()
+            val limited = filler || unsaidLimited || limitedUntil > 0L || r.mode == StreamBBR.Mode.PROBE_RTT || still
+            val besideOn = beside.lately(nowNanos) >= BESIDE_OFTEN
+            r.setBeside(besideOn, beside.full())
             var phase = r.phase(true)
             var cycle = 0
             if (!filler) {
@@ -272,8 +342,9 @@ class PathEstimator(
                 newestCtr = ctr
             }
             var slot = curSent[(ctr and (curSent.size - 1).toLong()).toInt()]
-            if (slot.set && slot.sum > ackSumBytes && (sumBytes - ackSumBytes) <= 2L * r.cwnd().toLong() && curSent.size < MAX_SEND_RING) {
-                lengthenLocked()
+            val maxRingForCwnd = maxOf(SEND_RING, minOf(MAX_SEND_RING, (2L * r.cwnd().toLong() / maxOf(256, r.mss)).toInt()))
+            if (slot.set && !slot.told && slot.sum > ackSumBytes && curSent.size < maxRingForCwnd) {
+                lengthenLocked(maxRingForCwnd)
                 curSent = sent!!
                 slot = curSent[(ctr and (curSent.size - 1).toLong()).toInt()]
             }
@@ -287,10 +358,27 @@ class PathEstimator(
         }
     }
 
-    private fun lengthenLocked() {
+    /** Caps packets longer than `n` from being counted against path loss (prevents MTU blackhole poisoning). */
+    fun longest(n: Int) = lock.withLock {
+        longestCap = maxOf(0, n)
+    }
+
+    /** Frees `sent` & `tags` ring memory after `5s` idle (`cc/cc.go:Rest`). */
+    fun rest(nowNanos: Long = System.nanoTime()): Boolean = lock.withLock {
+        if (sent == null) return@withLock false
+        if (sumBytes != ackSumBytes) return@withLock false
+        if (lastWallSentNanos != 0L && (nowNanos - lastWallSentNanos) < REST_AFTER_NANOS) return@withLock false
+        sent = null
+        tags = null
+        curTag.n = 0
+        retag = true
+        true
+    }
+
+    private fun lengthenLocked(cap: Int = MAX_SEND_RING) {
         val oldSent = sent ?: return
         val oldTags = tags ?: return
-        val newSentLen = minOf(oldSent.size * 2, MAX_SEND_RING)
+        val newSentLen = minOf(oldSent.size * 2, minOf(cap, MAX_SEND_RING))
         if (newSentLen <= oldSent.size) return
         val newTagsLen = newSentLen / TAG_SHARE
         val newSent = Array(newSentLen) { SendInfo() }
@@ -329,6 +417,8 @@ class PathEstimator(
         var rttOut = 0L
         var qOut = 0L
         var vanishedOut = 0
+        var suspectOut = 0
+        var dropsOut = 0
         val rs = StreamBBR.RateSample()
         val r = rate
         var si = sentAtLocked(a.ctr)
@@ -374,13 +464,15 @@ class PathEstimator(
                 rs.outNanos = base + qOut
                 rs.queueNanos = qOut
                 r.crRTT(rs.outNanos)
+                beside.onQueue(qOut, base)
+                r.setBeside(beside.lately(nowNanos) >= BESIDE_OFTEN, beside.full())
             }
             si.told = true
         }
 
         val prev = lastAck
         if (prev != null && (a.bytes < prev.bytes || a.packets < prev.packets || a.number < prev.number)) {
-            return@withLock Sample(rttOut, qOut, 0)
+            return@withLock Sample(rttOut, qOut, 0, 0, 0)
         }
         if (si != null) {
             val g = tagOfLocked(si.tag)
@@ -415,22 +507,36 @@ class PathEstimator(
             if (sentDelta > 0L) {
                 decayLossLocked(nowNanos)
                 val recvDelta = (a.packets - prevPkts).toDouble()
-                lossSent += sentDelta.toDouble()
-                lossCountedTotal += sentDelta.toDouble()
-                lossRecv += recvDelta
-                val own = spanLocked(a, prev)
+                val (own, countedSpan) = spanLocked(a, prev)
                 vanishedOut = vanishedLen
-                val got = own * recvDelta / sentDelta.toDouble()
+                suspectOut = suspectLen
+                dropsOut = dropsLen
+                val adjSent = if (countedSpan > 0.0) countedSpan else sentDelta.toDouble()
+                val adjRecv = minOf(recvDelta, adjSent)
+                lossSent += adjSent
+                lossCountedTotal += adjSent
+                lossRecv += adjRecv
+                val got = if (sentDelta > 0L) own * recvDelta / sentDelta.toDouble() else 0.0
                 ownSent += own
-                ownRecv += got
+                ownRecv += minOf(got, own)
                 ownFated += own
-                ownLost += (own - got)
+                ownLost += maxOf(0.0, own - got)
                 for (m in sinceMarks) {
                     m.sent += own
-                    m.recv += got
+                    m.recv += minOf(got, own)
                 }
             } else {
-                lateCount += (a.packets - prevPkts)
+                // PR #29: credit late packets back to lossRecv, ownRecv, and sinceMarks[].recv (clamped <= sent)
+                val late = a.packets - prevPkts
+                if (late > 0L) {
+                    lateCount += late
+                    val lf = late.toDouble()
+                    lossRecv = minOf(lossSent, lossRecv + lf)
+                    ownRecv = minOf(ownSent, ownRecv + lf)
+                    for (m in sinceMarks) {
+                        m.recv = minOf(m.sent, m.recv + lf)
+                    }
+                }
             }
         } else {
             decayLossLocked(nowNanos)
@@ -451,10 +557,10 @@ class PathEstimator(
         if (advanced) {
             r.onAck(nowNanos, a.bytes, rs, (sumBytes - ackSumBytes).toInt())
         }
-        Sample(rttOut, qOut, vanishedOut)
+        Sample(rttOut, qOut, vanishedOut, suspectOut, dropsOut)
     }
 
-    private fun spanLocked(a: AckReport, prev: AckReport?): Double {
+    private fun spanLocked(a: AckReport, prev: AckReport?): Pair<Double, Double> {
         val prevNum = prev?.number ?: 0L
         val prevPkts = prev?.packets ?: 0L
         val prevBytes = prev?.bytes ?: 0L
@@ -466,12 +572,18 @@ class PathEstimator(
         val arrived = minOf(got, sentN)
         lateCount = got - arrived
         vanishedLen = 0
-        fatedCount += sentN
-        lostCount += (sentN - arrived)
-        val share = arrived.toDouble() / sentN.toDouble()
+        suspectLen = 0
+        dropsLen = 0
 
         var own = sentN.toDouble()
-        val curSent = sent ?: return own
+        var countedN = sentN.toDouble()
+        val curSent = sent
+        if (curSent == null) {
+            fatedCount += sentN
+            lostCount += (sentN - arrived)
+            return own to countedN
+        }
+        val ld = lengths ?: LengthsDetector().also { lengths = it }
         val kinds = ArrayList<KindRun>(4)
         val ringLen = curSent.size.toLong()
         if (sentN > ringLen) {
@@ -481,6 +593,7 @@ class PathEstimator(
         val mask = ringLen - 1L
         var known = 0L
         var totalBytes = 0
+        var oversizeCount = 0L
         var toldAtNanos = -1L
         if (prev != null) {
             val prevSi = sentAtLocked(prev.ctr)
@@ -492,16 +605,22 @@ class PathEstimator(
         while (n <= to) {
             val si = curSent[((base + n) and mask).toInt()]
             if (si.set && si.ctr == base + n) {
-                lengths.add(si.bytes, si.atNanos <= toldAtNanos)
+                ld.add(si.bytes, si.atNanos <= toldAtNanos)
                 known += 1L
                 totalBytes += si.bytes
+                val overCap = longestCap > 0 && si.bytes > longestCap
+                if (overCap) {
+                    oversizeCount += 1L
+                    own -= 1.0
+                    countedN -= 1.0
+                }
                 var ph = StreamBBR.PHASE_UNCOUNTED
                 var cyc = 0
                 val g = tagOfLocked(si.tag)
                 if (g != null) {
                     ph = g.phase
                     cyc = g.cycle
-                    if (g.pushed) own -= 1.0
+                    if (!overCap && g.pushed) own -= 1.0
                 }
                 val lastIdx = kinds.size - 1
                 if (lastIdx >= 0 && kinds[lastIdx].phase == ph && kinds[lastIdx].cycle == cyc) {
@@ -512,14 +631,24 @@ class PathEstimator(
             }
             n += 1L
         }
+        own = maxOf(0.0, own)
+        countedN = maxOf(0.0, countedN)
+        val effSent = maxOf(0L, sentN - oversizeCount)
+        val effArrived = minOf(arrived, effSent)
+        fatedCount += effSent
+        lostCount += (effSent - effArrived)
+        val share = if (sentN > 0L) arrived.toDouble() / sentN.toDouble() else 1.0
+
         var lostInSpan = -1
         val lostBytes = totalBytes - (a.bytes - prevBytes).toInt()
         when {
             known != sentN || owed != 0L -> {}
             got <= sentN -> lostInSpan = (sentN - got).toInt()
-            got == sentN + 1L && lostBytes < 0 -> lengths.came(-lostBytes)
+            got == sentN + 1L && lostBytes < 0 -> ld.came(-lostBytes)
         }
-        vanishedLen = lengths.judge(lostInSpan, lostBytes)
+        vanishedLen = ld.judge(lostInSpan, lostBytes)
+        suspectLen = ld.suspect
+        dropsLen = ld.drops
         val r = rate
         for (k in kinds) {
             val deliveredBytes = k.bytes * share
@@ -530,7 +659,7 @@ class PathEstimator(
                 r.crFate(deliveredBytes, lostB)
             }
         }
-        return own
+        return own to countedN
     }
 
     private fun decayLossLocked(nowNanos: Long) {
@@ -599,7 +728,8 @@ class PathEstimator(
         owd.reset()
         near.reset()
         far.reset()
-        lengths.reset()
+        lengths?.reset()
+        beside.reset()
         lossSent = 0.0
         lossRecv = 0.0
         lossCountedTotal = 0.0
@@ -692,8 +822,8 @@ class PathEstimator(
             atNanos = (lastAck?.recvAtMicros ?: 0L) * 1000L,
             ownFated = ownFated,
             ownLost = ownLost,
-            passes = lengths.passes,
-            drops = lengths.drops,
+            passes = lengths?.passes ?: 0,
+            drops = lengths?.drops ?: 0,
             steady = r.mode == StreamBBR.Mode.PROBE_BW,
             soughtNanos = r.soughtNanos
         )

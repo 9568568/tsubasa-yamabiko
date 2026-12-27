@@ -127,6 +127,9 @@ pub type SendPacketFn = Arc<dyn Fn(&[u8], bool) -> bool + Send + Sync>;
 pub type SendOnPathFn = Arc<dyn Fn(u8, &[u8], bool) -> bool + Send + Sync>;
 pub type SendBatchFn = Arc<dyn Fn(&[Vec<u8>], &[bool]) -> bool + Send + Sync>;
 pub type MaxPacketFn = Arc<dyn Fn() -> usize + Send + Sync>;
+pub type OwedFn = Arc<dyn Fn() -> usize + Send + Sync>;
+pub type SendDatagramPacketFn =
+    Arc<dyn Fn(u64, &[u8]) -> Result<bool, StreamError> + Send + Sync>;
 pub type PathProviderFn = Arc<dyn Fn() -> Arc<PathEstimator> + Send + Sync>;
 pub type PathsProviderFn = Arc<dyn Fn() -> (Vec<(u8, Arc<PathEstimator>)>, usize) + Send + Sync>;
 pub type ReportingFn = Arc<dyn Fn(bool) + Send + Sync>;
@@ -137,6 +140,8 @@ pub struct StreamConfig {
     pub send: SendPacketFn,
     pub send_on_path: Option<SendOnPathFn>,
     pub send_batch: Option<SendBatchFn>,
+    pub send_datagram_packet: Option<SendDatagramPacketFn>,
+    pub owed: Option<OwedFn>,
     pub overhead: usize,
     pub path: PathProviderFn,
     pub paths: Option<PathsProviderFn>,
@@ -164,6 +169,10 @@ impl StreamConfig {
     pub const PROTOCOL_INITIAL_CONN_WINDOW: u64 = 32 << 20;
     /// Windows desktop per-stream unsent write buffer default (8 MiB).
     pub const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+    /// 24-hour idle timeout when `CapWaits` (bit 18) is negotiated (`relay/rest.go:keptFor`).
+    pub const WAITS_IDLE_TIMEOUT_S: f64 = 24.0 * 3600.0;
+    /// Default 2-minute idle timeout when `CapWaits` is NOT negotiated (`relay/streams.go:streamIdle`).
+    pub const DEFAULT_IDLE_TIMEOUT_S: f64 = 120.0;
 
     pub fn new(send: SendPacketFn, max_packet: MaxPacketFn) -> Self {
         let default_path = Arc::new(PathEstimator::new());
@@ -172,6 +181,8 @@ impl StreamConfig {
             send,
             send_on_path: None,
             send_batch: None,
+            send_datagram_packet: None,
+            owed: None,
             overhead: 0,
             path: Arc::new(move || Arc::clone(&default_path)),
             paths: None,
@@ -198,7 +209,10 @@ impl StreamConfig {
 const WINDOW_STEP: u64 = 8;
 const CREDIT_STEP: u64 = 32;
 const MAX_DATAGRAMS_OUT: usize = 64;
-const MAX_DATAGRAMS_IN: usize = 64;
+/// Byte-bounded datagram RX cap once a reader has called `read_datagram` (`datagram.go:maxDatagramsIn`).
+pub const MAX_DATAGRAMS_IN_BYTES: usize = 4 << 20;
+/// Byte-bounded datagram RX cap before anyone reads (`datagram.go:maxDatagramsYet`).
+pub const MAX_DATAGRAMS_YET_BYTES: usize = 128 << 10;
 const DATAGRAM_MAX_AGE: Duration = Duration::from_millis(50);
 const DATAGRAM_OVERHEAD: usize = 64;
 
@@ -261,8 +275,10 @@ struct StreamMutableState {
     reset_code: u8,
     stream_err: Option<StreamError>,
 
-    // Stream-associated datagrams
+    // Stream-associated datagrams (v313 byte-bounded RX queue: 128 KiB pre-read, 4 MiB once read)
     dg_in: VecDeque<Vec<u8>>,
+    dg_in_bytes: usize,
+    dg_read: bool,
 
     // Optional non-blocking event observer (for `LocalTCPBridge`)
     observer: Option<ObserverFn>,
@@ -418,9 +434,13 @@ struct SharedState {
     inbound: VecDeque<(u8, Vec<u8>)>,
     accept_q: VecDeque<TsubasaStream>,
     dg_out: VecDeque<OutDatagram>,
+    dg_in_direct: VecDeque<(u64, Vec<u8>)>,
     dg_sent: u64,
     dg_dropped: u64,
+    dg_recv_direct: u64,
+    dg_overrun_direct: u64,
     ping_pending: bool,
+    astray_pending: bool,
 }
 
 struct StreamInner {
@@ -429,6 +449,7 @@ struct StreamInner {
     conn_wake: Arc<Notify>,
     conn_shared: Arc<Mutex<SharedState>>,
     max_packet: MaxPacketFn,
+    send_datagram_packet: Option<SendDatagramPacketFn>,
     send_buffer_limit: usize,
     stream_window: u64,
     stream_top: u64,
@@ -449,6 +470,7 @@ impl TsubasaStream {
         conn_wake: Arc<Notify>,
         conn_shared: Arc<Mutex<SharedState>>,
         max_packet: MaxPacketFn,
+        send_datagram_packet: Option<SendDatagramPacketFn>,
         id: u64,
         addr: String,
         local: bool,
@@ -465,6 +487,7 @@ impl TsubasaStream {
                 conn_wake,
                 conn_shared,
                 max_packet,
+                send_datagram_packet,
                 send_buffer_limit,
                 stream_window,
                 stream_top,
@@ -504,6 +527,8 @@ impl TsubasaStream {
                     reset_code: 0,
                     stream_err: None,
                     dg_in: VecDeque::new(),
+                    dg_in_bytes: 0,
+                    dg_read: false,
                     observer: None,
                 }),
                 cond: Condvar::new(),
@@ -664,10 +689,6 @@ impl TsubasaStream {
     // MARK: - Datagram API (`datagram.go`)
 
     pub fn send_datagram(&self, payload: &[u8]) -> Result<(), StreamError> {
-        let max_dg = (self.inner.max_packet)().saturating_sub(DATAGRAM_OVERHEAD);
-        if payload.len() > max_dg {
-            return Err(StreamError::DatagramTooLarge);
-        }
         {
             let st = self.inner.state.lock();
             if let Some(err) = st.stream_err {
@@ -676,6 +697,20 @@ impl TsubasaStream {
             if st.reset_sent || st.reset_recv || st.write_closed {
                 return Err(StreamError::Closed);
             }
+        }
+        // v313 `CapDatagramPacket`: send via tunnel DATA/SOURCE directly when negotiated & unpaced.
+        if let Some(ref send_dg_pkt) = self.inner.send_datagram_packet {
+            if self.inner.conn_shared.lock().closed {
+                return Err(StreamError::Closed);
+            }
+            if send_dg_pkt(self.inner.id, payload)? {
+                self.inner.conn_shared.lock().dg_sent += 1;
+                return Ok(());
+            }
+        }
+        let max_dg = (self.inner.max_packet)().saturating_sub(DATAGRAM_OVERHEAD);
+        if payload.len() > max_dg {
+            return Err(StreamError::DatagramTooLarge);
         }
         {
             let mut sh = self.inner.conn_shared.lock();
@@ -696,6 +731,25 @@ impl TsubasaStream {
         Ok(())
     }
 
+    pub fn try_read_datagram(&self) -> Result<Option<Vec<u8>>, StreamError> {
+        let mut st = self.inner.state.lock();
+        st.dg_read = true;
+        if let Some(pkt) = st.dg_in.pop_front() {
+            st.dg_in_bytes = st.dg_in_bytes.saturating_sub(pkt.len());
+            return Ok(Some(pkt));
+        }
+        if st.fin_recv {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(err) = st.stream_err {
+            return Err(err);
+        }
+        if st.read_closed {
+            return Err(StreamError::Closed);
+        }
+        Ok(None)
+    }
+
     pub async fn read_datagram(&self, timeout: Option<Duration>) -> Result<Vec<u8>, StreamError> {
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
@@ -705,7 +759,9 @@ impl TsubasaStream {
 
             {
                 let mut st = self.inner.state.lock();
+                st.dg_read = true;
                 if let Some(pkt) = st.dg_in.pop_front() {
+                    st.dg_in_bytes = st.dg_in_bytes.saturating_sub(pkt.len());
                     return Ok(pkt);
                 }
                 if st.fin_recv {
@@ -904,6 +960,7 @@ impl TsubasaStream {
             }
             st.read_q.reset();
             st.dg_in.clear();
+            st.dg_in_bytes = 0;
             st.observer = None;
             self.inner.cond.notify_all();
             self.inner.read_notify.notify_waiters();
@@ -983,14 +1040,27 @@ impl TsubasaStream {
         let obs = {
             let mut st = self.inner.state.lock();
             if !st.reset_recv && !st.reset_sent && !st.read_closed {
-                if st.dg_in.len() >= MAX_DATAGRAMS_IN {
-                    st.dg_in.pop_front();
+                let cap = if st.dg_read {
+                    MAX_DATAGRAMS_IN_BYTES
+                } else {
+                    MAX_DATAGRAMS_YET_BYTES
+                };
+                if payload.len() > cap {
                     overrun = true;
+                    None
+                } else {
+                    while !st.dg_in.is_empty() && st.dg_in_bytes + payload.len() > cap {
+                        if let Some(old) = st.dg_in.pop_front() {
+                            st.dg_in_bytes = st.dg_in_bytes.saturating_sub(old.len());
+                        }
+                        overrun = true;
+                    }
+                    st.dg_in_bytes += payload.len();
+                    st.dg_in.push_back(payload);
+                    self.inner.cond.notify_all();
+                    self.inner.read_notify.notify_waiters();
+                    st.observer.clone()
                 }
-                st.dg_in.push_back(payload);
-                self.inner.cond.notify_all();
-                self.inner.read_notify.notify_waiters();
-                st.observer.clone()
             } else {
                 None
             }
@@ -1001,14 +1071,21 @@ impl TsubasaStream {
         overrun
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_data(
         &self,
         off: u64,
         data: Vec<u8>,
         fin: bool,
         cfg_stream_win: u64,
+        conn_recvd: u64,
+        conn_recv_max: u64,
+        cfg_conn_win: u64,
     ) -> (u64, Option<u8>, Option<ObserverFn>) {
-        let end = off.wrapping_add(data.len() as u64);
+        // PR #41: reject uint64 offset+len wrap before touching any receive state.
+        let Some(end) = off.checked_add(data.len() as u64) else {
+            return (0, Some(2), None);
+        };
         let mut st = self.inner.state.lock();
         if st.reset_recv || st.reset_sent {
             // The peer counted what it sent of a reset stream against the
@@ -1026,11 +1103,18 @@ impl TsubasaStream {
         if end > st.recv_max.saturating_add(slack) {
             return (0, Some(2), None);
         }
+        // PR #41: enforce connection-level receive window BEFORE buffering.
+        let delta_high = end.saturating_sub(st.recv_high);
+        let conn_slack =
+            StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW.max(cfg_conn_win) - cfg_conn_win;
+        if delta_high > 0
+            && conn_recvd.saturating_add(delta_high) > conn_recv_max.saturating_add(conn_slack)
+        {
+            return (0, Some(2), None);
+        }
         // PR #26: always advance recv_high and credit conn_recvd BEFORE checking read_closed reset,
         // so bytes arriving after a half-close still release connection flow-control window.
-        let mut delta_high = 0u64;
         if end > st.recv_high {
-            delta_high = end - st.recv_high;
             st.recv_high = end;
         }
         if st.read_closed && end > st.recv_next && !data.is_empty() {
@@ -1264,9 +1348,13 @@ impl StreamConn {
             inbound: VecDeque::new(),
             accept_q: VecDeque::new(),
             dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
             dg_sent: 0,
             dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
             ping_pending: false,
+            astray_pending: false,
         }));
         let wake = Arc::new(Notify::new());
         let accept_notify = Arc::new(Notify::new());
@@ -1293,8 +1381,18 @@ impl StreamConn {
     }
 
     #[inline]
+    pub fn is_client(&self) -> bool {
+        self.cfg.client
+    }
+
+    #[inline]
     pub fn is_closed(&self) -> bool {
         self.shared.lock().closed
+    }
+
+    #[inline]
+    pub fn try_accept(&self) -> Option<TsubasaStream> {
+        self.shared.lock().accept_q.pop_front()
     }
 
     #[inline]
@@ -1335,6 +1433,7 @@ impl StreamConn {
                 Arc::clone(&self.wake),
                 Arc::clone(&self.shared),
                 Arc::clone(&self.cfg.max_packet),
+                self.cfg.send_datagram_packet.clone(),
                 id,
                 addr.to_string(),
                 true,
@@ -1427,6 +1526,47 @@ impl StreamConn {
         self.wake.notify_one();
     }
 
+    /// Signals that the underlying session slept/migrated (`stream.Conn.Astray`): immediately
+    /// re-queues all in-flight stripes without waiting for PTO.
+    pub fn astray(&self) {
+        {
+            let mut st = self.shared.lock();
+            if st.closed {
+                return;
+            }
+            st.astray_pending = true;
+        }
+        self.wake.notify_one();
+    }
+
+    /// Delivers an inbound `CapDatagramPacket` payload to `stream_id` (`stream.Conn.Datagram`).
+    pub fn deliver_datagram(&self, stream_id: u64, payload: Vec<u8>) {
+        let mut st = self.shared.lock();
+        if st.closed {
+            return;
+        }
+        if let Some(s) = st.streams.get(&stream_id).cloned() {
+            drop(st);
+            let overrun = s.push_datagram(payload);
+            let mut st2 = self.shared.lock();
+            st2.dg_recv_direct += 1;
+            if overrun {
+                st2.dg_overrun_direct += 1;
+            }
+        } else {
+            if st.dg_in_direct.len() < 4096 {
+                st.dg_in_direct.push_back((stream_id, payload));
+            }
+            drop(st);
+            self.wake.notify_one();
+        }
+    }
+
+    /// Drops the stream connection locally without sending `fGone` (`stream.Conn.Drop`).
+    pub fn drop_silent(&self) {
+        self.close();
+    }
+
     /// Wakes the stream loop when a tunnel `FIELD_REPORT` updates the shared `PathEstimator`.
     pub fn wake(&self) {
         self.wake.notify_one();
@@ -1442,6 +1582,7 @@ impl StreamConn {
             st.inbound.clear();
             st.accept_q.clear();
             st.dg_out.clear();
+            st.dg_in_direct.clear();
             st.streams.values().cloned().collect()
         };
         for s in streams {
@@ -1511,6 +1652,7 @@ struct StreamConnLoop {
     rx_frames: Vec<StreamWireFrame>,
     rebuilt_frames: Vec<StreamWireFrame>,
     head_len: usize,
+    owed_left: usize,
     send_err_at: Option<Instant>,
     send_err_count: usize,
 
@@ -1580,6 +1722,7 @@ impl StreamConnLoop {
     const PACING_QUANTUM: Duration = Duration::from_millis(1);
     const MIN_PACKET_BYTES: usize = 256;
     const NO_PACKET_POLL: Duration = Duration::from_millis(20);
+    const REST_AFTER: Duration = Duration::from_secs(1);
 
     fn new(
         cfg: Arc<StreamConfig>,
@@ -1658,6 +1801,7 @@ impl StreamConnLoop {
             rx_frames: Vec::with_capacity(8),
             rebuilt_frames: Vec::with_capacity(8),
             head_len: 0,
+            owed_left: 0,
             send_err_at: None,
             send_err_count: 0,
             loss,
@@ -1765,7 +1909,9 @@ impl StreamConnLoop {
             notified.as_mut().enable();
 
             let mut batch = Vec::new();
+            let mut direct_dgs = Vec::new();
             let mut ping_req = false;
+            let mut astray_req = false;
             {
                 let mut st = self.shared.lock();
                 if st.closed {
@@ -1777,9 +1923,19 @@ impl StreamConnLoop {
                     };
                     batch.push(pkt);
                 }
+                while direct_dgs.len() < 64 {
+                    let Some(dg) = st.dg_in_direct.pop_front() else {
+                        break;
+                    };
+                    direct_dgs.push(dg);
+                }
                 if st.ping_pending {
                     st.ping_pending = false;
                     ping_req = true;
+                }
+                if st.astray_pending {
+                    st.astray_pending = false;
+                    astray_req = true;
                 }
             }
 
@@ -1787,6 +1943,17 @@ impl StreamConnLoop {
                 self.ping_due = true;
             }
             let now = Instant::now();
+            if astray_req {
+                self.on_astray(now);
+            }
+            for (sid, payload) in direct_dgs {
+                if let Some(s) = self.peer_stream(sid) {
+                    if s.push_datagram(payload) {
+                        self.dg_overrun += 1;
+                    }
+                    self.dg_recv += 1;
+                }
+            }
             for (in_path, pkt) in batch {
                 self.on_packet(in_path, &pkt, now);
                 if self.is_closed() {
@@ -1802,6 +1969,7 @@ impl StreamConnLoop {
             }
             self.send_all(turn_now);
             self.reap(turn_now);
+            self.rest(turn_now);
             self.publish();
 
             // Re-check if more inbound packets arrived while we were sending/publishing.
@@ -1810,7 +1978,10 @@ impl StreamConnLoop {
                 if st.closed {
                     return;
                 }
-                !st.inbound.is_empty() || st.ping_pending
+                !st.inbound.is_empty()
+                    || !st.dg_in_direct.is_empty()
+                    || st.ping_pending
+                    || st.astray_pending
             };
             if has_more {
                 continue;
@@ -2707,6 +2878,7 @@ impl StreamConnLoop {
             Arc::clone(&self.wake),
             Arc::clone(&self.shared),
             Arc::clone(&self.cfg.max_packet),
+            self.cfg.send_datagram_packet.clone(),
             id,
             String::new(),
             false,
@@ -2761,8 +2933,15 @@ impl StreamConnLoop {
                 }
                 StreamFrameType::Stream => {
                     if let Some(s) = self.peer_stream(f.id) {
-                        let (delta_high, reset_code, notify) =
-                            s.ingest_data(f.off, f.data.clone(), f.fin, self.cfg.stream_window);
+                        let (delta_high, reset_code, notify) = s.ingest_data(
+                            f.off,
+                            f.data.clone(),
+                            f.fin,
+                            self.cfg.stream_window,
+                            self.conn_recvd,
+                            self.conn_recv_max,
+                            self.cfg.conn_window,
+                        );
                         self.conn_recvd = self.conn_recvd.wrapping_add(delta_high);
                         if let Some(code) = reset_code {
                             self.reset_stream(&s, code);
@@ -2770,8 +2949,8 @@ impl StreamConnLoop {
                         if let Some(cb) = notify {
                             cb();
                         }
-                    } else {
-                        self.late_data(f.id, f.off.wrapping_add(f.data.len() as u64));
+                    } else if let Some(end) = f.off.checked_add(f.data.len() as u64) {
+                        self.late_data(f.id, end);
                     }
                 }
                 StreamFrameType::Open => {
@@ -3771,6 +3950,10 @@ impl StreamConnLoop {
                 consider(Some(le + self.pto()));
             }
         }
+        if self.needs_rest() {
+            let idle_base = self.last_recv.max(self.last_send_at);
+            consider(Some(idle_base + Self::REST_AFTER));
+        }
         let mp = (self.cfg.max_packet)();
         if self.want_send() && self.window_open(mp) {
             consider(Some(self.pace_wake()));
@@ -3891,7 +4074,8 @@ impl StreamConnLoop {
             self.quiet(now, false);
             self.haste.end(&self.pv);
         }
-        if self.listed == 0
+        // v313 relaxed haste trigger: a single small in-flight packet (< first/2) no longer blocks burst.
+        if (self.listed == 0 || (self.unacked.len() == 1 && self.listed < self.pv.first / 2))
             && self.backlog > 0
             && self.backlog <= Self::MAX_SHORT_BURST
             && self.burst_left <= 0
@@ -3912,6 +4096,7 @@ impl StreamConnLoop {
             .backlog
             .saturating_add((self.supply.len() as u64).saturating_mul(mp_init as u64));
         self.limited = self.path.offer(waiting.min(1 << 30) as isize, now);
+        self.owed_left = self.cfg.owed.as_ref().map_or(0, |f| f());
 
         for _ in 0..1024 {
             // Contract: notify link `report_now(again)` BEFORE reading `max_packet()` so 41B is reserved.
@@ -4064,8 +4249,20 @@ impl StreamConnLoop {
             }
             frames.push(SentFrame::new(StreamFrameType::Repair));
         } else if with_data {
-            let fill_cap = max_packet.saturating_sub(MEMBER_ROOM);
+            // v313: reserve tunnel report `owed_left` ONLY on the first cuttable data packet of a turn
+            // (never shrinking repair packets or full-size datagrams).
+            let cut_mp = if need == 0 && self.owed_left > 0 {
+                max_packet
+                    .saturating_sub(self.owed_left)
+                    .max(Self::MIN_PACKET_BYTES.min(max_packet))
+            } else {
+                max_packet
+            };
+            let fill_cap = cut_mp.saturating_sub(MEMBER_ROOM);
             self.fill(&mut b, fill_cap, &mut frames, &mut last_stream);
+            if !frames.is_empty() && need == 0 && self.owed_left > 0 {
+                self.owed_left = 0;
+            }
             if frames.is_empty() && (self.ping_due || self.probes_due > 0) {
                 StreamWireCodec::append_ping(&mut b);
                 frames.push(SentFrame::new(StreamFrameType::Ping));
@@ -4551,6 +4748,79 @@ impl StreamConnLoop {
         s.fail(StreamError::Reset(code));
     }
 
+    /// Re-queues all in-flight stripes immediately upon wake / session migration (`stream.Conn.Astray`).
+    fn on_astray(&mut self, now: Instant) {
+        self.last_recv = now;
+        self.next_send = now;
+        self.pto_count = 0;
+        let targets: Vec<u64> = self
+            .stripes
+            .iter()
+            .filter(|s| !s.done && s.must > 0 && s.got < s.k)
+            .map(|s| s.first)
+            .collect();
+        if targets.is_empty() {
+            if self.listed > 0 {
+                self.probes_due = self.probes_due.max(Self::MAX_PTO_PROBES);
+            }
+            return;
+        }
+        for first in targets {
+            let closed = self
+                .find_stripe_idx(first)
+                .is_some_and(|i| self.stripes[i].closed);
+            if !closed {
+                self.stripe_close(first, now, 0.0);
+            }
+            if let Some(idx) = self.find_stripe_idx(first) {
+                let conf = self.stripes[idx].sure_conf();
+                let s = &mut self.stripes[idx];
+                s.poke = s.poke.max(1);
+                s.aim = s.aim.max(conf);
+                s.ahead = true;
+            }
+            self.stripe_queue(first);
+        }
+        self.probes_due = self.probes_due.max(Self::MAX_PTO_PROBES);
+    }
+
+    fn needs_rest(&self) -> bool {
+        if self.listed > 0 || self.live > 0 || !self.sets.is_empty() {
+            return false;
+        }
+        self.store.slots.capacity() > 64
+            || self.unacked.capacity() > 64
+            || self.stripes.capacity() > 32
+            || self.rx_frames.capacity() > 32
+            || self.rebuilt_frames.capacity() > 32
+    }
+
+    /// Reclaims idle store/inbox/scratch memory after 1s quiet (`stream.Conn.rest`).
+    fn rest(&mut self, now: Instant) {
+        if !self.needs_rest() {
+            return;
+        }
+        let idle_base = self.last_recv.max(self.last_send_at);
+        if now.saturating_duration_since(idle_base) < Self::REST_AFTER {
+            return;
+        }
+        if self.arr.top > 0 {
+            self.store.advance(self.arr.top + 1);
+        }
+        self.store.slots.shrink_to_fit();
+        self.unacked.shrink_to_fit();
+        self.stripes.shrink_to_fit();
+        self.rx_frames.shrink_to_fit();
+        self.rebuilt_frames.shrink_to_fit();
+        let mut sh = self.shared.lock();
+        if sh.inbound.is_empty() && sh.inbound.capacity() > 64 {
+            sh.inbound.shrink_to_fit();
+        }
+        if sh.dg_in_direct.is_empty() && sh.dg_in_direct.capacity() > 64 {
+            sh.dg_in_direct.shrink_to_fit();
+        }
+    }
+
     fn reap(&mut self, now: Instant) {
         let mut sh = self.shared.lock();
         let mut to_remove = Vec::new();
@@ -4626,8 +4896,8 @@ impl StreamConnLoop {
             delivered_bytes: v.delivered,
             datagrams_sent: sh.dg_sent,
             datagrams_dropped: sh.dg_dropped,
-            datagrams_recv: self.dg_recv,
-            datagrams_overrun: self.dg_overrun,
+            datagrams_recv: self.dg_recv + sh.dg_recv_direct,
+            datagrams_overrun: self.dg_overrun + sh.dg_overrun_direct,
         };
     }
 }
@@ -4907,9 +5177,13 @@ mod tests {
             inbound: VecDeque::new(),
             accept_q: VecDeque::new(),
             dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
             dg_sent: 0,
             dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
             ping_pending: false,
+            astray_pending: false,
         }));
         let mut driver = StreamConnLoop::new(
             Arc::clone(&cfg_arc),
@@ -4969,9 +5243,13 @@ mod tests {
             inbound: VecDeque::new(),
             accept_q: VecDeque::new(),
             dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
             dg_sent: 0,
             dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
             ping_pending: false,
+            astray_pending: false,
         }));
         let mut driver = StreamConnLoop::new(
             cfg,
@@ -5574,6 +5852,9 @@ mod tests {
                 vec![0xAB; 4096],
                 false,
                 StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+                0,
+                StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
+                StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
             );
             assert_eq!(reset_code, Some(4));
             assert_eq!(
@@ -5589,6 +5870,9 @@ mod tests {
                 b"hello-before-reset".to_vec(),
                 false,
                 StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+                0,
+                StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
+                StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
             );
             assert_eq!(dh2, 18);
             assert_eq!(rc2, None);
@@ -5615,6 +5899,75 @@ mod tests {
                 st.recv_next = 1000; // unread = 1000 >= step -> stalled reader
                 assert_eq!(st.kept(), 0);
             }
+
+            conn.close();
+        });
+    }
+
+    #[test]
+    fn pr41_uint64_wrap_and_conn_window_enforcement_plus_byte_capped_datagrams() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cfg = StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1200));
+            cfg.keepalive_s = 0.0;
+            cfg.conn_window = StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW;
+            let conn = StreamConn::new(cfg, &tokio::runtime::Handle::current());
+
+            // 1. PR #41: uint64 wrap (`off + len` overflow) returns reset code 2 before buffering.
+            let s1 = conn.open("wrap.local:443").expect("open s1");
+            let (dh_wrap, rc_wrap, _) = s1.ingest_data(
+                u64::MAX - 4,
+                vec![0xAA; 16],
+                false,
+                StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+                0,
+                StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
+                StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW,
+            );
+            assert_eq!(dh_wrap, 0);
+            assert_eq!(rc_wrap, Some(2));
+
+            // 2. PR #41: connection-level receive window overflow returns reset code 2 BEFORE buffering.
+            let s2 = conn.open("connwin.local:443").expect("open s2");
+            let cwin = StreamConfig::PROTOCOL_INITIAL_CONN_WINDOW;
+            let (dh_over, rc_over, _) = s2.ingest_data(
+                0,
+                vec![0xBB; 1024],
+                false,
+                StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+                cwin - 512, // only 512B left in connection window!
+                cwin,
+                cwin,
+            );
+            assert_eq!(dh_over, 0);
+            assert_eq!(rc_over, Some(2));
+            assert_eq!(s2.inner.state.lock().recv_high, 0, "overflowing data must NOT be buffered");
+
+            // 3. Byte-capped datagram RX queue: 128 KiB pre-read -> 4 MiB after first read_datagram.
+            let s3 = conn.open("udp:dg.local:53").expect("open s3");
+            // Push 130 KiB before anyone reads -> oldest evicted (overrun=true).
+            let mut saw_overrun = false;
+            for _ in 0..130 {
+                if s3.push_datagram(vec![0x11; 1024]) {
+                    saw_overrun = true;
+                }
+            }
+            assert!(saw_overrun, "pre-read datagram queue must cap at 128 KiB");
+            assert!(s3.inner.state.lock().dg_in_bytes <= MAX_DATAGRAMS_YET_BYTES);
+
+            // First try_read_datagram flips `dg_read = true`, lifting cap to 4 MiB!
+            assert!(s3.try_read_datagram().unwrap().is_some());
+            let mut overrun_after = false;
+            for _ in 0..300 {
+                if s3.push_datagram(vec![0x22; 1024]) {
+                    overrun_after = true;
+                }
+            }
+            assert!(!overrun_after, "300 KiB after read_datagram must fit comfortably under 4 MiB cap");
+            assert!(s3.inner.state.lock().dg_in_bytes <= MAX_DATAGRAMS_IN_BYTES);
 
             conn.close();
         });
@@ -5970,9 +6323,13 @@ mod tests {
             inbound: VecDeque::new(),
             accept_q: VecDeque::new(),
             dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
             dg_sent: 0,
             dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
             ping_pending: false,
+            astray_pending: false,
         }));
         let mut inner = StreamConnLoop::new(
             Arc::new(cfg),

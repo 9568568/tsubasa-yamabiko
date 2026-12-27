@@ -43,6 +43,16 @@ func TestStealth(t *testing.T) {
 		}
 		cfg := probeCfg()
 		cfg.Obfs = true
+		cfg.ObfsPrefix = ""
+		cfg.Transport = "udp"
+		if got := cfg.obfsMode(); got != obfs.ModePlain {
+			t.Fatalf("obfsMode(empty/udp) = %v, want ModePlain", got)
+		}
+		cfg.Transport = "faketcp"
+		if got := cfg.obfsMode(); got != obfs.ModeTLS {
+			t.Fatalf("obfsMode(empty/faketcp) = %v, want ModeTLS", got)
+		}
+		cfg.Transport = "udp"
 		cfg.ObfsPrefix = "quic"
 		if got := cfg.obfsMode(); got != obfs.ModeQUIC {
 			t.Fatalf("obfsMode(quic) = %v, want ModeQUIC", got)

@@ -41,11 +41,31 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.3.2-swift"
+    public static let engineVersion = "3.4.0-swift"
 
-    /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
-    /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
+    /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
+    /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
+    public static func streamsWaitSeconds(hasCapWaits: Bool) -> Double {
+        hasCapWaits ? StreamConfig.idleTimeoutWaitsSeconds : StreamConfig.idleTimeoutDefaultSeconds
+    }
+
     private static let streamConnMaxIdleSeconds: Double = 110.0
+
+    /// Startup deprecation warning when `obfs_prefix = "tls"` is explicitly forced on UDP (`v313.05`).
+    public static func prefixWarning(
+        transport: String,
+        obfsEnabled: Bool,
+        obfsPrefix: String,
+        look: String
+    ) -> String? {
+        let mode = transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prefixLower = obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard obfsEnabled, lookLower.isEmpty, prefixLower == "tls", mode != "faketcp", mode != "tcp" else {
+            return nil
+        }
+        return "warning: obfs.prefix = \"tls\" adds a fixed 17 03 03 prefix to UDP datagrams and is deprecated in v313.05; leave obfs.prefix empty (wire-adaptive: plain on UDP, TLS on Fake-TCP) or enable look = \"quic\"."
+    }
 
     /// Random spread (±30%) applied to each NAT keepalive beat to prevent periodic wire timing signatures.
     private static let keepaliveJitterSpread: Double = 0.30
@@ -334,7 +354,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         } else if lookLower == "tls" {
             shaper = nil
         } else if cfg.obfsEnabled {
-            shaper = Obfuscator(psk: psk, mode: ObfsMode(fromWireName: cfg.obfsPrefix))
+            // v313.05 wire-adaptive prefix: "" -> ModePlain on UDP (ModeTLS on Fake-TCP).
+            shaper = Obfuscator(psk: psk, mode: ObfsMode.resolve(prefix: cfg.obfsPrefix, isFakeTCP: false))
         } else {
             shaper = nil
         }
@@ -392,8 +413,16 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.fastTickCount = 0
         }
 
-        let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? cfg.obfsPrefix : "off") : "look=\(lookLower)(\(cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName))"
+        let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? (cfg.obfsPrefix.isEmpty ? "plain" : cfg.obfsPrefix) : "off") : "look=\(lookLower)(\(cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName))"
         logger.log("--- connecting \(cfg.server) (transport=\(mode) \(obfsDesc) pq=\(cfg.pqEnabled ? "on" : "off") hop=\(cfg.portHop) paths=\(cfg.paths) mtu=\(cfg.tunMTU) engine=swift) ---")
+        if let pWarn = Self.prefixWarning(
+            transport: mode,
+            obfsEnabled: cfg.obfsEnabled,
+            obfsPrefix: cfg.obfsPrefix,
+            look: lookLower
+        ) {
+            logger.log(pWarn)
+        }
         let fakePort: UInt16 = (cfg.fakeTCPPort > 0 && cfg.fakeTCPPort <= 65535)
             ? UInt16(cfg.fakeTCPPort)
             : endpoint.port
@@ -589,6 +618,22 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    /// Reports whether the active tunnel session uses `CapAlong` streaming UDP FEC (`v313.05`).
+    public var isAlongFECActive: Bool {
+        stateLock.withLock { st in
+            guard st.running, let link = st.link else { return false }
+            return link.isAlongFEC
+        }
+    }
+
+    /// Negotiated capability bitmask of the active tunnel session (0 if disconnected).
+    public var negotiatedCapabilities: UInt64 {
+        stateLock.withLock { st in
+            guard st.running, let link = st.link else { return 0 }
+            return link.session.caps
+        }
+    }
+
     /// Returns the active session ID if connected, or `nil`.
     public var activeSessionID: UInt32? {
         stateLock.withLock { st in
@@ -645,8 +690,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             return (true, link, server, st.activeStream?.server == server ? st.activeStream : nil, st.keepaliveSec)
         }
         guard fast.running, let link = fast.link, let server = fast.server else { return nil }
+        let maxIdleForPeer = Self.streamsWaitSeconds(hasCapWaits: link.hasCapability(TsubasaCrypto.capWaits)) - 10.0
         if let cur = fast.cur, !cur.conn.isClosed {
-            if !(cur.conn.openStreamCount == 0 && cur.conn.idleDurationSeconds > Self.streamConnMaxIdleSeconds) {
+            if !(cur.conn.openStreamCount == 0 && cur.conn.idleDurationSeconds > maxIdleForPeer) {
                 return cur.conn
             }
         }
@@ -660,7 +706,19 @@ public final class TsubasaEngine: @unchecked Sendable {
             if token == 0 { token = 1 }
         }
         let assignedToken = token
-        let candidate = StreamConn(config: StreamConfig(
+        let useDatagramPacket = link.hasCapability(TsubasaCrypto.capDatagram | TsubasaCrypto.capDatagramPacket)
+        var sendDgramFn: (@Sendable (UInt64, Data) -> Bool)? = nil
+        var maxDgramFn: (@Sendable () -> Int)? = nil
+        if useDatagramPacket {
+            sendDgramFn = { [weak self] streamID, payload in
+                self?.sendStreamDatagramPacket(token: assignedToken, streamID: streamID, payload: payload) ?? false
+            }
+            maxDgramFn = { [weak self] in
+                self?.maxStreamDatagramPacket() ?? 1200
+            }
+        }
+        let kaSecOverride: Double? = (fast.keepaliveSec > 0 && link.peerAnnounced(TsubasaCrypto.capBack)) ? 0.0 : nil
+        let streamCfg = StreamConfig(
             send: { [weak self] pkt, filler in
                 self?.sendStreamPacket(token: assignedToken, pkt: pkt, filler: filler) ?? false
             },
@@ -689,6 +747,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             reporting: { [weak self] again in
                 self?.reportStreamNow(again: again)
             },
+            owed: { [weak self] in
+                self?.currentStreamOwed() ?? 0
+            },
+            sendDatagramPacket: sendDgramFn,
+            maxDatagramPacket: maxDgramFn,
             maxPacket: { [weak self] in
                 self?.maxStreamPacket(token: assignedToken) ?? 0
             },
@@ -696,11 +759,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             initialMSS: initMSS > 0 ? initMSS : 1200,
             tailRepair: true,
             idleTimeoutSeconds: 0.0,
-            keepaliveSeconds: (fast.keepaliveSec > 0 && link.peerAnnounced(TsubasaCrypto.capBack)) ? 0.0 : nil,
+            keepaliveSeconds: kaSecOverride,
             log: { [weak self] msg in
                 self?.logger.log(msg)
             }
-        ))
+        )
+        let candidate = StreamConn(config: streamCfg)
 
         let result: (conn: StreamConn?, toClose: StreamConn?, installedLink: TsubasaLink?) = stateLock.withLock { st in
             guard st.running, st.transport.isDatagram, let curLink = st.link,
@@ -755,6 +819,53 @@ public final class TsubasaEngine: @unchecked Sendable {
             return st.link
         }
         link?.reportNow(again: again)
+    }
+
+    private func currentStreamOwed() -> Int {
+        let link = stateLock.withLock { st -> TsubasaLink? in
+            guard st.running, st.transport.isDatagram else { return nil }
+            return st.link
+        }
+        return link?.owedBytes() ?? 0
+    }
+
+    private func maxStreamDatagramPacket() -> Int {
+        let link = stateLock.withLock { st -> TsubasaLink? in
+            guard st.running, st.transport.isDatagram else { return nil }
+            return st.link
+        }
+        guard let link else { return 0 }
+        // Reserve 1B prefix + 4B token + up to 10B stream uvarint + tunnel overhead.
+        return max(1200, link.effectiveMaxWire() - link.streamOverhead() - 16)
+    }
+
+    /// Sends a stream datagram directly over tunnel DATA/SOURCE (`CapDatagramPacket`, bit 19, v313.05),
+    /// applying RFC 9000 §14 QUIC PMTU drop when `>1200B` would fragment.
+    private func sendStreamDatagramPacket(token: UInt32, streamID: UInt64, payload: Data) -> Bool {
+        let now: ContinuousClock.Instant = .now
+        let (link, transport, wireToWake) = stateLock.withLock { st -> (TsubasaLink?, ActiveTransport, UDPMultiPath?) in
+            guard st.running, st.transport.isDatagram, let l = st.link else { return (nil, .none, nil) }
+            if st.txUnansweredSince == nil || (st.lastTX != nil && durationSeconds(now - st.lastTX!) >= 5.0) {
+                st.txUnansweredSince = now
+            }
+            st.lastTX = now
+            st.lastDataActivity = now
+            st.bytesUp &+= UInt64(payload.count)
+            let wakeWire = Self.wakeFastTimerLocked(&st, resumePortHop: true)
+            return (l, st.transport, wakeWire)
+        }
+        wireToWake?.setIdle(false)
+        guard let link else { return false }
+        if DatagramPacketCodec.shouldDropQUIC(payload, fitsWhole: { link.whole($0) }) {
+            return true
+        }
+        let framed = DatagramPacketCodec.encode(token: token, streamID: streamID, payload: payload)
+        guard let wires = try? link.encode(framed), !wires.isEmpty else { return false }
+        var ok = true
+        for w in wires {
+            if !sendWireBool(w, over: transport) { ok = false }
+        }
+        return ok
     }
 
     private func maxStreamPacket(token: UInt32 = 0) -> Int {
@@ -943,10 +1054,10 @@ public final class TsubasaEngine: @unchecked Sendable {
         logger.log("device entering sleep -> paused background timers, port-hop & calibration")
     }
 
-    /// Apple NE `wake()` hook: resumes timers, port hopping, and sends an immediate keepalive probe.
+    /// Apple NE `wake()` hook: resumes timers, port hopping, calls `StreamConn.astray()`, and sends an immediate keepalive probe.
     public func handleWake() {
-        let (resumed, link, transport, calibrator) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?) in
-            guard st.running, st.sleeping else { return (false, nil, .none, nil) }
+        let (resumed, link, transport, calibrator, activeStream) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?, StreamConn?) in
+            guard st.running, st.sleeping else { return (false, nil, .none, nil, nil) }
             st.sleeping = false
             let now: ContinuousClock.Instant = .now
             st.lastRX = now
@@ -954,7 +1065,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.txUnansweredSince = nil
             st.lastDataActivity = now
             st.allDeadSince = nil
-            return (true, st.link, st.transport, st.calibrator)
+            return (true, st.link, st.transport, st.calibrator, st.activeStream?.conn)
         }
         guard resumed else { return }
         calibrator?.setPaused(false)
@@ -967,6 +1078,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         if let link {
             sendWire(link.keepalive(), over: transport)
         }
+        activeStream?.astray()
     }
 
     // MARK: - Split Telemetry & Logs Snapshots
@@ -1079,6 +1191,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             shaper: shaper,
             look: lookLower,
             lookName: effectiveLookName,
+            hello: cfg.hello,
+            fecEnabled: cfg.fecEnabled,
             pqEnabled: cfg.pqEnabled,
             allowCapBack: true,
             hopRange: hopRange,
@@ -1223,6 +1337,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         oldFakeGate?.retire()
         if let prevLink = oldPrevLink {
             link.inheritRate(from: prevLink)
+            link.inheritReach(from: prevLink)
             _ = link.sayInPlaceOf(prevLink)
         }
         if !cfg.tunAddr.isEmpty {
@@ -1265,12 +1380,14 @@ public final class TsubasaEngine: @unchecked Sendable {
             path0SentCount += 1
         }
 
-        // Immediately announce HARQ capability if enabled (`FecCfgKeep` before inbound symbols arrive).
-        if cfg.fecEnabled && cfg.fecHARQ {
+        // Immediately announce HARQ capability if enabled (`FecCfgKeep` only for legacy <=312.25 FEC; CapAlong never sends FieldFEC).
+        if cfg.fecEnabled && cfg.fecHARQ && !link.isAlongFEC {
             if let harqWire = link.encodeFecKeep(least: cfg.fecMin, wide: false) {
                 wire.send(harqWire)
                 path0SentCount += 1
             }
+            stateLock.withLock { $0.announcedHARQLinkID = link.id }
+        } else if link.isAlongFEC {
             stateLock.withLock { $0.announcedHARQLinkID = link.id }
         }
         if let declWire = link.tellOn(path: 0) {
@@ -1279,6 +1396,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
 
         // Rebind surviving StreamConn token to the new UDP session immediately!
+        liveStream?.astray()
         liveStream?.ping()
 
         if cfg.transport.lowercased() == "auto" {
@@ -1422,6 +1540,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         oldFakeGate?.retire()
         if let prevLink = oldPrevLink {
             link.inheritRate(from: prevLink)
+            link.inheritReach(from: prevLink)
             _ = link.sayInPlaceOf(prevLink)
         }
         if !cfg.tunAddr.isEmpty {
@@ -1615,6 +1734,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             insecure: cfg.tcpInsecure,
             look: lookLower,
             lookName: effectiveLookName,
+            hello: cfg.hello,
             pqEnabled: cfg.pqEnabled,
             queue: ioQueue,
             makeLink: { session, hsRttMs in
@@ -1749,10 +1869,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         var sawStreamFrame = false
         var sawProbe = false
         var sawOtherPathAck = false
+        var sawKeepOverAnew: Bool? = nil
         var answerMask: UInt32 = 0
         var maxPath0AckNum: UInt64 = 0
         var streamBytesDown: UInt64 = 0
         var streamPackets: [(path: UInt8, data: Data)] = []
+        var datagramPackets: [(streamID: UInt64, payload: Data)] = []
         var toDeliver: [Data] = []
         toDeliver.reserveCapacity(batch.count)
         var orderedPayloads: [(seq: UInt32, payload: Data)] = []
@@ -1771,7 +1893,15 @@ public final class TsubasaEngine: @unchecked Sendable {
                 case .data(let payload, let seq, let ordered):
                     sawRealProgress = true
                     sawData = true
-                    if !isStream && ordered {
+                    // CapDatagramPacket (bit 19, v313.05): byte 0x01 demuxes stream datagram packets
+                    // cleanly from IPv4 (0x4x) / IPv6 (0x6x) payloads.
+                    if !payload.isEmpty, payload[payload.startIndex] == DatagramPacketCodec.prefix {
+                        if let dg = DatagramPacketCodec.decode(payload),
+                           let active = activeStream, active.token == dg.token {
+                            streamBytesDown &+= UInt64(dg.payload.count)
+                            datagramPackets.append((streamID: dg.streamID, payload: dg.payload))
+                        }
+                    } else if !isStream && ordered {
                         orderedPayloads.append((seq: seq, payload: payload))
                     } else {
                         toDeliver.append(payload)
@@ -1831,6 +1961,10 @@ public final class TsubasaEngine: @unchecked Sendable {
                         sawUDPKeepalive = true
                     }
 
+                case .keepOver(let anew):
+                    // v313.05: server planned shutdown (anew=false) or zero-downtime live reload (anew=true).
+                    sawKeepOverAnew = anew
+
                 case .answer(let path):
                     if isStream {
                         sawStreamAnswer = true
@@ -1843,7 +1977,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                         sendWire(w, over: transport)
                     }
 
-                case .carry, .ports, .addrs, .place, .hops:
+                case .carry, .ports, .addrs, .place, .hops, .map, .via, .have, .from:
                     break
 
                 case .probe(let gen, let size):
@@ -1920,8 +2054,19 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
         wireToWake?.setIdle(false)
 
-        if let active = activeStream, !streamPackets.isEmpty {
-            active.conn.receiveBatch(streamPackets)
+        if let active = activeStream {
+            if !streamPackets.isEmpty {
+                active.conn.receiveBatch(streamPackets)
+            }
+            if !datagramPackets.isEmpty {
+                for dg in datagramPackets {
+                    active.conn.deliverDatagram(streamID: dg.streamID, payload: dg.payload)
+                }
+            }
+        }
+        if let anew = sawKeepOverAnew {
+            logger.log("server sent KeepOver (anew=\(anew)) -> fast reconnect preserving streams")
+            triggerReconnect(reason: anew ? "server live reload (KeepOver)" : "server shutdown (KeepOver)", preferStream: false, settleMs: anew ? 50 : 150)
         }
 
         // Answer EventAnswer immediately:
@@ -2105,12 +2250,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             return
         }
 
-        // 1. FEC flush + initial HARQ announce + HARQ NACK scan (25ms)
+        // 1. FEC flush + initial HARQ announce (legacy FEC only) + HARQ NACK scan (25ms)
         if cfg.fecEnabled {
             for w in link.flush() {
                 sendWire(w, over: transport)
             }
-            if cfg.fecHARQ && announcedID != link.id {
+            if cfg.fecHARQ && !link.isAlongFEC && announcedID != link.id {
                 if let w = link.encodeFecKeep(least: cfg.fecMin, wide: false) {
                     sendWire(w, over: transport)
                 }
@@ -2131,8 +2276,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             deliverDown(flushed)
         }
 
-        // 3. Multi-path probes (active/initial only; idle & dead probes suppressed when !busy)
+        // 3. Multi-path probes & CapProbed 10-probe PMTU discovery
         for w in link.pathProbes() {
+            sendWire(w, over: transport)
+        }
+        for (_, w) in link.reachProbes(now: now) {
             sendWire(w, over: transport)
         }
 
@@ -2157,9 +2305,9 @@ public final class TsubasaEngine: @unchecked Sendable {
             onFailoverTick()
         }
 
-        // 6. Adaptive FEC feedback + faketcp-auto AutoWire step every 80 ticks (~2.0s)
+        // 6. Adaptive FEC feedback (legacy <=312.25 FEC only; CapAlong adapts via FatesEstimator) + faketcp-auto AutoWire step every 80 ticks (~2.0s)
         if tick % 80 == 0 {
-            if cfg.fecEnabled {
+            if cfg.fecEnabled && !link.isAlongFEC {
                 onFECAdaptTick(link: link, transport: transport, cfg: cfg, dataAge: dataAge, lastData: lastData)
             }
             onAutoWireTick(link: link)
@@ -2193,25 +2341,30 @@ public final class TsubasaEngine: @unchecked Sendable {
             && !link.hasPendingFastWork()
             && (!cfg.fecEnabled || !cfg.fecHARQ || announcedID == link.id)
         {
-            let idleWire: UDPMultiPath? = stateLock.withLock { st in
-                guard st.running && !st.sleeping && !st.fastTimerSuspended else { return nil }
+            let (idleWire, idleStream): (UDPMultiPath?, StreamConn?) = stateLock.withLock { st in
+                guard st.running && !st.sleeping && !st.fastTimerSuspended else { return (nil, nil) }
                 // Re-verify under lock that no packet arrived concurrently during this tick,
                 // and keep the failover watchdog awake while outbound TX is still unanswered.
                 let checkNow: ContinuousClock.Instant = .now
                 let freshAge = durationSeconds(checkNow - st.lastDataActivity)
-                guard freshAge >= Self.idleQuietSeconds else { return nil }
+                guard freshAge >= Self.idleQuietSeconds else { return (nil, nil) }
                 if st.txUnansweredSince != nil, let tx = st.lastTX, durationSeconds(checkNow - tx) < 10.0 {
-                    return nil
+                    return (nil, nil)
                 }
                 st.txUnansweredSince = nil
                 st.fastTimerSuspended = true
                 st.fastTimer?.schedule(deadline: .distantFuture)
-                if case .udp(let w) = st.transport {
-                    return w
+                let w: UDPMultiPath?
+                if case .udp(let udp) = st.transport {
+                    w = udp
+                } else {
+                    w = nil
                 }
-                return nil
+                return (w, st.activeStream?.conn)
             }
             idleWire?.setIdle(true)
+            link.rest(now: now)
+            idleStream?.rest(now: now)
         }
     }
 
@@ -2797,7 +2950,8 @@ public final class TsubasaEngine: @unchecked Sendable {
         if c.fecMin < 0 { c.fecMin = 0 }
         if c.fecMax <= 0 || c.fecMax > c.fecGen { c.fecMax = min(4, c.fecGen) }
         if c.fecTarget <= 0 { c.fecTarget = 0.001 }
-        if c.obfsPrefix.isEmpty { c.obfsPrefix = "quic" }
+        // v313.05: preserve empty `obfsPrefix` (`""`) for wire-adaptive prefix (ModePlain on UDP, ModeTLS on Fake-TCP).
+        c.obfsPrefix = c.obfsPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
         if c.transport.isEmpty { c.transport = "auto" }
         if c.maxWire <= 0 { c.maxWire = 1360 }
         return c

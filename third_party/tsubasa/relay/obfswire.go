@@ -3,7 +3,6 @@
 package relay
 
 import (
-	"net"
 	"sync"
 	"time"
 
@@ -78,7 +77,9 @@ func (w *shapedWire) Write(p []byte) (int, error) {
 func (w *shapedWire) SetReadDeadline(t time.Time) error { return w.c.SetReadDeadline(t) }
 func (w *shapedWire) Close() error                      { return w.c.Close() }
 
-// obfsMode maps Config.ObfsPrefix to an obfs.Mode.
+// obfsMode is what a datagram begins with under the obfuscation: what c says, or else what suits
+// the wire. In places a TCP flow is blocked whose first data looks random, and not one that begins
+// as TLS; over UDP nothing begins as a TLS record does.
 func (c Config) obfsMode() obfs.Mode {
 	switch c.ObfsPrefix {
 	case "tls":
@@ -87,6 +88,11 @@ func (c Config) obfsMode() obfs.Mode {
 		return obfs.ModeQUIC
 	case "dtls":
 		return obfs.ModeDTLS
+	case "":
+		if c.Transport == "faketcp" {
+			return obfs.ModeTLS
+		}
+		return obfs.ModePlain
 	default:
 		return obfs.ModePlain
 	}
@@ -94,10 +100,10 @@ func (c Config) obfsMode() obfs.Mode {
 
 // newObf builds the Obfuscator an initiator OWNS across re-handshakes, so an
 // autotuned shaping mode survives reconnects (the obfuscator stores its mode
-// atomically and is reused by every fresh wire). Returns nil when obfuscation
-// is off.
+// atomically and is reused by every fresh wire). Returns nil where nothing is
+// tuned: each wire then has one of its own.
 func (c Config) newObf() *obfs.Obfuscator {
-	if c.Obfs {
+	if c.Obfs && c.Autotune > 0 {
 		return obfs.New(c.PSK, c.obfsMode())
 	}
 	return nil
@@ -141,9 +147,10 @@ func shorter(s wireShaper) wireShaper {
 
 // wrapWire turns a freshly-dialed UDP socket into a wireConn, with cfg's shaper on it.
 func wrapWire(c wireConn, cfg Config, obf *obfs.Obfuscator, short bool) wireConn {
-	if udp, ok := c.(*net.UDPConn); ok {
-		c = coalesced(udp)
+	if way, ok := c.(*wayConn); ok {
+		return way // it goes inside another session
 	}
+	c = whole(c)
 	if cfg.shaped() {
 		return &shapedWire{c: c, s: cfg.shaper(obf, short)}
 	}

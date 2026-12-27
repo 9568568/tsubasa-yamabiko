@@ -17,6 +17,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
 import com.theslugger.tsubasa.transport.NodeProbeResult
 import com.theslugger.tsubasa.transport.NodeProber
 import com.theslugger.yamabiko.data.CommonBypassApps
@@ -42,19 +43,31 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     private val app by lazy { application as YamabikoApp }
     private var pendingConnectAfterConsent = false
+    private var pendingMeshConnectAfterConsent = false
+    private var pendingMeshExitSpec: MeshExitSpec? = null
     private val toastMessage = MutableStateFlow<String?>(null)
     private val pendingImportNode = MutableStateFlow<NodeConfig?>(null)
+    private val pendingJoinLine = MutableStateFlow<String?>(null)
     private val nodeProbeResults = MutableStateFlow<Map<String, NodeProbeResult>>(emptyMap())
     private val probingNodes = MutableStateFlow(false)
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK && pendingConnectAfterConsent) {
-            pendingConnectAfterConsent = false
-            launchActiveTunnel()
+        if (result.resultCode == RESULT_OK) {
+            when {
+                pendingMeshConnectAfterConsent -> {
+                    pendingMeshConnectAfterConsent = false
+                    launchMeshTunnel(pendingMeshExitSpec)
+                }
+                pendingConnectAfterConsent -> {
+                    pendingConnectAfterConsent = false
+                    launchActiveTunnel()
+                }
+            }
         } else {
             pendingConnectAfterConsent = false
+            pendingMeshConnectAfterConsent = false
             TunnelRuntime.setError("未授予 Android VPN 权限")
         }
     }
@@ -81,6 +94,7 @@ class MainActivity : ComponentActivity() {
             val runtime by TunnelRuntime.state.collectAsState()
             val toast by toastMessage.collectAsState()
             val pendingImport by pendingImportNode.collectAsState()
+            val pendingJoin by pendingJoinLine.collectAsState()
             val probeResults by nodeProbeResults.collectAsState()
             val isProbingNodes by probingNodes.collectAsState()
 
@@ -159,7 +173,41 @@ class MainActivity : ComponentActivity() {
                             val ok = RootHelper.grantVpnConsentSilently(packageName)
                             toastMessage.value = if (ok) "已通过 Root 静默授予 VPN 权限" else "Root 授权失败"
                         }
-                    }
+                    },
+                    pendingJoinLine = pendingJoin,
+                    onConsumePendingJoinLine = { pendingJoinLine.value = null },
+                    onCreateMeshNetwork = { name ->
+                        runCatching {
+                            val ownerKey = app.mesh.createNetwork(name)
+                            app.mesh.start()
+                            ownerKey
+                        }
+                    },
+                    onJoinMeshLine = { line, name ->
+                        runCatching {
+                            app.mesh.join(line, name)
+                            app.mesh.start()
+                        }
+                    },
+                    onLeaveMeshNetwork = { shareId ->
+                        app.mesh.leave(shareId)
+                        if (shareId == null && runtime.meshOnlyVpn && isTunnelActive()) {
+                            YamabikoVpnService.stop(this)
+                        }
+                    },
+                    onDoMeshAsk = { ask -> runCatching { app.mesh.doAsk(ask) } },
+                    onSelectMeshExit = { spec, connectNow ->
+                        app.mesh.setActiveExit(spec)
+                        if (connectNow) {
+                            connectMeshWithConsentCheck(spec)
+                        }
+                    },
+                    onSetMeshFindEnabled = { enabled ->
+                        app.mesh.setFindEnabled(enabled)
+                        toastMessage.value = if (enabled) "已启用只读 DHT 寻址" else "已关闭 DHT 寻址"
+                    },
+                    meshHttpClientProvider = { app.mesh.httpClient() },
+                    onShowMessage = { msg -> toastMessage.value = msg }
                 )
             }
         }
@@ -187,7 +235,13 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val data = intent?.data ?: return
-        if (!data.scheme.equals("tsubasa", ignoreCase = true)) return
+        val scheme = data.scheme?.lowercase() ?: return
+        if (scheme == "tsubasa-join" || scheme == "tsubasa-share") {
+            intent.data = null
+            pendingJoinLine.value = data.toString()
+            return
+        }
+        if (scheme != "tsubasa") return
         // Consume intent data so activity recreation does not re-trigger the prompt.
         intent.data = null
         try {
@@ -287,6 +341,7 @@ class MainActivity : ComponentActivity() {
                                     obfsPrefix = node.obfsPrefix,
                                     look = node.look,
                                     lookName = node.lookName,
+                                    hello = node.hello,
                                     tcpSNI = node.tcpSNI,
                                     tcpInsecure = node.tcpInsecure,
                                     udpProtector = { sock -> YamabikoVpnService.activeInstance?.protect(sock) ?: true },
@@ -357,5 +412,37 @@ class MainActivity : ComponentActivity() {
                 TunnelRuntime.onStateChanged(VpnState.DISCONNECTED, e.message ?: "密钥派生失败")
             }
         }
+    }
+
+    private fun connectMeshWithConsentCheck(spec: MeshExitSpec?) {
+        pendingMeshExitSpec = spec
+        val consent = VpnService.prepare(this)
+        if (consent == null) {
+            launchMeshTunnel(spec)
+            return
+        }
+        lifecycleScope.launch {
+            if (RootHelper.isRootAvailable && RootHelper.grantVpnConsentSilently(packageName)) {
+                if (VpnService.prepare(this@MainActivity) == null) {
+                    launchMeshTunnel(spec)
+                    return@launch
+                }
+            }
+            pendingMeshConnectAfterConsent = true
+            vpnConsentLauncher.launch(consent)
+        }
+    }
+
+    private fun launchMeshTunnel(spec: MeshExitSpec?) {
+        val cfg = app.store.config.value
+        TunnelRuntime.onStateChanged(VpnState.CONNECTING)
+        YamabikoVpnService.startMesh(
+            context = this,
+            exitSpec = spec,
+            tunAddr = cfg.deviceTunAddr,
+            routingPolicy = cfg.routingPolicy.wireValue,
+            allowHTTP3 = cfg.allowHTTP3,
+            bypassPackages = cfg.effectiveBypassPackages(CommonBypassApps.packages)
+        )
     }
 }

@@ -14,12 +14,11 @@
 //! - Clean teardown sending `RST|ACK` without firing `on_disconnect` on intentional close.
 
 use crate::crypto::{
-    TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_DATAGRAM, CAP_PQ,
-    CAP_STREAM,
+    TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_ALONG,
+    CAP_ANY_CUT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS,
+    CAP_WAITS,
 };
-use crate::faketcp::{
-    syn_isn, FakeTcpEndpoint, RecordShaper, SegClient, MAX_PAYLOAD,
-};
+use crate::faketcp::{syn_isn, FakeTcpEndpoint, RecordShaper, SegClient, MAX_PAYLOAD};
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
 use crate::mimic::{MimicError, WireShaper};
 use crate::obfs::{ObfsMode, Obfuscator, ShortObfuscator};
@@ -117,6 +116,8 @@ pub struct FakeTcpDialParams {
     pub obfs_enabled: bool,
     pub obfs_prefix: String,
     pub enable_pq: bool,
+    pub fec_enabled: bool,
+    pub one_key: bool,
     pub timeout: Duration,
     pub cancel_check: Arc<dyn Fn() -> bool + Send + Sync>,
     pub logger: Arc<RingLogger>,
@@ -316,7 +317,7 @@ impl FakeTcpTransport {
         } else if params.obfs_enabled {
             ActiveFakeShaper::Obfs(Arc::new(Obfuscator::new(
                 &params.psk,
-                ObfsMode::from_wire_name(&params.obfs_prefix),
+                ObfsMode::for_wire(&params.obfs_prefix, true),
             )))
         } else {
             ActiveFakeShaper::None
@@ -356,6 +357,8 @@ impl FakeTcpTransport {
             use_seg_look,
             &effective_look_name,
             params.enable_pq,
+            params.fec_enabled,
+            params.one_key,
             &initial_shaper,
             params.timeout.max(Duration::from_secs(1)),
             &params.cancel_check,
@@ -371,6 +374,24 @@ impl FakeTcpTransport {
         }
     }
 
+    #[inline]
+    fn v313_caps(enable_pq: bool, can_cap312: bool, fec_enabled: bool) -> u64 {
+        let mut caps = (if enable_pq { CAP_PQ } else { 0 })
+            | CAP_STREAM
+            | CAP_DATAGRAM
+            | CAP_310
+            | (if can_cap312 { CAP_312 } else { 0 })
+            | CAP_TWO_KEYS
+            | CAP_WAITS
+            | CAP_DATAGRAM_PACKET
+            | CAP_ANY_CUT
+            | CAP_PROBED;
+        if fec_enabled {
+            caps |= CAP_ALONG;
+        }
+        caps
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn complete_handshake(
         &self,
@@ -378,6 +399,8 @@ impl FakeTcpTransport {
         use_seg_look: bool,
         look_name: &str,
         enable_pq: bool,
+        fec_enabled: bool,
+        one_key: bool,
         initial_shaper: &ActiveFakeShaper,
         timeout: Duration,
         cancel_check: &Arc<dyn Fn() -> bool + Send + Sync>,
@@ -385,7 +408,7 @@ impl FakeTcpTransport {
     ) -> Result<(Arc<TsubasaLink>, Duration), TsubasaEngineError> {
         let deadline = Instant::now() + timeout;
 
-        // 1. 3-way Fake-TCP handshake (SYN every 300ms until SYN+ACK -> ACK).
+        // 1. 3-way Fake-TCP handshake (SYN retry; v313 keeps retrying on SynSent RST for <1s server restart recovery).
         while Instant::now() < deadline && !cancel_check() && !self.endpoint.is_closed() {
             if let Some(syn) = self.endpoint.open() {
                 if let Err(e) = self.raw.send_raw(&syn) {
@@ -394,7 +417,12 @@ impl FakeTcpTransport {
                     )));
                 }
             }
-            let step_end = (Instant::now() + Duration::from_millis(300)).min(deadline);
+            let retry_step = if self.endpoint.refused() {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(300)
+            };
+            let step_end = (Instant::now() + retry_step).min(deadline);
             let mut st = self.delivery.lock();
             while Instant::now() < step_end
                 && !st.closed
@@ -423,14 +451,33 @@ impl FakeTcpTransport {
             ));
         }
         if !self.endpoint.established() {
+            if self.endpoint.refused() {
+                return Err(TsubasaEngineError::HandshakeFailed(
+                    "nobody listens there for TCP".into(),
+                ));
+            }
             return Err(TsubasaEngineError::HandshakeTimeout);
         }
 
         // 2. Tsubasa Wire v2 session handshake over established Fake-TCP wire.
         let (session, hs_rtt) = if use_seg_look {
-            self.perform_tls_segments_handshake(psk, look_name, deadline, cancel_check)?
+            self.perform_tls_segments_handshake(
+                psk,
+                look_name,
+                fec_enabled,
+                one_key,
+                deadline,
+                cancel_check,
+            )?
         } else {
-            self.perform_standard_handshake(psk, enable_pq, initial_shaper, deadline, cancel_check)?
+            self.perform_standard_handshake(
+                psk,
+                enable_pq,
+                fec_enabled,
+                initial_shaper,
+                deadline,
+                cancel_check,
+            )?
         };
 
         // 3. Upgrade active shaper to Cap312 short mode (+ PSH elision) if negotiated.
@@ -445,9 +492,19 @@ impl FakeTcpTransport {
             self.remote_addr.is_ipv6(),
         )?;
 
-        // 4. Synchronous two-step CapPQ upgrade BEFORE steady-state delivery starts.
+        // Fit link to negotiated TCP MSS (`1500 - hdr + most` -> payload ceiling `most`).
+        let tcp_most = self.endpoint.most();
+        if tcp_most > 0 && tcp_most < link.current_params().max_wire {
+            let _ = link.fits(tcp_most);
+        }
+
+        // 4. Synchronous two-step CapPQ fallback upgrade (skipped when 1-RTT InPieces or look already upgraded).
         if link.pq_pending() {
             self.perform_pq_upgrade(&link, &active_shaper, hs_rtt, cancel_check)?;
+        } else if !use_seg_look && link.secured() {
+            // Post-HS confirmation frame (`link.Here(true)`) after 1-RTT non-look PQ handshake.
+            let here_pkt = active_shaper.wrap(&link.here(true));
+            let _ = self.send_plain_segment(&here_pkt);
         }
 
         // 5. Switch reader thread from handshake inbox to steady-state batch delivery.
@@ -468,6 +525,32 @@ impl FakeTcpTransport {
             return false;
         };
         self.raw.send_raw(&pkt).is_ok()
+    }
+
+    fn send_say_segments(&self, data: &[u8]) -> bool {
+        let Some(pkts) = self.endpoint.say(data) else {
+            return false;
+        };
+        let mut ok = true;
+        for pkt in pkts {
+            if self.raw.send_raw(&pkt).is_err() {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    fn send_again_segments(&self, data: &[u8], tries: usize) -> bool {
+        let Some(pkts) = self.endpoint.again(data, tries) else {
+            return false;
+        };
+        let mut ok = true;
+        for pkt in pkts {
+            if self.raw.send_raw(&pkt).is_err() {
+                ok = false;
+            }
+        }
+        ok
     }
 
     fn wait_handshake_segment(
@@ -498,19 +581,33 @@ impl FakeTcpTransport {
         &self,
         psk: &[u8],
         server_name: &str,
+        fec_enabled: bool,
+        one_key: bool,
         deadline: Instant,
         cancel_check: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(TsubasaSession, Duration), TsubasaEngineError> {
-        let caps = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_310 | CAP_312;
-        let (mut cli, hello_segs) = SegClient::start_tls_segments(psk, server_name, caps)
-            .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+        let caps = Self::v313_caps(true, true, fec_enabled);
+        let (mut cli, hello_segs) =
+            SegClient::start_tls_segments_v313(psk, server_name, caps, None, false, one_key)
+                .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+
+        // Concatenate all hello segments into the contiguous ClientHello record for `Again()`.
+        let mut hello_joined = Vec::new();
+        for seg in &hello_segs {
+            hello_joined.extend_from_slice(seg);
+        }
 
         let t0 = Instant::now();
-        for seg in &hello_segs {
-            let _ = self.send_plain_segment(seg);
+        if hello_segs.len() == 1 {
+            let _ = self.send_say_segments(&hello_segs[0]);
+        } else {
+            for seg in &hello_segs {
+                let _ = self.send_say_segments(seg);
+            }
         }
-        let mut wait_ms = 300u64;
-        let mut next_resend = t0 + Duration::from_millis(wait_ms);
+        let mut wait = self.endpoint.due_again(Duration::from_millis(300));
+        let mut next_resend = t0 + wait;
+        let mut tries = 0usize;
 
         while Instant::now() < deadline && !cancel_check() && !self.endpoint.is_closed() {
             let step_limit = deadline.min(next_resend);
@@ -518,10 +615,22 @@ impl FakeTcpTransport {
                 match cli.receive(&seg) {
                     Ok(Some(sess)) => {
                         let rtt = t0.elapsed().max(Duration::from_millis(1));
-                        let _ = self.send_plain_segment(&cli.finished());
+                        // Emit pure TCP ACK covering ServerHello+cert (`faketcp.Conn.Arrived`)
+                        // before sending CCS+Finished.
+                        if let Some(ack_pkt) = self.endpoint.arrived_ack() {
+                            let _ = self.raw.send_raw(&ack_pkt);
+                        }
+                        let _ = self.send_say_segments(&cli.finished());
                         return Ok((sess, rtt));
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if self.endpoint.take_ahead() {
+                            tries += 1;
+                            let _ = self.send_again_segments(&hello_joined, tries);
+                            wait = (wait * 2).min(Duration::from_millis(2400));
+                            next_resend = Instant::now() + wait;
+                        }
+                    }
                     Err(MimicError::Crypto(TsubasaCryptoError::UnsupportedVersion {
                         peer_min,
                         peer_max,
@@ -539,11 +648,10 @@ impl FakeTcpTransport {
                     "Fake-TCP reset (RST) during TLS segment handshake".into(),
                 ));
             } else if Instant::now() >= next_resend && Instant::now() < deadline {
-                for seg in cli.hello() {
-                    let _ = self.send_plain_segment(&seg);
-                }
-                wait_ms = (wait_ms * 2).min(2400);
-                next_resend = Instant::now() + Duration::from_millis(wait_ms);
+                tries += 1;
+                let _ = self.send_again_segments(&hello_joined, tries);
+                wait = (wait * 2).min(Duration::from_millis(2400));
+                next_resend = Instant::now() + wait;
             }
         }
         if cancel_check() {
@@ -561,6 +669,7 @@ impl FakeTcpTransport {
         &self,
         psk: &[u8],
         enable_pq: bool,
+        fec_enabled: bool,
         shaper: &ActiveFakeShaper,
         deadline: Instant,
         cancel_check: &Arc<dyn Fn() -> bool + Send + Sync>,
@@ -569,11 +678,112 @@ impl FakeTcpTransport {
             ActiveFakeShaper::Obfs(o) => o.mode().supports_cap312(),
             _ => true,
         };
-        let caps = (if enable_pq { CAP_PQ } else { 0 })
-            | CAP_STREAM
-            | CAP_DATAGRAM
-            | CAP_310
-            | (if can_cap312 { CAP_312 } else { 0 });
+        let caps = Self::v313_caps(enable_pq, can_cap312, fec_enabled);
+        let use_pieces = enable_pq && can_cap312;
+
+        if use_pieces {
+            let mut tries: Vec<(TsubasaInitiator, Instant, usize)> = Vec::new();
+            let mut retry_delay = self.endpoint.due_again(Duration::from_millis(250));
+            let mut next_retry = Instant::now();
+            let mut part: Option<(usize, Duration, Instant, Instant)> = None;
+
+            while Instant::now() < deadline && !cancel_check() && !self.endpoint.is_closed() {
+                let now = Instant::now();
+                if let Some((_, _, _, began)) = part {
+                    if now.saturating_duration_since(began) > PQ_TIMEOUT {
+                        part = None;
+                    }
+                }
+                if let Some((t_idx, rtt, ref mut due, _)) = part {
+                    if now >= *due {
+                        if let Some((init, _, n)) = tries.get_mut(t_idx) {
+                            for _ in 0..*n {
+                                if let Ok(h) = init.make_hello() {
+                                    let _ = self.send_plain_segment(&shaper.wrap(&h));
+                                }
+                            }
+                        }
+                        *due = Instant::now() + pq_wait(rtt);
+                    }
+                } else if now >= next_retry {
+                    let mut init = TsubasaInitiator::new(psk, caps)
+                        .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+                    init.in_pieces();
+                    let n = init.pieces_count().max(1);
+                    let count = 2 * n + rand::thread_rng().gen_range(0..=4usize);
+                    let sent_at = Instant::now();
+                    for _ in 0..count {
+                        let h = init
+                            .make_hello()
+                            .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
+                        let _ = self.send_plain_segment(&shaper.wrap(&h));
+                    }
+                    if tries.len() >= 16 {
+                        tries.remove(0);
+                    }
+                    tries.push((init, sent_at, n));
+                    next_retry = Instant::now() + retry_delay;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
+                }
+
+                let step_limit = if let Some((_, _, due, _)) = part {
+                    deadline.min(due)
+                } else {
+                    deadline.min(next_retry)
+                };
+                if let Some(raw_seg) = self.wait_handshake_segment(step_limit, cancel_check) {
+                    let Some(inner) = shaper.unwrap(&raw_seg) else {
+                        continue;
+                    };
+                    let recv_now = Instant::now();
+                    for t_idx in (0..tries.len()).rev() {
+                        match tries[t_idx].0.finish(&inner) {
+                            Ok(sess) => {
+                                let rtt = recv_now
+                                    .saturating_duration_since(tries[t_idx].1)
+                                    .max(Duration::from_millis(1));
+                                return Ok((sess, rtt));
+                            }
+                            Err(TsubasaCryptoError::More) => {
+                                let rtt = recv_now
+                                    .saturating_duration_since(tries[t_idx].1)
+                                    .max(Duration::from_millis(1));
+                                if part.is_none_or(|(pi, _, _, _)| pi < t_idx) {
+                                    part = Some((t_idx, rtt, recv_now + pq_wait(rtt), recv_now));
+                                }
+                                break;
+                            }
+                            Err(TsubasaCryptoError::UnsupportedVersion {
+                                peer_min,
+                                peer_max,
+                            }) => {
+                                return Err(TsubasaEngineError::UnsupportedVersion {
+                                    peer_min,
+                                    peer_max,
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                } else if cancel_check() {
+                    return Err(TsubasaEngineError::Cancelled);
+                } else if self.endpoint.is_closed() {
+                    return Err(TsubasaEngineError::HandshakeFailed(
+                        "Fake-TCP reset (RST) during handshake".into(),
+                    ));
+                }
+            }
+            if cancel_check() {
+                return Err(TsubasaEngineError::Cancelled);
+            }
+            if self.endpoint.is_closed() {
+                return Err(TsubasaEngineError::HandshakeFailed(
+                    "Fake-TCP reset (RST) during handshake".into(),
+                ));
+            }
+            return Err(TsubasaEngineError::HandshakeTimeout);
+        }
+
         let initiator = TsubasaInitiator::new(psk, caps)
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
         let hello = initiator
@@ -583,7 +793,8 @@ impl FakeTcpTransport {
 
         let t0 = Instant::now();
         let _ = self.send_plain_segment(&wire_hello);
-        let mut next_resend = t0 + Duration::from_millis(400);
+        let mut wait = self.endpoint.due_again(Duration::from_millis(250));
+        let mut next_resend = t0 + wait;
 
         while Instant::now() < deadline && !cancel_check() && !self.endpoint.is_closed() {
             let step_limit = deadline.min(next_resend);
@@ -609,7 +820,8 @@ impl FakeTcpTransport {
                 ));
             } else if Instant::now() >= next_resend && Instant::now() < deadline {
                 let _ = self.send_plain_segment(&wire_hello);
-                next_resend = Instant::now() + Duration::from_millis(400);
+                wait = (wait * 2).min(Duration::from_millis(1600));
+                next_resend = Instant::now() + wait;
             }
         }
         if cancel_check() {
@@ -1169,6 +1381,8 @@ mod tests {
             obfs_enabled: true,
             obfs_prefix: "tls".into(),
             enable_pq: true,
+            fec_enabled: false,
+            one_key: true,
             timeout: Duration::from_secs(5),
             cancel_check: Arc::new(|| false),
             logger,
@@ -1255,6 +1469,8 @@ mod tests {
             obfs_enabled: false,
             obfs_prefix: "none".into(),
             enable_pq: false,
+            fec_enabled: false,
+            one_key: true,
             timeout: Duration::from_secs(5),
             cancel_check: Arc::new(|| false),
             logger: Arc::new(RingLogger::new(32)),

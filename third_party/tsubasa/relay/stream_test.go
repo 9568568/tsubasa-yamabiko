@@ -7,11 +7,15 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
+	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
@@ -193,7 +197,7 @@ func TestStreamHubSlowPeerDoesNotBlockOtherClients(t *testing.T) {
 		t.Fatal("client did not register")
 	}
 	fast := make(chan []byte, 1)
-	hub.register(netip.MustParseAddr("10.9.0.3"), "fast", func(p []byte) { fast <- p })
+	hub.register(netip.MustParseAddr("10.9.0.3"), "fast", func(p []byte, _ *outgoing) { fast <- p })
 	// This stream peer stops reading completely. Its first reply blocks a
 	// synchronous net.Pipe write, but another client's reply must still pass.
 	dev.reads <- ipPacket("1.1.1.1", "10.9.0.2")
@@ -484,5 +488,363 @@ func TestStreamHubSurvivesIdleLongerThanIdleTimeout(t *testing.T) {
 				gotReply2 = true
 			}
 		}
+	}
+}
+
+type deadlineFakeDevice struct {
+	reads chan []byte
+	wrote chan []byte
+	done  chan struct{}
+
+	mu       sync.Mutex
+	deadline time.Time
+	wake     chan struct{}
+}
+
+func newDeadlineFakeDevice() *deadlineFakeDevice {
+	return &deadlineFakeDevice{
+		reads: make(chan []byte, 8),
+		wrote: make(chan []byte, 8),
+		done:  make(chan struct{}),
+		wake:  make(chan struct{}),
+	}
+}
+
+func (d *deadlineFakeDevice) Read(p []byte) (int, error) {
+	for {
+		d.mu.Lock()
+		dl := d.deadline
+		wake := d.wake
+		d.mu.Unlock()
+		var timer <-chan time.Time
+		var t *time.Timer
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			t = time.NewTimer(rem)
+			timer = t.C
+		}
+		select {
+		case pkt := <-d.reads:
+			if t != nil {
+				t.Stop()
+			}
+			return copy(p, pkt), nil
+		case <-d.done:
+			if t != nil {
+				t.Stop()
+			}
+			return 0, net.ErrClosed
+		case <-timer:
+			return 0, os.ErrDeadlineExceeded
+		case <-wake:
+			if t != nil {
+				t.Stop()
+			}
+		}
+	}
+}
+
+func (d *deadlineFakeDevice) Write(p []byte) (int, error) {
+	d.wrote <- append([]byte(nil), p...)
+	return len(p), nil
+}
+
+func (d *deadlineFakeDevice) SetReadDeadline(t time.Time) error {
+	d.mu.Lock()
+	d.deadline = t
+	close(d.wake)
+	d.wake = make(chan struct{})
+	d.mu.Unlock()
+	return nil
+}
+
+func TestRunDualTunServerHoldAndGoOn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dev := newDeadlineFakeDevice()
+	udpSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSock.Close()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	cfg := probeCfg()
+	cfg.Users = NewUsers()
+	srvCh := make(chan *Server, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunDualTunServerWith(ctx, udpSock, tcpLn, dev, cfg, func(s *Server) {
+			srvCh <- s
+		})
+	}()
+
+	var wireSrv *Server
+	select {
+	case wireSrv = <-srvCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("begins hook was not called")
+	}
+	if wireSrv.hubExternal {
+		t.Fatal("wireSrv.hubExternal = true, want false so Hold() pauses hub.run cleanly")
+	}
+
+	// Verify both UDP and TCP stream clients work before Hold().
+	udpApp := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	udpCli := NewPacketClient(udpApp, []*net.UDPAddr{udpSock.LocalAddr().(*net.UDPAddr)}, cfg, 0)
+	if err := udpCli.Start(ctx); err != nil {
+		t.Fatalf("UDP client start: %v", err)
+	}
+	udpApp.in <- ipPacket("10.9.0.5", "1.1.1.1")
+	select {
+	case <-dev.wrote:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP client packet did not reach TUN")
+	}
+
+	tcpApp := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	tcpCli := NewStreamClient(tcpApp, StreamDialer(tcpLn.Addr().String(), nil), cfg)
+	if err := tcpCli.Start(ctx); err != nil {
+		t.Fatalf("TCP client start: %v", err)
+	}
+	tcpApp.in <- ipPacket("10.9.0.4", "1.1.1.1")
+	select {
+	case <-dev.wrote:
+	case <-time.After(2 * time.Second):
+		t.Fatal("TCP client packet did not reach TUN")
+	}
+
+	// Hold() must complete cleanly without hanging (stops hub.run + recvLoop) and
+	// capture farewell letters for the active UDP peer (plus listening sockets on Linux).
+	holdDone := make(chan struct{})
+	var held *Held
+	var socks []net.Conn
+	go func() {
+		held, socks = wireSrv.Hold()
+		close(holdDone)
+	}()
+	select {
+	case <-holdDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("wireSrv.Hold() timed out in dual server mode")
+	}
+	if held == nil || len(held.Peers) < 1 {
+		t.Fatalf("Hold() returned held=%+v, want >=1 held UDP peer", held)
+	}
+	if runtime.GOOS == "linux" && (held.Listens < 1 || len(socks) < held.Listens) {
+		t.Fatalf("Hold() on Linux returned Listens=%d len(socks)=%d, want >=1", held.Listens, len(socks))
+	}
+
+	cancel()
+	close(dev.done)
+	select {
+	case err := <-errCh:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("RunDualTunServerWith err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunDualTunServerWith did not exit after Hold()+cancel")
+	}
+
+	// Verify a fresh dual server can take up Held state via GoOn inside begins.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	dev2 := newDeadlineFakeDevice()
+	udpSock2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSock2.Close()
+	tcpLn2, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn2.Close()
+	taken := make(chan struct{})
+	errCh2 := make(chan error, 1)
+	go func() {
+		errCh2 <- RunDualTunServerWith(ctx2, udpSock2, tcpLn2, dev2, cfg, func(s *Server) {
+			s.GoOn(held, socks, func() { close(taken) })
+		})
+	}()
+	select {
+	case <-taken:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second dual server did not invoke GoOn taken callback")
+	}
+	cancel2()
+	close(dev2.done)
+	select {
+	case err := <-errCh2:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("second RunDualTunServerWith err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("second RunDualTunServerWith did not exit on cancel")
+	}
+}
+
+func TestRunTripleTunServerIsolatesMeshAndFakeTCP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := mesh.Dir(t.TempDir())
+	now := time.Now()
+	if _, err := dir.Found("triple-node", mesh.Own|mesh.Serves, now); err != nil {
+		t.Fatal(err)
+	}
+	m, err := dir.Open(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dev := &fakeDevice{reads: make(chan []byte, 16), wrote: make(chan []byte, 16), done: make(chan struct{})}
+	udpSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSock.Close()
+	ftSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ftSock.Close()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	cfg := probeCfg()
+	cfg.Streams = true
+	cfg.Users = NewUsers()
+	rm := NewMesh(m, dir.Keep, cfg)
+	cfg.Mesh = rm
+
+	srvCh := make(chan *Server, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunTripleTunServerWith(ctx, udpSock, tcpLn, ftSock, dev, cfg, func(s *Server) {
+			srvCh <- s
+		})
+	}()
+
+	var udpSrv *Server
+	select {
+	case udpSrv = <-srvCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("begins hook not called")
+	}
+	if udpSrv.hub.node != rm {
+		t.Fatalf("hub.node = %v, want %v (ftSrv must not overwrite hub.node with nil)", udpSrv.hub.node, rm)
+	}
+	if udpSrv.hubExternal {
+		t.Fatal("udpSrv.hubExternal = true, want false")
+	}
+
+	// Verify ftSrv and strSrv do not carry Mesh, Carried, or FreePorts.
+	cfg.Users.mu.Lock()
+	servers := append([]peerServer(nil), cfg.Users.servers...)
+	cfg.Users.mu.Unlock()
+	if len(servers) != 3 {
+		t.Fatalf("Users has %d servers, want 3 (UDP, stream, fake-TCP)", len(servers))
+	}
+	meshCount := 0
+	for _, ps := range servers {
+		c := ps.config()
+		if c.Mesh != nil {
+			meshCount++
+		}
+	}
+	if meshCount != 1 {
+		t.Fatalf("meshCount = %d across 3 servers, want exactly 1 (udpSrv only)", meshCount)
+	}
+
+	cancel()
+	close(dev.done)
+	select {
+	case err := <-errCh:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("RunTripleTunServerWith err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunTripleTunServerWith did not exit on cancel")
+	}
+}
+
+func TestStreamServerAcceptsV313InPiecesHandshake(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := probeCfg()
+	cfg.FEC.Enabled = true
+	echo := startEcho(ctx, t)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = NewStreamServer(ln, echo, cfg).Run(ctx) }()
+
+	// 1. Standard StreamClient (uses newStreamInitiator, single-message Init + upgradeLink PQ).
+	app := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	cli := NewStreamClient(app, StreamDialer(ln.Addr().String(), nil), cfg)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("v313 StreamClient start failed: %v", err)
+	}
+	app.in <- []byte("v313-stream-single-init")
+	select {
+	case got := <-app.out:
+		if !bytes.Equal(got, []byte("v313-stream-single-init")) {
+			t.Fatalf("got %q, want v313-stream-single-init", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StreamClient echo")
+	}
+
+	// 2. Direct piece-based v313 InPieces() initiator over streamconn also completes cleanly.
+	raw, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+	sc := streamconn.New(raw, maxDatagram)
+	init, err := cfg.newInitiator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range init.Pieces() {
+		piece, err := init.Hello()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sc.WriteMsg(piece); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := make([]byte, maxDatagram)
+	var sess *crypto.Session
+	for sess == nil {
+		n, err := sc.ReadMsg(buf)
+		if err != nil {
+			t.Fatalf("read piece response: %v", err)
+		}
+		sess, err = init.Finish(buf[:n])
+		if err != nil && err != crypto.ErrMore {
+			t.Fatalf("Finish piece response: %v", err)
+		}
+	}
+	if sess == nil {
+		t.Fatal("expected completed session from InPieces stream handshake")
 	}
 }

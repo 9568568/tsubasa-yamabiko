@@ -3,15 +3,15 @@ set -euo pipefail
 
 # Portable macOS Yamabiko.app builder.
 # Usage:
-#   ./build.sh            -> builds dist/Yamabiko.app and dist/Yamabiko-macOS-v3.3.2-<arch>.dmg
+#   ./build.sh            -> builds dist/Yamabiko.app and dist/Yamabiko-macOS-v3.4.0-<arch>.dmg
 #   ./build.sh --install  -> also installs into /Applications/Yamabiko.app
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$OUT_DIR/Yamabiko.app"
-VERSION="${YAMABIKO_VERSION:-3.3.2}"
-BUILD_NUM="${YAMABIKO_BUILD:-37}"
+VERSION="${YAMABIKO_VERSION:-3.4.0}"
+BUILD_NUM="${YAMABIKO_BUILD:-38}"
 BUNDLE_ID="${MAC_BUNDLE_ID:-com.theslugger.yamabiko.mac}"
 INSTALL_APP=false
 
@@ -90,6 +90,20 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>com.theslugger.yamabiko.mesh</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>tsubasa-join</string>
+                <string>tsubasa-share</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

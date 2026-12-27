@@ -30,7 +30,7 @@ data class HopStatus(
  */
 class LinkFields {
     companion object {
-        const val N_DECL = (FrameCodec.FIELD_DECL_HI - FrameCodec.FIELD_DECL_LO) + 1 // 8
+        const val N_DECL = (FrameCodec.FIELD_DECL_HI - FrameCodec.FIELD_DECL_LO) + 1 // 10 (0x10..0x19)
 
         const val DUE_SEEN = 1 shl 0
         const val DUE_DECL = 1 shl 1
@@ -204,9 +204,17 @@ class LinkFields {
         return false
     }
 
+    fun owedReportBytes(withCame: Boolean): Int {
+        val bits = owed.get()
+        if (bits == 0) return 0
+        val count = Integer.bitCount(bits)
+        val perAck = 2 + if (withCame) FrameCodec.ACK_CAME_LEN else FrameCodec.ACK_LEN
+        return 2 + count * perAck
+    }
+
     /**
      * Packs fields ready for `path` within `room` bytes.
-     * Matches `link/fields.go:gather`.
+     * Matches `link/fields.go:gather` (supporting 53B `FieldReport` with 16B `Came` when room allows).
      */
     fun gather(
         path: Int,
@@ -214,7 +222,7 @@ class LinkFields {
         room: Int,
         alone: Boolean,
         hsRttNanos: Long,
-        claimReport: (Int) -> AckPayload?
+        claimReport: (Int, Int) -> AckPayload?
     ): ByteArray {
         if (room <= 0) return ByteArray(0)
         val out = ByteArrayOutputStream()
@@ -263,11 +271,15 @@ class LinkFields {
             }
             first = false
             remainingOwed = remainingOwed and (1 shl targetPath).inv()
-            val ack = claimReport(targetPath)
+            val availForVal = room - out.size() - 2
+            val ack = claimReport(targetPath, availForVal)
             if (ack != null) {
-                out.write(FrameCodec.FIELD_REPORT)
-                out.write(FrameCodec.ACK_LEN)
-                out.write(FrameCodec.encodeAck(ack))
+                val enc = FrameCodec.encodeAck(ack)
+                if (out.size() + 2 + enc.size <= room) {
+                    out.write(FrameCodec.FIELD_REPORT)
+                    out.write(enc.size)
+                    out.write(enc)
+                }
             }
         }
         return out.toByteArray()

@@ -22,6 +22,8 @@ class PacketDNSInterceptor(
     domesticDNS: List<String> = SplitRules.domesticDNSServers,
     private val suppressHTTPSSVCB: Boolean = true,
     private val strictPrivacyDNS: Boolean = false,
+    private val meshHostResolver: ((String) -> Long?)? = null,
+    private val meshOnlyMode: Boolean = false,
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
     private val sendToTunnel: (ByteArray) -> Unit,
     private val deliverToTUN: (List<ByteArray>) -> Unit
@@ -132,11 +134,37 @@ class PacketDNSInterceptor(
         val qname = question.first
         val qtype = question.second
 
+        // Mesh *.internal (and bare single-label) local synthesis (`TTL = 30s`, `v313_mesh_spec.md` §1.6.2).
+        val meshIp = meshHostResolver?.invoke(qname)
+        if (meshIp != null) {
+            val reply = when (qtype) {
+                1 -> buildSyntheticAResponse(dns, meshIp, ttlSeconds = MESH_HOST_TTL_SECONDS)
+                28, 64, 65 -> buildEmptyNoErrorResponse(dns)
+                else -> buildEmptyNoErrorResponse(dns)
+            } ?: return
+            deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, reply)))
+            return
+        }
+
         // Fast synthetic empty NOERROR for AAAA (28), and SVCB (64) / HTTPS (65) when enabled
         // (unified across Apple, Android, and Windows to avoid IPv6 hints & HTTP/3 bypass on IPv4-only VPN).
         if (qtype == 28 || (suppressHTTPSSVCB && (qtype == 64 || qtype == 65))) {
             val empty = buildEmptyNoErrorResponse(dns) ?: return
             deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, empty)))
+            return
+        }
+
+        // Mesh-only mode (no active internet exit): forward non-mesh DNS directly to OS/domestic DNS.
+        if (meshOnlyMode) {
+            try {
+                dnsExec.execute {
+                    if (lock.withLock { stopped }) return@execute
+                    val resp = queryDomesticDNS(dns, timeoutMs = 1500)
+                    if (resp != null) {
+                        deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, resp)))
+                    }
+                }
+            } catch (_: Exception) {}
             return
         }
 
@@ -362,6 +390,48 @@ class PacketDNSInterceptor(
     )
 
     companion object {
+        const val MESH_HOST_TTL_SECONDS = 30
+
+        /**
+         * Builds a synthetic DNS `A` response (`TTL = 30s`) for a mesh `*.internal` hostname,
+         * matching upstream `yamabiko/internal/names/dnsmsg.go`.
+         */
+        fun buildSyntheticAResponse(req: ByteArray, ipv4HostOrder: Long, ttlSeconds: Int = MESH_HOST_TTL_SECONDS): ByteArray? {
+            if (req.size < 17) return null
+            val qEnd = skipDNSName(req, 12) ?: return null
+            val qTotal = qEnd + 4
+            if (qTotal > req.size) return null
+            // Question + 16-byte A answer RR (compression pointer 0xC00C + TYPE=1 + CLASS=1 + TTL4 + RDLEN=4 + IPv4)
+            val resp = ByteArray(qTotal + 16)
+            resp[0] = req[0]
+            resp[1] = req[1]
+            resp[2] = 0x81.toByte() // QR=1, RD=1
+            resp[3] = 0x80.toByte() // RA=1, RCODE=0 (NOERROR)
+            resp[4] = 0x00
+            resp[5] = 0x01 // QDCOUNT=1
+            resp[6] = 0x00
+            resp[7] = 0x01 // ANCOUNT=1
+            System.arraycopy(req, 12, resp, 12, qTotal - 12)
+            var off = qTotal
+            resp[off++] = 0xC0.toByte()
+            resp[off++] = 0x0C // pointer to question name at offset 12
+            resp[off++] = 0x00
+            resp[off++] = 0x01 // TYPE A
+            resp[off++] = 0x00
+            resp[off++] = 0x01 // CLASS IN
+            resp[off++] = ((ttlSeconds ushr 24) and 0xFF).toByte()
+            resp[off++] = ((ttlSeconds ushr 16) and 0xFF).toByte()
+            resp[off++] = ((ttlSeconds ushr 8) and 0xFF).toByte()
+            resp[off++] = (ttlSeconds and 0xFF).toByte()
+            resp[off++] = 0x00
+            resp[off++] = 0x04 // RDLENGTH=4
+            resp[off++] = ((ipv4HostOrder ushr 24) and 0xFF).toByte()
+            resp[off++] = ((ipv4HostOrder ushr 16) and 0xFF).toByte()
+            resp[off++] = ((ipv4HostOrder ushr 8) and 0xFF).toByte()
+            resp[off] = (ipv4HostOrder and 0xFF).toByte()
+            return resp
+        }
+
         private fun readU16(b: ByteArray, off: Int): Int =
             ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
 

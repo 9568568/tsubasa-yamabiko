@@ -193,4 +193,35 @@ class SecurityHardeningTest {
         assertFalse(ipv6Round.obfsEnabled)
         assertEquals("", ipv6Round.portHop)
     }
+
+    @Test
+    fun v313HelloBrowserAndWireAdaptiveObfsUriParsing() {
+        // 1. hello=browser query parameter round-trips on look=quic and look=tls links
+        val browserUri = "tsubasa://s3cr3t@198.51.100.8:443?look=quic&sni=www.fastly.com&hello=browser#Fastly"
+        val parsed = NodeConfig.parseImport(browserUri)
+        assertEquals("browser", parsed.hello)
+        assertEquals("quic", parsed.look)
+        assertEquals("www.fastly.com", parsed.lookName)
+        assertTrue(parsed.shareURI.contains("hello=browser"), "shareURI must preserve hello=browser: ${parsed.shareURI}")
+        val round = NodeConfig.parseImport(parsed.shareURI)
+        assertEquals("browser", round.hello)
+        val tunCfg = parsed.toTunnelConfig("00".repeat(32), "10.9.0.42/24")
+        assertEquals("browser", tunCfg.hello)
+
+        // 2. Wire-adaptive obfs default: omitted obfs= stays empty ("") and maps to PLAIN on UDP, TLS on faketcp
+        val adaptiveUri = "tsubasa://pw@198.51.100.9:15300#Adaptive"
+        val adaptive = NodeConfig.parseImport(adaptiveUri)
+        assertTrue(adaptive.obfsEnabled)
+        assertEquals("", adaptive.obfsPrefix, "Omitted obfs= must stay wire-adaptive empty string")
+        assertFalse(adaptive.shareURI.contains("obfs=quic"), "Wire-adaptive shareURI must not inject legacy obfs=quic")
+        val adaptiveTun = adaptive.toTunnelConfig("00".repeat(32), "10.9.0.42/24")
+        assertEquals("", adaptiveTun.obfsPrefix)
+
+        // 3. PR #56: parseImport errors must never echo the password from a malformed tsubasa:// URI
+        val badSecret = "UltraSecretPasswordNeverLogMe999"
+        val ex = assertFailsWith<IllegalArgumentException> {
+            NodeConfig.parseImport("tsubasa://$badSecret@not-a-valid-host-no-port?look=quic&sni=www.fastly.com")
+        }
+        assertFalse(ex.message.orEmpty().contains(badSecret), "Error message must never leak password!")
+    }
 }

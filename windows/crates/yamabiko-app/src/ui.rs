@@ -11,28 +11,29 @@ use tsubasa_core::{AppearancePreference, NodeConfig, RoutingPolicy, ShinkansenLi
 pub enum NavTab {
     Dashboard,
     Nodes,
+    Machines,
     Settings,
 }
 
 #[derive(Clone, Copy)]
-struct Palette {
-    dark: bool,
-    accent_hex: u32,
-    accent: Rgba,
-    accent_soft: Rgba,
-    window_bg: Rgba,
-    sidebar_bg: Rgba,
-    card_bg: Rgba,
-    subcard_bg: Rgba,
-    border: Rgba,
-    text_primary: Rgba,
-    text_secondary: Rgba,
-    text_tertiary: Rgba,
-    danger: Rgba,
-    danger_soft: Rgba,
-    warn: Rgba,
-    ok: Rgba,
-    ok_soft: Rgba,
+pub(crate) struct Palette {
+    pub(crate) dark: bool,
+    pub(crate) accent_hex: u32,
+    pub(crate) accent: Rgba,
+    pub(crate) accent_soft: Rgba,
+    pub(crate) window_bg: Rgba,
+    pub(crate) sidebar_bg: Rgba,
+    pub(crate) card_bg: Rgba,
+    pub(crate) subcard_bg: Rgba,
+    pub(crate) border: Rgba,
+    pub(crate) text_primary: Rgba,
+    pub(crate) text_secondary: Rgba,
+    pub(crate) text_tertiary: Rgba,
+    pub(crate) danger: Rgba,
+    pub(crate) danger_soft: Rgba,
+    pub(crate) warn: Rgba,
+    pub(crate) ok: Rgba,
+    pub(crate) ok_soft: Rgba,
 }
 
 impl Palette {
@@ -95,8 +96,8 @@ impl Palette {
 }
 
 pub struct YamabikoRoot {
-    backend: Arc<Backend>,
-    snap: UiSnapshot,
+    pub(crate) backend: Arc<Backend>,
+    pub(crate) snap: UiSnapshot,
     active_tab: NavTab,
     // Quick import
     import_field: Entity<TextField>,
@@ -114,6 +115,15 @@ pub struct YamabikoRoot {
     edit_transport: String,
     edit_paths: usize,
     edit_enable_pq: bool,
+    // Machines (Mesh) UI fields
+    pub(crate) show_mesh_invite_panel: bool,
+    pub(crate) mesh_invite_mode: String,
+    pub(crate) mesh_name_field: Entity<TextField>,
+    pub(crate) mesh_join_field: Entity<TextField>,
+    pub(crate) mesh_invite_at_field: Entity<TextField>,
+    pub(crate) mesh_share_target_field: Entity<TextField>,
+    pub(crate) mesh_share_what_field: Entity<TextField>,
+    pub(crate) mesh_owner_override_field: Entity<TextField>,
 }
 
 impl YamabikoRoot {
@@ -128,6 +138,22 @@ impl YamabikoRoot {
             TextField::new("可选多路附加地址（逗号分隔，如 [2001:db8::1]:15300）", false, cx)
         });
         let edit_sni = cx.new(|cx| TextField::new("例如：www.cloudflare.com（拟态必填 / TLS 回落可选）", false, cx));
+        let default_host = tsubasa_core::mesh::sanitize_hostname();
+        let mesh_name_field = cx.new(|cx| {
+            let mut tf = TextField::new("本机名称（a-z0-9-）", false, cx);
+            tf.set_text(default_host, cx);
+            tf
+        });
+        let mesh_join_field =
+            cx.new(|cx| TextField::new("粘贴 tsubasa-join: 或 tsubasa-share: 邀请行", false, cx));
+        let mesh_invite_at_field =
+            cx.new(|cx| TextField::new("可选：服务器公网地址（如 203.0.113.7:15300）", false, cx));
+        let mesh_share_target_field =
+            cx.new(|cx| TextField::new("目标机器名（默认本机）", false, cx));
+        let mesh_share_what_field =
+            cx.new(|cx| TextField::new("共享项（逗号分隔，如 :8096, *）", false, cx));
+        let mesh_owner_override_field =
+            cx.new(|cx| TextField::new("可选：高权限节点需填写 tsubasa-owner: 根密钥", true, cx));
 
         Self {
             backend,
@@ -147,6 +173,14 @@ impl YamabikoRoot {
             edit_transport: "auto".into(),
             edit_paths: 4,
             edit_enable_pq: true,
+            show_mesh_invite_panel: false,
+            mesh_invite_mode: "own".into(),
+            mesh_name_field,
+            mesh_join_field,
+            mesh_invite_at_field,
+            mesh_share_target_field,
+            mesh_share_what_field,
+            mesh_owner_override_field,
         }
     }
 
@@ -164,6 +198,12 @@ impl YamabikoRoot {
             &self.edit_port_hop,
             &self.edit_also,
             &self.edit_sni,
+            &self.mesh_name_field,
+            &self.mesh_join_field,
+            &self.mesh_invite_at_field,
+            &self.mesh_share_target_field,
+            &self.mesh_share_what_field,
+            &self.mesh_owner_override_field,
         ] {
             field.update(cx, |f, _| f.set_theme(pal.dark, pal.accent_hex));
         }
@@ -343,6 +383,8 @@ impl YamabikoRoot {
                     this.active_tab = tab;
                     if tab == NavTab::Settings {
                         this.backend.trigger_refresh_logs();
+                    } else if tab == NavTab::Machines {
+                        this.backend.trigger_mesh_refresh();
                     }
                     cx.notify();
                 }))
@@ -405,6 +447,7 @@ impl YamabikoRoot {
             )
             .child(nav_item("nav-dashboard", NavTab::Dashboard, "◎", "运行"))
             .child(nav_item("nav-nodes", NavTab::Nodes, "◈", "节点"))
+            .child(nav_item("nav-machines", NavTab::Machines, "⬡", "机器"))
             .child(nav_item("nav-settings", NavTab::Settings, "⚙", "设置"))
             .child(div().flex_1())
             // Bottom Live Status Pill
@@ -446,6 +489,7 @@ impl YamabikoRoot {
         let title = match self.active_tab {
             NavTab::Dashboard => "运行看板",
             NavTab::Nodes => "节点管理",
+            NavTab::Machines => "机器与 Mesh 组网",
             NavTab::Settings => "设置",
         };
         let next_pref = if pal.dark {
@@ -2320,26 +2364,54 @@ impl YamabikoRoot {
                     )
                     .child(
                         div()
-                            .id("install-service-btn")
-                            .cursor(CursorStyle::PointingHand)
-                            .px(px(13.0))
-                            .py(px(6.5))
-                            .rounded(px(8.0))
-                            .bg(pal.subcard_bg)
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.text_primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.backend.trigger_install_service();
-                                this.refresh_snapshot(cx);
-                            }))
-                            .child(if self.snap.service_installed {
-                                "重装服务"
-                            } else {
-                                "安装服务"
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(self.snap.service_installed, |el| {
+                                let boot_on = self.snap.service_boot_start;
+                                el.child(
+                                    div()
+                                        .id("toggle-service-boot-btn")
+                                        .cursor(CursorStyle::PointingHand)
+                                        .px(px(11.0))
+                                        .py(px(6.5))
+                                        .rounded(px(8.0))
+                                        .bg(if boot_on { pal.accent_soft } else { pal.subcard_bg })
+                                        .border_1()
+                                        .border_color(if boot_on { pal.accent } else { pal.border })
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if boot_on { pal.accent } else { pal.text_primary })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.backend.trigger_set_service_boot(!boot_on);
+                                            this.refresh_snapshot(cx);
+                                        }))
+                                        .child(if boot_on { "开机自启：开" } else { "开机自启：关" }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("install-service-btn")
+                                    .cursor(CursorStyle::PointingHand)
+                                    .px(px(13.0))
+                                    .py(px(6.5))
+                                    .rounded(px(8.0))
+                                    .bg(pal.subcard_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.trigger_install_service();
+                                        this.refresh_snapshot(cx);
+                                    }))
+                                    .child(if self.snap.service_installed {
+                                        "重装服务"
+                                    } else {
+                                        "安装服务"
+                                    }),
+                            ),
                     ),
             )
             .child(div().h(px(1.0)).w_full().bg(pal.border))
@@ -2568,6 +2640,7 @@ impl Render for YamabikoRoot {
         let body = match self.active_tab {
             NavTab::Dashboard => self.render_dashboard(&pal, cx).into_any_element(),
             NavTab::Nodes => self.render_nodes(&pal, cx).into_any_element(),
+            NavTab::Machines => self.render_machines(&pal, cx).into_any_element(),
             NavTab::Settings => self.render_settings(&pal, cx).into_any_element(),
         };
 

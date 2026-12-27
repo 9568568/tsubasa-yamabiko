@@ -20,9 +20,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var portHopInterval: String
     public var paths: Int
     public var obfsEnabled: Bool
-    public var obfsPrefix: String       // "quic" | "dtls" | "tls" | "none"
+    public var obfsPrefix: String       // "" (wire-adaptive: plain on UDP, tls on Fake-TCP) | "quic" | "dtls" | "tls" | "none"
     public var look: String             // "" | "quic" | "tls"
-    public var lookName: String         // cover domain for -look (e.g. "www.cloudflare.com")
+    public var lookName: String         // cover domain for -look (e.g. "www.fastly.com")
+    public var hello: String            // "" | "browser" (v313.05 CapTwoKeys independent X25519 ClientHello)
     public var pqEnabled: Bool          // post-quantum ML-KEM-768 (CapPQ), default true
     public var fakeTCPPort: Int         // optional separate Fake-TCP server port (0 = reuse server port)
     public var fecEnabled: Bool
@@ -60,6 +61,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case obfsPrefix = "obfs_prefix"
         case look
         case lookName = "look_name"
+        case hello
         case pqEnabled = "pq_enabled"
         case fakeTCPPort = "faketcp_port"
         case fecEnabled = "fec_enabled"
@@ -91,9 +93,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         portHopInterval: String = "120s",
         paths: Int = 4,
         obfsEnabled: Bool = true,
-        obfsPrefix: String = "quic",
+        obfsPrefix: String = "",
         look: String = "",
         lookName: String = "",
+        hello: String = "",
         pqEnabled: Bool = true,
         fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
@@ -126,6 +129,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.obfsPrefix = obfsPrefix
         self.look = look
         self.lookName = lookName
+        self.hello = hello
         self.pqEnabled = pqEnabled
         self.fakeTCPPort = fakeTCPPort
         self.fecEnabled = fecEnabled
@@ -158,9 +162,10 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         portHopInterval = try c.decodeIfPresent(String.self, forKey: .portHopInterval) ?? "120s"
         paths = try c.decodeIfPresent(Int.self, forKey: .paths) ?? 4
         obfsEnabled = try c.decodeIfPresent(Bool.self, forKey: .obfsEnabled) ?? true
-        obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
+        obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? ""
         look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
@@ -184,7 +189,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), also: \(also), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? obfsPrefix : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled)(min=\(fecMin)), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), allowHTTP3: \(allowHTTP3))"
+        return "TunnelConfig(name: \(name), server: \(server), also: \(also), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? (obfsPrefix.isEmpty ? "auto" : obfsPrefix) : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), hello: \(hello.isEmpty ? "auto" : hello), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled)(min=\(fecMin)), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), allowHTTP3: \(allowHTTP3))"
     }
 }
 
@@ -274,6 +279,230 @@ public enum ConfigParsers {
         if s.hasSuffix("m"), let v = Double(s.dropLast()) { return v * 60.0 }
         if let v = Double(s) { return v }
         return defaultSeconds
+    }
+}
+
+// MARK: - v313.05 `tsubasa://` Link URI Parser & `CapTwoKeys` (`hello=browser`) Cache
+
+/// Parsed fields of a `tsubasa://` share URI (`v313.05` `subscribe/subscribe.go`).
+/// - Treats `?obfs=tls` as "obfs enabled, wire-adaptive prefix" (`obfsEnabled = true, obfsPrefix = ""`)
+///   so UDP sends `ModePlain` (random stream, no fingerprintable `17 03 03` prefix) while Fake-TCP sends `ModeTLS`.
+/// - Supports `?hello=browser` (`CapTwoKeys` independent X25519 share).
+/// - Error descriptions NEVER quote the raw URI or password (PR #56 secret redaction).
+public struct ParsedTsubasaURI: Equatable, Sendable {
+    public var name: String
+    public var server: String
+    public var also: [String]
+    public var password: String
+    public var tunAddr: String
+    public var transport: String
+    public var look: String
+    public var lookName: String
+    public var hello: String
+    public var obfsEnabled: Bool
+    public var obfsPrefix: String
+    public var portHop: String
+    public var fakeTCPPort: Int
+    public var pqEnabled: Bool
+    public var paths: Int
+
+    public init(
+        name: String = "",
+        server: String,
+        also: [String] = [],
+        password: String = "",
+        tunAddr: String = "",
+        transport: String = "auto",
+        look: String = "",
+        lookName: String = "",
+        hello: String = "",
+        obfsEnabled: Bool = true,
+        obfsPrefix: String = "",
+        portHop: String = "",
+        fakeTCPPort: Int = 0,
+        pqEnabled: Bool = true,
+        paths: Int = 4
+    ) {
+        self.name = name
+        self.server = server
+        self.also = also
+        self.password = password
+        self.tunAddr = tunAddr
+        self.transport = transport
+        self.look = look
+        self.lookName = lookName
+        self.hello = hello
+        self.obfsEnabled = obfsEnabled
+        self.obfsPrefix = obfsPrefix
+        self.portHop = portHop
+        self.fakeTCPPort = fakeTCPPort
+        self.pqEnabled = pqEnabled
+        self.paths = paths
+    }
+
+    public static func parse(_ raw: String) throws -> ParsedTsubasaURI {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.lowercased().hasPrefix("tsubasa://"),
+              let comps = URLComponents(string: s),
+              let rawHost = comps.host, !rawHost.isEmpty,
+              let port = comps.port, port > 0 && port <= 65535 else {
+            throw TsubasaEngineError.invalidConfig("invalid tsubasa:// link")
+        }
+        let bareHost: String
+        if rawHost.hasPrefix("[") && rawHost.hasSuffix("]") {
+            bareHost = String(rawHost.dropFirst().dropLast())
+        } else {
+            bareHost = rawHost
+        }
+        guard !bareHost.isEmpty else {
+            throw TsubasaEngineError.invalidConfig("invalid tsubasa:// link host")
+        }
+        let server = bareHost.contains(":") ? "[\(bareHost)]:\(port)" : "\(bareHost):\(port)"
+        var password = ""
+        if let user = comps.user {
+            password = comps.password.map { "\(user):\($0)" } ?? user
+        }
+        var out = ParsedTsubasaURI(
+            name: (comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? bareHost,
+            server: server,
+            password: password
+        )
+        var sawLook = false
+        var sawTransport = false
+        for item in comps.queryItems ?? [] {
+            let k = item.name.lowercased()
+            let v = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            switch k {
+            case "look":
+                let lv = v.lowercased()
+                if lv == "quic" || lv == "tls" {
+                    out.look = lv
+                    out.obfsEnabled = false
+                    out.obfsPrefix = ""
+                    sawLook = true
+                } else if !lv.isEmpty {
+                    throw TsubasaEngineError.invalidConfig("unsupported look mode")
+                }
+            case "hello":
+                let hv = v.lowercased()
+                if hv == "browser" || hv == "legacy" || hv == "onekey" {
+                    out.hello = hv
+                }
+            case "obfs":
+                guard !sawLook else { break }
+                let ov = v.lowercased()
+                if ov == "off" || ov == "0" || ov == "false" {
+                    out.obfsEnabled = false
+                    out.obfsPrefix = ""
+                } else if ov == "tls" || ov == "1" || ov == "true" || ov == "on" || ov == "none" || ov == "plain" || ov.isEmpty {
+                    // v313.05 §4.3: `?obfs=tls` means "obfs enabled, wire-adaptive prefix" (`""`: ModePlain on UDP, ModeTLS on Fake-TCP).
+                    out.obfsEnabled = true
+                    out.obfsPrefix = ""
+                } else if ov == "quic" || ov == "dtls" {
+                    out.obfsEnabled = true
+                    out.obfsPrefix = ov
+                }
+            case "transport":
+                let tv = v.lowercased()
+                if tv == "auto" || tv == "udp" || tv == "tcp" || tv == "faketcp" || tv == "faketcp-auto" {
+                    out.transport = tv
+                    sawTransport = true
+                }
+            case "faketcp":
+                if let fp = Int(v), fp >= 1, fp <= 65535 {
+                    out.fakeTCPPort = fp
+                }
+            case "pq":
+                let pv = v.lowercased()
+                if pv == "0" || pv == "false" || pv == "off" || pv == "no" {
+                    out.pqEnabled = false
+                } else if pv == "1" || pv == "true" || pv == "on" || pv == "yes" {
+                    out.pqEnabled = true
+                }
+            case "sni", "look_name", "lookname":
+                if !v.isEmpty { out.lookName = v }
+            case "hop":
+                out.portHop = (v.lowercased() == "none" || v.lowercased() == "off") ? "" : v
+            case "tun", "ip":
+                if !v.isEmpty { out.tunAddr = v }
+            case "also":
+                let extras = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if !extras.isEmpty { out.also = extras }
+            case "paths":
+                if let p = Int(v), p >= 1, p <= TsubasaCrypto.maxPaths { out.paths = p }
+            default:
+                break
+            }
+        }
+        if out.look == "tls" && !sawTransport {
+            out.transport = "tcp"
+        }
+        return out
+    }
+}
+
+/// Per-server `CapTwoKeys` (`hello=browser`) capability memory matching `relay/hellos.go` (`v313.05`).
+/// Tracks which servers announced `CapTwoKeys` (bit 16) so subsequent handshakes omit the duplicate
+/// X25519 key share, falling back to legacy `oneKey = true` after `hellosUnanswered = 20` failures.
+public final class HelloCapabilityCache: @unchecked Sendable {
+    public static let shared = HelloCapabilityCache()
+    public static let unansweredThreshold = 20
+
+    private struct Entry {
+        var supportsTwoKeys: Bool = false
+        var unanswered: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<[String: Entry]>(initialState: [:])
+
+    public init() {}
+
+    /// Returns `true` if the client should send a legacy duplicate X25519 share (`oneKey = true`),
+    /// or `false` to send the Chrome 159 independent X25519 key share (`hello=browser` / `CapTwoKeys`).
+    public func useLegacyOneKey(server: String, helloParam: String = "") -> Bool {
+        let h = helloParam.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if h == "legacy" || h == "onekey" {
+            return true
+        }
+        if h == "browser" {
+            return lock.withLock { st in
+                if let e = st[server], e.unanswered >= Self.unansweredThreshold {
+                    return true
+                }
+                return false
+            }
+        }
+        return lock.withLock { st in
+            guard let e = st[server] else { return true }
+            if e.unanswered >= Self.unansweredThreshold { return true }
+            return !e.supportsTwoKeys
+        }
+    }
+
+    /// Records the negotiated peer `CapTwoKeys` support after a successful handshake.
+    public func recordHandshakeSuccess(server: String, peerAnnouncedTwoKeys: Bool) {
+        lock.withLock { st in
+            var e = st[server] ?? Entry()
+            e.supportsTwoKeys = peerAnnouncedTwoKeys
+            e.unanswered = 0
+            st[server] = e
+        }
+    }
+
+    /// Records an unanswered browser-hello attempt; after 20 consecutive misses falls back to `oneKey = true`.
+    public func recordUnanswered(server: String) {
+        lock.withLock { st in
+            var e = st[server] ?? Entry()
+            e.unanswered += 1
+            if e.unanswered >= Self.unansweredThreshold {
+                e.supportsTwoKeys = false
+            }
+            st[server] = e
+        }
+    }
+
+    public func reset() {
+        lock.withLock { $0.removeAll() }
     }
 }
 

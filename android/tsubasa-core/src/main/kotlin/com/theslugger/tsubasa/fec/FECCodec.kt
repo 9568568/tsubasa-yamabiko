@@ -299,6 +299,50 @@ object FECMath {
         val margin = z * sqrt(p * (1.0 - p) / nf + z2 / (4.0 * nf * nf))
         return minOf(1.0, (centre + margin) / (1.0 + z2 / nf))
     }
+
+    /**
+     * Negative-binomial repair count matching Go `fec.Enough(loss, clump, k, miss)` (`v313.05`):
+     * returns the fewest repair symbols `r >= 0` needed so that the probability of losing more than `r`
+     * out of `k + r` symbols under bursty loss `(loss, clump)` is `<= miss`.
+     */
+    fun enough(loss: Double, clump: Double, k: Int, miss: Double): Int {
+        if (k <= 0 || loss <= 0.0 || miss >= 1.0) return 0
+        if (loss >= 0.999) return k
+        val c = maxOf(clump, 1.0)
+        val q = (1.0 - (1.0 - loss) / c).coerceIn(1e-12, 1.0 - 1e-12)
+        val shape = k.toDouble() * loss / (c - 1.0 + loss)
+        if (shape <= 0.0) return 0
+
+        val target = 1.0 - miss
+        val logP0 = shape * ln1p(-q)
+        if (logP0 > -500.0) {
+            var pmf = exp(logP0)
+            var cdf = pmf
+            var r = 0
+            val maxR = maxOf(64, 4 * k)
+            while (cdf < target && r < maxR) {
+                pmf *= (shape + r.toDouble()) / (r + 1).toDouble() * q
+                r += 1
+                cdf += pmf
+            }
+            return r
+        }
+        // Large-shape fallback: start near mode in log space and sum both sides
+        val lq = ln(q)
+        val l1mq = ln1p(-q)
+        val lgShape = lgamma(shape)
+        val maxR = maxOf(64, 4 * k)
+        var cdf = 0.0
+        for (r in 0..maxR) {
+            val logP = lgamma(r.toDouble() + shape) - lgamma(r.toDouble() + 1.0) - lgShape +
+                shape * l1mq + r.toDouble() * lq
+            if (logP > -700.0) {
+                cdf += exp(logP)
+                if (cdf >= target) return r
+            }
+        }
+        return maxR
+    }
 }
 
 class FECEncoder {

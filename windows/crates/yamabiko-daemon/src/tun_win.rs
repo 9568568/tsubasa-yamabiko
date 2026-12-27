@@ -1,8 +1,50 @@
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use tsubasa_core::mesh::MeshManager;
 use tsubasa_core::{no_http3, LinkOnlyFilter, Refuser6, TsubasaEngine};
+
+/// Windows NRPT registry constants matching `third_party/tsubasa/netcfg/names_windows.go`.
+#[allow(dead_code)]
+pub const NRPT_RULES_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+#[allow(dead_code)]
+pub const NRPT_POLICY_KEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
+#[allow(dead_code)]
+pub const NRPT_OURS_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig\{6f0a3f5e-6b1c-4a53-9d0e-79616d616269}";
+#[allow(dead_code)]
+pub const NRPT_CONFIG_OPTIONS_OVERRIDE: u32 = 8;
+#[allow(dead_code)]
+pub const DNS_SETTING_SEARCHLIST: u64 = 4;
+
+/// Validates a scoped DNS suffix (e.g. `"internal"`) before writing NRPT registry keys.
+#[allow(dead_code)]
+pub fn validate_nrpt_suffix(suffix: &str) -> Result<String, String> {
+    let s = suffix.trim().trim_start_matches('.').to_ascii_lowercase();
+    if s.is_empty()
+        || s.len() > 63
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!("无效的 NRPT DNS 后缀: {suffix}"));
+    }
+    Ok(s)
+}
+
+/// Encodes `REG_MULTI_SZ` UTF-16LE buffer for `[".<suffix>"]` (double-NUL terminated).
+#[allow(dead_code)]
+pub fn nrpt_multi_sz_utf16(suffix: &str) -> Vec<u16> {
+    let entry = format!(".{}", suffix.trim().trim_start_matches('.'));
+    let mut out: Vec<u16> = entry.encode_utf16().collect();
+    out.push(0);
+    out.push(0);
+    out
+}
 
 /// Pinned SHA-256 digest of official Wintun 0.14.1 `wintun/bin/amd64/wintun.dll`
 /// (extracted from `https://www.wintun.net/builds/wintun-0.14.1.zip`, archive SHA-256
@@ -285,24 +327,351 @@ pub fn resolve_server_ips_all(host: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use tsubasa_core::{PacketDNSInterceptor, SplitRules};
     use parking_lot::Mutex;
+    use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use tokio::sync::Notify;
+    use tsubasa_core::{PacketDNSInterceptor, SplitRules};
+    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE};
     use windows::Win32::NetworkManagement::IpHelper::{
-        CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2,
-        InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+        CancelMibChangeNotify2, CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable,
+        GetAdaptersAddresses, GetIpForwardTable2, InitializeIpForwardEntry,
+        NotifyIpInterfaceChange, NotifyRouteChange2, NotifyUnicastIpAddressChange,
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
     };
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
-        SOCKADDR_IN6_0, SOCKADDR_INET,
+        AF_INET, AF_INET6, AF_UNSPEC, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR_IN,
+        SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
+    };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegEnumKeyW, RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_SET_VALUE, REG_DWORD, REG_MULTI_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const ADAPTER_NAME: &str = "Yamabiko";
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    #[repr(C)]
+    struct DnsInterfaceSettings {
+        version: u32,
+        flags: u64,
+        domain: *const u16,
+        name_server: *const u16,
+        search_list: *const u16,
+        registration_enabled: u32,
+        register_adapter_name: u32,
+        enable_llmnr: u32,
+        query_adapter_name: u32,
+        profile_name_server: *const u16,
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn flush_windows_dns_cache() {
+        unsafe {
+            let dll = to_wide_nul("dnsapi.dll");
+            let h = LoadLibraryW(dll.as_ptr());
+            if h.is_null() {
+                return;
+            }
+            let proc = GetProcAddress(h, b"DnsFlushResolverCache\0".as_ptr());
+            if !proc.is_null() {
+                let f: extern "system" fn() -> i32 = std::mem::transmute(proc);
+                let _ = f();
+            }
+        }
+    }
+
+    fn adapter_guid_by_name(adapter_name: &str) -> Option<GUID> {
+        unsafe {
+            let flags = GAA_FLAG_SKIP_UNICAST
+                | GAA_FLAG_SKIP_ANYCAST
+                | GAA_FLAG_SKIP_MULTICAST
+                | GAA_FLAG_SKIP_DNS_SERVER;
+            let mut size = 16u32 * 1024;
+            for _ in 0..3 {
+                let mut buf = vec![0u8; size as usize];
+                let ptr = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
+                let rc = GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(ptr), &mut size);
+                if rc == 111 {
+                    // ERROR_BUFFER_OVERFLOW
+                    continue;
+                }
+                if rc != 0 {
+                    return None;
+                }
+                let mut cur = ptr;
+                while !cur.is_null() {
+                    let friendly = (*cur).FriendlyName.to_string().unwrap_or_default();
+                    if friendly.eq_ignore_ascii_case(adapter_name) {
+                        let guid_str = (*cur).AdapterName.to_string().unwrap_or_default();
+                        return parse_braced_guid(&guid_str);
+                    }
+                    cur = (*cur).Next;
+                }
+                break;
+            }
+            None
+        }
+    }
+
+    fn parse_braced_guid(raw: &str) -> Option<GUID> {
+        let s = raw.trim().trim_start_matches('{').trim_end_matches('}');
+        let parts: Vec<&str> = s.split('-').collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        let d1 = u32::from_str_radix(parts[0], 16).ok()?;
+        let d2 = u16::from_str_radix(parts[1], 16).ok()?;
+        let d3 = u16::from_str_radix(parts[2], 16).ok()?;
+        let p4 = u16::from_str_radix(parts[3], 16).ok()?;
+        let p5 = u64::from_str_radix(parts[4], 16).ok()?;
+        let mut d4 = [0u8; 8];
+        d4[0..2].copy_from_slice(&p4.to_be_bytes());
+        d4[2..8].copy_from_slice(&p5.to_be_bytes()[2..8]);
+        Some(GUID::from_values(d1, d2, d3, d4))
+    }
+
+    fn set_interface_search_list(adapter_name: &str, suffix: &str) {
+        let Some(guid) = adapter_guid_by_name(adapter_name) else {
+            return;
+        };
+        unsafe {
+            let dll = to_wide_nul("iphlpapi.dll");
+            let h = LoadLibraryW(dll.as_ptr());
+            if h.is_null() {
+                return;
+            }
+            let proc = GetProcAddress(h, b"SetInterfaceDnsSettings\0".as_ptr());
+            if proc.is_null() {
+                return;
+            }
+            let wide = to_wide_nul(suffix);
+            let settings = DnsInterfaceSettings {
+                version: 1,
+                flags: DNS_SETTING_SEARCHLIST,
+                domain: std::ptr::null(),
+                name_server: std::ptr::null(),
+                search_list: wide.as_ptr(),
+                registration_enabled: 0,
+                register_adapter_name: 0,
+                enable_llmnr: 0,
+                query_adapter_name: 0,
+                profile_name_server: std::ptr::null(),
+            };
+            let f: extern "system" fn(GUID, *const DnsInterfaceSettings) -> u32 =
+                std::mem::transmute(proc);
+            let _ = f(guid, &settings);
+        }
+    }
+
+    /// Configures Windows NRPT `.internal` rule + search list + resolver flush
+    /// (`third_party/tsubasa/netcfg/names_windows.go:SetNames`).
+    pub fn set_windows_nrpt_internal(
+        adapter_name: &str,
+        suffix: &str,
+        dns_server: Ipv4Addr,
+    ) -> Result<(), String> {
+        let clean_suffix = validate_nrpt_suffix(suffix)?;
+        unsafe {
+            // Refuse if Group Policy defines NRPT rules (matches upstream names_windows.go).
+            let pol_key_w = to_wide_nul(NRPT_POLICY_KEY);
+            let mut pol_h = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(pol_key_w.as_ptr()),
+                None,
+                KEY_ENUMERATE_SUB_KEYS,
+                &mut pol_h,
+            )
+            .is_ok()
+            {
+                let mut name_buf = [0u16; 128];
+                let has_gpo = RegEnumKeyW(pol_h, 0, Some(&mut name_buf)).is_ok();
+                let _ = RegCloseKey(pol_h);
+                if has_gpo {
+                    return Err("组策略已配置 NRPT DNS 策略，无法覆盖 .internal 规则".into());
+                }
+            }
+
+            let our_key_w = to_wide_nul(NRPT_OURS_KEY);
+            let mut hkey = HKEY::default();
+            let rc = RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(our_key_w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if rc.is_err() {
+                return Err(format!("创建 NRPT 注册表键失败: {rc:?}"));
+            }
+
+            let ver_bytes = 2u32.to_le_bytes();
+            let opt_bytes = NRPT_CONFIG_OPTIONS_OVERRIDE.to_le_bytes();
+            let name_multi = nrpt_multi_sz_utf16(&clean_suffix);
+            let name_bytes = std::slice::from_raw_parts(
+                name_multi.as_ptr() as *const u8,
+                name_multi.len() * 2,
+            );
+            let srv_wide = to_wide_nul(&dns_server.to_string());
+            let srv_bytes = std::slice::from_raw_parts(
+                srv_wide.as_ptr() as *const u8,
+                srv_wide.len() * 2,
+            );
+
+            let v_name = to_wide_nul("Version");
+            let n_name = to_wide_nul("Name");
+            let g_name = to_wide_nul("GenericDNSServers");
+            let c_name = to_wide_nul("ConfigOptions");
+
+            let r1 = RegSetValueExW(hkey, PCWSTR(v_name.as_ptr()), None, REG_DWORD, Some(&ver_bytes));
+            let r2 = RegSetValueExW(hkey, PCWSTR(n_name.as_ptr()), None, REG_MULTI_SZ, Some(name_bytes));
+            let r3 = RegSetValueExW(hkey, PCWSTR(g_name.as_ptr()), None, REG_SZ, Some(srv_bytes));
+            let r4 = RegSetValueExW(hkey, PCWSTR(c_name.as_ptr()), None, REG_DWORD, Some(&opt_bytes));
+            let _ = RegCloseKey(hkey);
+
+            if r1.is_err() || r2.is_err() || r3.is_err() || r4.is_err() {
+                return Err("写入 NRPT .internal 注册表值失败".into());
+            }
+        }
+        set_interface_search_list(adapter_name, &clean_suffix);
+        flush_windows_dns_cache();
+        Ok(())
+    }
+
+    pub fn clear_windows_nrpt_internal(adapter_name: &str) {
+        set_interface_search_list(adapter_name, "");
+        unsafe {
+            let our_key_w = to_wide_nul(NRPT_OURS_KEY);
+            let rc = RegDeleteKeyW(HKEY_LOCAL_MACHINE, PCWSTR(our_key_w.as_ptr()));
+            if rc.is_ok() || rc != ERROR_FILE_NOT_FOUND {
+                flush_windows_dns_cache();
+            }
+        }
+    }
+
+    /// Event-driven Win32 network/route/interface change notifier (`netcfg/changes_windows.go`).
+    struct WinNetChangeWatcher {
+        handles: Vec<HANDLE>,
+        ctx_ptr: *mut Arc<Notify>,
+    }
+
+    unsafe impl Send for WinNetChangeWatcher {}
+    unsafe impl Sync for WinNetChangeWatcher {}
+
+    unsafe extern "system" fn on_route_change(
+        ctx: *const c_void,
+        _row: *const MIB_IPFORWARD_ROW2,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !ctx.is_null() {
+            let n = &*(ctx as *const Arc<Notify>);
+            n.notify_one();
+        }
+    }
+
+    unsafe extern "system" fn on_iface_change(
+        ctx: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !ctx.is_null() {
+            let n = &*(ctx as *const Arc<Notify>);
+            n.notify_one();
+        }
+    }
+
+    unsafe extern "system" fn on_addr_change(
+        ctx: *const c_void,
+        _row: *const MIB_UNICASTIPADDRESS_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !ctx.is_null() {
+            let n = &*(ctx as *const Arc<Notify>);
+            n.notify_one();
+        }
+    }
+
+    impl WinNetChangeWatcher {
+        fn register(notify: Arc<Notify>) -> Self {
+            let ctx_ptr = Box::into_raw(Box::new(notify));
+            let mut handles = Vec::with_capacity(3);
+            unsafe {
+                let mut h1 = HANDLE::default();
+                if NotifyRouteChange2(
+                    AF_UNSPEC,
+                    Some(on_route_change),
+                    ctx_ptr as *const c_void,
+                    false,
+                    &mut h1,
+                )
+                .is_ok()
+                {
+                    handles.push(h1);
+                }
+                let mut h2 = HANDLE::default();
+                if NotifyIpInterfaceChange(
+                    AF_UNSPEC,
+                    Some(on_iface_change),
+                    Some(ctx_ptr as *const c_void),
+                    false,
+                    &mut h2,
+                )
+                .is_ok()
+                {
+                    handles.push(h2);
+                }
+                let mut h3 = HANDLE::default();
+                if NotifyUnicastIpAddressChange(
+                    AF_UNSPEC,
+                    Some(on_addr_change),
+                    Some(ctx_ptr as *const c_void),
+                    false,
+                    &mut h3,
+                )
+                .is_ok()
+                {
+                    handles.push(h3);
+                }
+            }
+            Self { handles, ctx_ptr }
+        }
+    }
+
+    impl Drop for WinNetChangeWatcher {
+        fn drop(&mut self) {
+            unsafe {
+                for h in self.handles.drain(..) {
+                    let _ = CancelMibChangeNotify2(h);
+                }
+                if !self.ctx_ptr.is_null() {
+                    let _ = Box::from_raw(self.ctx_ptr);
+                    self.ctx_ptr = std::ptr::null_mut();
+                }
+            }
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct PhysicalGateway {
@@ -319,12 +688,19 @@ mod imp {
     pub struct WindowsTunDevice {
         adapter_name: String,
         luid_val: u64,
+        local_ip: Ipv4Addr,
+        virtual_dns_ip: Ipv4Addr,
         session: Arc<wintun::Session>,
         _adapter: Arc<wintun::Adapter>,
         engine: Arc<TsubasaEngine>,
+        mesh: Mutex<Option<Arc<MeshManager>>>,
         installed_routes: Mutex<Vec<MIB_IPFORWARD_ROW2>>,
+        mesh_routes: Mutex<Vec<(Ipv4Addr, u8)>>,
         ipv6_sink_installed: AtomicBool,
+        nrpt_installed: AtomicBool,
+        exit_active: AtomicBool,
         dns_interceptor: Mutex<Option<Arc<PacketDNSInterceptor>>>,
+        net_watcher: Mutex<Option<WinNetChangeWatcher>>,
         server_ips: Mutex<Vec<Ipv4Addr>>,
         server_ipv6s: Mutex<Vec<Ipv6Addr>>,
         rule_mode: AtomicBool,
@@ -342,9 +718,14 @@ mod imp {
             dns_servers: &[String],
             rule_mode: bool,
             allow_http3: bool,
+            exit_active: bool,
+            mesh: Option<Arc<MeshManager>>,
             engine: Arc<TsubasaEngine>,
             rt: &tokio::runtime::Handle,
         ) -> Result<Arc<Self>, String> {
+            // Clean up any stale NRPT rule left behind by an unexpected crash.
+            clear_windows_nrpt_internal(ADAPTER_NAME);
+
             let wintun = load_wintun()?;
             let adapter = match wintun::Adapter::open(&wintun, ADAPTER_NAME) {
                 Ok(a) => a,
@@ -355,6 +736,8 @@ mod imp {
             let (local_ip, prefix) = parse_strict_tun_cidr(tun_addr_cidr)?;
             let parsed_dns = parse_strict_ipv4_dns(dns_servers)?;
             let mask = ipv4_mask(prefix);
+            let vdns = SplitRules::virtual_dns_ip(tun_addr_cidr);
+            let mesh_active = mesh.as_ref().is_some_and(|m| m.has_any_network());
 
             // Configure interface IPv4, MTU, and DNS via explicit System32\netsh.exe.
             run_netsh(&[
@@ -377,8 +760,8 @@ mod imp {
                 "store=active",
             ]);
 
-            let active_dns: Vec<Ipv4Addr> = if rule_mode {
-                vec![SplitRules::virtual_dns_ip(tun_addr_cidr)]
+            let active_dns: Vec<Ipv4Addr> = if rule_mode || mesh_active {
+                vec![vdns]
             } else if parsed_dns.is_empty() {
                 vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
             } else {
@@ -394,28 +777,46 @@ mod imp {
 
             let mut srv_ips = Vec::new();
             let mut srv_ipv6s = Vec::new();
-            for h in std::iter::once(server_host).chain(also_hosts.iter().map(String::as_str)) {
-                let (v4s, v6s) = resolve_server_ips_all(h);
-                for ip in v4s {
-                    if !srv_ips.contains(&ip) {
-                        srv_ips.push(ip);
+            if !server_host.trim().is_empty() {
+                for h in std::iter::once(server_host).chain(also_hosts.iter().map(String::as_str)) {
+                    let (v4s, v6s) = resolve_server_ips_all(h);
+                    for ip in v4s {
+                        if !srv_ips.contains(&ip) {
+                            srv_ips.push(ip);
+                        }
                     }
-                }
-                for ip6 in v6s {
-                    if !srv_ipv6s.contains(&ip6) {
-                        srv_ipv6s.push(ip6);
+                    for ip6 in v6s {
+                        if !srv_ipv6s.contains(&ip6) {
+                            srv_ipv6s.push(ip6);
+                        }
                     }
                 }
             }
+            let init_mesh_routes = mesh
+                .as_ref()
+                .map(|m| m.inside_ipv4_routes())
+                .unwrap_or_default();
+            let init_mesh_hosts = mesh
+                .as_ref()
+                .map(|m| m.internal_dns_hosts(Some(local_ip)))
+                .unwrap_or_default();
+
             let dev = Arc::new(Self {
                 adapter_name: ADAPTER_NAME.to_string(),
                 luid_val,
+                local_ip,
+                virtual_dns_ip: vdns,
                 session: Arc::clone(&session),
                 _adapter: adapter,
                 engine: Arc::clone(&engine),
+                mesh: Mutex::new(mesh.clone()),
                 installed_routes: Mutex::new(Vec::new()),
+                mesh_routes: Mutex::new(init_mesh_routes),
                 ipv6_sink_installed: AtomicBool::new(false),
+                nrpt_installed: AtomicBool::new(false),
+                exit_active: AtomicBool::new(exit_active),
                 dns_interceptor: Mutex::new(None),
+                net_watcher: Mutex::new(None),
                 server_ips: Mutex::new(srv_ips),
                 server_ipv6s: Mutex::new(srv_ipv6s),
                 rule_mode: AtomicBool::new(rule_mode),
@@ -423,8 +824,7 @@ mod imp {
                 stopped: Arc::new(AtomicBool::new(false)),
             });
 
-            if rule_mode {
-                let vdns = SplitRules::virtual_dns_ip(tun_addr_cidr);
+            if rule_mode || mesh_active {
                 let remote_dns = parsed_dns
                     .first()
                     .copied()
@@ -439,10 +839,25 @@ mod imp {
                     Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                 );
                 interceptor.set_suppress_https_svcb(!allow_http3);
+                if !init_mesh_hosts.is_empty() {
+                    interceptor.set_internal_hosts(init_mesh_hosts);
+                }
                 *dev.dns_interceptor.lock() = Some(interceptor);
             }
 
-            // Install physical bypass routes + split default routes (0.0.0.0/1 & 128.0.0.0/1).
+            if mesh_active {
+                match set_windows_nrpt_internal(ADAPTER_NAME, "internal", vdns) {
+                    Ok(()) => {
+                        dev.nrpt_installed.store(true, Ordering::Release);
+                        engine.log(format!("mesh dns: Windows NRPT .internal -> {vdns}"));
+                    }
+                    Err(e) => {
+                        engine.log(format!("mesh dns: NRPT 配置警告: {e}"));
+                    }
+                }
+            }
+
+            // Install physical bypass routes + mesh 10.a.b.c/32 routes + split default routes.
             dev.install_all_routes(rule_mode)?;
 
             // Dedicated blocking WinTun reader thread (minimum latency, zero Tokio worker starvation).
@@ -515,16 +930,28 @@ mod imp {
                 })
                 .map_err(|e| format!("启动 WinTun 读取线程失败: {e}"))?;
 
-            // Physical gateway transition watcher (Wi-Fi <-> Ethernet <-> Hotspot handoff).
+            // Event-driven physical gateway & interface transition watcher
+            // (`NotifyRouteChange2` + `NotifyIpInterfaceChange` + `NotifyUnicastIpAddressChange`
+            // matching `third_party/tsubasa/netcfg/changes_windows.go` + `routes.go`).
+            let net_notify = Arc::new(Notify::new());
+            *dev.net_watcher.lock() = Some(WinNetChangeWatcher::register(Arc::clone(&net_notify)));
+
             let dev_watch = Arc::clone(&dev);
             let eng_watch = Arc::clone(&engine);
             rt.spawn(async move {
                 let mut last_gw = find_physical_default_gateway(dev_watch.luid_val);
                 let mut last_gw_v6 = find_physical_default_gateway_v6(dev_watch.luid_val);
-                let mut iv = tokio::time::interval(Duration::from_millis(1500));
+                let mut iv = tokio::time::interval(Duration::from_millis(2000));
                 iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    iv.tick().await;
+                    let event_fired = tokio::select! {
+                        _ = net_notify.notified() => {
+                            // Coalesce bursty Windows route notifications.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            true
+                        }
+                        _ = iv.tick() => false,
+                    };
                     if dev_watch.stopped.load(Ordering::Acquire) {
                         break;
                     }
@@ -533,17 +960,79 @@ mod imp {
                     let has_v6_targets = !dev_watch.server_ipv6s.lock().is_empty();
                     let v4_changed = cur.is_some() && cur != last_gw;
                     let v6_changed = has_v6_targets && cur_v6.is_some() && cur_v6 != last_gw_v6;
-                    if v4_changed || v6_changed {
+                    if v4_changed || v6_changed || (event_fired && cur.is_some() && last_gw.is_none()) {
                         last_gw = cur;
                         last_gw_v6 = cur_v6;
                         let rm = dev_watch.rule_mode.load(Ordering::Acquire);
                         let _ = dev_watch.install_all_routes(rm);
                         eng_watch.handle_network_path_change();
+                        if let Some(m) = dev_watch.mesh.lock().clone() {
+                            m.handle_network_change();
+                        }
+                        eng_watch.log("netcfg: default gateway changed -> routes & sockets recovered");
                     }
                 }
             });
 
             Ok(dev)
+        }
+
+        /// Dynamically refreshes Mesh `.internal` DNS hosts, NRPT rule, and `10.a.b.c/32` TUN routes.
+        pub fn update_mesh_state(
+            self: &Arc<Self>,
+            hosts: HashMap<String, Ipv4Addr>,
+            routes: Vec<(Ipv4Addr, u8)>,
+            mesh_active: bool,
+            rt: &tokio::runtime::Handle,
+        ) {
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if mesh_active {
+                if self.dns_interceptor.lock().is_none() {
+                    let eng_tx = Arc::clone(&self.engine);
+                    let dev_rx = Arc::clone(self);
+                    let ic = PacketDNSInterceptor::new(
+                        self.virtual_dns_ip,
+                        Ipv4Addr::new(1, 1, 1, 1),
+                        rt.clone(),
+                        Arc::new(move |pkt| eng_tx.push_packets(&[pkt])),
+                        Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
+                    );
+                    ic.set_suppress_https_svcb(!self.allow_http3.load(Ordering::Acquire));
+                    *self.dns_interceptor.lock() = Some(ic);
+                }
+                if let Some(ic) = self.dns_interceptor.lock().clone() {
+                    ic.set_internal_hosts(hosts);
+                }
+                if !self.nrpt_installed.load(Ordering::Acquire)
+                    && set_windows_nrpt_internal(&self.adapter_name, "internal", self.virtual_dns_ip)
+                        .is_ok()
+                {
+                    self.nrpt_installed.store(true, Ordering::Release);
+                }
+            } else {
+                if let Some(ic) = self.dns_interceptor.lock().clone() {
+                    ic.set_internal_hosts(HashMap::new());
+                }
+                if self.nrpt_installed.swap(false, Ordering::AcqRel) {
+                    clear_windows_nrpt_internal(&self.adapter_name);
+                }
+            }
+
+            let changed = {
+                let mut cur = self.mesh_routes.lock();
+                if *cur != routes {
+                    *cur = routes;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let rm = self.rule_mode.load(Ordering::Acquire);
+                let _ = self.install_all_routes(rm);
+            }
         }
 
         pub fn adapter_name(&self) -> &str {
@@ -600,7 +1089,15 @@ mod imp {
             if let Some(old) = old {
                 old.stop();
             }
-            if rule_mode {
+            let mesh_hosts = self
+                .mesh
+                .lock()
+                .as_ref()
+                .filter(|m| m.has_any_network())
+                .map(|m| m.internal_dns_hosts(Some(self.local_ip)))
+                .unwrap_or_default();
+            let mesh_active = !mesh_hosts.is_empty();
+            if rule_mode || mesh_active {
                 let vdns = SplitRules::virtual_dns_ip(tun_addr_cidr);
                 let remote_dns = parsed_dns
                     .first()
@@ -616,6 +1113,9 @@ mod imp {
                     Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                 );
                 ic.set_suppress_https_svcb(!self.allow_http3.load(Ordering::Acquire));
+                if mesh_active {
+                    ic.set_internal_hosts(mesh_hosts);
+                }
                 *self.dns_interceptor.lock() = Some(ic);
                 apply_dns_netsh(&[vdns])?;
             } else {
@@ -662,12 +1162,23 @@ mod imp {
                 }
             }
 
-            // 3. Split default routes (0.0.0.0/1 + 128.0.0.0/1) via WinTun adapter (on-link 0.0.0.0, metric 1)
-            if let Some(r1) = add_ipv4_route(Ipv4Addr::new(0, 0, 0, 0), 1, Ipv4Addr::UNSPECIFIED, self.luid_val, 1) {
-                added.push(r1);
+            // 3. Mesh inside IPv4 (`10.a.b.c/32`) & `Behind` routes via WinTun (metric 1, beats 10.0.0.0/8).
+            let mroutes = self.mesh_routes.lock().clone();
+            for (ip, pref) in mroutes {
+                if let Some(row) = add_ipv4_route(ip, pref, Ipv4Addr::UNSPECIFIED, self.luid_val, 1) {
+                    added.push(row);
+                }
             }
-            if let Some(r2) = add_ipv4_route(Ipv4Addr::new(128, 0, 0, 0), 1, Ipv4Addr::UNSPECIFIED, self.luid_val, 1) {
-                added.push(r2);
+
+            // 3b. Split default routes (0.0.0.0/1 + 128.0.0.0/1) via WinTun when an internet exit is active.
+            let exit_on = self.exit_active.load(Ordering::Acquire);
+            if exit_on {
+                if let Some(r1) = add_ipv4_route(Ipv4Addr::new(0, 0, 0, 0), 1, Ipv4Addr::UNSPECIFIED, self.luid_val, 1) {
+                    added.push(r1);
+                }
+                if let Some(r2) = add_ipv4_route(Ipv4Addr::new(128, 0, 0, 0), 1, Ipv4Addr::UNSPECIFIED, self.luid_val, 1) {
+                    added.push(r2);
+                }
             }
 
             // 3b. Pin primary + also= IPv6 /128 bypasses via physical IPv6 gateway BEFORE sinking 2000::/3
@@ -726,6 +1237,10 @@ mod imp {
         pub fn stop(&self) {
             if self.stopped.swap(true, Ordering::AcqRel) {
                 return;
+            }
+            let _ = self.net_watcher.lock().take();
+            if self.nrpt_installed.swap(false, Ordering::AcqRel) {
+                clear_windows_nrpt_internal(&self.adapter_name);
             }
             let ic = self.dns_interceptor.lock().take();
             if let Some(ic) = ic {
@@ -975,6 +1490,8 @@ mod imp {
             _dns_servers: &[String],
             _rule_mode: bool,
             _allow_http3: bool,
+            _exit_active: bool,
+            _mesh: Option<Arc<MeshManager>>,
             _engine: Arc<TsubasaEngine>,
             _rt: &tokio::runtime::Handle,
         ) -> Result<Arc<Self>, String> {
@@ -983,6 +1500,13 @@ mod imp {
         pub fn adapter_name(&self) -> &str { "" }
         pub fn set_allow_http3(&self, _allow: bool) {}
         pub fn deliver_inbound(&self, _packets: Vec<Vec<u8>>) {}
+        pub fn update_mesh_state(
+            self: &Arc<Self>,
+            _hosts: HashMap<String, Ipv4Addr>,
+            _routes: Vec<(Ipv4Addr, u8)>,
+            _mesh_active: bool,
+            _rt: &tokio::runtime::Handle,
+        ) {}
         pub fn set_rule_mode(
             self: &Arc<Self>,
             _rule_mode: bool,
@@ -1152,5 +1676,16 @@ mod tests {
         let (v4c, v6c) = resolve_server_ips_all("[2001:db8::3]");
         assert!(v4c.is_empty());
         assert_eq!(v6c, vec!["2001:db8::3".parse::<Ipv6Addr>().unwrap()]);
+
+        // Windows NRPT .internal suffix validation & REG_MULTI_SZ UTF-16LE encoding
+        assert_eq!(validate_nrpt_suffix("internal").unwrap(), "internal");
+        assert_eq!(validate_nrpt_suffix(".INTERNAL").unwrap(), "internal");
+        assert!(validate_nrpt_suffix("bad;suffix").is_err());
+        assert!(validate_nrpt_suffix("").is_err());
+        let multi = nrpt_multi_sz_utf16("internal");
+        assert_eq!(multi[multi.len() - 2..], [0, 0]);
+        let decoded = String::from_utf16(&multi[..multi.len() - 2]).unwrap();
+        assert_eq!(decoded, ".internal");
+        assert!(NRPT_OURS_KEY.ends_with("{6f0a3f5e-6b1c-4a53-9d0e-79616d616269}"));
     }
 }

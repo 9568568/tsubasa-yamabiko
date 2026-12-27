@@ -26,9 +26,10 @@ data class NodeConfig(
     @SerialName("port_hop_interval") val portHopInterval: String = "120s",
     val paths: Int = 4,
     @SerialName("obfs_enabled") val obfsEnabled: Boolean = true,
-    @SerialName("obfs_prefix") val obfsPrefix: String = "quic",
+    @SerialName("obfs_prefix") val obfsPrefix: String = "",
     val look: String = "",
     @SerialName("look_name") val lookName: String = "",
+    val hello: String = "",
     @SerialName("pq_enabled") val pqEnabled: Boolean = true,
     @SerialName("faketcp_port") val fakeTCPPort: String = "",
     @SerialName("fec_enabled") val fecEnabled: Boolean = true,
@@ -62,9 +63,9 @@ data class NodeConfig(
                 when (obfsPrefix.lowercase()) {
                     "quic" -> "QUIC 伪装"
                     "dtls" -> "DTLS 伪装"
-                    "tls" -> "TLS 伪装"
-                    "none", "plain" -> "随机流"
-                    else -> "QUIC 伪装"
+                    "tls" -> "随机流 (自适应)"
+                    "none", "plain", "" -> "随机流"
+                    else -> "随机流"
                 }
             }
         }
@@ -79,9 +80,9 @@ data class NodeConfig(
                 when (obfsPrefix.lowercase()) {
                     "quic" -> "QUIC"
                     "dtls" -> "DTLS"
-                    "tls" -> "TLS"
-                    "none", "plain" -> "随机流"
-                    else -> "QUIC"
+                    "tls" -> "自适应"
+                    "none", "plain", "" -> "随机流"
+                    else -> "随机流"
                 }
             }
         }
@@ -90,7 +91,7 @@ data class NodeConfig(
         "NodeConfig(id=$id, name=$name, server=$server, password=***, tunAddr=$tunAddr, " +
             "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
             "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
-            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, " +
+            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, hello=$hello, " +
             "pqEnabled=$pqEnabled, fakeTCPPort=$fakeTCPPort, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecTarget=$fecTarget, fecHARQ=$fecHARQ, " +
             "reorder=$reorder, keepalive=$keepalive, dns=$dns, also=$also)"
@@ -109,10 +110,13 @@ data class NodeConfig(
                 params.add("look=$effLook")
                 val cover = effectiveCoverDomain
                 if (cover.isNotEmpty()) params.add("sni=${URLEncoder.encode(cover, "UTF-8")}")
+                if (hello.trim().equals("browser", ignoreCase = true)) {
+                    params.add("hello=browser")
+                }
             } else {
                 if (obfsEnabled) {
-                    val p = obfsPrefix.ifEmpty { "quic" }.lowercase()
-                    params.add("obfs=$p")
+                    val p = obfsPrefix.trim().lowercase()
+                    if (p.isNotEmpty()) params.add("obfs=$p")
                 } else {
                     params.add("obfs=off")
                 }
@@ -176,9 +180,10 @@ data class NodeConfig(
             portHopInterval = portHopInterval.ifEmpty { "120s" },
             paths = paths.coerceIn(1, 8),
             obfsEnabled = if (effLook.isNotEmpty()) false else obfsEnabled,
-            obfsPrefix = obfsPrefix.ifEmpty { "quic" },
+            obfsPrefix = obfsPrefix.trim().lowercase(),
             look = effLook,
             lookName = effLookName,
+            hello = hello.trim().lowercase(),
             pqEnabled = if (effLook.isNotEmpty()) true else pqEnabled,
             fecEnabled = fecEnabled,
             fecGen = if (fecGen > 0) fecGen else 16,
@@ -299,9 +304,10 @@ data class NodeConfig(
                 val serverStr = if (ep.host.contains(":")) "[${ep.host}]:${ep.port}" else "${ep.host}:${ep.port}"
 
                 var obfsEnabled = true
-                var obfsPrefix = "quic"
+                var obfsPrefix = ""
                 var look = ""
                 var lookName = ""
+                var hello = ""
                 var pqEnabled = true
                 var transport = "auto"
                 var sni = ""
@@ -340,6 +346,7 @@ data class NodeConfig(
                                 else -> throw IllegalArgumentException("不支持的 look 模式: $v（仅支持 quic 或 tls）")
                             }
                             "look_name", "lookname" -> if (v.isNotEmpty()) lookName = v
+                            "hello" -> if (v.equals("browser", ignoreCase = true)) hello = "browser"
                             "pq" -> when (v.lowercase()) {
                                 "0", "false", "off", "no" -> pqEnabled = false
                                 "1", "true", "on", "yes" -> pqEnabled = true
@@ -396,6 +403,7 @@ data class NodeConfig(
                     obfsPrefix = obfsPrefix,
                     look = look,
                     lookName = if (look.isNotEmpty()) resolvedLookName else "",
+                    hello = hello,
                     pqEnabled = pqEnabled,
                     fakeTCPPort = fakeTCPPort,
                     also = alsoList

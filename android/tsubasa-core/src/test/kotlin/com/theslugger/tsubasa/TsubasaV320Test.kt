@@ -539,8 +539,11 @@ class TsubasaV320Test {
             assertEquals(acc.session.id, recoveredSess.id)
             assertTrue(recoveredSess.isUpgraded)
             val second = clientHs.secondFlight()
-            assertEquals(2, second.size)
+            // PR #45 Chrome 159: non-returning SecondFlight sends 3 datagrams: [Initial(1250B), HS_ack(39B), HS_fin(73B/89B)]
+            assertEquals(3, second.size)
             assertEquals(1250, second[0].size)
+            assertEquals(39, second[1].size)
+            assertEquals(73, second[2].size)
         }
 
         // Continuous AES-256-CTR MimicTLS stream across arbitrary chunk boundaries

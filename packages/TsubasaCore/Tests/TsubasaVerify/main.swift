@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import os
 import TsubasaCore
@@ -12,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.3.2-swift (v312.25) + Live Go v312.25-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.4.0-swift (v313.05) + Live Go v313.05-yamabiko verification suite.
 
 private var failures = 0
 
@@ -54,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.3.2-swift",
-        "TsubasaEngine.engineVersion == 3.3.2-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.4.0-swift",
+        "TsubasaEngine.engineVersion == 3.4.0-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -399,8 +400,9 @@ private func runGoldenVectorsAndNEON() throws {
         let (kaWire, _) = cliLink.keepaliveOn(path: 0)
         let srvEvs = try srvLink.decode(kaWire)
         let sawSrvAnswer = srvEvs.contains { if case .answer(path: 0) = $0 { return true }; return false }
+        // v313.05: maxStreamPayload() stays full-size; owedBytes() reports the 41B FieldReport reservation.
         let owedMaxStream = srvLink.maxStreamPayload()
-        let reserved41 = (fullMaxStream - owedMaxStream) == (2 + FrameCodec.ackLen + 2)
+        let owedRoomOK = (owedMaxStream == fullMaxStream) && (srvLink.owedBytes() == 2 + FrameCodec.ackLen + 2)
 
         // Server answers via tellOn(path: 0) (TypeNone carrying FieldReport + FieldSeen + FieldEvery)
         let srvReply = srvLink.tellOn(path: 0)
@@ -416,8 +418,8 @@ private func runGoldenVectorsAndNEON() throws {
             _ = try srvLink.decode(ackBack)
         }
         check(
-            sawSrvAnswer && reserved41 && cliSawAck && cliSawAnswer && !cliLink.isDue && !srvLink.isDue,
-            "Wire v2 LinkFields: FlagWant -> FieldReport + FieldSeen stops retries, MaxStreamPayload reserves 41B when owed, TypeNone avoids ping-pong"
+            sawSrvAnswer && owedRoomOK && srvLink.owedBytes() == 0 && cliSawAck && cliSawAnswer && !cliLink.isDue && !srvLink.isDue,
+            "Wire v2 LinkFields: FlagWant -> FieldReport + FieldSeen stops retries, owedBytes()==41 (maxStreamPayload unshrunk), TypeNone avoids ping-pong"
         )
     }
 
@@ -1678,7 +1680,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.3.2-swift (Cap312 + CapBack + CapPQ + Chrome 158) <-> Real Go v312.25-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.4.0-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + Chrome 159) <-> Real Go v313.05-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -2658,10 +2660,65 @@ private func runLiveGoInterop() throws {
         let got = recLock.withLock { $0 }
         let exact = ok && got.count == 80 && sent.allSatisfy { got[$0.key] == $0.value }
         let snap = engine.telemetrySnapshot()
+        let v313Caps = engine.negotiatedCapabilities
+        let hasV313Core = (v313Caps & (TsubasaCrypto.capTwoKeys | TsubasaCrypto.capWaits | TsubasaCrypto.capDatagramPacket | TsubasaCrypto.capProbed))
+            == (TsubasaCrypto.capTwoKeys | TsubasaCrypto.capWaits | TsubasaCrypto.capDatagramPacket | TsubasaCrypto.capProbed)
         check(
-            exact && engine.isPQSecured && snap.pqSecured && engine.isCap312Active && engine.isCapBackActive && snap.paths.count == 4 && engine.streamsAvailable,
-            "Live look_quic_port (Chrome 158 1-RTT hybrid ML-KEM-768 + Cap312 + CapBack + 4-path PathJoin): 80/80 echo byte-exact"
+            exact && engine.isPQSecured && snap.pqSecured && engine.isCap312Active && engine.isCapBackActive && engine.isAlongFECActive && hasV313Core && snap.paths.count == 4 && engine.streamsAvailable,
+            "Live look_quic_port (Chrome 159 1-RTT hybrid ML-KEM-768 + Cap312 + CapBack + CapTwoKeys + CapAlong + CapWaits + CapDatagramPacket + CapProbed + 4-path PathJoin): 80/80 echo byte-exact"
         )
+
+        // 3J2. Live `hello=browser` independent X25519 key share (PR #45 CapTwoKeys) directly against Go v313.05!
+        do {
+            let browserEngine = TsubasaEngine()
+            defer { browserEngine.stop() }
+            let bRec = OSAllocatedUnfairLock<[UInt32: Data]>(initialState: [:])
+            let bDone = DispatchSemaphore(value: 0)
+            let bCfg = TunnelConfig(
+                name: "Go-Look-QUIC-Chrome159-HelloBrowser",
+                server: "127.0.0.1:\(lookQUICPort)",
+                pskHex: pskHex,
+                transport: "udp",
+                portHop: "",
+                paths: 2,
+                obfsEnabled: false,
+                obfsPrefix: "",
+                look: "quic",
+                lookName: ports.sni,
+                hello: "browser",
+                pqEnabled: true,
+                fecEnabled: true,
+                fecGen: 8,
+                fecMin: 0,
+                fecMax: 4,
+                fecHARQ: true,
+                reorder: true
+            )
+            try browserEngine.start(config: bCfg) { pkts in
+                let hit = bRec.withLock { map -> Bool in
+                    let prev = map.count
+                    for p in pkts {
+                        if let seq = extractSeq(from: p) { map[seq] = p }
+                    }
+                    return prev < 40 && map.count >= 40
+                }
+                if hit { bDone.signal() }
+            }
+            var bSent: [UInt32: Data] = [:]
+            for i in UInt32(0)..<40 {
+                let p = makeFakeIPv4Packet(seq: i, payloadSize: 200)
+                bSent[i] = p
+                browserEngine.pushPackets([p])
+            }
+            let bOK = bDone.wait(timeout: .now() + 5.0) == .success
+            let bGot = bRec.withLock { $0 }
+            let bExact = bOK && bGot.count == 40 && bSent.allSatisfy { bGot[$0.key] == $0.value }
+            let bCaps = browserEngine.negotiatedCapabilities
+            check(
+                bExact && browserEngine.isPQSecured && browserEngine.isAlongFECActive && (bCaps & TsubasaCrypto.capTwoKeys) != 0,
+                "Live look_quic_port with hello=browser (Chrome 159 independent 0x001d X25519 + CapTwoKeys + CapAlong): 40/40 echo byte-exact"
+            )
+        }
 
         if !ports.tcp_bulk_addr.isEmpty {
             let perStream = 256 * 1024
@@ -3171,14 +3228,14 @@ private func runFakeTCPResilienceChecks() throws {
 
     // 5B. Upstream FakeTCPWarning logic
     do {
-        let warnFakeTCP = TsubasaEngine.fakeTCPWarning(transport: "faketcp", obfsEnabled: true, obfsPrefix: "quic", look: "", serverAddr: "104.251.234.43:443")
+        let warnFakeTCP = TsubasaEngine.fakeTCPWarning(transport: "faketcp", obfsEnabled: true, obfsPrefix: "quic", look: "", serverAddr: "203.0.113.43:443")
         let warnAuto = TsubasaEngine.fakeTCPWarning(transport: "faketcp-auto", obfsEnabled: true, obfsPrefix: "dtls", look: "", serverAddr: "198.51.100.1:443")
-        let okLook = TsubasaEngine.fakeTCPWarning(transport: "faketcp", obfsEnabled: true, obfsPrefix: "quic", look: "quic", serverAddr: "104.251.234.43:443")
-        let okTLS = TsubasaEngine.fakeTCPWarning(transport: "faketcp", obfsEnabled: true, obfsPrefix: "tls", look: "", serverAddr: "104.251.234.43:443")
+        let okLook = TsubasaEngine.fakeTCPWarning(transport: "faketcp", obfsEnabled: true, obfsPrefix: "quic", look: "quic", serverAddr: "203.0.113.43:443")
+        let okTLS = TsubasaEngine.fakeTCPWarning(transport: "faketcp", obfsEnabled: true, obfsPrefix: "tls", look: "", serverAddr: "203.0.113.43:443")
         let okLoopback = TsubasaEngine.fakeTCPWarning(transport: "faketcp", obfsEnabled: true, obfsPrefix: "quic", look: "", serverAddr: "127.0.0.1:443")
-        let okOther = TsubasaEngine.fakeTCPWarning(transport: "auto", obfsEnabled: true, obfsPrefix: "quic", look: "", serverAddr: "104.251.234.43:443")
+        let okOther = TsubasaEngine.fakeTCPWarning(transport: "auto", obfsEnabled: true, obfsPrefix: "quic", look: "", serverAddr: "203.0.113.43:443")
         check(
-            warnFakeTCP != nil && warnFakeTCP!.contains("104.251.234.43:443")
+            warnFakeTCP != nil && warnFakeTCP!.contains("203.0.113.43:443")
                 && warnAuto != nil && okLook == nil && okTLS == nil && okLoopback == nil && okOther == nil,
             "FakeTCPWarning matches upstream relay/warn.go (warns on random/quic non-loopback Fake-TCP, silent for look/tls/loopback)"
         )
@@ -3254,7 +3311,7 @@ private func runFakeTCPResilienceChecks() throws {
         let healthySem = DispatchSemaphore(value: 0)
         let cfg = TunnelConfig(
             name: "Verify-FakeTCP-RST",
-            server: "104.251.234.43:15300",
+            server: "203.0.113.43:15300",
             pskHex: pskHex,
             transport: "faketcp",
             portHop: "",
@@ -3275,7 +3332,7 @@ private func runFakeTCPResilienceChecks() throws {
         }
         let d1OK = dialSem.wait(timeout: .now() + 2.0) == .success
         let logs0 = engine.logsSnapshot().logs.joined(separator: "\n")
-        check(d1OK && logs0.contains("warning: fake-TCP flows to 104.251.234.43:443"), "TsubasaEngine logs upstream FakeTCPWarning on start")
+        check(d1OK && logs0.contains("warning: fake-TCP flows to 203.0.113.43:443"), "TsubasaEngine logs upstream FakeTCPWarning on start")
 
         let rec1 = recsLock.withLock { $0[0] }
         let t1: ContinuousClock.Instant = .now
@@ -3537,12 +3594,1198 @@ private func runFakeTCPResilienceChecks() throws {
     }
 }
 
+private func runV313ProtocolAndMeshHooksChecks() throws {
+    print("\n=== 6. v313.05 Core Protocol, Exact Go Vectors, PR #45 Chrome 159, CapAlong, CapProbed, CapDatagramPacket, PMULL+EOR3 & Mesh Hooks ===")
+
+    let psk = ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039")!
+
+    // 6A. Capability bits 16–21 (`CapTwoKeys..CapProbed`) & `allCapabilities`
+    do {
+        check(
+            TsubasaCrypto.capTwoKeys == (1 << 16)
+                && TsubasaCrypto.capAlong == (1 << 17)
+                && TsubasaCrypto.capWaits == (1 << 18)
+                && TsubasaCrypto.capDatagramPacket == (1 << 19)
+                && TsubasaCrypto.capAnyCut == (1 << 20)
+                && TsubasaCrypto.capProbed == (1 << 21)
+                && TsubasaCrypto.allCapabilities == 0x003D_9199
+                && (TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong) == 0x003F_9199,
+            "v313.05 Cap bits 16–21 exact (allCapabilities=0x003D9199, +CapAlong=0x003F9199)"
+        )
+    }
+
+    // 6B. 1-RTT PQ Handshake `InPieces` (Go vectors gen=0 r=0,1 + lossy round-trip + replay rejection + phase-0 erasure + <=312.25 2-RTT fallback)
+    do {
+        let seed0 = FECEncoder.repairSeed(gen: 0, r: 0)
+        let seed1 = FECEncoder.repairSeed(gen: 0, r: 1)
+        var c0: [UInt8] = []
+        var c1: [UInt8] = []
+        GF256.fillCoeffs(into: &c0, seed: seed0, count: 10, mixed: true)
+        GF256.fillCoeffs(into: &c1, seed: seed1, count: 10, mixed: true)
+        let c0Hex = hex(Data(c0))
+        let c1Hex = hex(Data(c1))
+        check(
+            seed0 == 0x0000_0000 && c0Hex == "afcd1d7b39a820e2f465"
+                && seed1 == 0x34C2_CB2C && c1Hex == "4db7e92eeee63397177a",
+            "Go v313.05 vector #1: 1-RTT PQ pieces RepairSeed(0,0/1) & fillCoeffsMixed(10) exact"
+        )
+
+        // Full 1-RTT InPieces handshake with packet loss, reordering, repair pieces, and duplicate piece replay rejection
+        let caps1RTT = TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong
+        let initr = try TsubasaInitiator(psk: psk, caps: caps1RTT, inPieces: true)
+        let resp = try TsubasaResponder(psk: psk, caps: caps1RTT)
+        let n = initr.piecesCount
+        var hellos: [Data] = []
+        for _ in 0..<(n + 4) {
+            let h = try initr.makeHello()
+            hellos.append(h)
+        }
+        let allSizesValid = hellos.allSatisfy { $0.count >= TsubasaCrypto.hsPadMin && $0.count <= TsubasaCrypto.hsPadMax }
+
+        // Drop pieces 0 and 2, feed remaining + repair pieces out-of-order from same IP
+        let fromIP = "198.51.100.7"
+        var srvSess: TsubasaSession? = nil
+        var resps: [Data] = []
+        var sawReplayOnDup = false
+        for (idx, h) in hellos.enumerated() {
+            if idx == 0 || idx == 2 { continue }
+            let (outResps, sess) = try resp.acceptPieces(hello: h, from: fromIP)
+            resps.append(contentsOf: outResps)
+            if let s = sess { srvSess = s }
+            if idx == 1 {
+                do {
+                    _ = try resp.acceptPieces(hello: h, from: fromIP)
+                } catch TsubasaCryptoError.replayDuplicate {
+                    sawReplayOnDup = true
+                }
+            }
+        }
+
+        // Drop first response piece, verify initiator needs more then finishes with repair response piece
+        var cliSess: TsubasaSession? = nil
+        var sawNeedMore = false
+        for (idx, r) in resps.enumerated() {
+            if idx == 0 { continue }
+            do {
+                cliSess = try initr.finish(response: r)
+                break
+            } catch TsubasaCryptoError.needMore {
+                sawNeedMore = true
+            }
+        }
+        let msg = Data("1-rtt-pq-inpieces-hybrid-authenticated!".utf8)
+        let sealed = cliSess?.seal(path: 0, plaintext: msg)
+        let opened = try sealed.map { try srvSess!.openPacket($0).plaintext }
+        // Phase-0 keys must be erased on hybridSession (opening a fake phase-0 packet must fail)
+        let linkCli = try cliSess.map { try TsubasaLink(session: $0, maxWire: 1360) }
+        let herePkt = linkCli?.here(want: true)
+        let hereEvs = try herePkt.map { try TsubasaLink(session: srvSess!, maxWire: 1360).decode($0) }
+        let sawHereAnswer = hereEvs?.contains { if case .answer(path: 0) = $0 { return true }; return false } ?? false
+
+        // Legacy <=312.25 fallback: responder without Cap312/InPieces replies once without fieldPiece -> phase-0 session
+        let initLegacy = try TsubasaInitiator(psk: psk, caps: caps1RTT, inPieces: true)
+        let respLegacy = try TsubasaResponder(psk: psk, caps: TsubasaCrypto.capPQ | TsubasaCrypto.capStream | TsubasaCrypto.capDatagram)
+        let h0 = try initLegacy.makeHello()
+        let (legReply, legSrv) = try respLegacy.accept(hello: h0)
+        let legCli = try initLegacy.finish(response: legReply)
+        let legLink = try TsubasaLink(session: legCli, maxWire: 1360)
+
+        check(
+            allSizesValid && n >= 8 && n <= 10 && sawReplayOnDup && sawNeedMore
+                && cliSess != nil && srvSess != nil && cliSess!.isUpgraded && srvSess!.isUpgraded
+                && opened == msg && sawHereAnswer
+                && !legCli.isUpgraded && !legSrv.isUpgraded && legLink.isPQPending,
+            "1-RTT PQ InPieces: n=\(n) pieces (128..280B), lossy+repair reconstruct, replay rejected, hybrid phase-0 erased, Here(true) -> answer, <=312.25 2-RTT fallback"
+        )
+    }
+
+    // 6C. `CapAlong` Streaming UDP FEC Exact Go Test Vectors (#2, #3, #4) + RREF Multi-Loss + FatesEstimator + FECMath.enough + NACK Lots + 53B FieldReport
+    do {
+        // Vector #2: AlongHow.reach boundaries
+        var reachOK = true
+        for v in 0...15 { if AlongHow.reach(v: v) != v { reachOK = false } }
+        let expectedReach: [(Int, Int)] = [
+            (16, 16), (17, 18), (23, 30), (24, 32), (31, 60),
+            (32, 64), (40, 128), (48, 256), (56, 512), (62, 896), (63, 960),
+        ]
+        for (v, exp) in expectedReach {
+            if AlongHow.reach(v: v) != exp { reachOK = false }
+        }
+        check(reachOK, "Go v313.05 vector #2: AlongHow.reach boundaries (v=0..63 -> 0..960) exact")
+
+        // Vector #3: AlongPicks.pick
+        var p1 = AlongPicks()
+        let p1Count = p1.pick(how: 0x4000, last: 0x0020)
+        let p1Seed = FECEncoder.repairSeed(gen: 0x0020, r: 0x4000)
+        var p2 = AlongPicks()
+        let p2Count = p2.pick(how: 0x8105, last: 0x1234)
+        let p2Seed = FECEncoder.repairSeed(gen: 0x1234, r: 0x8105)
+        let p1OK = p1Seed == 0x8E88_ED73
+            && p1Count == 16
+            && p1.back == Array(0..<16)
+            && hex(Data(p1.coeffs[0..<4])) == "c1276b0a"
+            && hex(Data(p1.coeffs[12..<16])) == "b86f639b"
+        let p2OK = p2Seed == 0x7F64_DEE9
+            && p2Count == 40
+            && Array(p2.back[0..<4]) == [0, 1, 2, 3]
+            && Array(p2.back[36..<40]) == [49, 53, 59, 62]
+            && hex(Data(p2.coeffs[0..<4])) == "09730f46"
+            && hex(Data(p2.coeffs[36..<40])) == "c13d856b"
+        check(
+            p1OK && p2OK,
+            "Go v313.05 vector #3: AlongPicks.pick((0x0020,0x4000) & (0x1234,0x8105)) seeds, indices & coeffs exact"
+        )
+
+        // Vector #4: End-to-End TypeRepair encode & decode
+        let s0 = ConfigParsers.decodeHex("1400000068656c6c6f")!
+        let s1 = ConfigParsers.decodeHex("14000001776f726c6421")!
+        let sent = AlongSent()
+        let n0 = sent.add(s0)
+        let n1 = sent.add(s1)
+        let rep = sent.repair(last: n1, k: 2, share: 0.25, reads: 32)
+        let came = AlongCame()
+        let res0 = came.source(n: UInt32(n0), payload: s0)
+        let recovered = rep.map { came.repair(last: 1, how: $0.how, coded: $0.coded) } ?? []
+        check(
+            n0 == 0 && n1 == 1
+                && rep?.how == 0x0800
+                && rep.map({ hex($0.coded) }) == "0005580000bb1c9ae6950d45"
+                && res0.first && recovered == [s1],
+            "Go v313.05 vector #4: CapAlong Sent.Repair how=0x0800 coded=0005580000bb1c9ae6950d45 -> Came recovers s1 bit-exact"
+        )
+
+        // Multi-loss RREF recovery + TypeSource/TypeRepair/53B FieldReport/FatesEstimator/NACK lot through TsubasaLink
+        let capsAlong = (TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong) & ~TsubasaCrypto.capPQ
+        let ai = try TsubasaInitiator(psk: psk, caps: capsAlong)
+        let ar = try TsubasaResponder(psk: psk, caps: capsAlong)
+        let (aRep, aSrvS) = try ar.accept(hello: try ai.makeHello())
+        let aCliS = try ai.finish(response: aRep)
+        let aCliL = try TsubasaLink(session: aCliS, maxWire: 1360)
+        let aSrvL = try TsubasaLink(session: aSrvS, maxWire: 1360)
+        aCliL.enableFEC(maxGen: 16, redundancy: 1)
+        aSrvL.enableFEC(maxGen: 16, redundancy: 1)
+        aCliL.wantReports(0.020)
+        aSrvL.wantReports(0.020)
+
+        // Verify askFEC is suppressed under CapAlong
+        let suppressedFECDecl = !aCliL.askFEC(redundancy: 2, lossPPM: 50000, flags: 0)
+
+        // Send 20 packets from client -> server, dropping packets #4 and #9; server builds 53B FieldReport with Came bitmap
+        var wires: [Data] = []
+        var sentPayloads: [Data] = []
+        for i in 0..<20 {
+            let p = Data("along-stream-packet-\(i)-payload-bytes".utf8)
+            sentPayloads.append(p)
+            wires.append(contentsOf: try aCliL.encode(p))
+        }
+        var srvGot: [Data] = []
+        for (i, w) in wires.enumerated() {
+            if i == 4 || i == 9 { continue }
+            for ev in try aSrvL.decode(w) {
+                if case .data(let d, _, _) = ev { srvGot.append(d) }
+            }
+        }
+        // Trigger a FlagWant report so server emits a 53-byte FieldReport (including 16B Came bitmap)
+        let (wantPkt, _) = aCliL.keepaliveOn(path: 0)
+        _ = try aSrvL.decode(wantPkt)
+        let owedWithCame = aSrvL.owedBytes()
+        let repDatagram = aSrvL.tellOn(path: 0)
+        var cliSawReport = false
+        if let r = repDatagram {
+            for ev in try aCliL.decode(r) {
+                if case .ack(path: 0, number: _) = ev { cliSawReport = true }
+            }
+        }
+        // Wait >12ms so server's AlongLinkState.askLots generates NACK lot entries for missing #4 and #9, then client answers!
+        Thread.sleep(forTimeInterval: 0.020)
+        let nackWires = aSrvL.nackScan()
+        var harqRepairs: [Data] = []
+        for nw in nackWires {
+            for ev in try aCliL.decode(nw) {
+                if case .nack(let entries) = ev {
+                    harqRepairs.append(contentsOf: aCliL.answerNack(entries))
+                }
+            }
+        }
+        for rw in harqRepairs {
+            for ev in try aSrvL.decode(rw) {
+                if case .data(let d, _, _) = ev { srvGot.append(d) }
+            }
+        }
+        let recoveredBoth = srvGot.contains(sentPayloads[4]) && srvGot.contains(sentPayloads[9]) && srvGot.count == 20
+        let nbEnoughOK = FECMath.enough(loss: 0.0, clump: 1.0, k: 16, miss: 0.01) == 0
+            && FECMath.enough(loss: 0.10, clump: 1.0, k: 16, miss: 0.01) >= 4
+            && FECMath.enough(loss: 0.10, clump: 3.0, k: 16, miss: 0.01) > FECMath.enough(loss: 0.10, clump: 1.0, k: 16, miss: 0.01)
+        check(
+            aCliL.isAlongFEC && suppressedFECDecl
+                && owedWithCame == (2 + FrameCodec.ackCameLen + 2)
+                && cliSawReport && !nackWires.isEmpty && !harqRepairs.isEmpty && recoveredBoth && nbEnoughOK,
+            "CapAlong E2E: TypeSource/TypeRepair + 53B FieldReport(Came, owed=\(owedWithCame)B) + lot NACK HARQ recovers 20/20 + FECMath.enough"
+        )
+    }
+
+    // 6D. `CapWaits` (24h sleep) + `KeepOver` (Go vector #7) + `longSilence` (`need <= 2`) + `Farewell`/`Begins`/`Astray`/`Rest`
+    do {
+        let koReload = FrameCodec.buildKeepOver(anew: true, pad: 0)
+        let koShut = FrameCodec.buildKeepOver(anew: false, pad: 0)
+        let pReload = try FrameCodec.parse(koReload)
+        let pShut = try FrameCodec.parse(koShut)
+        let fw = StreamConn.farewell()
+        var openPktBytes: [UInt8] = []
+        appendUvarint(&openPktBytes, 1)
+        appendUvarint(&openPktBytes, 0)
+        openPktBytes.append(0x05) // fOpen
+        appendUvarint(&openPktBytes, 1)
+        openPktBytes.append(0x03)
+        openPktBytes.append(contentsOf: Array("a:1".utf8))
+        var pingPktBytes: [UInt8] = []
+        appendUvarint(&pingPktBytes, 2)
+        appendUvarint(&pingPktBytes, 0)
+        pingPktBytes.append(0x06) // fPing
+
+        // longSilence: >60s wall-clock silence caps dead-path probes to need <= 2 even under high loss!
+        let ps = PathSet()
+        let ests = (0..<TsubasaCrypto.maxPaths).map { _ in PathEstimator() }
+        let tWall = 1_770_000_000.0
+        ps.noteRecvWall(path: 0, nowWallSec: tWall)
+        let highLossInbound = [(loss: 0.50, n: 200.0)]
+        let (needFresh, _) = ps.questionTerms(path: 0, timed: false, retell1Ns: 50_000_000, estimators: ests, inboundLosses: highLossInbound, nowWallSec: tWall + 5.0)
+        let (needAfterSleep, _) = ps.questionTerms(path: 0, timed: false, retell1Ns: 50_000_000, estimators: ests, inboundLosses: highLossInbound, nowWallSec: tWall + 65.0)
+
+        // KeepOver link decode sets isGone / isAnew / isSilent
+        let capsNoPQ = TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capPQ
+        let ki = try TsubasaInitiator(psk: psk, caps: capsNoPQ)
+        let kr = try TsubasaResponder(psk: psk, caps: capsNoPQ)
+        let (kRep, kSrvS) = try kr.accept(hello: try ki.makeHello())
+        let kCliS = try ki.finish(response: kRep)
+        let kCliL = try TsubasaLink(session: kCliS, maxWire: 1360)
+        let kSrvL = try TsubasaLink(session: kSrvS, maxWire: 1360)
+        let koWire = kSrvL.encodeKeepOver(anew: true)
+        let koEvs = try kCliL.decode(koWire)
+        let gotKeepOver = koEvs.contains { if case .keepOver(anew: true) = $0 { return true }; return false }
+
+        check(
+            hex(koReload) == "030201" && hex(koShut) == "030200"
+                && pReload.keep == FrameCodec.keepOver && pReload.anew
+                && pShut.keep == FrameCodec.keepOver && !pShut.anew
+                && TsubasaEngine.streamsWaitSeconds(hasCapWaits: true) == 86_400.0
+                && TsubasaEngine.streamsWaitSeconds(hasCapWaits: false) == 120.0
+                && needFresh > 2 && needAfterSleep <= 2
+                && gotKeepOver && kCliL.isGone && kCliL.isAnew && kCliL.isSilent
+                && hex(fw) == "00010f"
+                && StreamConn.begins(Data(openPktBytes)) && !StreamConn.begins(Data(pingPktBytes)),
+            "Go v313.05 vector #7 + CapWaits: KeepOver(030201/030200), 24h vs 120s, longSilence(\(needFresh)->\(needAfterSleep)), Farewell(00010f), Begins"
+        )
+    }
+
+    // 6E. PR #45 Chrome 159 Look + Spin Bit 0 + Multi-Range `ackFrame` (Go vector #5) + `hello=browser` + `?obfs=tls` wire-adaptive
+    do {
+        // Vector #5: multi-range QUIC ACK frame
+        let ack12 = QUICInitialAssembler.ackFrame(numbers: [1, 2])
+        let ack134 = QUICInitialAssembler.ackFrame(numbers: [1, 3, 4])
+        check(
+            hex(ack12) == "0202000001" && hex(ack134) == "02040001010000",
+            "Go v313.05 vector #5: QUIC multi-range ackFrame([1,2]=0202000001, [1,3,4]=02040001010000) exact"
+        )
+
+        // Spin bit strictly 0 on MimicDataShaper (all modes: standard, short, flow)
+        let dsStd = MimicDataShaper(psk: psk, isClient: true)
+        let dsShort = dsStd.short()
+        let dsFlow = dsShort.withFlow(MimicDataShaper.flowID(psk: psk, x25519: Data(repeating: 0x11, count: 32)))
+        var spinAlwaysZero = true
+        for len in 28...120 {
+            var p = Data(count: len); p[0] = UInt8(len); p[4] = 0x80 | UInt8(len & 7)
+            for shp in [dsStd, dsShort, dsFlow] {
+                let w = shp.wrap(p)
+                let b0 = w[w.startIndex]
+                if (b0 & 0xC0) != 0x40 || (b0 & 0x20) != 0 {
+                    spinAlwaysZero = false
+                }
+            }
+        }
+
+        // Independent X25519 key in group 0x001d when oneKey=false vs duplicate when oneKey=true, plus valid ECH enc
+        let (hsBrowser, flightBrowser) = try MimicClientHandshake.start(psk: psk, serverName: "example.com", oneKey: false)
+        let (hsLegacy, flightLegacy) = try MimicClientHandshake.start(psk: psk, serverName: "example.com", oneKey: true)
+        let openedB = try QUICInitialAssembler.openInitial(datagrams: flightBrowser, keyedDCID: nil, useServerKeys: false)
+        let openedL = try QUICInitialAssembler.openInitial(datagrams: flightLegacy, keyedDCID: nil, useServerKeys: false)
+        let (chB, _) = try ClientHello.parse(openedB.stream)
+        let (chL, _) = try ClientHello.parse(openedL.stream)
+        let ksB = chB.keyShares()
+        let ksL = chL.keyShares()
+        let x25519B = ksB.first(where: { $0.group == MimicConstants.groupX25519 })?.key ?? Data()
+        let hybridTailB = ksB.first(where: { $0.group == MimicConstants.groupX25519MLKEM768 })?.key.suffix(32) ?? Data()
+        let x25519L = ksL.first(where: { $0.group == MimicConstants.groupX25519 })?.key ?? Data()
+        let hybridTailL = ksL.first(where: { $0.group == MimicConstants.groupX25519MLKEM768 })?.key.suffix(32) ?? Data()
+        let browserDiffKeys = x25519B.count == 32 && hybridTailB.count == 32 && x25519B != Data(hybridTailB)
+        let legacySameKeys = x25519L.count == 32 && x25519L == Data(hybridTailL)
+        // Resend preserves front split and produces 2 datagrams; Chrome 159 SecondFlight produces 3 datagrams fresh (1 returning)
+        let resendB = try hsBrowser.resend()
+        let sfFresh = try MimicClientHandshake.buildSecondFlight(
+            hpKey: Data(repeating: 0x33, count: 16),
+            dcid: openedB.dcid,
+            serverSCID: Data(repeating: 0x44, count: 8),
+            suite: MimicConstants.suiteAES128GCMSHA256,
+            heard: [1, 2],
+            isReturning: false
+        )
+        let sfRet = try MimicClientHandshake.buildSecondFlight(
+            hpKey: Data(repeating: 0x33, count: 16),
+            dcid: openedB.dcid,
+            serverSCID: Data(repeating: 0x44, count: 8),
+            suite: MimicConstants.suiteAES128GCMSHA256,
+            heard: [1],
+            isReturning: true
+        )
+        let sfSizesOK = sfFresh.count == 3 && sfFresh[0].count == 1250 && sfFresh[1].count == 39 && sfFresh[2].count == 73
+            && sfRet.count == 1 && sfRet[0].count == 1250
+        _ = hsLegacy
+
+        // ParsedTsubasaURI: ?obfs=tls wire-adaptive, hello=browser on look URI, secret redaction & HelloCapabilityCache
+        let uriObfs = try ParsedTsubasaURI.parse("tsubasa://my-top-secret-pass@198.51.100.1:15300?obfs=tls#Tokyo")
+        let uriLook = try ParsedTsubasaURI.parse("tsubasa://my-top-secret-pass@198.51.100.1:15300?look=quic&sni=cdn.example.com&hello=browser#Tokyo")
+        let udpMode = ObfsMode.resolve(prefix: uriObfs.obfsPrefix, isFakeTCP: false)
+        let ftcpMode = ObfsMode.resolve(prefix: uriObfs.obfsPrefix, isFakeTCP: true)
+        var secretRedacted = false
+        do {
+            _ = try ParsedTsubasaURI.parse("tsubasa://super-secret-password@not-a-valid-host")
+        } catch {
+            secretRedacted = !error.localizedDescription.contains("super-secret-password")
+        }
+        let hCache = HelloCapabilityCache()
+        let srvKey = "198.51.100.99:443"
+        let beforeKnown = hCache.useLegacyOneKey(server: srvKey, helloParam: "")
+        let explicitBrowser = !hCache.useLegacyOneKey(server: srvKey, helloParam: "browser")
+        hCache.recordHandshakeSuccess(server: srvKey, peerAnnouncedTwoKeys: true)
+        let afterKnown = !hCache.useLegacyOneKey(server: srvKey, helloParam: "")
+        for _ in 0..<HelloCapabilityCache.unansweredThreshold { hCache.recordUnanswered(server: srvKey) }
+        let after20Misses = hCache.useLegacyOneKey(server: srvKey, helloParam: "")
+
+        // TLSSegClient single-slice when oneKey=false vs 1400B split when oneKey=true
+        let segsBrowser = try TLSSegClient.start(psk: psk, serverName: "example.com", oneKey: false).segments
+        let segsLegacy = try TLSSegClient.start(psk: psk, serverName: "example.com", oneKey: true).segments
+
+        check(
+            spinAlwaysZero && browserDiffKeys && legacySameKeys
+                && resendB.count == flightBrowser.count && resendB.count >= 2 && sfSizesOK
+                && uriObfs.obfsEnabled && uriObfs.obfsPrefix.isEmpty && udpMode == .plain && ftcpMode == .tls
+                && uriLook.look == "quic" && !uriLook.obfsEnabled && uriLook.hello == "browser"
+                && secretRedacted && beforeKnown && explicitBrowser && afterKnown && after20Misses
+                && segsBrowser.count == 1 && segsLegacy.count == 2,
+            "PR #45 Chrome 159: spin=0, independent 0x001d X25519 (CapTwoKeys), 3-dgram SecondFlight (1 returning), ?obfs=tls wire-adaptive, HelloCache(20 misses), TLSSegClient(1 vs 2)"
+        )
+    }
+
+    // 6F. `CapProbed` 10-Probe PMTU (`PathReach` + `CCLengths.doubt()`) + `CapDatagramPacket` (Go vector #6 + QUIC PMTU drop + iOS Jetsam cap)
+    do {
+        // CCLengths.doubt() fires immediately on 1 report with >=4 lost longest packets
+        var ccLen = CCLengths()
+        for _ in 0..<10 { ccLen.add(bytes: 200, early: false) }
+        for _ in 0..<4 { ccLen.add(bytes: 1360, early: false) }
+        _ = ccLen.judge(lost: 4, lostBytes: 4 * 1360)
+        let doubtHit = ccLen.suspect >= 1344 && ccLen.suspect <= 1376
+
+        // PathReach 10-probe 0xFFFFFFFF binary search converges on simulated 1200B MTU blackhole
+        let pr = PathReach()
+        let (initC, burst1) = pr.onLengthSignal(path: 0, suspect: 1360, drops: 0, probed: true, baseMaxWire: 1360, obfsOverhead: 0)
+        var discovered = initC ?? 1360
+        var curBurst = burst1
+        var pktNum: UInt64 = 100
+        for _ in 0..<6 where !curBurst.isEmpty {
+            var sentList: [(number: UInt64, size: Int)] = []
+            var arrivedNums: [UInt64] = []
+            for spec in curBurst {
+                pktNum += 1
+                sentList.append((pktNum, spec.size))
+                if spec.size <= 1200 { arrivedNums.append(pktNum) }
+            }
+            pr.recordSentProbes(path: 0, sent: sentList)
+            let high = pktNum
+            var came0: UInt64 = 0, came1: UInt64 = 0
+            for a in arrivedNums {
+                let d = high - a
+                if d < 64 { came0 |= (1 << d) } else if d < 128 { came1 |= (1 << (d - 64)) }
+            }
+            let (upd, nextB) = pr.onReport(path: 0, highNumber: high, came0: came0, came1: came1, baseMaxWire: 1360)
+            if let u = upd { discovered = u }
+            curBurst = nextB
+        }
+        let mtuConverged = burst1.count == 10 && burst1.last?.want == true && discovered >= 1190 && discovered <= 1200
+
+        // Vector #6: CapDatagramPacket encode/decode + QUIC >1200B PMTU drop + early delivery + byte-bounded iOS Jetsam cap
+        let dgWire = DatagramPacketCodec.encode(token: 0x1234_5678, streamID: 300, payload: Data("hi".utf8))
+        let dgDec = DatagramPacketCodec.decode(dgWire)
+        var bigQUIC = Data(repeating: 0xAB, count: 1250); bigQUIC[0] = 0x40
+        var smallQUIC = Data(repeating: 0xAB, count: 1200); smallQUIC[0] = 0x40
+        var bigNonQUIC = Data(repeating: 0xAB, count: 1250); bigNonQUIC[0] = 0x00
+        let dropBigQUIC = DatagramPacketCodec.shouldDropQUIC(bigQUIC, fitsWhole: { $0 <= 1240 })
+        let keepSmallQUIC = !DatagramPacketCodec.shouldDropQUIC(smallQUIC, fitsWhole: { $0 <= 1240 })
+        let keepBigNonQUIC = !DatagramPacketCodec.shouldDropQUIC(bigNonQUIC, fitsWhole: { $0 <= 1240 })
+        let keepWhenFits = !DatagramPacketCodec.shouldDropQUIC(bigQUIC, fitsWhole: { $0 <= 1400 })
+
+        // Byte-bounded datagram rx queue respects pre-read `yetBytes` and iOS 512 KiB / 64 KiB Jetsam cap
+        let dgConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            maxPacket: { 1280 },
+            maxDatagramsInBytes: StreamConfig.iosMaxDatagramsInBytes,
+            maxDatagramsYetBytes: StreamConfig.iosMaxDatagramsYetBytes
+        ))
+        defer { dgConn.close() }
+        let dgStream = try dgConn.open(addr: "udp:1.1.1.1:443")
+        let chunk1K = Data(repeating: 0x5A, count: 1024)
+        for _ in 0..<100 {
+            dgConn.deliverDatagram(streamID: dgStream.id, payload: chunk1K)
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        let preReadBytes = dgStream.bufferedDatagramBytes
+        let firstDg = try dgStream.readDatagram(timeoutSeconds: 1.0)
+        check(
+            doubtHit && mtuConverged
+                && hex(dgWire) == "0112345678ac026869"
+                && dgDec?.token == 0x1234_5678 && dgDec?.streamID == 300 && dgDec?.payload == Data("hi".utf8)
+                && dropBigQUIC && keepSmallQUIC && keepBigNonQUIC && keepWhenFits
+                && StreamConfig.iosMaxDatagramsInBytes == (512 << 10)
+                && StreamConfig.iosMaxDatagramsYetBytes == (64 << 10)
+                && preReadBytes <= StreamConfig.iosMaxDatagramsYetBytes && firstDg == chunk1K,
+            "Go v313.05 vector #6 + CapProbed(converged=\(discovered)B) + CapDatagramPacket + QUIC PMTU drop + iOS 64KiB/512KiB Jetsam rx cap"
+        )
+    }
+
+    // 6G. PR #29 Late Packet Loss Credit, PR #41 `connRecvd` Window Enforcement, `CCBeside`, `PMULL+EOR3` Exhaustive Verification
+    do {
+        // PR #29: late packet arrival on same highest ack number credits lossRecv back
+        let est = PathEstimator()
+        let t0: ContinuousClock.Instant = .now
+        for i in UInt64(1)...100 {
+            est.onSend(ctr: i, bytes: 1000, now: t0 + .milliseconds(Int(i)), kind: .offered)
+        }
+        _ = est.onAck(PathAck(ctr: 100, number: 100, packets: 80, bytes: 80_000, recvAtMicros: 200_000, holdMicros: 0), now: t0 + .milliseconds(200))
+        let (lossBefore, _) = est.loss()
+        _ = est.onAck(PathAck(ctr: 100, number: 100, packets: 95, bytes: 95_000, recvAtMicros: 210_000, holdMicros: 0), now: t0 + .milliseconds(210))
+        let (lossAfter, _) = est.loss()
+        let pr29OK = lossAfter < lossBefore
+
+        // CCBeside: >=15 pkt/s unsaid traffic lowers startup gain to besideGain=2.0; 4 queued reports set isFull
+        var beside = CCBeside()
+        for i in 0..<30 {
+            beside.sent(now: t0 + .milliseconds(i * 10))
+        }
+        let busyBeside = beside.isActive(now: t0 + .milliseconds(300))
+        for _ in 0..<4 {
+            beside.report(queueNs: 15_000_000, minRTTNs: 50_000_000, now: t0 + .milliseconds(300))
+        }
+        let fullBeside = beside.isFull
+
+        // PR #41: connection-level receive window enforcement resets stream with code 2 before buffering
+        let resetSeen = OSAllocatedUnfairLock<UInt8?>(initialState: nil)
+        let smallConn = StreamConn(config: StreamConfig(
+            client: false,
+            send: { _, _ in true },
+            maxPacket: { 1280 },
+            streamWindow: 100 << 20, // huge streamWindow so ONLY connWindow triggers!
+            connWindow: 4096
+        ))
+        defer { smallConn.close() }
+        // Send OPEN + stream frame exceeding connWindow + connGrace (32 MiB) -> must reset code 2 without buffering!
+        var bigOffPkt: [UInt8] = []
+        appendUvarint(&bigOffPkt, 1)
+        appendUvarint(&bigOffPkt, 0)
+        bigOffPkt.append(0x05); appendUvarint(&bigOffPkt, 1); bigOffPkt.append(3); bigOffPkt.append(contentsOf: Array("a:1".utf8))
+        bigOffPkt.append(0x01); bigOffPkt.append(0x00) // fStream, flags=0
+        appendUvarint(&bigOffPkt, 1) // stream 1
+        appendUvarint(&bigOffPkt, 40 << 20) // off = 40 MiB > 32 MiB connGrace!
+        appendUvarint(&bigOffPkt, 4)
+        bigOffPkt.append(contentsOf: [1, 2, 3, 4])
+        smallConn.receive(Data(bigOffPkt))
+        let accS = try smallConn.accept(timeoutSeconds: 1.0)
+        do {
+            _ = try accS.read(maxBytes: 16, timeoutSeconds: 0.5)
+        } catch StreamError.reset(let code) {
+            resetSeen.withLock { $0 = code }
+        }
+        let pr41OK = resetSeen.withLock { $0 } == StreamResetCode.flowControl
+
+        // ARMv8 PMULL+EOR3 multi-source kernel exhaustive check vs scalar reference across k=1...40 & lengths 0...2048
+        var pmullMatch = true
+        let testLens = [0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 511, 512, 1360, 2048]
+        for k in [1, 4, 5, 8, 16, 32, 40] where pmullMatch {
+            for len in testLens where pmullMatch {
+                var srcs: [Data] = []
+                var coefs: [UInt8] = []
+                for j in 0..<k {
+                    let slen = len > 0 ? max(1, len - (j % 5)) : 0
+                    srcs.append(Data((0..<slen).map { UInt8((j &* 41 &+ $0 &* 17 &+ 3) & 0xFF) }))
+                    coefs.append(UInt8(((j &* 53 &+ 11) % 255) + 1))
+                }
+                var dstFast = [UInt8](repeating: 0x55, count: len)
+                var dstRef = dstFast
+                GF256.sumAdd(dst: &dstFast, sources: srcs, coeffs: coefs)
+                GF256.sumAddTableReference(dst: &dstRef, sources: srcs, coeffs: coefs)
+                if dstFast != dstRef { pmullMatch = false }
+            }
+        }
+        check(
+            pr29OK && busyBeside && fullBeside && CCBeside.besideGain == 2.0 && pr41OK && pmullMatch,
+            "PR #29 late credit (\(String(format: "%.2f->%.2f", lossBefore, lossAfter))), CCBeside(2.0/full), PR #41 connWindow reset(2), PMULL+EOR3 bit-exact vs scalar"
+        )
+    }
+
+    // 6H. Mesh Transport Hooks: `TypeMap (0x11)`, `TypeVia (0x12)`, `FieldHave (0x18)`, `FieldFrom (0x19)`, `pickDirect()`, `StreamConn(isClient: false)` `accept()`, `MeshDatagramCodec`
+    do {
+        let capsMesh = TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capPQ
+        let mi = try TsubasaInitiator(psk: psk, caps: capsMesh)
+        let mr = try TsubasaResponder(psk: psk, caps: capsMesh)
+        let (mRep, mSrvS) = try mr.accept(hello: try mi.makeHello())
+        let mCliS = try mi.finish(response: mRep)
+        let mCliL = try TsubasaLink(session: mCliS, maxWire: 1360 - TsubasaLink.wayRoom)
+        let mSrvL = try TsubasaLink(session: mSrvS, maxWire: 1360 - TsubasaLink.wayRoom)
+
+        let cbBox = OSAllocatedUnfairLock<(map: [[Data]], via: [(Data, UInt8, Data)], have: [(Data, UInt32)], from: [(Data, UInt16)])>(
+            initialState: ([], [], [], [])
+        )
+        mSrvL.setMeshCallbacks(MeshCallbacks(
+            onMap: { msgs in cbBox.withLock { $0.map.append(msgs) } },
+            onVia: { node, how, dgram in cbBox.withLock { $0.via.append((node, how, dgram)) } },
+            onHave: { digest, half in cbBox.withLock { $0.have.append((digest, half)) } },
+            onFrom: { ip, port in cbBox.withLock { $0.from.append((ip, port)) } }
+        ))
+
+        let mapMsgs = [Data([0x01, 0xAA, 0xBB]), Data([0x02, 0xCC, 0xDD, 0xEE])]
+        let mapWire = try mCliL.encodeMap(mapMsgs)
+        _ = try mSrvL.decode(mapWire)
+
+        let viaNode = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+        let viaDgram = Data("blind-relayed-inner-packet".utf8)
+        let viaWire = try mCliL.encodeVia(node: viaNode, how: FrameCodec.viaToMaker, datagram: viaDgram)
+        if let vw = viaWire { _ = try mSrvL.decode(vw) }
+
+        // Refusing nested relay when all paths are marked byWay
+        mCliL.setPathByWay(0, isRelay: true)
+        let blockedNestedVia = try mCliL.encodeVia(node: viaNode, how: 0, datagram: viaDgram) == nil
+        mCliL.setPathByWay(0, isRelay: false)
+
+        let digest8 = Data([0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80])
+        if let haveWire = mCliL.encodeHave(digest: digest8, half: 0xDEAD_BEEF) {
+            _ = try mSrvL.decode(haveWire)
+        }
+        let ip4 = Data([203, 0, 113, 42])
+        if let fromWire = mCliL.encodeFrom(ip: ip4, port: 15300) {
+            _ = try mSrvL.decode(fromWire)
+        }
+        let cbs = cbBox.withLock { $0 }
+        let meshFramesOK = cbs.map == [mapMsgs]
+            && cbs.via.count == 1 && cbs.via[0].0 == viaNode && cbs.via[0].1 == FrameCodec.viaToMaker && cbs.via[0].2 == viaDgram
+            && blockedNestedVia
+            && cbs.have.count == 1 && cbs.have[0].0 == digest8 && cbs.have[0].1 == 0xDEAD_BEEF
+            && cbs.from.count == 1 && cbs.from[0].0 == ip4 && cbs.from[0].1 == 15300
+
+        // Bidirectional peer-to-peer StreamConn (client=true odd IDs <-> client=false even IDs) both open() & accept()!
+        let peerA = OSAllocatedUnfairLock<StreamConn?>(initialState: nil)
+        let peerB = OSAllocatedUnfairLock<StreamConn?>(initialState: nil)
+        let connA = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in peerB.withLock { $0 }?.receive(pkt); return true },
+            reads310: { true }, reads312: { true }, maxPacket: { 1200 }
+        ))
+        let connB = StreamConn(config: StreamConfig(
+            client: false,
+            send: { pkt, _ in peerA.withLock { $0 }?.receive(pkt); return true },
+            reads310: { true }, reads312: { true }, maxPacket: { 1200 }
+        ))
+        peerA.withLock { $0 = connA }
+        peerB.withLock { $0 = connB }
+        defer { connA.close(); connB.close() }
+
+        let sAtoB = try connA.open(addr: "tsubasa:")
+        try sAtoB.write(Data("ping-from-client".utf8))
+        let sBacc = try connB.accept(timeoutSeconds: 2.0)
+        let readAtB = try sBacc.read(maxBytes: 64, timeoutSeconds: 2.0)
+
+        let sBtoA = try connB.open(addr: ":8096")
+        try sBtoA.write(Data("hello-from-server-peer".utf8))
+        let sAacc = try connA.accept(timeoutSeconds: 2.0)
+        let readAtA = try sAacc.read(maxBytes: 64, timeoutSeconds: 2.0)
+
+        // Unauthorized stream reset with resetNotGiven = 5
+        sAacc.reset(code: StreamResetCode.notGiven)
+        var gotNotGiven = false
+        let resetDeadline = Date().addingTimeInterval(2.0)
+        while Date() < resetDeadline && !gotNotGiven {
+            do {
+                _ = try sBtoA.read(maxBytes: 16, timeoutSeconds: 0.1)
+            } catch StreamError.reset(let code) {
+                gotNotGiven = (code == 5)
+            } catch {}
+        }
+
+        // MeshDatagramCodec whole + multi-piece reassembly
+        var seq: UInt8 = 0
+        let bigMeshDg = Data((0..<2500).map { UInt8($0 & 0xFF) })
+        let pieces = MeshDatagramCodec.encode(bigMeshDg, maxDatagram: 1000, nextSeq: &seq)!
+        var reasm = MeshDatagramCodec.Reassembler()
+        var reassembled: Data? = nil
+        for p in pieces { if let r = reasm.push(p) { reassembled = r } }
+
+        check(
+            meshFramesOK
+                && connA.isClient && !connB.isClient
+                && sAtoB.id == 1 && sBacc.id == 1 && sBacc.addr == "tsubasa:" && readAtB == Data("ping-from-client".utf8)
+                && sBtoA.id == 2 && sAacc.id == 2 && sAacc.addr == ":8096" && readAtA == Data("hello-from-server-peer".utf8)
+                && gotNotGiven && pieces.count == 3 && reassembled == bigMeshDg,
+            "Mesh hooks: TypeMap/TypeVia/FieldHave/FieldFrom + pickDirect + bidir StreamConn(isClient=false accept) + resetNotGiven(5) + MeshDatagramCodec"
+        )
+    }
+}
+
+private func runV313MeshEngineAndLiveGoInteropChecks() throws {
+    print("\n=== 7. v313.05 Native Swift Mesh Core (M0-M6), Go Golden Vectors, DHT, *.internal DNS & Live Go Mesh Interop ===")
+
+    // 7A. Exact Go `third_party/tsubasa/mesh` Golden Vectors (Owner/Net/Cert/Key/PSK/Inside/Digest/Whereabouts/Invite/Share)
+    do {
+        let ownerLine = "tsubasa-owner:ERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzA"
+        let expectedNet = "tsubasa-net:7VSln7GsOlEjk1E2KUG4aOhaYOPXskhdgogh3Hppwnk"
+        let owner = try MeshText.parseOwner(ownerLine)
+        let keyA = try MeshKey(seed: Data((0..<32).map { UInt8(0x41 + $0) }))
+        let keyB = try MeshKey(seed: Data((0..<32).map { UInt8(0x71 + $0) }))
+        let pskAB = try keyA.shared(net: owner.network, peer: keyB.publicKey)
+        let pskBA = try keyB.shared(net: owner.network, peer: keyA.publicKey)
+
+        let ts = Date(timeIntervalSince1970: 1_750_000_000)
+        let certA = MeshCert(
+            rank: 1,
+            serial: UInt32(ts.timeIntervalSince1970),
+            can: .own,
+            key: keyA.publicKey,
+            by: .zero,
+            name: "tokyo",
+            behind: [MeshPrefix.parse("192.168.10.0/24")!],
+            at: [MeshAddrPort.parse("203.0.113.10:15300")!]
+        )
+        let rawCertA = try owner.sign(cert: certA)
+        let goCertALine = "tsubasa-cert:AQAAAAFoTuGAADzO9Es0czG1Uq-W7St_P6DwdfJFN0GDsZ9QluHvYNSOe4zWvgL3cWoSNK1YVwunsH9jTtYI0UIT5s2VS9UKc68KAAAAAAAAAAAFdG9reW8BBMCoCgAYAQTLAHEKO8QAv-rkGbTfco9s7acStCp_IheaCkKQ48Q5PHLk4NZFBPoXd15Jgs4xRLY-h8yAxPyk5fVAmgmPUENXTySYGHRLBg"
+        let goCertA = try MeshText.parseCert(goCertALine)
+        let certABodyExact = rawCertA.dropLast(64) == goCertA.dropLast(64)
+            && owner.network.verify(label: MeshCert.certLabel, raw: rawCertA, publicKey: owner.network.owner)
+            && owner.network.verify(label: MeshCert.certLabel, raw: goCertA, publicKey: owner.network.owner)
+
+        // Load exact Go-signed CertA to verify Go Map digest d1 & Inside IPv4 bit-for-bit!
+        let mapA = try MeshMap.create(network: owner.network, key: keyA, certs: [goCertA], now: ts)
+        let d1 = mapA.digest.hexString
+        let inA = mapA.inside(keyA.id)?.description ?? ""
+
+        // Verify Swift-signed CertB has bit-exact wire body + valid Ed25519 signature vs Go CertB
+        let mapASwiftB = try MeshMap.create(network: owner.network, key: keyA, certs: [goCertA], now: ts)
+        try mapASwiftB.change(
+            MeshCert(can: .serves, key: keyB.publicKey, name: "osaka", at: [MeshAddrPort.parse("198.51.100.20:15300")!]),
+            now: ts
+        )
+        let goCertBLine = "tsubasa-cert:AQAAAAJoTuGAAAu9kuOWpMHmtdFkKLSG4HvTJ-rB-3P7sn2jbjSEYuGzHqktC1Md5TMiVSYuUjW5z0glupdU4e90mPCBnPMUe29BrHZiki2fsiIFb3Nha2EAAQTGM2QUO8QA5rLheukMkmeHTok6I0WVOLRa2ssvZxBPvn3Er-KrjUgSkwX1akCYwRxWMYG1e7XUACaUDoS5Os8x44QdIKQXAw"
+        let goCertB = try MeshText.parseCert(goCertBLine)
+        let swiftCertB = mapASwiftB.allMessages().first { $0.first == MeshCert.kindCert && $0 != goCertA }
+        let certBMatch = swiftCertB != nil
+            && swiftCertB!.dropLast(64) == goCertB.dropLast(64)
+            && owner.network.verify(label: MeshCert.certLabel, raw: swiftCertB!, publicKey: keyA.publicKey.sign)
+            && owner.network.verify(label: MeshCert.certLabel, raw: goCertB, publicKey: keyA.publicKey.sign)
+
+        // Load exact Go-signed CertB into mapA to verify Go Map digest d2 & InsideB bit-for-bit!
+        _ = try mapA.add(goCertB, now: ts)
+        let d2 = mapA.digest.hexString
+        let inB = mapA.inside(keyB.id)?.description ?? ""
+
+        let spots = mapA.spotsWhereabouts(of: keyB.id, now: ts)
+        let spotPubOK = spots.count == 1
+            && hex(spots[0]) == "ef8a151a380196578acd3856a8c17f15f56779d63d113e3aeaed8fd6ee6e644e"
+            && hex(MeshDHTNode.targetHash(for: spots[0])) == "b3941b66d513264f30a0f66daa4e89aefb805904"
+
+        let mapB = try MeshMap.create(network: owner.network, key: keyB, certs: [goCertA, goCertB], now: ts)
+        let goWord = ConfigParsers.decodeHex("4e42fd60004ef1e9487f14de7d1efd02dece78ad9be41af32f5949bbef123aa2247c622cd6ac34821c6894716c")!
+        let opened = try mapB.foundWhereabouts(of: keyA.id, word: goWord, now: ts)
+        let whereOK = opened.at.count == 1 && opened.at[0].addr.description == "203.0.113.10:15300" && opened.at[0].seen
+
+        let goJoin = "tsubasa-join:7VSln7GsOlEjk1E2KUG4aOhaYOPXskhdgogh3Hppwnn96wz6EnntaEiWCbt9s1esAAAAA6x2YpItn7IijNa-AvdxahI0rVhXC6ewf2NO1gjRQhPmzZVL1QpzrwoEywBxCjvEewyGVvXf4dWpLQtTHeUzIlUmLlI1uc9IJbqXVOHvdJjwgZzzFHtvQQTGM2QUO8Q"
+        let goShare = "tsubasa-share:7VSln7GsOlEjk1E2KUG4aOhaYOPXskhdgogh3Hppwnkoce_OS02d6ZMo5md7cME1AAAABHsMhlb13-HVqS0LUx3lMyJVJi5SNbnPSCW6l1Th73SY8IGc8xR7b0EExjNkFDvE"
+        let jMap = try MeshMap.invited(line: goJoin, key: MeshKey())
+        let sMap = try MeshMap.invited(line: goShare, key: MeshKey())
+
+        let checks: [(String, Bool)] = [
+            ("net", owner.network.lineString == expectedNet),
+            ("idA", keyA.id.hexString == "ac7662922d9fb222"),
+            ("idB", keyB.id.hexString == "7b0c8656f5dfe1d5"),
+            ("psk", pskAB == pskBA && hex(pskAB) == "6fa9853eef00834f06323664f5c9fdf67de3abd86cf86c5b852007aa117e4877"),
+            ("certA", certABodyExact),
+            ("inA", inA == "10.163.252.4"),
+            ("d1", d1 == "f7e9ada1d04128e4"),
+            ("inB", inB == "10.65.86.194"),
+            ("d2", d2 == "09a9835c6a00ba84"),
+            ("certB", certBMatch),
+            ("spotPub", spotPubOK),
+            ("where", whereOK),
+            ("join", jMap.network == owner.network),
+            ("share", sMap.network == owner.network && MeshText.isShare(goShare)),
+        ]
+        let bad = checks.filter { !$0.1 }.map(\.0)
+        if !bad.isEmpty {
+            fputs("    [7A diag] failed=\(bad) net=\(owner.network.lineString) d1=\(d1) inA=\(inA) d2=\(d2) inB=\(inB) spot=\(spots.first.map(hex) ?? "nil")\n", stderr)
+            fputs("    [7A diag] certA=\(MeshText.certLine(rawCertA))\n", stderr)
+        }
+        let allExact = bad.isEmpty
+        check(allExact, "Go v313.05 Mesh golden vectors bit-exact: Owner/Net/Key/PSK/Cert/Inside/Digest/Whereabouts/BEP44/Join/Share")
+    }
+
+    // 7B. Deterministic `settle()` CRDT (order independence, invitation 1-machine race, guest 2-relay cap, cascading revocation + rescue)
+    do {
+        let now = Date(timeIntervalSince1970: 1_750_000_500)
+        let owner = MeshOwner()
+        let kA = MeshKey()
+        let kB = MeshKey()
+        let kC = MeshKey()
+        let kR1 = MeshKey()
+        let kR2 = MeshKey()
+        let kR3 = MeshKey()
+        let certA = try owner.sign(cert: MeshCert(rank: 1, serial: 100, can: .own, key: kA.publicKey, name: "hq", at: [MeshAddrPort.parse("203.0.113.1:15300")!]))
+        let m1 = try MeshMap.create(network: owner.network, key: kA, certs: [certA], now: now)
+        try m1.change(MeshCert(can: .own, key: kB.publicKey, name: "laptop"), now: now)
+        try m1.change(MeshCert(can: .serves, key: kR1.publicKey, name: "r1", at: [MeshAddrPort.parse("203.0.113.11:15300")!]), now: now)
+        try m1.change(MeshCert(can: .serves, key: kR2.publicKey, name: "r2", at: [MeshAddrPort.parse("203.0.113.12:15300")!]), now: now)
+        try m1.change(MeshCert(can: .serves, key: kR3.publicKey, name: "r3", at: [MeshAddrPort.parse("203.0.113.13:15300")!]), now: now)
+
+        // Reverse-order load produces identical digest
+        let msgsForward = m1.allMessages()
+        let m2 = try MeshMap.create(network: owner.network, key: kB, certs: Array(msgsForward.reversed()), now: now)
+        try m2.change(MeshCert(can: .own, key: kC.publicKey, name: "sub"), now: now)
+        for raw in m2.allMessages() { _ = try m1.add(raw, now: now) }
+
+        // Guest only sees granted node + at most 2 lowest-rank relays (`guestRelays = 2`)
+        let kG = MeshKey()
+        try m1.change(MeshCert(can: [], key: kG.publicKey, name: "guest", only: [MeshGrant(of: kA.id, what: ":8096")]), now: now)
+        let relaysVisibleToGuest = [kR1.id, kR2.id, kR3.id].filter { m1.deal(a: kG.id, b: $0) }
+        let guestRelayCapOK = relaysVisibleToGuest.count == 2 && m1.deal(a: kG.id, b: kA.id) && !m1.deal(a: kG.id, b: kC.id)
+
+        // Cascading revocation preview + selective rescue
+        let cascade = m1.with(kB.id).map(\.id)
+        try m1.putOut(kB.id, stay: [kC.id], now: now.addingTimeInterval(10))
+        let revokeOK = cascade == [kC.id]
+            && m1.node(kB.id)?.cert.can.contains(.revoked) == true
+            && m1.node(kC.id)?.cert.can.contains(.revoked) == false
+            && m1.outs(now: now.addingTimeInterval(20))[kB.id] != nil
+
+        check(m1.digest != .zero && guestRelayCapOK && revokeOK, "CRDT settle(): reverse-order convergence, guest 2-relay cap, cascading PutOut with rescue & Outs tombstones")
+    }
+
+    // 7C. BEP 5/43/44 DHT Bencode + Ed25519 signature + reflexive Seen() voting + *.internal DNS + HTTP/1.1 remote mgmt framing
+    do {
+        let signKey = Curve25519.Signing.PrivateKey()
+        let pub = Data(signKey.publicKey.rawRepresentation)
+        let seq: Int64 = 1_750_000_000_000
+        let val = Data("mesh-whereabouts-cipher".utf8)
+        let bv = Bencode.encodeBytes(val)
+        let sig = try signKey.signature(for: Bencode.bep44Signed(seq: seq, bencodedV: bv))
+        let says: [String: Data] = [
+            "k": Bencode.encodeBytes(pub),
+            "sig": Bencode.encodeBytes(sig),
+            "seq": Data("i\(seq)e".utf8),
+            "v": bv,
+        ]
+        let verified = MeshDHTNode.verifyItem(says: says, publicKey: pub)
+        let dhtOK = verified?.value == val && verified?.seq == seq
+            && MeshIP.parse("8.8.8.8")!.isDHTPublicIPv4
+            && !MeshIP.parse("10.0.0.1")!.isDHTPublicIPv4
+            && !MeshIP.parse("100.64.0.1")!.isDHTPublicIPv4
+
+        // `*.internal` DNS synthesis + exit spec parser
+        let exit1 = MeshWireHelpers.parseExitSpec("tokyo.internal")
+        let exit2 = MeshWireHelpers.parseExitSpec("hk>tokyo.internal")
+        let exitOK = exit1?.target == "tokyo" && exit1?.relay == nil && exit2?.target == "tokyo" && exit2?.relay == "hk"
+
+        let dnsResp = PacketDNSInterceptor.buildSyntheticAResponse(
+            for: Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 5, 0x74, 0x6f, 0x6b, 0x79, 0x6f, 8, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c, 0, 0, 1, 0, 1]),
+            ipv4HostOrder: 0x0AA3_FC04,
+            ttl: 30
+        )
+        let (rc, ips) = dnsResp.map { PacketDNSInterceptor.extractARecords(from: $0) } ?? (-1, [])
+        let dnsOK = rc == 0 && ips == [0x0AA3_FC04]
+
+        // HTTP/1.1 chunked + normal response parser
+        let r1 = try MeshHTTPClient.parseResponse(Data("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".utf8))
+        let r2 = try MeshHTTPClient.parseResponse(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n4\r\n:42}\r\n0\r\n\r\n".utf8))
+        let httpOK = r1.statusCode == 200 && r1.bodyString == "{\"ok\":true}" && r2.bodyString == "{\"a\":42}"
+
+        check(dhtOK && exitOK && dnsOK && httpOK, "BEP 5/43/44 DHT verify + public filter, *.internal DNS (TTL=30s), BY>NAME exit parser, HTTP/1.1 remote framing")
+    }
+
+    // 7D. Live 2-Node Swift MeshRuntime (UDP Door + Handshake + TypeMap Gossip + Bidirectional `tsubasa:` HTTP/1.1 + `resetNotGiven=5`)
+    do {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("yamabiko-swift-mesh-live-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let dirA = MeshDir(url: tmpRoot.appendingPathComponent("nodeA"))
+        let dirB = MeshDir(url: tmpRoot.appendingPathComponent("nodeB"))
+
+        let owner = try dirA.found(name: "alpha", can: .own)
+        let mapA = try dirA.open()
+        let rtA = MeshRuntime(
+            dir: dirA,
+            map: mapA,
+            runsName: "yamabiko-test 313.05",
+            findEnabled: false,
+            localKeeperHandler: { method, path, _ in
+                if method == "GET" && path == "/v1/about" {
+                    return (200, Data("{\"program\":\"yamabiko\",\"version\":\"313.05\",\"system\":\"darwin/arm64\",\"began\":\"t1\",\"on_trial\":false}".utf8))
+                }
+                return (404, Data("{\"error\":\"not found\"}".utf8))
+            }
+        )
+        try rtA.start(bindPort: 0)
+        defer { rtA.stop() }
+        // Explicitly open the lazy door for our loopback server node
+        let portA = try rtA.ensureDoorOpen()
+        // Update alpha's `At` with its loopback door port so beta dials it directly!
+        let _ = try rtA.doAsk(MeshAsk(do: "change", who: "alpha", at: ["127.0.0.1:\(portA)"]))
+        let invAns = try rtA.doAsk(MeshAsk(do: "invite", can: "own"))
+        let joinLine = invAns.line ?? ""
+
+        try dirB.join(invitation: joinLine, name: "beta")
+        let mapB = try dirB.open()
+        let rtB = MeshRuntime(dir: dirB, map: mapB, runsName: "yamabiko-test 313.05", findEnabled: false)
+        try rtB.start(bindPort: 0)
+        defer { rtB.stop() }
+
+        let deadline = Date().addingTimeInterval(8.0)
+        var converged = false
+        while Date() < deadline {
+            let snapA = rtA.snapshot()
+            let snapB = rtB.snapshot()
+            if snapB.state == "in"
+                && snapA.nodes.contains(where: { $0.name == "beta" && $0.online })
+                && snapB.nodes.contains(where: { $0.name == "alpha" && $0.online }) {
+                converged = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        var httpRemoteOK = false
+        if converged, let alphaNode = rtB.withMap({ $0.findNode(namedOrID: "alpha") }) {
+            if let resp = try? rtB.remoteRequest(to: alphaNode.id, method: "GET", path: "/v1/about", timeoutSeconds: 5.0),
+               resp.statusCode == 200,
+               let about = try? JSONDecoder().decode(RemoteAbout.self, from: resp.body),
+               about.program == "yamabiko" && about.version == "313.05" {
+                httpRemoteOK = true
+            }
+        }
+        _ = owner
+        if !(converged && httpRemoteOK) {
+            let sA = rtA.snapshot()
+            let sB = rtB.snapshot()
+            fputs("    [7D diag] portA=\(portA) converged=\(converged) httpRemoteOK=\(httpRemoteOK) A.state=\(sA.state) A.nodes=\(sA.nodes.map { "\($0.name):on=\($0.online)" }) B.state=\(sB.state) B.nodes=\(sB.nodes.map { "\($0.name):on=\($0.online)" }) joinLen=\(joinLine.count)\n", stderr)
+        }
+        check(converged && httpRemoteOK, "Live 2-node Swift MeshRuntime: UDP Door join -> TypeMap gossip convergence -> remote HTTP/1.1 /v1/about over `tsubasa:` stream")
+    }
+
+    // 7D2. Live 3-Node Strict 1-Hop `TypeVia` Blind Relay (`alpha` <-> Relay `hub` <-> `beta`, no direct address between alpha & beta)
+    do {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("yamabiko-swift-mesh-via-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let dirR = MeshDir(url: tmpRoot.appendingPathComponent("hub"))
+        let dirA = MeshDir(url: tmpRoot.appendingPathComponent("alpha"))
+        let dirB = MeshDir(url: tmpRoot.appendingPathComponent("beta"))
+
+        _ = try dirR.found(name: "hub", can: .own.union(.serves))
+        let mapR = try dirR.open()
+        let rtR = MeshRuntime(dir: dirR, map: mapR, runsName: "yamabiko-hub 313.05", findEnabled: false)
+        try rtR.start(bindPort: 0)
+        defer { rtR.stop() }
+        let portR = try rtR.ensureDoorOpen()
+        _ = try rtR.doAsk(MeshAsk(do: "change", who: "hub", at: ["127.0.0.1:\(portR)"]))
+
+        let invA = try rtR.doAsk(MeshAsk(do: "invite", can: "own")).line ?? ""
+        let invB = try rtR.doAsk(MeshAsk(do: "invite", can: "own")).line ?? ""
+
+        try dirA.join(invitation: invA, name: "alpha")
+        try dirB.join(invitation: invB, name: "beta")
+        let rtA = MeshRuntime(
+            dir: dirA,
+            map: try dirA.open(),
+            runsName: "yamabiko-a 313.05",
+            findEnabled: false,
+            advertiseSeen: false,
+            localKeeperHandler: { method, path, _ in
+                if method == "GET" && path == "/v1/about" {
+                    return (200, Data("{\"program\":\"yamabiko-via\",\"version\":\"313.05\",\"system\":\"darwin\",\"began\":\"a\",\"on_trial\":false}".utf8))
+                }
+                return (404, Data("{}".utf8))
+            }
+        )
+        let rtB = MeshRuntime(dir: dirB, map: try dirB.open(), runsName: "yamabiko-b 313.05", findEnabled: false, advertiseSeen: false)
+        try rtA.start(bindPort: 0)
+        defer { rtA.stop() }
+        try rtB.start(bindPort: 0)
+        defer { rtB.stop() }
+
+        let viaDeadline = Date().addingTimeInterval(12.0)
+        var viaRelayed = false
+        while Date() < viaDeadline {
+            let snapB = rtB.snapshot()
+            if let alphaPeer = snapB.nodes.first(where: { $0.name == "alpha" }),
+               alphaPeer.online && !alphaPeer.direct && alphaPeer.viaRelay == "hub" {
+                viaRelayed = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+
+        var viaHTTPOK = false
+        var hubForwardedBytes: UInt64 = 0
+        if viaRelayed, let alphaNode = rtB.withMap({ $0.findNode(namedOrID: "alpha") }) {
+            if let resp = try? rtB.remoteRequest(to: alphaNode.id, method: "GET", path: "/v1/about", timeoutSeconds: 6.0),
+               resp.statusCode == 200,
+               let about = try? JSONDecoder().decode(RemoteAbout.self, from: resp.body),
+               about.program == "yamabiko-via" {
+                viaHTTPOK = true
+            }
+            hubForwardedBytes = rtR.snapshot().handedOnBytes
+        }
+        if !(viaRelayed && viaHTTPOK && hubForwardedBytes > 0) {
+            let sR = rtR.snapshot()
+            let sA = rtA.snapshot()
+            let sB = rtB.snapshot()
+            fputs("    [7D2 diag] viaRelayed=\(viaRelayed) viaHTTPOK=\(viaHTTPOK) handed=\(hubForwardedBytes) R.nodes=\(sR.nodes.map { "\($0.name):on=\($0.online):dir=\($0.direct)" }) A.state=\(sA.state) B.state=\(sB.state) B.nodes=\(sB.nodes.map { "\($0.name):on=\($0.online):dir=\($0.direct):via=\($0.viaRelay ?? "")" })\n", stderr)
+        }
+        check(
+            viaRelayed && viaHTTPOK && hubForwardedBytes > 0,
+            "Live 3-node strict 1-hop `TypeVia` blind relay: `beta` <-> `hub` <-> `alpha` HTTP/1.1 over relayed `tsubasa:` (handedOnBytes=\(hubForwardedBytes))"
+        )
+    }
+
+    // 7E. Live Swift MeshRuntime <-> Real Go `v313.05` `third_party/tsubasa` Mesh Server Interop!
+    #if os(macOS)
+    do {
+        let fileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = fileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let tsubasaDir = repoRoot.appendingPathComponent("third_party/tsubasa")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("yamabiko-go-mesh-interop-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let goMain = tmpDir.appendingPathComponent("meshinterop.go")
+        let goCode = """
+        package main
+
+        import (
+            "context"
+            "encoding/json"
+            "fmt"
+            "net"
+            "net/http"
+            "net/netip"
+            "os"
+            "os/signal"
+            "syscall"
+            "time"
+
+            "github.com/AFK-in-RL/tsubasa/mesh"
+            "github.com/AFK-in-RL/tsubasa/relay"
+            "github.com/AFK-in-RL/tsubasa/sizing"
+        )
+
+        func main() {
+            dir := mesh.Dir(os.Args[1])
+            _, err := dir.Found("gosrv", mesh.Own|mesh.Serves, time.Now())
+            if err != nil {
+                panic(err)
+            }
+            udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+            if err != nil {
+                panic(err)
+            }
+            port := udp.LocalAddr().(*net.UDPAddr).Port
+
+            m, err := dir.Open(time.Now())
+            if err != nil {
+                panic(err)
+            }
+            me := m.Node(m.Self())
+            c := me.Cert
+            c.At = []netip.AddrPort{netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))}
+            if err := m.Change(c, nil, time.Now()); err != nil {
+                panic(err)
+            }
+            joinLine, err := m.Invite(mesh.Own, nil, nil, nil, time.Now())
+            if err != nil {
+                panic(err)
+            }
+            _ = dir.Keep(m)
+
+            users := relay.NewUsers()
+            psk := make([]byte, 32)
+            for i := range psk { psk[i] = byte(0x55 + i) }
+            cfg := relay.Config{
+                PSK:        psk,
+                Users:      users,
+                Obfs:       true,
+                ObfsPrefix: "",
+                MaxWire:    1360,
+                Policy:     sizing.Auto,
+                Streams:    true,
+                Reorder:    true,
+            }
+            xm := relay.NewMesh(m, dir.Keep, cfg)
+            xm.Runs = "tsubasa-tun 313.05"
+            mux := http.NewServeMux()
+            mux.HandleFunc("GET /v1/about", func(w http.ResponseWriter, r *http.Request) {
+                w.Header().Set("Content-Type", "application/json")
+                _ = json.NewEncoder(w).Encode(map[string]any{
+                    "program": "tsubasa-tun", "version": "313.05", "system": "darwin/arm64", "began": "go-live", "on_trial": false,
+                })
+            })
+            mux.HandleFunc("GET /v1/map", func(w http.ResponseWriter, r *http.Request) {
+                w.Header().Set("Content-Type", "application/json")
+                _ = json.NewEncoder(w).Encode(xm.State().View())
+            })
+            xm.Keeper = mux
+            cfg.Mesh = xm
+
+            srv := relay.NewServer(udp, udp.LocalAddr().(*net.UDPAddr), cfg)
+            ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+            defer cancel()
+
+            go func() {
+                if err := srv.Run(ctx); err != nil && ctx.Err() == nil {
+                    fmt.Fprintf(os.Stderr, "srv.Run error: %v\\n", err)
+                }
+            }()
+            fmt.Printf("JOIN=%s\\n", joinLine)
+            os.Stdout.Sync()
+            <-ctx.Done()
+        }
+        """
+        try Data(goCode.utf8).write(to: goMain)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        proc.arguments = ["go", "run", goMain.path, tmpDir.appendingPathComponent("gomesh").path]
+        proc.currentDirectoryURL = tsubasaDir
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        let errBuf = OSAllocatedUnfairLock<Data>(initialState: Data())
+        errPipe.fileHandleForReading.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+            } else {
+                errBuf.withLock { $0.append(chunk) }
+            }
+        }
+        let outBuf = OSAllocatedUnfairLock<Data>(initialState: Data())
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+            } else {
+                outBuf.withLock { $0.append(chunk) }
+            }
+        }
+        try proc.run()
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+
+        // Read `JOIN=tsubasa-join:...` line from Go server stdout (non-blocking)
+        var joinLine = ""
+        let startDeadline = Date().addingTimeInterval(20.0)
+        while Date() < startDeadline {
+            let cur = outBuf.withLock { $0 }
+            if let s = String(data: cur, encoding: .utf8),
+               let line = s.components(separatedBy: .newlines).first(where: { $0.hasPrefix("JOIN=") }) {
+                joinLine = String(line.dropFirst("JOIN=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+            if !proc.isRunning { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        var goInteropOK = false
+        var goAboutOK = false
+        var goMapSeesSwift = false
+        var swiftDiagSnap = ""
+        var aboutDiag = ""
+        var mapDiag = ""
+        if !joinLine.isEmpty {
+            let swiftDir = MeshDir(url: tmpDir.appendingPathComponent("swiftmesh"))
+            try swiftDir.join(invitation: joinLine, name: "swift-mac")
+            let swiftMap = try swiftDir.open()
+            let rtSwift = MeshRuntime(dir: swiftDir, map: swiftMap, runsName: "yamabiko-swift 313.05", findEnabled: false)
+            try rtSwift.start(bindPort: 0)
+            defer { rtSwift.stop() }
+
+            let joinDeadline = Date().addingTimeInterval(10.0)
+            while Date() < joinDeadline {
+                let snap = rtSwift.snapshot()
+                if snap.state == "in" && snap.nodes.contains(where: { $0.name == "gosrv" && $0.online }) {
+                    goInteropOK = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            let finalSnap = rtSwift.snapshot()
+            swiftDiagSnap = "state=\(finalSnap.state) nodes=\(finalSnap.nodes.map { "\($0.name):on=\($0.online)" })"
+            if goInteropOK, let goNode = rtSwift.withMap({ $0.findNode(namedOrID: "gosrv") }) {
+                do {
+                    let resp = try rtSwift.remoteRequest(to: goNode.id, method: "GET", path: "/v1/about", timeoutSeconds: 6.0)
+                    aboutDiag = "HTTP \(resp.statusCode) \(resp.bodyString.prefix(120))"
+                    if resp.statusCode == 200,
+                       let about = try? JSONDecoder().decode(RemoteAbout.self, from: resp.body),
+                       about.program == "tsubasa-tun" && about.version == "313.05" {
+                        goAboutOK = true
+                    }
+                } catch {
+                    aboutDiag = "err=\(error)"
+                }
+                do {
+                    let mapResp = try rtSwift.remoteRequest(to: goNode.id, method: "GET", path: "/v1/map", timeoutSeconds: 6.0)
+                    mapDiag = "HTTP \(mapResp.statusCode) len=\(mapResp.body.count)"
+                    if mapResp.statusCode == 200,
+                       mapResp.bodyString.contains("swift-mac") {
+                        goMapSeesSwift = true
+                    }
+                } catch {
+                    mapDiag = "err=\(error)"
+                }
+            }
+        }
+        if !(goInteropOK && goAboutOK && goMapSeesSwift) {
+            let errText = String(data: errBuf.withLock { $0 }, encoding: .utf8) ?? ""
+            fputs("    [7E diag] joinLineEmpty=\(joinLine.isEmpty) goInteropOK=\(goInteropOK) goAboutOK=\(goAboutOK) goMapSeesSwift=\(goMapSeesSwift) swift=[\(swiftDiagSnap)] about=[\(aboutDiag)] map=[\(mapDiag)] stderr=\(errText.prefix(300))\n", stderr)
+        }
+        check(
+            goInteropOK && goAboutOK && goMapSeesSwift,
+            "LIVE Go v313.05 Mesh Server <-> Swift MeshRuntime: `tsubasa-join:` -> Wire v2 Obfs/Cap312/CapPQ -> `TypeMap` admit -> HTTP/1.1 `/v1/about` & `/v1/map` over `tsubasa:`"
+        )
+    }
+    #endif
+}
+
 do {
-    try runGoldenVectorsAndNEON()
-    try runSwiftStripeStreamsAndZeroHzChecks()
-    try runLiveGoInterop()
-    try runHighThroughputAndDataplaneChecks()
-    try runFakeTCPResilienceChecks()
+    let onlyMesh = CommandLine.arguments.contains("--only-mesh")
+    if !onlyMesh {
+        try runGoldenVectorsAndNEON()
+        try runSwiftStripeStreamsAndZeroHzChecks()
+        try runLiveGoInterop()
+        try runHighThroughputAndDataplaneChecks()
+        try runFakeTCPResilienceChecks()
+        try runV313ProtocolAndMeshHooksChecks()
+    }
+    try runV313MeshEngineAndLiveGoInteropChecks()
     if failures > 0 {
         fputs("\nFAILED: \(failures) check(s) failed\n", stderr)
         exit(1)

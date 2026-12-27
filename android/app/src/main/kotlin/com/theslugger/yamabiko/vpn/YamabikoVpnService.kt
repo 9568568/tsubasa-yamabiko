@@ -17,6 +17,9 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.theslugger.tsubasa.crypto.TsubasaCryptoException
+import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
+import com.theslugger.tsubasa.mesh.runtime.MeshRuntime
+import com.theslugger.tsubasa.mesh.runtime.MeshTunRouter
 import com.theslugger.tsubasa.routing.IPv4CIDR
 import com.theslugger.tsubasa.routing.LinkOnlyFilter
 import com.theslugger.tsubasa.routing.PacketDNSInterceptor
@@ -27,6 +30,7 @@ import com.theslugger.tsubasa.transport.TsubasaEngine
 import com.theslugger.tsubasa.transport.TunnelConfig
 import com.theslugger.yamabiko.MainActivity
 import com.theslugger.yamabiko.R
+import com.theslugger.yamabiko.YamabikoApp
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.FileInputStream
@@ -55,9 +59,14 @@ class YamabikoVpnService : VpnService() {
         private const val NOTIF_ID = 1001
 
         const val ACTION_CONNECT = "com.theslugger.yamabiko.ACTION_CONNECT"
+        const val ACTION_CONNECT_MESH = "com.theslugger.yamabiko.ACTION_CONNECT_MESH"
         const val ACTION_DISCONNECT = "com.theslugger.yamabiko.ACTION_DISCONNECT"
         const val EXTRA_CONFIG_JSON = "config_json"
         const val EXTRA_BYPASS_PACKAGES = "bypass_packages"
+        const val EXTRA_MESH_EXIT = "mesh_exit"
+        const val EXTRA_TUN_ADDR = "tun_addr"
+        const val EXTRA_ROUTING_POLICY = "routing_policy"
+        const val EXTRA_ALLOW_HTTP3 = "allow_http3"
 
         private val json = Json { ignoreUnknownKeys = true }
 
@@ -86,6 +95,29 @@ class YamabikoVpnService : VpnService() {
             }
         }
 
+        fun startMesh(
+            context: Context,
+            exitSpec: MeshExitSpec?,
+            tunAddr: String,
+            routingPolicy: String = "rule",
+            allowHTTP3: Boolean = false,
+            bypassPackages: List<String> = emptyList()
+        ) {
+            val intent = Intent(context, YamabikoVpnService::class.java).apply {
+                action = ACTION_CONNECT_MESH
+                putExtra(EXTRA_MESH_EXIT, exitSpec?.wireString.orEmpty())
+                putExtra(EXTRA_TUN_ADDR, tunAddr)
+                putExtra(EXTRA_ROUTING_POLICY, routingPolicy)
+                putExtra(EXTRA_ALLOW_HTTP3, allowHTTP3)
+                putStringArrayListExtra(EXTRA_BYPASS_PACKAGES, ArrayList(bypassPackages))
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
         fun stop(context: Context) {
             val intent = Intent(context, YamabikoVpnService::class.java).apply {
                 action = ACTION_DISCONNECT
@@ -99,8 +131,12 @@ class YamabikoVpnService : VpnService() {
     }
     private val stopping = AtomicBoolean(false)
     private var engine: TsubasaEngine? = null
+    private var meshRouter: MeshTunRouter? = null
     private var dnsInterceptor: PacketDNSInterceptor? = null
     private val refuser6 = Refuser6()
+
+    private val meshRuntime: MeshRuntime?
+        get() = (application as? YamabikoApp)?.mesh
     private var tunFd: ParcelFileDescriptor? = null
     private var readerThread: Thread? = null
     private var writerThread: Thread? = null
@@ -147,6 +183,18 @@ class YamabikoVpnService : VpnService() {
                 val bypassPkgs = intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
                 promoteToForeground("正在连接 ${cfg.name.ifEmpty { cfg.server }}…")
                 serviceExec.execute { startTunnelBlocking(cfg, bypassPkgs) }
+                return START_STICKY
+            }
+            ACTION_CONNECT_MESH -> {
+                val exitRaw = intent.getStringExtra(EXTRA_MESH_EXIT).orEmpty()
+                val exitSpec = if (exitRaw.isBlank()) null else MeshExitSpec.parse(exitRaw)
+                val tunAddr = intent.getStringExtra(EXTRA_TUN_ADDR)?.takeIf { it.isNotBlank() } ?: "10.9.0.42/24"
+                val policy = intent.getStringExtra(EXTRA_ROUTING_POLICY) ?: "rule"
+                val allowH3 = intent.getBooleanExtra(EXTRA_ALLOW_HTTP3, false)
+                val bypassPkgs = intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
+                val label = exitSpec?.displayName ?: "仅网格内网 (直连)"
+                promoteToForeground("正在连接网格 · $label…")
+                serviceExec.execute { startMeshTunnelBlocking(exitSpec, tunAddr, policy, allowH3, bypassPkgs) }
                 return START_STICKY
             }
         }
@@ -228,14 +276,20 @@ class YamabikoVpnService : VpnService() {
                 udpProtector = { sock -> protect(sock) },
                 tcpProtector = { sock -> protect(sock) }
             )
+            val mesh = meshRuntime
+            mesh?.protectAllSockets { sock -> protect(sock) }
+            val selfTunIp4 = SplitRules.parseIPv4HostOrder(cfg.tunAddr.substringBefore('/'))
+            val vdns = SplitRules.virtualDNSIP(cfg.tunAddr)
+            val remoteDNS = cfg.dns.firstOrNull() ?: "1.1.1.1"
+            val hasMesh = mesh?.snapshot()?.hasAnyNetwork == true
 
-            val interceptor: PacketDNSInterceptor? = if (cfg.isRuleMode) {
-                val vdns = SplitRules.virtualDNSIP(cfg.tunAddr)
-                val remoteDNS = cfg.dns.firstOrNull() ?: "1.1.1.1"
+            val interceptor: PacketDNSInterceptor? = if (cfg.isRuleMode || hasMesh) {
                 PacketDNSInterceptor(
                     virtualDNS = vdns,
                     remoteDNS = remoteDNS,
                     suppressHTTPSSVCB = !cfg.allowHTTP3,
+                    strictPrivacyDNS = !cfg.isRuleMode,
+                    meshHostResolver = if (mesh != null) { q -> mesh.resolveInternalHost(q, selfTunIp4) } else null,
                     udpProtector = { sock -> protect(sock) },
                     sendToTunnel = { pkt -> eng.pushPacket(pkt) },
                     deliverToTUN = { pkts -> enqueueToTun(pkts) }
@@ -244,11 +298,24 @@ class YamabikoVpnService : VpnService() {
             dnsInterceptor = interceptor
             val linkOnly = LinkOnlyFilter(cfg.tunAddr)
 
+            val mRouter = if (mesh != null && hasMesh) {
+                MeshTunRouter(
+                    runtime = mesh,
+                    tunMTU = cfg.tunMTU.coerceIn(1200, 1500),
+                    virtualDNSIP = SplitRules.parseIPv4HostOrder(vdns) ?: 0L,
+                    remoteDNSIP = SplitRules.parseIPv4HostOrder(remoteDNS) ?: 0x0101_0101L,
+                    activeExit = null,
+                    deliverToTUN = { pkts -> enqueueToTun(pkts) }
+                )
+            } else null
+            meshRouter = mRouter
+
             eng.start(cfg) { packets ->
                 val delivered = interceptor?.interceptInbound(packets) ?: packets
                 if (delivered.isNotEmpty()) enqueueToTun(delivered)
             }
             engine = eng
+            TunnelRuntime.setMeshOnlyVpn(false)
 
             // 2. Establish Android TUN interface with Rule Mode or Global Mode routing.
             val pfd = buildTunInterface(cfg, ep.host, bypassPackages)
@@ -294,6 +361,9 @@ class YamabikoVpnService : VpnService() {
                             rxPkts += 1L
                             val pkt = buf.copyOf(n)
                             if (interceptor != null && interceptor.interceptOutboundSingle(pkt)) {
+                                continue
+                            }
+                            if (mRouter != null && mRouter.interceptOutbound(pkt)) {
                                 continue
                             }
                             eng.pushPacket(pkt)
@@ -347,6 +417,199 @@ class YamabikoVpnService : VpnService() {
             stopTunnelInternal(uiMsg)
             stopSelf()
         }
+    }
+
+    private fun startMeshTunnelBlocking(
+        exitSpec: MeshExitSpec?,
+        tunAddr: String,
+        routingPolicy: String,
+        allowHTTP3: Boolean,
+        bypassPackages: List<String>
+    ) {
+        stopTunnelInternal(null)
+        stopping.set(false)
+        TunnelRuntime.onStateChanged(VpnState.CONNECTING)
+        try {
+            val mesh = meshRuntime ?: throw IllegalStateException("网格引擎尚未初始化")
+            mesh.start()
+            mesh.protectAllSockets { sock -> protect(sock) }
+            val selfTunIp4 = SplitRules.parseIPv4HostOrder(tunAddr.substringBefore('/'))
+            val vdns = SplitRules.virtualDNSIP(tunAddr)
+            val vdnsIp4 = SplitRules.parseIPv4HostOrder(vdns) ?: 0x0A09_00FEL
+            val remoteDns = "1.1.1.1"
+            val remoteDnsIp4 = SplitRules.parseIPv4HostOrder(remoteDns) ?: 0x0101_0101L
+            val meshOnly = exitSpec == null
+            val isRule = !routingPolicy.equals("global", ignoreCase = true)
+
+            val mRouter = MeshTunRouter(
+                runtime = mesh,
+                tunMTU = 1280,
+                virtualDNSIP = vdnsIp4,
+                remoteDNSIP = remoteDnsIp4,
+                activeExit = exitSpec,
+                deliverToTUN = { pkts -> enqueueToTun(pkts) }
+            )
+            meshRouter = mRouter
+
+            val interceptor = PacketDNSInterceptor(
+                virtualDNS = vdns,
+                remoteDNS = remoteDns,
+                suppressHTTPSSVCB = !allowHTTP3,
+                strictPrivacyDNS = !isRule,
+                meshHostResolver = { q -> mesh.resolveInternalHost(q, selfTunIp4) },
+                meshOnlyMode = meshOnly,
+                udpProtector = { sock -> protect(sock) },
+                sendToTunnel = { pkt -> mRouter.interceptOutbound(pkt) },
+                deliverToTUN = { pkts -> enqueueToTun(pkts) }
+            )
+            dnsInterceptor = interceptor
+            val linkOnly = LinkOnlyFilter(tunAddr)
+
+            val pfd = buildMeshTunInterface(tunAddr, vdns, exitSpec, isRule, bypassPackages, mesh)
+                ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
+            tunFd = pfd
+            mesh.protectAllSockets { sock -> protect(sock) }
+
+            writeQueue.clear()
+            val outStream = FileOutputStream(pfd.fileDescriptor)
+            val inStream = FileInputStream(pfd.fileDescriptor)
+
+            writerThread = Thread({
+                try {
+                    while (!stopping.get()) {
+                        val pkt = writeQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        outStream.write(pkt)
+                    }
+                } catch (_: InterruptedException) {
+                } catch (e: Exception) {
+                    if (!stopping.get()) Log.w(TAG, "Mesh TUN write loop ended: ${e.message}")
+                }
+            }, "yamabiko-mesh-tun-wr").apply {
+                priority = Thread.MAX_PRIORITY - 1
+                start()
+            }
+
+            readerThread = Thread({
+                val buf = ByteArray(4096)
+                try {
+                    while (!stopping.get()) {
+                        val n = inStream.read(buf)
+                        if (n < 0) break
+                        if (n == 0) {
+                            Thread.sleep(1)
+                            continue
+                        }
+                        val version = (buf[0].toInt() ushr 4) and 0x0F
+                        if (!linkOnly.allowOutbound(buf, n)) continue
+                        if (version == 4) {
+                            val pkt = buf.copyOf(n)
+                            if (interceptor.interceptOutboundSingle(pkt)) continue
+                            mRouter.interceptOutbound(pkt)
+                        } else if (version == 6 && !meshOnly) {
+                            refuser6.refuse(buf.copyOf(n), System.nanoTime())?.let { reply ->
+                                enqueueToTun(listOf(reply))
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (!stopping.get()) Log.w(TAG, "Mesh TUN read loop ended: ${e.message}")
+                }
+            }, "yamabiko-mesh-tun-rd").apply {
+                priority = Thread.MAX_PRIORITY - 1
+                start()
+            }
+
+            registerNetworkObserver()
+            TunnelRuntime.setMeshOnlyVpn(meshOnly)
+            val label = exitSpec?.displayName ?: "仅网格内网 (*.internal)"
+            promoteToForeground("网格已连接 · $label")
+            TunnelRuntime.onStateChanged(VpnState.CONNECTED)
+            YamabikoTileService.requestTileRefresh(this)
+        } catch (e: Exception) {
+            Log.e(TAG, "Mesh tunnel start failed", e)
+            stopTunnelInternal(e.message ?: "网格 VPN 启动失败")
+            stopSelf()
+        }
+    }
+
+    private fun buildMeshTunInterface(
+        tunAddr: String,
+        vdns: String,
+        exitSpec: MeshExitSpec?,
+        ruleMode: Boolean,
+        bypassPackages: List<String>,
+        mesh: MeshRuntime
+    ): ParcelFileDescriptor? {
+        val parts = tunAddr.split("/")
+        val tunIP = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "10.9.0.42"
+        val prefixLen = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(8, 30) ?: 24
+        val b = Builder()
+            .setSession("Yamabiko Mesh · ${exitSpec?.displayName ?: "Direct"}")
+            .setBlocking(true)
+            .setMtu(1280)
+            .addAddress(tunIP, prefixLen)
+            .addDnsServer(vdns)
+            .addSearchDomain("internal")
+
+        try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
+
+        val meshPrefixes = mesh.insidePrefixes()
+        if (exitSpec == null) {
+            // Mesh-only mode: route ONLY mesh 10.x.y.z inside IPs, Behind CIDRs, and virtual DNS.
+            try { b.addRoute(vdns, 32) } catch (_: Exception) {}
+            for (p in meshPrefixes) {
+                try { b.addRoute(p.addr.toString(), p.bits) } catch (_: Exception) {}
+            }
+            // Route broad 10.0.0.0/8 minus 10.9.0.0/16? No — add explicit /32s + 10.0.0.0/8 excluded so LAN 10.x stays reachable
+            val tunNetAddr = computeNetworkAddress(tunIP, prefixLen)
+            if (tunNetAddr != null) {
+                try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
+            }
+            return b.establish()
+        }
+
+        // Mesh Exit mode (NAME.internal or BY>NAME.internal): route internet + mesh inside prefixes
+        if (ruleMode && bypassPackages.isNotEmpty()) {
+            for (pkg in bypassPackages) {
+                if (pkg == packageName || pkg.isBlank()) continue
+                try { b.addDisallowedApplication(pkg) } catch (_: Exception) {}
+            }
+        }
+        val baseExcludes = mutableListOf(
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("127.0.0.0")!!, 8),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("10.0.0.0")!!, 8),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("169.254.0.0")!!, 16),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("172.16.0.0")!!, 12),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("192.168.0.0")!!, 16),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("100.64.0.0")!!, 10),
+            IPv4CIDR(SplitRules.parseIPv4HostOrder("224.0.0.0")!!, 4)
+        )
+        val tunNetAddr = computeNetworkAddress(tunIP, prefixLen)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            b.addRoute("0.0.0.0", 0)
+            for (c in baseExcludes) {
+                try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
+            }
+            if (ruleMode) {
+                for (c in SplitRules.bypassCIDRs(maxPrefixLen = 19)) {
+                    try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
+                }
+            }
+        } else {
+            val excl = ArrayList<IPv4CIDR>(baseExcludes)
+            if (ruleMode) excl.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 17))
+            for (c in SplitRules.complementCIDRs(excl)) {
+                try { b.addRoute(c.toInetAddress(), c.prefixLen) } catch (_: Exception) {}
+            }
+        }
+        if (tunNetAddr != null) {
+            try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
+        }
+        for (p in meshPrefixes) {
+            try { b.addRoute(p.addr.toString(), p.bits) } catch (_: Exception) {}
+        }
+        return b.establish()
     }
 
     private fun buildTunInterface(
@@ -422,6 +685,11 @@ class YamabikoVpnService : VpnService() {
 
         for (d in dnsList) {
             try { b.addDnsServer(d.trim()) } catch (_: Exception) {}
+        }
+        val mesh = meshRuntime
+        val hasMesh = mesh?.snapshot()?.hasAnyNetwork == true
+        if (hasMesh) {
+            try { b.addSearchDomain("internal") } catch (_: Exception) {}
         }
 
         // Anti-loop: always exclude Yamabiko itself.
@@ -503,6 +771,12 @@ class YamabikoVpnService : VpnService() {
             Log.i(TAG, "Global mode established (API<33): included=${included.size} complement cidrs (LAN excluded)")
         }
 
+        if (mesh != null && hasMesh) {
+            for (p in mesh.insidePrefixes()) {
+                try { b.addRoute(p.addr.toString(), p.bits) } catch (_: Exception) {}
+            }
+        }
+
         return b.establish()
     }
 
@@ -541,6 +815,8 @@ class YamabikoVpnService : VpnService() {
             if (triggerReconnectIfChanged && prevHandle != -1L && newHandle != -1L && prevHandle != newHandle) {
                 Log.i(TAG, "Active physical network changed ($prevHandle -> $newHandle) -> triggering make-before-break reconnect")
                 engine?.handleNetworkPathChange()
+                meshRuntime?.handleNetworkChange()
+                meshRuntime?.protectAllSockets { sock -> protect(sock) }
             }
         }
 
@@ -600,9 +876,14 @@ class YamabikoVpnService : VpnService() {
         dnsInterceptor = null
         oldInt?.stop()
 
+        val oldRouter = meshRouter
+        meshRouter = null
+        oldRouter?.stop()
+
         val eng = engine
         engine = null
         eng?.stop()
+        TunnelRuntime.setMeshOnlyVpn(false)
 
         val fd = tunFd
         tunFd = null

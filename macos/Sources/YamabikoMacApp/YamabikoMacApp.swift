@@ -5,6 +5,7 @@ import YamabikoShared
 enum MacSection: String, CaseIterable, Identifiable {
     case dashboard = "运行"
     case nodes = "节点"
+    case machines = "机器"
     case settings = "设置"
 
     var id: String { rawValue }
@@ -13,6 +14,7 @@ enum MacSection: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard: return "运行看板"
         case .nodes: return "节点管理"
+        case .machines: return "组网机器"
         case .settings: return "设置"
         }
     }
@@ -21,6 +23,7 @@ enum MacSection: String, CaseIterable, Identifiable {
         switch self {
         case .dashboard: return "speedometer"
         case .nodes: return "point.3.connected.trianglepath.dotted"
+        case .machines: return "server.rack"
         case .settings: return "gearshape"
         }
     }
@@ -91,6 +94,8 @@ struct MacRootView: View {
                         MacDashboardView(switchToNodes: { selection = .nodes })
                     case .nodes:
                         MacNodesView()
+                    case .machines:
+                        MacMachinesView()
                     case .settings:
                         MacSettingsView()
                     }
@@ -136,6 +141,15 @@ struct MacRootView: View {
         }
         .onDisappear {
             state.setMainWindowVisible(false)
+        }
+        .onOpenURL { url in
+            state.handleIncomingMeshURL(url)
+            selection = .machines
+        }
+        .onChange(of: state.pendingMeshJoinLine) { _, newLine in
+            if newLine != nil {
+                selection = .machines
+            }
         }
     }
 

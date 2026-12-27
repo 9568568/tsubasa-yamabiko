@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Localhost-only Go tsubasa test server (312.25-yamabiko / Wire Protocol v2)
+// Localhost-only Go tsubasa test server (313.05-yamabiko / Wire Protocol v2)
 // used by Swift, Kotlin, and Rust TsubasaCore live interop suites.
 package main
 

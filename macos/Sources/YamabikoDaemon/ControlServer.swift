@@ -38,6 +38,52 @@ struct DaemonNodesCheckResponse: Codable {
     var results: [NodeProbeResult]
 }
 
+struct DaemonMeshNewRequest: Codable {
+    var name: String
+}
+
+struct DaemonMeshNewResponse: Codable {
+    var ok: Bool
+    var key: String
+    var status: MeshStatusSnapshot
+}
+
+struct DaemonMeshJoinRequest: Codable {
+    var line: String
+    var name: String
+}
+
+struct DaemonMeshLeaveRequest: Codable {
+    var sharedID: String?
+}
+
+struct DaemonMeshExitRequest: Codable {
+    var exit: String
+}
+
+struct DaemonMeshFindRequest: Codable {
+    var enabled: Bool
+}
+
+struct DaemonMeshAskResponse: Codable {
+    var ok: Bool
+    var answer: MeshAnswer
+    var status: MeshStatusSnapshot
+}
+
+struct DaemonMeshRemoteRequest: Codable {
+    var node: String
+    var action: String
+    var settings: [String: String?]?
+}
+
+struct DaemonMeshRemoteResponse: Codable {
+    var ok: Bool
+    var inspect: RemoteNodeInspectSnapshot?
+    var trial: RemoteTrialResult?
+    var error: String?
+}
+
 struct DaemonStatusResponse: Codable {
     var ok: Bool
     var running: Bool
@@ -57,9 +103,11 @@ final class DaemonController: @unchecked Sendable {
     private let utunQueue = DispatchQueue(label: "com.yamabiko.daemon.utun", qos: .userInitiated)
     private let opQueue = DispatchQueue(label: "com.yamabiko.daemon.ops", qos: .userInitiated)
     private let pathQueue = DispatchQueue(label: "com.yamabiko.daemon.path", qos: .utility)
+    private var mesh: MeshManager!
 
     private struct State {
         var running: Bool = false
+        var meshOnlyUTUN: Bool = false
         var mode: String = "proxy"
         var routingPolicy: String = "rule"
         var utun: UTUNDevice?
@@ -75,6 +123,42 @@ final class DaemonController: @unchecked Sendable {
         var httpPort: UInt16 = 1081
     }
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
+
+    init() {
+        UTUNDevice.cleanupStaleInternalResolver()
+        let meshRoot: URL
+        if geteuid() == 0 {
+            meshRoot = URL(fileURLWithPath: "/Library/Application Support/Yamabiko", isDirectory: true)
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            meshRoot = appSupport.appendingPathComponent("Yamabiko", isDirectory: true)
+        }
+        self.mesh = MeshManager(
+            rootURL: meshRoot,
+            runsName: "yamabiko 313.05",
+            bindInterfaceIndex: { UTUNDevice.physicalInterfaceIndex() },
+            onChanged: { [weak self] in
+                self?.opQueue.async {
+                    self?.syncMeshAdapterLocked()
+                }
+            }
+        )
+        self.mesh.loadAndStart()
+        if self.mesh.isActive {
+            self.opQueue.async { [weak self] in
+                self?.syncMeshAdapterLocked()
+            }
+        }
+    }
+
+    func shutdown() {
+        opQueue.sync {
+            disconnectLocked(keepMeshUTUN: false)
+            mesh.stop()
+            UTUNDevice.cleanupStaleInternalResolver()
+        }
+    }
 
     func connect(_ req: DaemonConnectRequest) throws {
         try ControlInputValidator.validateConnectRequest(req)
@@ -119,7 +203,9 @@ final class DaemonController: @unchecked Sendable {
                         remaining = filtered
                     }
                     guard !remaining.isEmpty else { return }
-                    let forward = interceptor?.interceptOutbound(remaining) ?? remaining
+                    let afterMesh = self.mesh.interceptTUNOutbound(remaining)
+                    guard !afterMesh.isEmpty else { return }
+                    let forward = interceptor?.interceptOutbound(afterMesh) ?? afterMesh
                     if !forward.isEmpty {
                         self.engine.pushPackets(forward)
                     }
@@ -127,7 +213,8 @@ final class DaemonController: @unchecked Sendable {
             )
 
             do {
-                let interceptor: PacketDNSInterceptor? = (wantGlobal && ruleMode)
+                let needDNSInterceptor = (wantGlobal && ruleMode) || mesh.isActive
+                let interceptor: PacketDNSInterceptor? = needDNSInterceptor
                     ? makeDNSInterceptor(
                         utun: utun,
                         dnsServers: req.tunnel.dns,
@@ -156,10 +243,14 @@ final class DaemonController: @unchecked Sendable {
                         ruleMode: ruleMode,
                         strictPrivacyDNS: strictPrivacyDNS,
                         streamsAvailable: { [weak self] in
-                            self?.engine.streamsAvailable ?? false
+                            guard let self else { return false }
+                            return self.engine.streamsAvailable || !self.mesh.statusSnapshot().activeExit.isEmpty
                         },
                         openStream: { [weak self] addr in
                             guard let self else { throw StreamError.closed }
+                            if !self.mesh.statusSnapshot().activeExit.isEmpty {
+                                return try self.mesh.openExitStream(addr: addr)
+                            }
                             return try self.engine.openStream(addr: addr)
                         }
                     )
@@ -181,6 +272,7 @@ final class DaemonController: @unchecked Sendable {
 
                 stateLock.withLock { st in
                     st.running = true
+                    st.meshOnlyUTUN = false
                     st.mode = wantGlobal ? "tun" : "proxy"
                     st.routingPolicy = ruleMode ? "rule" : "global"
                     st.utun = utun
@@ -191,6 +283,7 @@ final class DaemonController: @unchecked Sendable {
                     st.socksPort = socks
                     st.httpPort = http
                 }
+                syncMeshAdapterLocked()
                 startPathMonitorLocked()
             } catch {
                 let oldInt = stateLock.withLock { st -> PacketDNSInterceptor? in
@@ -209,16 +302,17 @@ final class DaemonController: @unchecked Sendable {
 
     func disconnect() {
         opQueue.sync {
-            disconnectLocked()
+            disconnectLocked(keepMeshUTUN: true)
         }
     }
 
-    private func disconnectLocked() {
+    private func disconnectLocked(keepMeshUTUN: Bool = false) {
         let (utun, oldInt, oldMon) = stateLock.withLock { st -> (UTUNDevice?, PacketDNSInterceptor?, NWPathMonitor?) in
             let u = st.utun
             let i = st.dnsInterceptor
             let m = st.pathMonitor
             st.running = false
+            st.meshOnlyUTUN = false
             st.utun = nil
             st.dnsInterceptor = nil
             st.pathMonitor = nil
@@ -227,10 +321,173 @@ final class DaemonController: @unchecked Sendable {
         }
         oldMon?.cancel()
         oldInt?.stop()
+        mesh.detachTUN()
         proxy.stop()
         engine.stop()
         FakeTCPTransport.cleanupAllActive()
         utun?.close()
+        if keepMeshUTUN && mesh.isActive {
+            syncMeshAdapterLocked()
+        }
+    }
+
+    /// Synchronizes Mesh inside routes (`10.a.b.c/32` + `Behind`), `/etc/resolver/internal`,
+    /// and a lightweight Mesh-only `utun` when Mesh is active with no single-node VPN running.
+    private func syncMeshAdapterLocked() {
+        let snap = mesh.statusSnapshot()
+        let active = mesh.isActive
+        let (running, existingUTUN, existingDNS) = stateLock.withLock { ($0.running, $0.utun, $0.dnsInterceptor) }
+
+        guard active else {
+            mesh.detachTUN()
+            if !running, let utun = existingUTUN {
+                let (oldInt, oldMon) = stateLock.withLock { st -> (PacketDNSInterceptor?, NWPathMonitor?) in
+                    let i = st.dnsInterceptor
+                    let m = st.pathMonitor
+                    st.utun = nil
+                    st.meshOnlyUTUN = false
+                    st.dnsInterceptor = nil
+                    st.pathMonitor = nil
+                    return (i, m)
+                }
+                oldMon?.cancel()
+                oldInt?.stop()
+                utun.close()
+            } else {
+                existingUTUN?.setMeshRoutes([])
+                existingUTUN?.setInternalResolver(dnsIP: nil)
+            }
+            return
+        }
+
+        if let utun = existingUTUN {
+            let vdns = SplitRules.virtualDNSIP(for: "\(utun.tunIP)/\(utun.prefixLen)")
+            if existingDNS == nil {
+                let interceptor = makeDNSInterceptor(utun: utun, dnsServers: ["1.1.1.1", "8.8.8.8"])
+                stateLock.withLock { $0.dnsInterceptor = interceptor }
+            }
+            mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280) { pkts in
+                utun.writeIPv4Packets(pkts)
+            }
+            utun.setMeshRoutes(snap.insideCIDRs)
+            utun.setInternalResolver(dnsIP: vdns)
+            return
+        }
+
+        // Bring up a lightweight Mesh-only utun when running privileged (root LaunchDaemon).
+        guard geteuid() == 0 else { return }
+        let meshTunCIDR = "10.9.0.2/24"
+        if let utun = try? UTUNDevice(
+            tunAddrCIDR: meshTunCIDR,
+            mtu: 1280,
+            queue: utunQueue,
+            onIPv4Packet: { [weak self] pkts in
+                guard let self else { return }
+                let afterMesh = self.mesh.interceptTUNOutbound(pkts)
+                if !afterMesh.isEmpty {
+                    let interceptor = self.stateLock.withLock { $0.dnsInterceptor }
+                    _ = interceptor?.interceptOutbound(afterMesh)
+                }
+            }
+        ) {
+            let vdns = SplitRules.virtualDNSIP(for: meshTunCIDR)
+            let interceptor = makeDNSInterceptor(utun: utun, dnsServers: ["1.1.1.1", "8.8.8.8"])
+            stateLock.withLock { st in
+                st.utun = utun
+                st.meshOnlyUTUN = true
+                st.dnsInterceptor = interceptor
+            }
+            mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280) { pkts in
+                utun.writeIPv4Packets(pkts)
+            }
+            utun.setMeshRoutes(snap.insideCIDRs)
+            utun.setInternalResolver(dnsIP: vdns)
+            startPathMonitorLocked()
+        }
+    }
+
+    // MARK: - Mesh Control Endpoints
+
+    func meshStatus() -> MeshStatusSnapshot {
+        mesh.statusSnapshot()
+    }
+
+    func meshNew(name: String) throws -> DaemonMeshNewResponse {
+        try opQueue.sync {
+            let ownerKey = try mesh.createNetwork(name: name)
+            syncMeshAdapterLocked()
+            return DaemonMeshNewResponse(ok: true, key: ownerKey, status: mesh.statusSnapshot())
+        }
+    }
+
+    func meshJoin(line: String, name: String) throws -> MeshStatusSnapshot {
+        try opQueue.sync {
+            try mesh.join(line: line, name: name)
+            syncMeshAdapterLocked()
+            return mesh.statusSnapshot()
+        }
+    }
+
+    func meshLeave(sharedID: String?) throws -> MeshStatusSnapshot {
+        try opQueue.sync {
+            try mesh.leave(sharedID: sharedID)
+            syncMeshAdapterLocked()
+            return mesh.statusSnapshot()
+        }
+    }
+
+    func meshAsk(_ ask: MeshAsk) throws -> DaemonMeshAskResponse {
+        try opQueue.sync {
+            let ans = try mesh.doAsk(ask)
+            syncMeshAdapterLocked()
+            return DaemonMeshAskResponse(ok: true, answer: ans, status: mesh.statusSnapshot())
+        }
+    }
+
+    func meshSetExit(_ exitSpec: String) throws -> MeshStatusSnapshot {
+        try opQueue.sync {
+            try mesh.selectExit(exitSpec)
+            syncMeshAdapterLocked()
+            return mesh.statusSnapshot()
+        }
+    }
+
+    func meshSetFind(_ enabled: Bool) -> MeshStatusSnapshot {
+        opQueue.sync {
+            mesh.setFindEnabled(enabled)
+            return mesh.statusSnapshot()
+        }
+    }
+
+    func meshRemote(_ req: DaemonMeshRemoteRequest) -> DaemonMeshRemoteResponse {
+        switch req.action.lowercased() {
+        case "inspect":
+            let snap = mesh.inspectRemoteNode(nameOrID: req.node)
+            return DaemonMeshRemoteResponse(ok: snap.error == nil, inspect: snap, error: snap.error)
+        case "update":
+            do {
+                let res = try mesh.triggerRemoteUpdate(nameOrID: req.node)
+                return DaemonMeshRemoteResponse(ok: true, trial: res)
+            } catch {
+                return DaemonMeshRemoteResponse(ok: false, error: error.localizedDescription)
+            }
+        case "set":
+            do {
+                let res = try mesh.applyRemoteSettings(nameOrID: req.node, changes: req.settings ?? [:])
+                return DaemonMeshRemoteResponse(ok: true, trial: res)
+            } catch {
+                return DaemonMeshRemoteResponse(ok: false, error: error.localizedDescription)
+            }
+        case "restart":
+            do {
+                try mesh.triggerRemoteRestart(nameOrID: req.node)
+                return DaemonMeshRemoteResponse(ok: true)
+            } catch {
+                return DaemonMeshRemoteResponse(ok: false, error: error.localizedDescription)
+            }
+        default:
+            return DaemonMeshRemoteResponse(ok: false, error: "unsupported remote action: \(req.action)")
+        }
     }
 
     private func startPathMonitorLocked() {
@@ -250,19 +507,22 @@ final class DaemonController: @unchecked Sendable {
                 .map { "\($0.name):\($0.type)" }
                 .joined(separator: ",")
             let sig = "\(path.status)|\(physIfaces)"
-            let changed: (Bool, UTUNDevice?, String, [String], [String]) = self.stateLock.withLock { st in
-                guard st.running else { return (false, nil, "", [], []) }
+            let changed: (Bool, UTUNDevice?, String, [String], [String], Bool) = self.stateLock.withLock { st in
+                guard st.running || st.meshOnlyUTUN else { return (false, nil, "", [], [], false) }
                 let prevSig = st.lastPhysicalSignature
                 st.lastPhysicalSignature = sig
                 let didChange = !prevSig.isEmpty && prevSig != sig && path.status == .satisfied
-                return (didChange, st.utun, st.activeServerHost, st.activeAlsoHosts, st.activeDNS)
+                return (didChange, st.utun, st.activeServerHost, st.activeAlsoHosts, st.activeDNS, st.running)
             }
             guard changed.0 else { return }
             // Refresh TUN physical gateway bypass routes if router changed (e.g. Wi-Fi <-> iPhone Hotspot)
             self.opQueue.async {
-                changed.1?.refreshPhysicalGatewayIfNeeded(serverHost: changed.2, alsoHosts: changed.3, dnsServers: changed.4)
-                FakeTCPTransport.schedulePostTUNPFRearmBurst()
-                self.engine.handleNetworkPathChange()
+                if changed.5 {
+                    changed.1?.refreshPhysicalGatewayIfNeeded(serverHost: changed.2, alsoHosts: changed.3, dnsServers: changed.4)
+                    FakeTCPTransport.schedulePostTUNPFRearmBurst()
+                    self.engine.handleNetworkPathChange()
+                }
+                self.mesh.handleNetworkPathChange()
             }
         }
         stateLock.withLock { $0.pathMonitor = monitor }
@@ -370,6 +630,9 @@ final class DaemonController: @unchecked Sendable {
             remoteDNS: remoteDNS,
             strictPrivacyDNS: strictPrivacyDNS,
             suppressHTTPSSVCB: !allowHTTP3,
+            internalResolver: { [weak self] qname in
+                self?.mesh.resolveInternalIPv4(qname)
+            },
             sendToTunnel: { [weak self] pkt in
                 self?.engine.pushPackets([pkt])
             },
@@ -428,6 +691,22 @@ enum ControlInputValidator {
         let firstOctet = (ipHost >> 24) & 0xFF
         guard firstOctet != 0 && firstOctet != 127 && firstOctet < 224 else { return false }
         return true
+    }
+
+    static func isValidMeshRouteCIDR(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 18, !raw.hasPrefix("-") else { return false }
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let ipStr = String(parts[0])
+        let prefStr = String(parts[1])
+        guard isValidIPv4(ipStr), !prefStr.isEmpty,
+              prefStr.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+              let pref = Int(prefStr), pref >= 8 && pref <= 32 else {
+            return false
+        }
+        guard let ipHost = SplitRules.parseIPv4HostOrder(ipStr) else { return false }
+        let firstOctet = (ipHost >> 24) & 0xFF
+        return firstOctet != 0 && firstOctet != 127 && firstOctet < 224
     }
 
     static func isValidHost(_ raw: String) -> Bool {
@@ -912,6 +1191,88 @@ final class ControlHTTPServer: @unchecked Sendable {
                 let resp = DaemonNodesCheckResponse(ok: true, results: results)
                 if let data = try? encoder.encode(resp) {
                     sendJSON(fd, status: 200, body: data)
+                }
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("GET", "/mesh"):
+            if let data = try? encoder.encode(controller.meshStatus()) {
+                sendJSON(fd, status: 200, body: data)
+            }
+
+        case ("POST", "/mesh/new"):
+            do {
+                let req = try decoder.decode(DaemonMeshNewRequest.self, from: body)
+                let resp = try controller.meshNew(name: req.name)
+                if let data = try? encoder.encode(resp) {
+                    sendJSON(fd, status: 200, body: data)
+                }
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/mesh/join"):
+            do {
+                let req = try decoder.decode(DaemonMeshJoinRequest.self, from: body)
+                let snap = try controller.meshJoin(line: req.line, name: req.name)
+                if let data = try? encoder.encode(snap) {
+                    sendJSON(fd, status: 200, body: data)
+                }
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/mesh/leave"):
+            do {
+                let req = (try? decoder.decode(DaemonMeshLeaveRequest.self, from: body)) ?? DaemonMeshLeaveRequest(sharedID: nil)
+                let snap = try controller.meshLeave(sharedID: req.sharedID)
+                if let data = try? encoder.encode(snap) {
+                    sendJSON(fd, status: 200, body: data)
+                }
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/mesh/ask"):
+            do {
+                let ask = try decoder.decode(MeshAsk.self, from: body)
+                let resp = try controller.meshAsk(ask)
+                if let data = try? encoder.encode(resp) {
+                    sendJSON(fd, status: 200, body: data)
+                }
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/mesh/exit"):
+            do {
+                let req = try decoder.decode(DaemonMeshExitRequest.self, from: body)
+                let snap = try controller.meshSetExit(req.exit)
+                if let data = try? encoder.encode(snap) {
+                    sendJSON(fd, status: 200, body: data)
+                }
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/mesh/find"):
+            do {
+                let req = try decoder.decode(DaemonMeshFindRequest.self, from: body)
+                let snap = controller.meshSetFind(req.enabled)
+                if let data = try? encoder.encode(snap) {
+                    sendJSON(fd, status: 200, body: data)
+                }
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/mesh/remote"):
+            do {
+                let req = try decoder.decode(DaemonMeshRemoteRequest.self, from: body)
+                let resp = controller.meshRemote(req)
+                if let data = try? encoder.encode(resp) {
+                    sendJSON(fd, status: resp.ok ? 200 : 400, body: data)
                 }
             } catch {
                 sendError(fd, status: 400, message: error.localizedDescription)

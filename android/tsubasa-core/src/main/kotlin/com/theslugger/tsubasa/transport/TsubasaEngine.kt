@@ -25,6 +25,8 @@ import com.theslugger.tsubasa.stream.StreamConn
 import com.theslugger.tsubasa.stream.StreamException
 import com.theslugger.tsubasa.stream.StreamPathDescriptor
 import com.theslugger.tsubasa.stream.StreamStats
+import com.theslugger.tsubasa.stream.StreamWireCodec
+import com.theslugger.tsubasa.stream.StreamWireConstants
 import com.theslugger.tsubasa.stream.TsubasaStream
 import com.theslugger.tsubasa.wire.DropWindow
 import com.theslugger.tsubasa.wire.FrameCodec
@@ -60,12 +62,17 @@ class TsubasaEngine(
     private val tcpProtector: ((Socket) -> Boolean)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.3.2-kotlin"
+        const val ENGINE_VERSION = "3.4.0-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
         private const val STREAM_IDLE_SECONDS = 120.0
+        private const val STREAM_IDLE_WAITS_SECONDS = 24.0 * 3600.0 // 24h under CapWaits (bit 18)
         private const val STREAM_KEEPALIVE_SECONDS = 20.0
         private const val LOOK_HOP_DEFAULT_SECONDS = 900.0 // 15m default under look (`relay.go:3682`)
         private const val PACKETS_OPEN_NANOS = 120_000_000_000L // 2m (`rest.go:93`)
+        // P2 Android memory hardening (#342): tighter per-session windows so low-RAM Android devices never OOM under 35% loss
+        internal const val ANDROID_STREAM_WINDOW: Long = 4L shl 20   // 4 MiB
+        internal const val ANDROID_CONN_WINDOW: Long = 16L shl 20    // 16 MiB
+        internal const val ANDROID_SEND_BUFFER: Int = 4 shl 20       // 4 MiB
 
         internal fun findUnsupportedVersion(t: Throwable?): TsubasaCryptoException.UnsupportedVersion? {
             var cur = t
@@ -199,10 +206,28 @@ class TsubasaEngine(
         val parsedAlso = cfg.also.mapNotNull { ServerEndpoint.parseWithDefaultPort(it, ep.port) }
             .filter { it != ep }
             .distinct()
+        val rawMode = cfg.transport.lowercase()
+        val mode = when (rawMode) {
+            "faketcp" -> {
+                logger.log("notice: non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> falling back to TCP/TLS${if (lookMode.isNotEmpty()) " (-look tls)" else ""}")
+                "tcp"
+            }
+            "faketcp-auto" -> {
+                logger.log("notice: non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> falling back to auto (UDP + TCP/TLS)")
+                "auto"
+            }
+            else -> rawMode
+        }
         val wireShaper: WireShaper? = when {
             lookMode == "quic" -> MimicDataShaper(key, client = true)
             lookMode == "tls" -> null
-            cfg.obfsEnabled -> Obfuscator(key, ObfsMode.fromWireName(cfg.obfsPrefix))
+            cfg.obfsEnabled -> {
+                val resolvedMode = ObfsMode.wireAdaptive(cfg.obfsPrefix, "udp")
+                if (cfg.obfsPrefix.equals("tls", ignoreCase = true) && (mode == "udp" || mode == "auto")) {
+                    logger.log("obfs: wire-adaptive mode mapping obfs=tls to plain random stream over UDP")
+                }
+                Obfuscator(key, resolvedMode)
+            }
             else -> null
         }
 
@@ -251,22 +276,10 @@ class TsubasaEngine(
             streamAnswers = 0L
         }
 
-        val rawMode = cfg.transport.lowercase()
-        val mode = when (rawMode) {
-            "faketcp" -> {
-                logger.log("notice: non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> falling back to TCP/TLS${if (lookMode.isNotEmpty()) " (-look tls)" else ""}")
-                "tcp"
-            }
-            "faketcp-auto" -> {
-                logger.log("notice: non-root Android VpnService lacks CAP_NET_RAW for Fake-TCP -> falling back to auto (UDP + TCP/TLS)")
-                "auto"
-            }
-            else -> rawMode
-        }
         if (lookMode == "tls" && mode == "udp") {
             throw TsubasaEngineException("look=tls 仅适用于 TCP 流传输；UDP 请使用 look=quic")
         }
-        val disguiseDesc = if (lookMode.isNotEmpty()) "look=$lookMode($effectiveLookName)" else "obfs=${if (cfg.obfsEnabled) cfg.obfsPrefix else "off"}"
+        val disguiseDesc = if (lookMode.isNotEmpty()) "look=$lookMode($effectiveLookName)" else "obfs=${if (cfg.obfsEnabled) cfg.obfsPrefix.ifEmpty { "auto" } else "off"}"
         logger.log("--- connecting ${cfg.server} (transport=$mode $disguiseDesc pq=${cfg.pqEnabled} hop=${cfg.portHop} paths=${cfg.paths} mtu=${cfg.tunMTU} engine=$ENGINE_VERSION wire=v2) ---")
 
         try {
@@ -368,6 +381,34 @@ class TsubasaEngine(
             link?.hasCapability(TsubasaCrypto.CAP_BACK) == true
         }
 
+    /** Reports whether the active session negotiated `CapAlong` streaming FEC (bit 17). */
+    val capAlongNegotiated: Boolean
+        get() = stateLock.withLock {
+            if (!running || stopping) return@withLock false
+            link?.usesAlong == true
+        }
+
+    /** Reports whether the active session negotiated `CapWaits` 24h sleep persistence (bit 18). */
+    val capWaitsNegotiated: Boolean
+        get() = stateLock.withLock {
+            if (!running || stopping) return@withLock false
+            link?.hasCapability(TsubasaCrypto.CAP_WAITS) == true
+        }
+
+    /** Reports whether the active session negotiated `CapDatagramPacket` (bit 19). */
+    val capDatagramPacketNegotiated: Boolean
+        get() = stateLock.withLock {
+            if (!running || stopping) return@withLock false
+            link?.hasCapability(TsubasaCrypto.CAP_DATAGRAM_PACKET) == true
+        }
+
+    /** Reports whether the active session negotiated `CapProbed` PMTU discovery (bit 21). */
+    val capProbedNegotiated: Boolean
+        get() = stateLock.withLock {
+            if (!running || stopping) return@withLock false
+            link?.hasCapability(TsubasaCrypto.CAP_PROBED) == true
+        }
+
     /** Forces all `CapBack` flows into retired/resting state immediately (for testing 0-RTT resume). */
     internal fun endFlowsForTest(): Boolean {
         val wire = stateLock.withLock { (transport as? ActiveTransport.Udp)?.wire } ?: return false
@@ -456,6 +497,11 @@ class TsubasaEngine(
         if (!running || stopping) false else (link?.hasCapability(cap) == true)
     }
 
+    private fun currentLinkOwedBytes(): Int = stateLock.withLock {
+        if (!running || stopping || transport !is ActiveTransport.Udp) 0
+        else link?.owedBytes() ?: 0
+    }
+
     private fun currentLinkReportNow(path: Int, again: Boolean) {
         val lk = stateLock.withLock {
             if (!running || stopping || transport !is ActiveTransport.Udp) null else link
@@ -496,6 +542,17 @@ class TsubasaEngine(
         } else {
             STREAM_KEEPALIVE_SECONDS
         }
+        val idleSec = if (lk.hasCapability(TsubasaCrypto.CAP_WAITS)) {
+            STREAM_IDLE_WAITS_SECONDS
+        } else {
+            STREAM_IDLE_SECONDS
+        }
+        val directDgSender: ((Long, ByteArray) -> Boolean)? =
+            if (lk.hasCapability(TsubasaCrypto.CAP_DATAGRAM_PACKET)) {
+                { sid, payload -> sendTunnelDatagramPacket(token, sid, payload) }
+            } else {
+                null
+            }
         val candidate = StreamConn(
             StreamConfig(
                 sendOnPath = { pathId, pkt, filler -> sendStreamPacket(token, pathId, pkt, filler) },
@@ -506,14 +563,17 @@ class TsubasaEngine(
                 reportingOnPath = { pathId, again -> currentLinkReportNow(pathId, again) },
                 reads312 = { currentLinkHasCap(TsubasaCrypto.CAP_312) },
                 reads310 = { currentLinkHasCap(TsubasaCrypto.CAP_310) },
+                owedBytes = { currentLinkOwedBytes() },
+                sendDatagramPacket = directDgSender,
                 overhead = lk.streamOverhead(),
-                streamWindow = StreamConfig.PROTOCOL_INITIAL_STREAM_WINDOW,
-                connWindow = StreamConfig.PROTOCOL_INITIAL_CONN_WINDOW,
-                sendBuffer = StreamConfig.DEFAULT_SEND_BUFFER,
+                streamWindow = ANDROID_STREAM_WINDOW,
+                connWindow = ANDROID_CONN_WINDOW,
+                sendBuffer = ANDROID_SEND_BUFFER,
                 initialRTTSeconds = initRTT,
                 initialMSS = if (initMSS > 0) initMSS else 1200,
-                idleTimeoutSeconds = STREAM_IDLE_SECONDS,
+                idleTimeoutSeconds = idleSec,
                 keepaliveSeconds = streamKaSec,
+                acceptPeerStreams = false,
                 log = { msg -> logger.log(msg) }
             )
         )
@@ -632,6 +692,38 @@ class TsubasaEngine(
             sent += 1
         }
         return sent == pkts.size
+    }
+
+    /**
+     * `CapDatagramPacket` (bit 19) fast-path sender (`v313_proto_spec.md` §5.2):
+     * sends `0x01 | token u32 BE | stream_id uvarint | payload` as an ordinary tunnel DATA/FRAG/SOURCE
+     * packet bypassing stream congestion window, silently dropping oversized QUIC PMTU probes (>1200B).
+     */
+    private fun sendTunnelDatagramPacket(token: Long, streamId: Long, payload: ByteArray): Boolean {
+        val now = System.nanoTime()
+        val snap = stateLock.withLock {
+            if (!running || stopping || transport !is ActiveTransport.Udp) return@withLock null
+            val lk = link ?: return@withLock null
+            val wakeWire = noteOutboundTXLocked(now, payload.size.toLong())
+            Triple(lk, transport as ActiveTransport.Udp, wakeWire)
+        } ?: return false
+        snap.third?.setIdle(false)
+        val lk = snap.first
+        if (StreamWireCodec.isQuicTooLong(payload) { lk.whole(it) }) {
+            // Drop oversized QUIC PMTU probes silently so the app shrinks its probe instead of fragmenting.
+            return true
+        }
+        val encoded = StreamWireCodec.encodeDatagramPacket(token, streamId, payload)
+        val wires = try {
+            lk.encode(encoded)
+        } catch (_: Exception) {
+            return false
+        }
+        var ok = true
+        for (w in wires) {
+            if (!snap.second.wire.send(w)) ok = false
+        }
+        return ok
     }
 
     fun pushPacket(pkt: ByteArray) {
@@ -857,7 +949,9 @@ class TsubasaEngine(
             shaper = wireShaper,
             look = cfg.look,
             lookName = effectiveLookName,
+            hello = cfg.hello,
             pqEnabled = cfg.pqEnabled,
+            fecEnabled = cfg.fecEnabled,
             allowCapBack = true,
             flowOverMs = flowOverMsOverride,
             extraEndpoints = extras,
@@ -894,6 +988,7 @@ class TsubasaEngine(
         lk.onReport { wakeStreamConn() }
         if (prevLink != null) {
             lk.inheritRate(prevLink)
+            lk.inheritReach(prevLink)
         }
         if (cfg.tunAddr.isNotBlank()) {
             lk.sayAddrs(listOf(cfg.tunAddr))
@@ -986,20 +1081,25 @@ class TsubasaEngine(
         val pqDesc = if (lk.secured) "mlkem768" else "off"
         val c312 = if (lk.hasCapability(TsubasaCrypto.CAP_312)) "on" else "off"
         val cBack = if (lk.hasCapability(TsubasaCrypto.CAP_BACK)) "on" else "off"
+        val cAlong = if (lk.usesAlong) "on" else "off"
+        val cWaits = if (lk.hasCapability(TsubasaCrypto.CAP_WAITS)) "on" else "off"
+        val cProbed = if (lk.hasCapability(TsubasaCrypto.CAP_PROBED)) "on" else "off"
         val disguiseLabel = if (cfg.look.isNotBlank()) {
             "look=${cfg.look}(ov=${activeShaper?.overhead ?: 0}B)"
         } else {
-            "obfs=${if (wireShaper != null) "${cfg.obfsPrefix}(ov=${activeShaper?.overhead ?: 0}B)" else "off"}"
+            "obfs=${if (wireShaper != null) "${cfg.obfsPrefix.ifEmpty { "auto" }}(ov=${activeShaper?.overhead ?: 0}B)" else "off"}"
         }
-        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack maxWire=$savedMaxWire streams=$streamDesc")
+        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack capAlong=$cAlong capWaits=$cWaits capProbed=$cProbed maxWire=$savedMaxWire streams=$streamDesc")
         lk.encodeShapeCfg(savedWin, savedMaxWire)?.let { res.wire.send(it) }
-        if (cfg.fecEnabled && cfg.fecHARQ) {
+        if (cfg.fecEnabled && cfg.fecHARQ && !lk.usesAlong) {
             val initFecCfg = if (prevLink != null) {
                 lk.encodeFecKeep(cfg.fecMin, prevLink.isWide)
             } else {
                 lk.encodeFecCfg(cfg.fecMin, 0)
             }
             initFecCfg?.let { res.wire.send(it) }
+            stateLock.withLock { announcedHARQLinkID = lk.id }
+        } else if (lk.usesAlong) {
             stateLock.withLock { announcedHARQLinkID = lk.id }
         }
         if (prevLink != null) {
@@ -1028,6 +1128,7 @@ class TsubasaEngine(
             insecure = cfg.tcpInsecure,
             look = cfg.look,
             lookName = effectiveLookName,
+            hello = cfg.hello,
             pqEnabled = cfg.pqEnabled,
             protector = tcpProtector,
             makeLink = { sess, rttNanos ->
@@ -1158,6 +1259,7 @@ class TsubasaEngine(
         var sawProgress = false
         var sawData = false
         var streamPackets: ArrayList<Triple<Long, Int, ByteArray>>? = null
+        var datagramPackets: ArrayList<StreamWireCodec.DecodedDatagramPacket>? = null
         val toDeliver = ArrayList<ByteArray>()
 
         for (ev in events) {
@@ -1165,7 +1267,13 @@ class TsubasaEngine(
                 is LinkEvent.Data -> {
                     sawProgress = true
                     sawData = true
-                    if (!isStream && ev.ordered) {
+                    if (!isStream && ev.payload.isNotEmpty() && ev.payload[0] == StreamWireConstants.DATAGRAM_PACKET_TAG) {
+                        val decoded = StreamWireCodec.decodeDatagramPacket(ev.payload)
+                        if (decoded != null) {
+                            val list = datagramPackets ?: ArrayList<StreamWireCodec.DecodedDatagramPacket>(1).also { datagramPackets = it }
+                            list.add(decoded)
+                        }
+                    } else if (!isStream && ev.ordered) {
                         val ready = reorderLock.withLock {
                             val rb = reorder ?: return@withLock listOf(ev.payload)
                             val list = ArrayList<ByteArray>()
@@ -1218,7 +1326,12 @@ class TsubasaEngine(
                     }
                 }
                 is LinkEvent.Keepalive -> {
-                    // Keepalive with FlagWant triggers LinkEvent.Answer above; do not mask dead UDP uplink.
+                    if (ev.over) {
+                        val mode = if (ev.anew) "reload (anew=1)" else "shutdown (anew=0)"
+                        logger.log("keepover: server signaled $mode -> reconnecting immediately")
+                        triggerReconnect("keepover ($mode)", preferStream = false, settleMs = 0L)
+                        stateLock.withLock { streamConn }?.astray()
+                    }
                 }
                 is LinkEvent.Probe -> {
                     sawProgress = true
@@ -1231,10 +1344,16 @@ class TsubasaEngine(
                 is LinkEvent.Reply -> {
                     for (w in ev.wires) sendWire(w, tr)
                 }
-                is LinkEvent.Ports, is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place -> {
+                is LinkEvent.Ports, is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place,
+                is LinkEvent.MapData, is LinkEvent.Via, is LinkEvent.Have, is LinkEvent.From -> {
                     sawProgress = true
                 }
             }
+        }
+
+        // CapProbed: emit any immediately triggered PMTU probe bursts right after FieldReport decode.
+        if (!isStream && lk.hasCapability(TsubasaCrypto.CAP_PROBED)) {
+            for (w in lk.reachProbes(now)) sendWire(w, tr)
         }
 
         // Strict 0 Hz idle preservation: when the fast timer is already disarmed and a peer's
@@ -1253,9 +1372,11 @@ class TsubasaEngine(
         val stillDue = !isStream && lk.isDue
         var targetConn: StreamConn? = null
         var matchedStreamPackets: ArrayList<Pair<Int, ByteArray>>? = null
+        var matchedDatagrams: ArrayList<Pair<Long, ByteArray>>? = null
         val wakeWire: UDPMultiPath? = stateLock.withLock {
             lastRXNanos = now
             val sp = streamPackets
+            val dp = datagramPackets
             val sc = streamConn
             if (sp != null && sc != null) {
                 val tok = streamToken
@@ -1271,6 +1392,22 @@ class TsubasaEngine(
                 if (matchedStreamPackets != null) {
                     targetConn = sc
                     bytesDown += validBytes
+                }
+            }
+            if (dp != null && sc != null) {
+                val tok = streamToken
+                var validDgBytes = 0L
+                for (i in dp.indices) {
+                    val item = dp[i]
+                    if (item.token == tok) {
+                        val out = matchedDatagrams ?: ArrayList<Pair<Long, ByteArray>>(dp.size).also { matchedDatagrams = it }
+                        out.add(item.streamId to item.payload)
+                        validDgBytes += item.payload.size.toLong()
+                    }
+                }
+                if (matchedDatagrams != null) {
+                    targetConn = sc
+                    bytesDown += validDgBytes
                 }
             }
             if (sawProgress) {
@@ -1296,6 +1433,12 @@ class TsubasaEngine(
         val mp = matchedStreamPackets
         if (tc != null && mp != null && mp.isNotEmpty()) {
             tc.receiveBatchOn(mp)
+        }
+        val md = matchedDatagrams
+        if (tc != null && md != null && md.isNotEmpty()) {
+            for (i in md.indices) {
+                tc.deliverDatagram(md[i].first, md[i].second)
+            }
         }
         if (isStream && tr is ActiveTransport.Stream) {
             tr.stream.heard(events)
@@ -1419,10 +1562,10 @@ class TsubasaEngine(
         val tr = snap.transport as? ActiveTransport.Udp ?: return
         val tick = snap.tick
 
-        // 1. FEC flush + HARQ announce + HARQ NACK scan (25ms)
+        // 1. FEC flush + HARQ announce + HARQ NACK scan (25ms; CapAlong skips legacy FieldFEC)
         if (cfg.fecEnabled) {
             for (w in lk.flush()) tr.wire.send(w)
-            if (cfg.fecHARQ && snap.announcedID != lk.id) {
+            if (!lk.usesAlong && cfg.fecHARQ && snap.announcedID != lk.id) {
                 lk.encodeFecCfg(cfg.fecMin, 0)?.let { tr.wire.send(it) }
                 stateLock.withLock { announcedHARQLinkID = lk.id }
             }
@@ -1437,11 +1580,14 @@ class TsubasaEngine(
         }
         if (flushed.isNotEmpty()) deliverDown(flushed)
 
-        // 3. Wire v2 standalone TLV fields (owed reports & backoff declarations) + active-probe failover
+        // 3. Wire v2 standalone TLV fields + active-probe failover + CapProbed PMTU probes
         if (lk.isDue) {
             for (w in lk.tell()) tr.wire.send(w)
         }
         for (w in lk.pathProbes(now)) tr.wire.send(w)
+        if (lk.hasCapability(TsubasaCrypto.CAP_PROBED)) {
+            for (w in lk.reachProbes(now)) tr.wire.send(w)
+        }
 
         // 3b. Passive length-drop detector (`lengths`, Cap312): trigger on-demand calibration
         val vanishedBytes = lk.vanished()
@@ -1453,10 +1599,10 @@ class TsubasaEngine(
         // 4. Failover watchdog every 40 ticks (~1.0s)
         if (tick % 40 == 0) onFailoverTick()
 
-        // 5. Adaptive FEC feedback every 80 ticks (~2.0s)
+        // 5. Legacy Adaptive FEC feedback every 80 ticks (~2.0s; disabled under CapAlong)
         val dataAge = (now - snap.lastDataNanos) * 1e-9
         val hsAge = (now - snap.lastHSNanos) * 1e-9
-        if (cfg.fecEnabled && tick % 80 == 0) {
+        if (cfg.fecEnabled && !lk.usesAlong && tick % 80 == 0) {
             onFECAdaptTick(lk, tr.wire, cfg, dataAge, snap.lastDataNanos)
         }
 
@@ -1503,6 +1649,9 @@ class TsubasaEngine(
             }
             toCancel?.cancel(false)
             idleWire?.setIdle(true)
+            if (toCancel != null) {
+                lk.rest(now)
+            }
         }
     }
 
@@ -1783,9 +1932,10 @@ class TsubasaEngine(
         val fecMin = maxOf(0, raw.fecMin)
         val fecMax = if (raw.fecMax in 1..fecGen) raw.fecMax else minOf(4, fecGen)
         val fecTarget = if (raw.fecTarget > 0.0) raw.fecTarget else 0.001
-        val obfsPrefix = raw.obfsPrefix.ifEmpty { "quic" }
+        val obfsPrefix = raw.obfsPrefix.trim().lowercase()
         val look = raw.look.trim().lowercase()
         val lookName = raw.lookName.trim()
+        val hello = raw.hello.trim().lowercase()
         val transport = raw.transport.ifEmpty { "auto" }
         val maxWire = if (raw.maxWire > 0) raw.maxWire else 1360
         return raw.copy(
@@ -1800,6 +1950,7 @@ class TsubasaEngine(
             obfsPrefix = obfsPrefix,
             look = look,
             lookName = lookName,
+            hello = hello,
             transport = transport,
             maxWire = maxWire
         )

@@ -7,7 +7,63 @@
 //! - `--uninstall-service` stops and deletes `YamabikoService` via Win32 SCM and cleans up the
 //!   staged service files and `%ProgramData%\Yamabiko\control.token`.
 
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Boot auto-connect preference persisted in `%ProgramData%\Yamabiko\boot.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BootProfile {
+    #[serde(default)]
+    pub auto_start_mesh: bool,
+    #[serde(default)]
+    pub active_exit: String,
+}
+
+#[allow(dead_code)]
+pub fn boot_profile_path(is_service: bool) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if is_service {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            base.join("Yamabiko").join("boot.json")
+        } else {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("Yamabiko").join("boot.json")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".yamabiko-preview"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/yamabiko-preview"));
+        base.join(if is_service { "service-boot.json" } else { "boot.json" })
+    }
+}
+
+#[allow(dead_code)]
+pub fn load_boot_profile(is_service: bool) -> BootProfile {
+    let p = boot_profile_path(is_service);
+    std::fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub fn save_boot_profile(is_service: bool, profile: &BootProfile) -> Result<(), String> {
+    let p = boot_profile_path(is_service);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建启动配置目录失败: {e}"))?;
+    }
+    let bytes = serde_json::to_vec_pretty(profile)
+        .map_err(|e| format!("序列化启动配置失败: {e}"))?;
+    std::fs::write(&p, bytes).map_err(|e| format!("写入启动配置失败: {e}"))
+}
 
 #[allow(dead_code)]
 pub const SERVICE_NAME: &str = "YamabikoService";
@@ -128,8 +184,10 @@ mod imp {
     use std::time::Duration;
     use tokio::sync::Notify;
     use windows_service::service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+        ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+        ServiceDependency, ServiceErrorControl, ServiceExitCode, ServiceFailureActions,
+        ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
+        ServiceType,
     };
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -298,7 +356,11 @@ mod imp {
             error_control: ServiceErrorControl::Normal,
             executable_path: dst_exe,
             launch_arguments: vec![OsString::from("--service")],
-            dependencies: vec![],
+            // Wait for TCP/IP & NSI stack on Windows boot (matches v313.05 service_windows.go).
+            dependencies: vec![
+                ServiceDependency::Service(OsString::from("Tcpip")),
+                ServiceDependency::Service(OsString::from("nsi")),
+            ],
             account_name: None, // LocalSystem
             account_password: None,
         };
@@ -310,9 +372,76 @@ mod imp {
             )
             .map_err(|e| format!("注册 YamabikoService 失败: {e}"))?;
         let _ = svc.set_description(SERVICE_DESCRIPTION);
+        // Configure SCM automatic crash-restart recovery: 1s -> 5s -> 30s (reset 3600s).
+        let _ = svc.update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![
+                ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay: Duration::from_secs(1),
+                },
+                ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay: Duration::from_secs(5),
+                },
+                ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay: Duration::from_secs(30),
+                },
+            ]),
+        });
         svc.start(&[] as &[&str])
             .map_err(|e| format!("启动 YamabikoService 失败: {e}"))?;
         Ok(())
+    }
+
+    /// Toggles `YamabikoService` boot-start (`AutoStart` vs `OnDemand`).
+    pub fn set_service_boot_start(enabled: bool) -> Result<bool, String> {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .map_err(|e| format!("连接 Windows 服务管理器失败: {e}"))?;
+        let svc = manager
+            .open_service(
+                SERVICE_NAME,
+                ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG,
+            )
+            .map_err(|e| format!("打开 YamabikoService 失败: {e}"))?;
+        let cur = svc
+            .query_config()
+            .map_err(|e| format!("查询 YamabikoService 配置失败: {e}"))?;
+        let info = ServiceInfo {
+            name: OsString::from(SERVICE_NAME),
+            display_name: cur.display_name,
+            service_type: cur.service_type,
+            start_type: if enabled {
+                ServiceStartType::AutoStart
+            } else {
+                ServiceStartType::OnDemand
+            },
+            error_control: cur.error_control,
+            executable_path: cur.executable_path,
+            launch_arguments: vec![OsString::from("--service")],
+            dependencies: cur.dependencies,
+            account_name: cur.account_name,
+            account_password: None,
+        };
+        svc.change_config(&info)
+            .map_err(|e| format!("更新开机启动设置失败: {e}"))?;
+        Ok(enabled)
+    }
+
+    pub fn is_service_boot_start() -> bool {
+        let Ok(manager) =
+            ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        else {
+            return false;
+        };
+        let Ok(svc) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG) else {
+            return false;
+        };
+        svc.query_config()
+            .is_ok_and(|c| c.start_type == ServiceStartType::AutoStart)
     }
 
     pub fn uninstall_service() -> Result<(), String> {
@@ -404,9 +533,21 @@ mod imp {
     pub fn uninstall_service() -> Result<(), String> {
         Err("Windows Service 卸载仅在 Windows 上支持".into())
     }
+
+    pub fn set_service_boot_start(enabled: bool) -> Result<bool, String> {
+        Ok(enabled)
+    }
+
+    pub fn is_service_boot_start() -> bool {
+        false
+    }
 }
 
-pub use imp::{install_service, run_as_service, uninstall_service};
+#[allow(unused_imports)]
+pub use imp::{
+    install_service, is_service_boot_start, run_as_service, set_service_boot_start,
+    uninstall_service,
+};
 
 #[cfg(test)]
 mod tests {

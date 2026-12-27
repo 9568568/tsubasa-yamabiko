@@ -13,6 +13,9 @@ struct YamabikoApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     vpn.handleScenePhase(newPhase)
                 }
+                .onOpenURL { url in
+                    vpn.handleIncomingMeshURL(url)
+                }
         }
     }
 }

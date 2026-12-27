@@ -4,8 +4,8 @@ import Security
 
 /// Asymmetric QUIC short-header data shaper matching `third_party/tsubasa/internal/mimic/shortheader.go` bit-for-bit.
 ///
-/// - Client -> Server (`overhead = 9`): `[0x40|(mask[inner]&0x3F)][ConnID(8B)][pkt[0:inner] XOR mask][pkt[inner:]]`
-/// - Server -> Client (`overhead = 1`): `[0x40|(mask[inner]&0x3F)][pkt[0:inner] XOR mask][pkt[inner:]]`
+/// - Client -> Server (`overhead = 9`): `[0x40|(mask[inner]&0x1F)][ConnID(8B)][pkt[0:inner] XOR mask][pkt[inner:]]`
+/// - Server -> Client (`overhead = 1`): `[0x40|(mask[inner]&0x1F)][pkt[0:inner] XOR mask][pkt[inner:]]`
 /// - 0-RTT Early (`earlyHeaderLen = 17`, `earlyOverhead = 8`): `[0xD0|(mask[inner]&0x0F)][v1(4)][8][dcid(8)][0][0x4000|len(pkt)][masked][sealed]`
 public final class MimicDataShaper: WireShaper, @unchecked Sendable {
     public static let connIDLen = 8
@@ -159,7 +159,7 @@ public final class MimicDataShaper: WireShaper, @unchecked Sendable {
         for i in 0..<innerLen {
             out[at + i] ^= mask[i]
         }
-        out[0] = 0x40 | (mask[innerLen] & 0x3F)
+        out[0] = 0x40 | (mask[innerLen] & 0x1F)
         return Data(out)
     }
 

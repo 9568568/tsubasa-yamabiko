@@ -27,12 +27,24 @@ import (
 var _ Transport = (*StreamClient)(nil)
 
 const (
-	streamHandshakeTimeout = 10 * time.Second
-	streamReconnectMin     = 200 * time.Millisecond
-	streamReconnectMax     = 5 * time.Second
-	streamBeat             = 5 * time.Second
-	streamPulseTick        = 50 * time.Millisecond
+	streamHandshakeTimeout   = 10 * time.Second
+	streamReconnectMin       = 200 * time.Millisecond
+	streamReconnectMax       = 5 * time.Second
+	streamBeat               = 5 * time.Second
+	streamPulseTick          = 50 * time.Millisecond
+	maxStreamHandshakePieces = 32
 )
+
+func streamRemoteUDPAddr(addr net.Addr) *net.UDPAddr {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		return a
+	case *net.TCPAddr:
+		return &net.UDPAddr{IP: a.IP, Port: a.Port, Zone: a.Zone}
+	default:
+		return &net.UDPAddr{}
+	}
+}
 
 type namedRunError struct {
 	name string
@@ -323,13 +335,54 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 		if _, err := io.ReadFull(conn, buf[:msgLen]); err != nil {
 			return
 		}
-		resp, se, k, err := s.keys.accept(s.cfg, buf[:msgLen], -1, conn.RemoteAddr())
-		if err != nil {
+		remoteUDP := streamRemoteUDPAddr(conn.RemoteAddr())
+		resp, se, k, err := s.keys.accept(s.cfg, buf[:msgLen], -1, remoteUDP)
+		if errors.Is(err, crypto.ErrMore) {
+			only := -1
+			if k != nil {
+				only = k.at
+			}
+			for _, r := range resp {
+				if werr := sc.WriteMsg(r); werr != nil {
+					return
+				}
+			}
+			for range maxStreamHandshakePieces {
+				n, rerr := sc.ReadMsg(buf)
+				if rerr != nil {
+					return
+				}
+				resp, se, k, err = s.keys.accept(s.cfg, buf[:n], only, remoteUDP)
+				if k != nil {
+					only = k.at
+				}
+				for _, r := range resp {
+					if werr := sc.WriteMsg(r); werr != nil {
+						return
+					}
+				}
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, crypto.ErrMore) {
+					if n, due := s.keys.failed.count(time.Now()); due {
+						s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
+					}
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+			sess, key = se, k
+		} else if err != nil {
 			if n, due := s.keys.failed.count(time.Now()); due {
 				s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
 			}
-			if resp != nil {
-				_ = sc.WriteMsg(resp)
+			if len(resp) > 0 {
+				for _, r := range resp {
+					_ = sc.WriteMsg(r)
+				}
 				return
 			}
 			if s.cfg.TCPMasquerade != "" {
@@ -339,11 +392,14 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 				s.serveMasquerade(ctx, conn, pre)
 			}
 			return
+		} else {
+			for _, r := range resp {
+				if err := sc.WriteMsg(r); err != nil {
+					return
+				}
+			}
+			sess, key = se, k
 		}
-		if err := sc.WriteMsg(resp); err != nil {
-			return
-		}
-		sess, key = se, k
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return
@@ -468,10 +524,14 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 			}
 		}
 	}()
-	deliver := func(reply []byte) {
+	deliver := func(reply []byte, _ *outgoing) {
+		if len(replies) == cap(replies) {
+			return
+		}
+		cp := append([]byte(nil), reply...)
 		select {
 		case <-done:
-		case replies <- reply:
+		case replies <- cp:
 		default:
 		}
 	}
@@ -505,15 +565,17 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 					s.hub.unregister(ip, pulse)
 				}
 				for _, ip := range word {
-					if hasAddr(innerAddrs, ip) {
-						s.hub.register(ip, pulse, deliver)
+					if hasAddr(innerAddrs, ip) && s.hub.register(ip, pulse, deliver) {
+						s.cfg.logf("stream client claims server's own tunnel address %v", ip)
 					}
 				}
 			}
 			if now := time.Now(); ev.Type == link.EventKeepalive || ev.Type == link.EventData && now.Sub(reclaimed) >= reclaimEvery {
 				reclaimed = now
 				for _, ip := range innerAddrs {
-					s.hub.reclaim(ip, pulse, deliver)
+					if s.hub.reclaim(ip, pulse, deliver) {
+						s.cfg.logf("two clients share tunnel address %v (stream session %d)", ip, l.ID())
+					}
 				}
 			}
 			if ev.Type != link.EventData {
@@ -525,7 +587,9 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 			if src, _, ok := innerIPs(ev.Data); ok &&
 				!hasAddr(innerAddrs, src) && len(innerAddrs) < maxInnerAddrs {
 				innerAddrs = append(innerAddrs, src)
-				s.hub.register(src, pulse, deliver)
+				if s.hub.register(src, pulse, deliver) {
+					s.cfg.logf("stream client claims server's own tunnel address %v", src)
+				}
 			}
 			_ = s.hub.fromClient(pulse, ev.Data, s.cfg.ClientToClient, s.cfg.logf)
 		}
@@ -540,27 +604,7 @@ func newStreamServerHub(ln net.Listener, hub *tunHub, cfg Config) *StreamServer 
 	return s
 }
 
-// RunDualTunServer serves VPN clients over both a datagram wire (UDP, fake-TCP,
-// or v312.25 ListenWire "auto" UDP+fake-TCP) and a TCP/TLS stream listener at
-// once, sharing one TUN device through a single demultiplexing hub. An optional
-// streamCfg overrides cfg for the TCP/TLS StreamServer (e.g. clearing Look when
-// tcpLn already terminates outer TLS).
-func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, dev tunDevice, cfg Config, streamCfg ...Config) error {
-	hub := newTunHub(dev)
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	sCfg := cfg
-	if len(streamCfg) > 0 {
-		sCfg = streamCfg[0]
-	}
-	sCfg.Transport = "udp"
-	wireSrv := newMultiTunServerHub(wire, hub, cfg)
-	strSrv := newStreamServerHub(tcpLn, hub, sCfg)
-	alsoCarried(runCtx, hub, cfg)
-	errs := make(chan namedRunError, 3)
-	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
-	go func() { errs <- namedRunError{"wire", wireSrv.Run(runCtx)} }()
-	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
+func waitNamedServers(ctx context.Context, cancel context.CancelFunc, errs <-chan namedRunError, count int) error {
 	var first namedRunError
 	received := 0
 	select {
@@ -569,7 +613,7 @@ func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, 
 		received = 1
 	}
 	cancel()
-	for received < 3 {
+	for received < count {
 		<-errs
 		received++
 	}
@@ -582,12 +626,53 @@ func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, 
 	return fmt.Errorf("%s: %w", first.name, first.err)
 }
 
+// RunDualTunServer serves VPN clients over both a datagram wire (UDP, fake-TCP,
+// or ListenWire "auto" UDP+fake-TCP) and a TCP/TLS stream listener at once,
+// sharing one TUN device through a single demultiplexing hub. An optional
+// streamCfg overrides cfg for the TCP/TLS StreamServer (e.g. clearing Look when
+// tcpLn already terminates outer TLS).
+func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, dev tunDevice, cfg Config, streamCfg ...Config) error {
+	return RunDualTunServerWith(ctx, wire, tcpLn, dev, cfg, nil, streamCfg...)
+}
+
+// RunDualTunServerWith is RunDualTunServer with an optional begins hook invoked
+// on the primary wire Server before it runs (enabling Hold/GoOn live reloads).
+func RunDualTunServerWith(ctx context.Context, wire packetWire, tcpLn net.Listener, dev tunDevice, cfg Config, begins func(*Server), streamCfg ...Config) error {
+	hub := newTunHub(dev)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sCfg := cfg
+	if len(streamCfg) > 0 {
+		sCfg = streamCfg[0]
+	}
+	sCfg.Transport = "udp"
+	sCfg.Mesh = nil
+	sCfg.Carried = nil
+	sCfg.FreePorts = nil
+	wireSrv := newMultiTunServerHub(wire, hub, cfg)
+	wireSrv.hubExternal = false // wireSrv drives hub.run, alsoCarried, and Hold()/GoOn()
+	strSrv := newStreamServerHub(tcpLn, hub, sCfg)
+	if begins != nil {
+		begins(wireSrv)
+	}
+	errs := make(chan namedRunError, 2)
+	go func() { errs <- namedRunError{"wire", wireSrv.Run(runCtx)} }()
+	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
+	return waitNamedServers(ctx, cancel, errs, 2)
+}
+
 // RunTripleTunServer serves VPN clients over UDP, TCP/TLS stream, and a
 // distinct fake-TCP listener simultaneously, sharing one TUN device through a
-// single demultiplexing hub. Both UDP and fake-TCP benefit from full v312.25
-// auto-disguise, Cap312, CapBack, TSO/sendmmsg, and SynToken/sitestack, while
-// tcpLn serves mobile/non-root TCP/TLS fallback + masquerade.
+// single demultiplexing hub. Both UDP and fake-TCP benefit from full v313.05
+// auto-disguise, Cap312, CapBack, CapAlong, TSO/sendmmsg, and kernel Fake-TCP
+// takeover, while tcpLn serves mobile/non-root TCP/TLS fallback + masquerade.
 func RunTripleTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, ftcp packetWire, dev tunDevice, cfg Config, streamCfg ...Config) error {
+	return RunTripleTunServerWith(ctx, udp, tcpLn, ftcp, dev, cfg, nil, streamCfg...)
+}
+
+// RunTripleTunServerWith is RunTripleTunServer with an optional begins hook
+// invoked on the primary UDP Server before it runs (enabling Hold/GoOn live reloads).
+func RunTripleTunServerWith(ctx context.Context, udp packetWire, tcpLn net.Listener, ftcp packetWire, dev tunDevice, cfg Config, begins func(*Server), streamCfg ...Config) error {
 	hub := newTunHub(dev)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -598,36 +683,58 @@ func RunTripleTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener,
 		sCfg = streamCfg[0]
 	}
 	sCfg.Transport = "udp"
+	sCfg.Mesh = nil
+	sCfg.Carried = nil
+	sCfg.FreePorts = nil
 	ftCfg := cfg
 	ftCfg.Transport = "faketcp"
+	ftCfg.Mesh = nil
+	ftCfg.Carried = nil
+	ftCfg.FreePorts = nil
 	udpSrv := newMultiTunServerHub(udp, hub, udpCfg)
+	udpSrv.hubExternal = false // udpSrv drives hub.run, alsoCarried, Mesh, and Hold()/GoOn()
 	strSrv := newStreamServerHub(tcpLn, hub, sCfg)
 	ftSrv := newMultiTunServerHub(ftcp, hub, ftCfg)
-	alsoCarried(runCtx, hub, udpCfg)
-	errs := make(chan namedRunError, 4)
-	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
+	if begins != nil {
+		begins(udpSrv)
+	}
+	errs := make(chan namedRunError, 3)
 	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
 	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
 	go func() { errs <- namedRunError{"fake-TCP", ftSrv.Run(runCtx)} }()
-	var first namedRunError
-	received := 0
-	select {
-	case <-ctx.Done():
-	case first = <-errs:
-		received = 1
+	return waitNamedServers(ctx, cancel, errs, 3)
+}
+
+// RunDualUDPFakeTCPServer serves VPN clients over UDP and a distinct-port
+// fake-TCP listener simultaneously, sharing one TUN hub without conflating
+// their advertised port lists (unlike JoinFakeTCP which assumes same-port auto).
+func RunDualUDPFakeTCPServer(ctx context.Context, udp, ftcp packetWire, dev tunDevice, cfg Config) error {
+	return RunDualUDPFakeTCPServerWith(ctx, udp, ftcp, dev, cfg, nil)
+}
+
+// RunDualUDPFakeTCPServerWith is RunDualUDPFakeTCPServer with an optional
+// begins hook invoked on the primary UDP Server before it runs.
+func RunDualUDPFakeTCPServerWith(ctx context.Context, udp, ftcp packetWire, dev tunDevice, cfg Config, begins func(*Server)) error {
+	hub := newTunHub(dev)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	udpCfg := cfg
+	udpCfg.Transport = "udp"
+	ftCfg := cfg
+	ftCfg.Transport = "faketcp"
+	ftCfg.Mesh = nil
+	ftCfg.Carried = nil
+	ftCfg.FreePorts = nil
+	udpSrv := newMultiTunServerHub(udp, hub, udpCfg)
+	udpSrv.hubExternal = false // udpSrv drives hub.run, alsoCarried, Mesh, and Hold()/GoOn()
+	ftSrv := newMultiTunServerHub(ftcp, hub, ftCfg)
+	if begins != nil {
+		begins(udpSrv)
 	}
-	cancel()
-	for received < 4 {
-		<-errs
-		received++
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if first.err == nil {
-		return fmt.Errorf("%s stopped unexpectedly", first.name)
-	}
-	return fmt.Errorf("%s: %w", first.name, first.err)
+	errs := make(chan namedRunError, 2)
+	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
+	go func() { errs <- namedRunError{"fake-TCP", ftSrv.Run(runCtx)} }()
+	return waitNamedServers(ctx, cancel, errs, 2)
 }
 
 // StreamClient carries one application over a stream-transport session.
@@ -721,7 +828,7 @@ func (c *StreamClient) connect(ctx context.Context) (*streamClientSession, error
 		return &streamClientSession{conn: conn, sc: streamconn.New(tc, maxDatagram), link: l}, nil
 	}
 
-	init, err := c.cfg.newInitiator()
+	init, err := c.cfg.newStreamInitiator()
 	if err != nil {
 		conn.Close()
 		return nil, err

@@ -208,6 +208,13 @@ func (o *order) pastTo(w uint64) {
 	}
 }
 
+// rest forgets when those came that nothing is waited for behind.
+func (o *order) rest() {
+	if o.past == len(o.tops) {
+		o.tops, o.past = nil, 0
+	}
+}
+
 // passDue is when below next moves, zero for never.
 func (o *order) passDue(wait time.Duration) time.Time {
 	if o.past >= len(o.tops) {
@@ -485,7 +492,7 @@ func (c *Conn) onTally(t *tally, ways []byte, now time.Time) {
 	if t.settled < was.settled || t.next < was.next || t.largest < was.largest {
 		return // older than one heard already
 	}
-	c.far = farState{t.largest, t.settled, t.next}
+	c.far, c.thawed = farState{t.largest, t.settled, t.next}, false
 	c.readWays(ways, t.largest)
 	if p := c.sent(t.largest); p != nil && t.largest > was.largest {
 		c.markHeard(p.mark)

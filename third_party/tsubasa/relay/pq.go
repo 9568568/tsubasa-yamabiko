@@ -101,6 +101,15 @@ func upgradeLink(io pqIO, l *link.Link, rtt time.Duration) error {
 	return nil
 }
 
+// withoutMask combines the internal test mask with exported compatibility flags.
+func (c Config) withoutMask() crypto.Caps {
+	without := c.without | c.Without
+	if c.DisablePQ {
+		without |= crypto.CapPQ
+	}
+	return without
+}
+
 // announced is caps as this configuration announces them: tests take parts out.
 func (c Config) announced(caps crypto.Caps) crypto.Caps {
 	if c.bare {
@@ -109,17 +118,31 @@ func (c Config) announced(caps crypto.Caps) crypto.Caps {
 	if c.relays {
 		caps |= crypto.CapHops
 	}
-	without := c.without | c.Without
-	if c.DisablePQ {
-		without |= crypto.CapPQ
+	if c.FEC.Enabled {
+		caps |= crypto.CapAlong
 	}
-	return caps &^ without
+	return caps &^ c.withoutMask()
 }
 
 // newInitiator is a handshake initiator announcing what this configuration does.
 func (c Config) newInitiator() (*crypto.Initiator, error) {
 	i, err := crypto.NewInitiator(c.PSK)
-	if err == nil && (c.without != 0 || c.Without != 0 || c.DisablePQ || c.bare) {
+	if err == nil {
+		i.Announce(c.announced(crypto.Capabilities))
+	}
+	if err == nil && c.withoutMask()&(crypto.CapPQ|crypto.Cap312) == 0 {
+		err = i.InPieces()
+	}
+	return i, err
+}
+
+// newStreamInitiator is a single-message handshake initiator for reliable TCP/TLS
+// stream transports (stream.go). It deliberately omits InPieces() so StreamClient
+// sends a single Init datagram and upgrades PQ via upgradeLink, staying 100%
+// compatible with v312/v313 StreamServer and native mobile StreamClient builds.
+func (c Config) newStreamInitiator() (*crypto.Initiator, error) {
+	i, err := crypto.NewInitiator(c.PSK)
+	if err == nil {
 		i.Announce(c.announced(crypto.Capabilities))
 	}
 	return i, err

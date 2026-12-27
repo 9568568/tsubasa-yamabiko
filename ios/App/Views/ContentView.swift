@@ -4,6 +4,7 @@ import YamabikoShared
 enum AppTab: Hashable {
     case dashboard
     case nodes
+    case machines
     case settings
 }
 
@@ -31,6 +32,12 @@ struct ContentView: View {
                     }
                     .tag(AppTab.nodes)
 
+                MachinesView()
+                    .tabItem {
+                        Label("机器", systemImage: "server.rack")
+                    }
+                    .tag(AppTab.machines)
+
                 SettingsView()
                     .tabItem {
                         Label("设置", systemImage: "gearshape")
@@ -38,6 +45,11 @@ struct ContentView: View {
                     .tag(AppTab.settings)
             }
             .tint(accent)
+            .onChange(of: vpn.pendingMeshJoinLine) { _, newVal in
+                if newVal != nil {
+                    selectedTab = .machines
+                }
+            }
 
             if let toast = vpn.toastMessage {
                 Text(toast)

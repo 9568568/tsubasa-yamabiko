@@ -22,7 +22,22 @@ enum class ObfsMode(val wireName: String) {
             "dtls" -> DTLS
             "tls" -> TLS
             "none", "plain", "" -> PLAIN
-            else -> QUIC
+            else -> PLAIN
+        }
+
+        /**
+         * v313.05 wire-adaptive obfs prefix selection (`v313_proto_spec.md` §4.3):
+         * - `obfs=tls` or `""` over UDP -> [PLAIN] (uniformly random, no fingerprintable `17 03 03` header!)
+         * - `obfs=tls` or `""` over Fake-TCP -> [TLS]
+         * - Legacy `quic` / `dtls` respected when explicitly configured.
+         * Both `Obfuscator.unwrap` and `ObfuscatorShort.unwrap` accept [PLAIN] and [TLS] interchangeably.
+         */
+        fun wireAdaptive(rawPrefix: String, transport: String = "udp"): ObfsMode = when (rawPrefix.trim().lowercase()) {
+            "quic" -> QUIC
+            "dtls" -> DTLS
+            "none", "plain" -> PLAIN
+            "", "tls" -> if (transport.equals("faketcp", ignoreCase = true)) TLS else PLAIN
+            else -> PLAIN
         }
     }
 }
@@ -140,6 +155,19 @@ class Obfuscator(psk: ByteArray, initialMode: ObfsMode = ObfsMode.QUIC) : WireSh
         System.arraycopy(pkt, offset + PREFIX_LEN, nonce, 0, NONCE_LEN)
         aesCtrXor(nonce, pkt, offset + OVERHEAD, bodyLen, out, 0)
         return out
+    }
+
+    /** Peeks the 32-bit session ID (or 0 for handshake-init) without unwrapping the full packet. */
+    fun peekSID(pkt: ByteArray, offset: Int = 0, length: Int = pkt.size - offset): Long? {
+        if (length < OVERHEAD + 4) return null
+        val nonce = ByteArray(NONCE_LEN)
+        System.arraycopy(pkt, offset + PREFIX_LEN, nonce, 0, NONCE_LEN)
+        val out = ByteArray(4)
+        aesCtrXor(nonce, pkt, offset + OVERHEAD, 4, out, 0)
+        return ((out[0].toLong() and 0xFFL) shl 24) or
+            ((out[1].toLong() and 0xFFL) shl 16) or
+            ((out[2].toLong() and 0xFFL) shl 8) or
+            (out[3].toLong() and 0xFFL)
     }
 
     private fun aesCtrXor(

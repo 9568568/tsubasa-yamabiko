@@ -279,18 +279,22 @@ object QUICInitial {
         return InitialHeader(dcid, scid, token, pnOffset, end)
     }
 
-    fun initialHeaderOverhead(dcidLen: Int, scidLen: Int, tokenLen: Int = 0): Int =
-        1 + 4 + 1 + dcidLen + 1 + scidLen + varintLen(tokenLen.toLong()) + tokenLen + 2 + 1
+    /** PR #45 Chrome 159: uses 2-byte PN when `pn == 2` (or `>= 256`), 1-byte otherwise. */
+    fun numberLen(pn: Long): Int = if (pn == 2L || pn >= 256L) 2 else 1
+
+    fun initialHeaderOverhead(dcidLen: Int, scidLen: Int, tokenLen: Int = 0, pnLen: Int = 1): Int =
+        1 + 4 + 1 + dcidLen + 1 + scidLen + varintLen(tokenLen.toLong()) + tokenLen + 2 + pnLen
 
     fun buildInitialHeader(
         dcid: ByteArray,
         scid: ByteArray,
         payloadLen: Int,
         pn: Long,
-        token: ByteArray = ByteArray(0)
+        token: ByteArray = ByteArray(0),
+        pnLen: Int = numberLen(pn)
     ): ByteArray {
-        val out = ByteArrayOutputStream(initialHeaderOverhead(dcid.size, scid.size, token.size))
-        out.write(0xc0)
+        val out = ByteArrayOutputStream(initialHeaderOverhead(dcid.size, scid.size, token.size, pnLen))
+        out.write(0xc0 or ((pnLen - 1) and 0x03))
         out.write(0); out.write(0); out.write(0); out.write(1)
         out.write(dcid.size)
         out.write(dcid)
@@ -299,7 +303,48 @@ object QUICInitial {
         appendVarint(out, token.size.toLong(), 0)
         if (token.isNotEmpty()) out.write(token)
         appendVarint(out, payloadLen.toLong(), 2)
-        out.write((pn and 0xFFL).toInt())
+        for (i in (pnLen - 1) downTo 0) {
+            out.write(((pn ushr (i * 8)) and 0xFFL).toInt())
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Builds an RFC 9000 multi-range QUIC ACK frame (`0x02`) acknowledging every received packet
+     * number in [numbers], matching Go `internal/mimic/quicassemble.go:ackFrame` bit-for-bit.
+     */
+    fun ackFrame(numbers: Collection<Long>): ByteArray {
+        val sorted = numbers.distinct().sortedDescending()
+        val out = ByteArrayOutputStream(16)
+        out.write(FRAME_ACK.toInt())
+        if (sorted.isEmpty()) {
+            out.write(0); out.write(0); out.write(0); out.write(0)
+            return out.toByteArray()
+        }
+        val ranges = ArrayList<Pair<Long, Long>>(4)
+        var hi = sorted[0]
+        var lo = hi
+        for (i in 1 until sorted.size) {
+            val v = sorted[i]
+            if (v == lo - 1L) {
+                lo = v
+            } else {
+                ranges.add(hi to lo)
+                hi = v
+                lo = v
+            }
+        }
+        ranges.add(hi to lo)
+        appendVarint(out, ranges[0].first, 0) // Largest Acknowledged
+        appendVarint(out, 0L, 0)              // ACK Delay
+        appendVarint(out, (ranges.size - 1).toLong(), 0) // ACK Range Count
+        appendVarint(out, ranges[0].first - ranges[0].second, 0) // First ACK Range
+        for (i in 1 until ranges.size) {
+            val gap = ranges[i - 1].second - ranges[i].first - 2L
+            val rangeLen = ranges[i].first - ranges[i].second
+            appendVarint(out, gap, 0)
+            appendVarint(out, rangeLen, 0)
+        }
         return out.toByteArray()
     }
 
@@ -417,39 +462,74 @@ object QUICInitial {
         }
     }
 
-    // ---- Browser Chaff Layout & Flight Assembly ----
+    // ---- Browser Chaff Layout & Flight Assembly (Chrome 159 PR #45) ----
 
     fun chaffShare(room: Int): Int = room - CHAFF_RESERVE
 
-    fun chaffPayload(rng: Random, piece: ByteArray, off: Int, room: Int): ByteArray {
-        require(piece.size <= chaffShare(room)) { "mimic: piece exceeds datagram chaff share" }
-        val nFrames = minOf(3 + rng.nextInt(8), piece.size)
-        val nPings = 2 + rng.nextInt(7)
+    /** Represents a contiguous run `[off, off + data.size)` of a ClientHello placed in one Initial packet. */
+    data class CryptoRun(val off: Int, val data: ByteArray)
 
-        val cuts = HashSet<Int>()
-        if (nFrames > 1) {
-            while (cuts.size < nFrames - 1) {
-                cuts.add(1 + rng.nextInt(piece.size - 1))
+    fun chaffPayload(rng: Random, piece: ByteArray, off: Int, room: Int): ByteArray =
+        scatterRuns(rng, listOf(CryptoRun(off, piece)), room)
+
+    /**
+     * Chrome 159 `scatter()` (`chaff.go`): splits 1 or 2 ClientHello runs into `2..10` CRYPTO frames
+     * with shortest-varint lengths (`offSize=0, lenSize=0`), mixes in `2..10` PINGs + random PADDING,
+     * and shuffles.
+     */
+    fun scatterRuns(rng: Random, runs: List<CryptoRun>, room: Int): ByteArray {
+        var totalData = 0
+        for (r in runs) totalData += r.data.size
+        require(totalData <= chaffShare(room)) { "mimic: runs exceed datagram chaff share" }
+
+        val targetFrames = minOf(maxOf(runs.size, 2 + rng.nextInt(9)), maxOf(1, totalData))
+        val extraCuts = maxOf(0, targetFrames - runs.size)
+        val nPings = 2 + rng.nextInt(9)
+
+        // Distribute extra cuts proportionally across runs
+        val runCuts = IntArray(runs.size)
+        var leftCuts = extraCuts
+        while (leftCuts > 0) {
+            var progressed = false
+            for (ri in runs.indices) {
+                if (leftCuts <= 0) break
+                if (runCuts[ri] + 1 < runs[ri].data.size) {
+                    runCuts[ri] += 1
+                    leftCuts -= 1
+                    progressed = true
+                }
             }
+            if (!progressed) break
         }
-        val at = IntArray(cuts.size + 2)
-        at[0] = 0
-        var idx = 1
-        for (c in cuts) at[idx++] = c
-        at[idx] = piece.size
-        at.sort()
 
-        val frames = ArrayList<ByteArray>(nFrames + nPings)
+        val frames = ArrayList<ByteArray>(targetFrames + nPings)
         var used = 0
-        for (i in 0 until at.size - 1) {
-            val s = at[i]
-            val e = at[i + 1]
-            if (s == e) continue
-            val buf = ByteArrayOutputStream(8 + (e - s))
-            appendCryptoFrame(buf, (off + s).toLong(), piece, s, e - s, 0, 2)
-            val fb = buf.toByteArray()
-            frames.add(fb)
-            used += fb.size
+        for (ri in runs.indices) {
+            val run = runs[ri]
+            if (run.data.isEmpty()) continue
+            val cuts = HashSet<Int>()
+            val wantCuts = minOf(runCuts[ri], run.data.size - 1)
+            while (cuts.size < wantCuts) {
+                cuts.add(1 + rng.nextInt(run.data.size - 1))
+            }
+            val at = IntArray(cuts.size + 2)
+            at[0] = 0
+            var idx = 1
+            for (c in cuts) at[idx++] = c
+            at[idx] = run.data.size
+            at.sort()
+
+            for (i in 0 until at.size - 1) {
+                val s = at[i]
+                val e = at[i + 1]
+                if (s == e) continue
+                val buf = ByteArrayOutputStream(8 + (e - s))
+                // PR #45: minimal/shortest varint for BOTH offset and length (`offSize = 0, lenSize = 0`)
+                appendCryptoFrame(buf, (run.off + s).toLong(), run.data, s, e - s, offSize = 0, lenSize = 0)
+                val fb = buf.toByteArray()
+                frames.add(fb)
+                used += fb.size
+            }
         }
         for (i in 0 until nPings) {
             frames.add(byteArrayOf(FRAME_PING.toByte()))
@@ -462,12 +542,12 @@ object QUICInitial {
 
         val payload = ByteArray(room)
         var pos = 0
-        var padLeft = room - used
+        var padLeft = maxOf(0, room - used)
         for (i in frames.indices) {
             if (padLeft > 0 && i > 0 && rng.nextInt(2) == 0) {
-                val run = rng.nextInt(padLeft + 1)
-                pos += run // payload is already zero-initialized
-                padLeft -= run
+                val runPad = rng.nextInt(padLeft + 1)
+                pos += runPad
+                padLeft -= runPad
             }
             val f = frames[i]
             System.arraycopy(f, 0, payload, pos, f.size)
@@ -484,44 +564,101 @@ object QUICInitial {
         datagramSize: Int = 1250,
         firstPacket: Long = 1L,
         rng: Random? = Random.Default,
-        token: ByteArray = ByteArray(0)
+        token: ByteArray = ByteArray(0),
+        front: Int = 0
     ): List<ByteArray> {
         if (datagramSize < 1200) throw MimicException("mimic: DatagramSize below QUIC minimum 1200")
         if (dcid.size > 20 || scid.size > 20) throw MimicException("mimic: connection ID > 20 bytes")
-        val overhead = initialHeaderOverhead(dcid.size, scid.size, token.size)
-        val room = datagramSize - overhead - TAG_SIZE
-        if (room < 64) throw MimicException("mimic: DatagramSize too small")
         if (hello.size > MAX_CRYPTO_STREAM) throw MimicException("mimic: ClientHello exceeds stream bound")
 
-        val maxDatagrams = hello.size / (room - 16) + 2
+        fun roomFor(pn: Long): Int {
+            val pnLen = numberLen(pn)
+            val ov = initialHeaderOverhead(dcid.size, scid.size, token.size, pnLen)
+            val r = datagramSize - ov - TAG_SIZE
+            if (r < 64) throw MimicException("mimic: DatagramSize too small")
+            return r
+        }
+
         val out = ArrayList<ByteArray>(2)
-        var off = 0
         var pn = firstPacket
+
+        if (rng != null) {
+            val room0 = roomFor(pn)
+            val share0 = chaffShare(room0)
+            if (hello.size <= share0) {
+                val frames = scatterRuns(rng, listOf(CryptoRun(0, hello)), room0)
+                val pnLen = numberLen(pn)
+                val hdr = buildInitialHeader(dcid, scid, pnLen + frames.size + TAG_SIZE, pn, token, pnLen)
+                val pkt = secrets.client.seal(hdr, pnLen, pn, frames)
+                if (pkt.size != datagramSize) throw MimicException("mimic: assembled datagram size mismatch")
+                out.add(pkt)
+                return out
+            }
+
+            // PR #45 Chrome 159 head+tail split:
+            // Packet 0 carries `[0, f)` AND `[end, n)`; Packet 1+ carries middle `[f, end)`.
+            val f = if (front in 55..86) front else (55 + rng.nextInt(32))
+            val room1 = roomFor(pn + 1L)
+            val share1 = chaffShare(room1)
+            val end = if (hello.size <= share0 + share1) {
+                minOf(hello.size, f + share1)
+            } else {
+                maxOf(f, hello.size - (share0 - f))
+            }
+            val headRun = CryptoRun(0, hello.copyOfRange(0, minOf(f, hello.size)))
+            val pkt0Runs = if (end < hello.size) {
+                listOf(headRun, CryptoRun(end, hello.copyOfRange(end, hello.size)))
+            } else {
+                listOf(headRun)
+            }
+            val frames0 = scatterRuns(rng, pkt0Runs, room0)
+            val pnLen0 = numberLen(pn)
+            val hdr0 = buildInitialHeader(dcid, scid, pnLen0 + frames0.size + TAG_SIZE, pn, token, pnLen0)
+            val pkt0 = secrets.client.seal(hdr0, pnLen0, pn, frames0)
+            if (pkt0.size != datagramSize) throw MimicException("mimic: assembled datagram size mismatch")
+            out.add(pkt0)
+            pn += 1L
+
+            var off = f
+            val maxDatagrams = hello.size / (share1 - 16) + 3
+            while (off < end) {
+                if (out.size >= maxDatagrams) throw MimicException("mimic: flight exceeded datagram bound")
+                val room = roomFor(pn)
+                val take = minOf(chaffShare(room), end - off)
+                val frames = scatterRuns(rng, listOf(CryptoRun(off, hello.copyOfRange(off, off + take))), room)
+                val pnLen = numberLen(pn)
+                val hdr = buildInitialHeader(dcid, scid, pnLen + frames.size + TAG_SIZE, pn, token, pnLen)
+                val pkt = secrets.client.seal(hdr, pnLen, pn, frames)
+                if (pkt.size != datagramSize) throw MimicException("mimic: assembled datagram size mismatch")
+                out.add(pkt)
+                off += take
+                pn += 1L
+            }
+            return out
+        }
+
+        // Deterministic (rng == null) sequential assembly
+        val baseRoom = roomFor(pn)
+        val maxDatagrams = hello.size / (baseRoom - 16) + 2
+        var off = 0
         var first = true
         while (first || off < hello.size) {
             first = false
             if (out.size >= maxDatagrams) throw MimicException("mimic: flight exceeded datagram bound")
-            val frames: ByteArray = if (rng != null) {
-                val take = minOf(chaffShare(room), hello.size - off)
-                val piece = hello.copyOfRange(off, off + take)
-                val p = chaffPayload(rng, piece, off, room)
+            val room = roomFor(pn)
+            val cryptoHdr = 1 + varintLen(off.toLong()) + 2
+            val take = maxOf(0, minOf(room - cryptoHdr, hello.size - off))
+            val buf = ByteArrayOutputStream(room)
+            if (take > 0) {
+                appendCryptoFrame(buf, off.toLong(), hello, off, take, 0, 0)
                 off += take
-                p
-            } else {
-                val cryptoHdr = 1 + varintLen(off.toLong()) + 2
-                val take = maxOf(0, minOf(room - cryptoHdr, hello.size - off))
-                val buf = ByteArrayOutputStream(room)
-                if (take > 0) {
-                    appendCryptoFrame(buf, off.toLong(), hello, off, take, 0, 2)
-                    off += take
-                }
-                val res = ByteArray(room)
-                val cur = buf.toByteArray()
-                System.arraycopy(cur, 0, res, 0, cur.size)
-                res
             }
-            val hdr = buildInitialHeader(dcid, scid, 1 + frames.size + TAG_SIZE, pn, token)
-            val pkt = secrets.client.seal(hdr, 1, pn, frames)
+            val frames = ByteArray(room)
+            val cur = buf.toByteArray()
+            System.arraycopy(cur, 0, frames, 0, cur.size)
+            val pnLen = numberLen(pn)
+            val hdr = buildInitialHeader(dcid, scid, pnLen + frames.size + TAG_SIZE, pn, token, pnLen)
+            val pkt = secrets.client.seal(hdr, pnLen, pn, frames)
             if (pkt.size != datagramSize) throw MimicException("mimic: assembled datagram size mismatch")
             out.add(pkt)
             pn += 1L
@@ -537,14 +674,15 @@ object QUICInitial {
         frames: ByteArray,
         size: Int
     ): ByteArray {
-        val room = size - initialHeaderOverhead(dcid.size, scid.size) - TAG_SIZE
+        val pnLen = numberLen(pn)
+        val room = size - initialHeaderOverhead(dcid.size, scid.size, 0, pnLen) - TAG_SIZE
         if (room < frames.size || room < 4) {
             throw MimicException("mimic: Initial packet of $size B has no room for ${frames.size} B of frames")
         }
         val padded = ByteArray(room)
         System.arraycopy(frames, 0, padded, 0, frames.size)
-        val hdr = buildInitialHeader(dcid, scid, 1 + padded.size + TAG_SIZE, pn)
-        val pkt = keys.seal(hdr, 1, pn, padded)
+        val hdr = buildInitialHeader(dcid, scid, pnLen + padded.size + TAG_SIZE, pn, pnLen = pnLen)
+        val pkt = keys.seal(hdr, pnLen, pn, padded)
         if (pkt.size != size) throw MimicException("mimic: Initial packet size mismatch")
         return pkt
     }
@@ -553,7 +691,8 @@ object QUICInitial {
         val stream: ByteArray,
         val hdrDCID: ByteArray,
         val hdrSCID: ByteArray,
-        val largest: Long
+        val largest: Long,
+        val numbers: List<Long> = emptyList()
     )
 
     fun openInitial(
@@ -566,6 +705,7 @@ object QUICInitial {
         var hdrDCID = ByteArray(0)
         var hdrSCID = ByteArray(0)
         var largest = 0L
+        val nums = ArrayList<Long>()
 
         for (d in datagrams) {
             var off = 0
@@ -579,6 +719,7 @@ object QUICInitial {
                 }
                 val opened = keys.open(d, off, h.end, h.pnOffset, -1L)
                 if (opened.pn > largest) largest = opened.pn
+                nums.add(opened.pn)
                 val frames = parseFrames(opened.payload)
                 for (f in frames) {
                     if (f.type == FRAME_CRYPTO) {
@@ -588,6 +729,6 @@ object QUICInitial {
                 off += h.end
             }
         }
-        return OpenedFlight(cs.contiguous(), hdrDCID, hdrSCID, largest)
+        return OpenedFlight(cs.contiguous(), hdrDCID, hdrSCID, largest, nums)
     }
 }

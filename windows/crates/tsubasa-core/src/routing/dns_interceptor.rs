@@ -39,6 +39,7 @@ struct State {
     stopped: bool,
     cache: HashMap<CacheKey, CacheEntry>,
     pending: HashMap<PendingKey, PendingQuery>,
+    internal_hosts: HashMap<String, Ipv4Addr>,
 }
 
 /// Pure Rust Layer-3 UDP:53 Smart-DNS interceptor for TUN-based Rule Mode.
@@ -65,6 +66,8 @@ impl PacketDNSInterceptor {
     const MAX_CACHE: usize = 512;
     const MAX_PENDING: usize = 256;
     const REMOTE_BUFFER_HOLD_MS: u64 = 60;
+    /// Synthetic `A` record TTL for Mesh `*.internal` names (`names/desk.go:hostTTL = 30s`).
+    pub const INTERNAL_HOST_TTL_SECS: u32 = 30;
 
     pub fn new(
         virtual_dns: Ipv4Addr,
@@ -90,6 +93,7 @@ impl PacketDNSInterceptor {
                 stopped: false,
                 cache: HashMap::new(),
                 pending: HashMap::new(),
+                internal_hosts: HashMap::new(),
             })),
         })
     }
@@ -108,6 +112,41 @@ impl PacketDNSInterceptor {
 
     pub fn set_strict_privacy_dns(&self, enabled: bool) {
         self.strict_privacy_dns.store(enabled, Ordering::Release);
+    }
+
+    /// Updates the live Mesh `NAME[.internal]` -> `10.a.b.c` synthesis table (`v313.05`).
+    pub fn set_internal_hosts(&self, hosts: HashMap<String, Ipv4Addr>) {
+        let mut normalized = HashMap::with_capacity(hosts.len());
+        for (k, v) in hosts {
+            let label = k
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let bare = label.strip_suffix(".internal").unwrap_or(&label);
+            if !bare.is_empty() && !bare.contains('.') {
+                normalized.insert(bare.to_string(), v);
+            }
+        }
+        let mut st = self.state.lock();
+        st.internal_hosts = normalized;
+        st.cache
+            .retain(|ck, _| !ck.qname.ends_with(".internal") && ck.qname.contains('.'));
+    }
+
+    /// Resolves `NAME.internal` or bare single-label `NAME` against active Mesh nodes (`names/desk.go:insideNamed`).
+    pub fn resolve_internal_host(&self, qname: &str) -> Option<Ipv4Addr> {
+        let clean = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+        let label = if let Some(bare) = clean.strip_suffix(".internal") {
+            if bare.is_empty() || bare.contains('.') {
+                return None;
+            }
+            bare
+        } else if !clean.is_empty() && !clean.contains('.') {
+            clean.as_str()
+        } else {
+            return None;
+        };
+        self.state.lock().internal_hosts.get(label).copied()
     }
 
     pub fn stop(&self) {
@@ -178,6 +217,37 @@ impl PacketDNSInterceptor {
             self.forward_in_band_to_remote(src_ip, src_port, tx_id, String::new(), 0, dns, false);
             return;
         };
+
+        // 0. Synthesize Mesh `NAME.internal` (and bare `NAME`) `A` records locally with TTL=30s
+        //    without ever touching upstream or tunnel resolvers (`v313_mesh_spec.md` §1.6.2).
+        if let Some(mesh_ip) = self.resolve_internal_host(&qname) {
+            let reply = if qtype == 1 {
+                Self::build_a_response(dns, mesh_ip, Self::INTERNAL_HOST_TTL_SECS)
+            } else {
+                Self::build_empty_noerror(dns)
+            };
+            if let Some(resp) = reply {
+                let ip = Self::build_ipv4_udp(self.virtual_dns_ip, 53, src_ip, src_port, &resp);
+                (self.deliver_to_tun)(vec![ip]);
+            }
+            return;
+        }
+        // Unknown `*.internal` names forward directly to domestic/OS DNS so corporate `.internal`
+        // zones are never NXDOMAIN'd or sent out an exit tunnel (`HostsAt = insideAsked`).
+        if qname.ends_with(".internal") {
+            let me = Arc::clone(self);
+            let dns_vec = dns.to_vec();
+            self.rt.spawn(async move {
+                if let Some(resp) = me.query_domestic_dns(&dns_vec).await {
+                    let ip = Self::build_ipv4_udp(me.virtual_dns_ip, 53, src_ip, src_port, &resp);
+                    (me.deliver_to_tun)(vec![ip]);
+                } else if let Some(empty) = Self::build_empty_noerror(&dns_vec) {
+                    let ip = Self::build_ipv4_udp(me.virtual_dns_ip, 53, src_ip, src_port, &empty);
+                    (me.deliver_to_tun)(vec![ip]);
+                }
+            });
+            return;
+        }
 
         // Fast empty NOERROR for AAAA (28), and (when enabled, default true) SVCB (64) / HTTPS (65)
         // matching Apple & Android: avoids IPv6 leaks/stalls and keeps web traffic on BBR streams.
@@ -635,6 +705,31 @@ impl PacketDNSInterceptor {
             hops += 1;
         }
         None
+    }
+
+    /// Builds a synthetic RFC 1035 DNS `A` response for `query` with `ip` and `ttl` seconds.
+    pub fn build_a_response(query: &[u8], ip: Ipv4Addr, ttl: u32) -> Option<Vec<u8>> {
+        if query.len() < 12 {
+            return None;
+        }
+        let end_q = Self::skip_dns_name(query, 12)? + 4;
+        if end_q > query.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(end_q + 16);
+        out.extend_from_slice(&query[0..end_q]);
+        out[2] = 0x81; // QR=1, RD=1
+        out[3] = 0x80; // RA=1, RCODE=0
+        out[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+        out[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+        out[8..12].fill(0); // NSCOUNT = 0, ARCOUNT = 0
+        out.extend_from_slice(&[0xC0, 0x0C]); // name pointer to offset 12
+        out.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+        out.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+        out.extend_from_slice(&ttl.to_be_bytes()); // TTL (30s)
+        out.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH = 4
+        out.extend_from_slice(&ip.octets());
+        Some(out)
     }
 
     fn build_empty_noerror(query: &[u8]) -> Option<Vec<u8>> {

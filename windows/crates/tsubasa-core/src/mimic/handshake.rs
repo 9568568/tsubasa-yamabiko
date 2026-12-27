@@ -12,26 +12,99 @@ use crate::mimic::chrome_templates::{
     chrome_tls_template, chrome_transport_params, ech_body, is_ech_payload_len, parse_client_hello,
     parse_ech_body, parse_server_hello, tls_finished_len, ClientHello, Fill, ServerHelloFill,
     ECH_NONCE_LEN, ECH_PAYLOAD_LENS, EXT_ENCRYPTED_CLIENT_HELLO, GROUP_X25519_MLKEM768,
-    HYBRID_SERVER_SHARE_LEN,
+    HYBRID_SERVER_SHARE_LEN, SUITE_AES256_GCM_SHA384,
 };
 use crate::mimic::data_shaper::{conn_id, CONN_ID_LEN};
 use crate::mimic::quic_initial::{
-    aes128_header_mask, append_crypto_frame, append_varint, assemble_client_initial,
+    ack_frame, aes128_header_mask, append_crypto_frame, append_varint, assemble_client_initial,
     derive_initial_secrets, initial_header_overhead, initial_packet, open_initial,
-    parse_initial_header, read_varint, FlightParams, FRAME_ACK,
+    parse_initial_header, read_varint, FlightParams,
 };
 use crate::mimic::MimicError;
 use aes::cipher::KeyInit as AesKeyInit;
 use aes::{Aes128, Aes256};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use hkdf::Hkdf;
+use parking_lot::Mutex;
+use rand::rngs::OsRng;
 use rand::{Rng, RngCore};
 use sha2::Sha256;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+
+/// Generates a real Curve25519 public key (valid x-coordinate) for PR #45 independent
+/// X25519 key share (`0x001d`) and ECH `enc` field (`carrier.go:shares`).
+pub fn fresh_x25519_public() -> [u8; 32] {
+    let sk = X25519Secret::random_from_rng(OsRng);
+    X25519Public::from(&sk).to_bytes()
+}
+
+/// Consecutive unanswered two-key hellos before falling back to legacy `one_key = true`
+/// (`relay/hellos.go:hellosUnanswered = 20`).
+pub const HELLOS_UNANSWERED: usize = 20;
+
+#[derive(Debug, Clone, Default)]
+struct HelloEntry {
+    two_keys: bool,
+    unanswered: usize,
+}
+
+/// Per-server `CapTwoKeys` capability cache (`relay/hellos.go:Hellos`).
+///
+/// If a server is not yet known to announce `CapTwoKeys` and the URI lacks `hello=browser`,
+/// the first handshake sends legacy `one_key = true` for `<=312.25` compatibility, records
+/// `PeerAnnounced(CapTwoKeys)` once answered, and sends independent X25519 keys thereafter.
+#[derive(Default)]
+pub struct HellosCache {
+    entries: Mutex<HashMap<String, HelloEntry>>,
+}
+
+impl HellosCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn knows_two_keys(&self, server: &str) -> bool {
+        self.entries
+            .lock()
+            .get(server)
+            .is_some_and(|e| e.two_keys && e.unanswered < HELLOS_UNANSWERED)
+    }
+
+    /// Returns `true` when the client should duplicate the X25519 share (`<=312.25` compat),
+    /// or `false` when it should send an independent X25519 share (`CapTwoKeys` / `hello=browser`).
+    pub fn one_key(&self, server: &str, hello_browser: bool) -> bool {
+        let g = self.entries.lock();
+        if let Some(e) = g.get(server) {
+            if e.unanswered >= HELLOS_UNANSWERED {
+                return true;
+            }
+            if e.two_keys {
+                return false;
+            }
+        }
+        !hello_browser
+    }
+
+    pub fn note_sent(&self, server: &str) {
+        let mut g = self.entries.lock();
+        let e = g.entry(server.to_string()).or_default();
+        e.unanswered = e.unanswered.saturating_add(1);
+    }
+
+    pub fn note_answered(&self, server: &str, peer_two_keys: bool) {
+        let mut g = self.entries.lock();
+        let e = g.entry(server.to_string()).or_default();
+        e.unanswered = 0;
+        if peer_two_keys {
+            e.two_keys = true;
+        }
+    }
+}
 
 type Aes256Ctr128Be = ctr::Ctr128BE<Aes256>;
 
@@ -192,7 +265,7 @@ pub fn given_before(name: &str) -> (usize, usize) {
     (192, 0)
 }
 
-/// Client side of a `-look quic` Chrome 158 1-RTT hybrid handshake (`mimic.ClientHandshake`).
+/// Client side of a `-look quic` Chrome 159 1-RTT hybrid handshake (`mimic.ClientHandshake`).
 pub struct MimicClientHandshake {
     psk: Vec<u8>,
     shape: MimicShape,
@@ -203,9 +276,12 @@ pub struct MimicClientHandshake {
     x25519: Vec<u8>,
     hybrid: HybridInitiator,
     next_pn: u64,
+    front: usize,
+    returns: bool,
 
     server_scid: Vec<u8>,
     server_pn: u64,
+    heard: Vec<u64>,
     suite: u16,
     hp: Option<Aes128>,
 
@@ -220,7 +296,19 @@ impl MimicClientHandshake {
         caps: u64,
         shape: MimicShape,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
-        Self::start_inner(psk, server_name, caps, shape, None, false)
+        Self::start_inner(psk, server_name, caps, shape, None, false, true)
+    }
+
+    pub fn start_with_options(
+        psk: &[u8],
+        server_name: &str,
+        caps: u64,
+        shape: MimicShape,
+        path: Option<PathJoin>,
+        returns: bool,
+        one_key: bool,
+    ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
+        Self::start_inner(psk, server_name, caps, shape, path, returns, one_key)
     }
 
     pub fn start_path(
@@ -231,7 +319,7 @@ impl MimicClientHandshake {
         path: PathJoin,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
         let returns = path.back;
-        Self::start_inner(psk, server_name, caps, shape, Some(path), returns)
+        Self::start_inner(psk, server_name, caps, shape, Some(path), returns, true)
     }
 
     /// Starts a returning QUIC flow (`CapBack`: `PathJoin { sid, path, back: true }` + fake PSK
@@ -255,6 +343,7 @@ impl MimicClientHandshake {
                 back: true,
             }),
             true,
+            true,
         )
     }
 
@@ -265,6 +354,7 @@ impl MimicClientHandshake {
         shape: MimicShape,
         path: Option<PathJoin>,
         returns: bool,
+        one_key: bool,
     ) -> Result<(Self, Vec<Vec<u8>>), MimicError> {
         let mut hi = HybridInitiator::new(psk, caps)?;
         if let Some(pj) = path {
@@ -275,13 +365,19 @@ impl MimicClientHandshake {
         let init = hi.init(payload_len - ECH_NONCE_LEN)?;
 
         let mut random = [0u8; 32];
-        let mut enc = [0u8; 32];
         let mut cfg = [0u8; 1];
         let mut dcid = [0u8; 8];
         rng.fill_bytes(&mut random);
-        rng.fill_bytes(&mut enc);
         rng.fill_bytes(&mut cfg);
         rng.fill_bytes(&mut dcid);
+        // PR #45 #2: ECH `enc` MUST be a valid Curve25519 x-coordinate (real X25519 public key).
+        let enc = fresh_x25519_public();
+        // PR #45 #1: independent X25519 share (`0x001d`) when `!one_key` (`CapTwoKeys`/`hello=browser`).
+        let standalone_x25519 = if one_key {
+            init.x25519.clone()
+        } else {
+            fresh_x25519_public().to_vec()
+        };
 
         let (ticket_buf, token_buf) = if returns {
             let (tlen, toklen) = given_before(server_name);
@@ -310,13 +406,14 @@ impl MimicClientHandshake {
             session_id: &[],
             server_name,
             hybrid_key: &hybrid_key,
-            x25519_key: &init.x25519,
+            x25519_key: &standalone_x25519,
             quic_params: &quic_params,
             ech_payload: &ech,
             ticket: ticket_buf.as_deref(),
             early: returns,
         })?;
         let (ch, _) = parse_client_hello(&hello)?;
+        let front = rng.gen_range(55..=86usize);
 
         let mut c = Self {
             psk: psk.to_vec(),
@@ -328,8 +425,11 @@ impl MimicClientHandshake {
             x25519: init.x25519,
             hybrid: hi,
             next_pn: 1,
+            front,
+            returns,
             server_scid: Vec::new(),
             server_pn: 0,
+            heard: Vec::new(),
             suite: 0,
             hp: None,
             inits: Vec::new(),
@@ -351,6 +451,7 @@ impl MimicClientHandshake {
                 datagram_size: self.shape.datagram,
                 first_packet: self.next_pn,
                 use_chaff: true,
+                front: self.front,
             },
         )?;
         self.next_pn += flight.len() as u64;
@@ -490,6 +591,11 @@ impl MimicClientHandshake {
                 Ok(sess) => {
                     self.server_scid = opened.scid;
                     self.server_pn = opened.largest_pn;
+                    for n in opened.numbers {
+                        if !self.heard.contains(&n) && self.heard.len() < MAX_HELD_INITIALS {
+                            self.heard.push(n);
+                        }
+                    }
                     self.suite = sh.suite;
                     self.hp = Some(hp);
                     return Ok((Some(sess), true));
@@ -501,24 +607,68 @@ impl MimicClientHandshake {
         Ok((None, true))
     }
 
-    /// Cosmetic QUIC client second flight (Initial ACK + Handshake ACK coalesced to 1250B,
-    /// plus short Handshake Finished packet), matching Go `ClientHandshake.SecondFlight()`.
+    /// Chrome 159 cosmetic QUIC client second flight (`carrier.go:SecondFlight`, PR #45 #5):
+    /// - Non-returning: 3 datagrams `[Initial(1250B, ackFrame(heard)), HS_ack(39B, pn=0), HS_fin(73B/89B, pn=1)]`
+    /// - Returning (`CapBack`): 1 datagram (1250B) `Initial(1250-len(fin)) || HS_fin(78B/94B, pn=0)`
     pub fn second_flight(&mut self) -> Result<Vec<Vec<u8>>, MimicError> {
         let Some(ref hp) = self.hp else {
             return Ok(Vec::new());
         };
         let secrets = derive_initial_secrets(&self.dcid)?;
-        let mut ack = vec![FRAME_ACK as u8];
-        append_varint(&mut ack, self.server_pn, 0);
-        ack.extend_from_slice(&[0, 0, 0]);
+        let ack = if self.heard.is_empty() {
+            ack_frame(&[self.server_pn])
+        } else {
+            ack_frame(&self.heard)
+        };
 
         let hdr = handshake_header_len(&self.server_scid, &[]);
         let mut rng = rand::thread_rng();
+        let is_aes256 = self.suite == SUITE_AES256_GCM_SHA384;
 
-        let ack_body_len = 8 + rng.gen_range(0..12usize) + 16;
+        if self.returns {
+            let fin_total = if is_aes256 { 94usize } else { 78usize };
+            let fin_body_len = fin_total.saturating_sub(hdr).max(16);
+            let mut fin_body = vec![0u8; fin_body_len];
+            rng.fill_bytes(&mut fin_body);
+            let fin = build_handshake_packet(
+                hp,
+                &self.server_scid,
+                &[],
+                0,
+                &fin_body,
+                hdr + fin_body_len,
+            )?;
+            let initial_size = self.shape.datagram.saturating_sub(fin.len());
+            let initial = initial_packet(
+                &secrets.client,
+                &self.server_scid,
+                &[],
+                self.next_pn,
+                &ack,
+                initial_size,
+            )?;
+            self.next_pn += 1;
+            let mut dg = Vec::with_capacity(initial.len() + fin.len());
+            dg.extend_from_slice(&initial);
+            dg.extend_from_slice(&fin);
+            return Ok(vec![dg]);
+        }
+
+        // Non-returning Chrome 159: 3 datagrams [Initial(1250B), HS_ack(39B, pn=0), HS_fin(73B/89B, pn=1)]
+        let dg1 = initial_packet(
+            &secrets.client,
+            &self.server_scid,
+            &[],
+            self.next_pn,
+            &ack,
+            self.shape.datagram,
+        )?;
+        self.next_pn += 1;
+
+        let ack_body_len = 39usize.saturating_sub(hdr).max(16);
         let mut ack_body = vec![0u8; ack_body_len];
         rng.fill_bytes(&mut ack_body);
-        let hs_ack = build_handshake_packet(
+        let dg2 = build_handshake_packet(
             hp,
             &self.server_scid,
             &[],
@@ -526,27 +676,21 @@ impl MimicClientHandshake {
             &ack_body,
             hdr + ack_body_len,
         )?;
-        let initial_size = self.shape.datagram.saturating_sub(hs_ack.len());
-        let initial = initial_packet(
-            &secrets.client,
+
+        let fin_total = if is_aes256 { 89usize } else { 73usize };
+        let fin_body_len = fin_total.saturating_sub(hdr).max(16);
+        let mut fin_body = vec![0u8; fin_body_len];
+        rng.fill_bytes(&mut fin_body);
+        let dg3 = build_handshake_packet(
+            hp,
             &self.server_scid,
             &[],
-            self.next_pn,
-            &ack,
-            initial_size,
+            1,
+            &fin_body,
+            hdr + fin_body_len,
         )?;
-        self.next_pn += 1;
 
-        let mut dg1 = Vec::with_capacity(initial.len() + hs_ack.len());
-        dg1.extend_from_slice(&initial);
-        dg1.extend_from_slice(&hs_ack);
-
-        let fin_len = 4 + tls_finished_len(self.suite) - 1;
-        let mut fin_body = vec![0u8; fin_len];
-        rng.fill_bytes(&mut fin_body);
-        let fin = build_handshake_packet(hp, &self.server_scid, &[], 1, &fin_body, hdr + fin_len)?;
-
-        Ok(vec![dg1, fin])
+        Ok(vec![dg1, dg2, dg3])
     }
 }
 
@@ -598,16 +742,18 @@ impl MimicServer {
             return Err(MimicError::NotOurs);
         }
         let share = ch.hybrid_share().ok_or(MimicError::NotOurs)?;
-        let x = ch.x25519_share().ok_or(MimicError::NotOurs)?;
-        if x.as_slice() != &share[HYBRID_KEM_KEY_SIZE..] {
+        // PR #45 #1 (`CapTwoKeys`): check that standalone X25519 share exists, and read
+        // tsubasa's X25519 key from the tail of `0x11ec` (`share[1184..]`).
+        if ch.x25519_share().is_none() {
             return Err(MimicError::NotOurs);
         }
+        let x25519 = share[HYBRID_KEM_KEY_SIZE..].to_vec();
 
         let mut server_scid = [0u8; CONN_ID_LEN];
         let hs_hdr = handshake_header_len(&opened.scid, &server_scid);
         let chunk = self.shape.datagram - hs_hdr - HELLO_TAIL;
         let init = HybridInit {
-            x25519: x.clone(),
+            x25519,
             kem_key: share[..HYBRID_KEM_KEY_SIZE].to_vec(),
             nonce: payload[..ECH_NONCE_LEN].to_vec(),
             sealed: payload[ECH_NONCE_LEN..].to_vec(),
@@ -640,9 +786,7 @@ impl MimicServer {
         })?;
 
         let secrets = derive_initial_secrets(&opened.dcid)?;
-        let mut frames = vec![FRAME_ACK as u8];
-        append_varint(&mut frames, opened.largest_pn, 0);
-        frames.extend_from_slice(&[0, 0, 0]);
+        let mut frames = ack_frame(&opened.numbers);
         let trim = omit_tail.min(HELLO_TAIL).min(sh.len());
         append_crypto_frame(&mut frames, 0, &sh[..sh.len() - trim], 0, 2);
 
@@ -745,13 +889,24 @@ pub struct MimicTlsStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> MimicTlsStream<S> {
-    /// Performs the 1-RTT Chrome 158 TLS 1.3 mimicry handshake over raw TCP stream `io`.
-    /// Returns `(MimicTlsStream, upgraded_session)`.
+    /// Performs the 1-RTT Chrome 159 TLS 1.3 mimicry handshake over raw TCP stream `io`.
+    /// Uses `one_key = true` by default for `<=312.25` server compatibility; call
+    /// `client_handshake_with_options` with `one_key = false` once `CapTwoKeys` / `hello=browser` is active.
     pub async fn client_handshake(
+        io: S,
+        psk: &[u8],
+        server_name: &str,
+        caps: u64,
+    ) -> Result<(Self, TsubasaSession), MimicError> {
+        Self::client_handshake_with_options(io, psk, server_name, caps, true).await
+    }
+
+    pub async fn client_handshake_with_options(
         mut io: S,
         psk: &[u8],
         server_name: &str,
         caps: u64,
+        one_key: bool,
     ) -> Result<(Self, TsubasaSession), MimicError> {
         let hi = HybridInitiator::new(psk, caps)?;
         let (hello, ch, eph_c) = {
@@ -760,12 +915,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MimicTlsStream<S> {
             let init = hi.init(plen - ECH_NONCE_LEN)?;
             let mut random = [0u8; 32];
             let mut session_id = [0u8; 32];
-            let mut enc = [0u8; 32];
             let mut cfg = [0u8; 1];
             rng.fill_bytes(&mut random);
             rng.fill_bytes(&mut session_id);
-            rng.fill_bytes(&mut enc);
             rng.fill_bytes(&mut cfg);
+            let enc = fresh_x25519_public();
+            let standalone_x25519 = if one_key {
+                init.x25519.clone()
+            } else {
+                fresh_x25519_public().to_vec()
+            };
 
             let mut ech_pl = Vec::with_capacity(init.nonce.len() + init.sealed.len());
             ech_pl.extend_from_slice(&init.nonce);
@@ -781,7 +940,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MimicTlsStream<S> {
                 session_id: &session_id,
                 server_name,
                 hybrid_key: &hybrid_key,
-                x25519_key: &init.x25519,
+                x25519_key: &standalone_x25519,
                 quic_params: &[],
                 ech_payload: &ech,
                 ticket: None,
@@ -1108,8 +1267,10 @@ mod tests {
         assert!(pk.upgraded);
 
         let second = cli.second_flight().unwrap();
-        assert_eq!(second.len(), 2);
+        assert_eq!(second.len(), 3, "Chrome 159 non-returning SecondFlight must emit 3 datagrams");
         assert_eq!(second[0].len(), 1250);
+        assert_eq!(second[1].len(), 39);
+        assert!(second[2].len() == 73 || second[2].len() == 89);
 
         // 2. PathJoin handshake carries SID & Path (both fresh and CapBack returning flow)
         let (mut p_cli, pf) = MimicClientHandshake::start_path(

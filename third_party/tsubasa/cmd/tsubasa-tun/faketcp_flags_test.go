@@ -3,6 +3,8 @@
 package main
 
 import (
+	"flag"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -73,5 +75,40 @@ func TestValidateFakeTCPListenFlags(t *testing.T) {
 				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantSubstr)
 			}
 		})
+	}
+}
+
+func TestV313ServerModeFlagsIncludeOverlayAndMesh(t *testing.T) {
+	wantServerFlags := []string{
+		"tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "faketcp-listen",
+		"mesh", "out", "firewall",
+	}
+	for _, f := range wantServerFlags {
+		if !slices.Contains(serverOnlyFlags, f) {
+			t.Fatalf("serverOnlyFlags missing %q", f)
+		}
+	}
+	if len(retiredFlags) != 0 {
+		t.Fatalf("retiredFlags = %v, want empty so TCP/TLS flags are never warned as retired", retiredFlags)
+	}
+
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	for _, name := range wantServerFlags {
+		fs.String(name, "", "")
+	}
+	if err := fs.Parse([]string{
+		"-tcp-listen", ":15300",
+		"-faketcp-listen", ":443",
+		"-mesh", "/etc/tsubasa/mesh",
+		"-out", "exit-jp",
+		"-firewall", "true",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ws := wrongModeFlags(fs, "server"); len(ws) != 0 {
+		t.Fatalf("wrongModeFlags(server) = %v, want none", ws)
+	}
+	if ws := wrongModeFlags(fs, "client"); len(ws) != 5 {
+		t.Fatalf("wrongModeFlags(client) = %v (len=%d), want 5 warnings", ws, len(ws))
 	}
 }

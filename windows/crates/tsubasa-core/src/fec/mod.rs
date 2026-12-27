@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+pub mod along;
+
+pub use along::{
+    along_pick, fec_enough, how_encode, how_for, how_id, how_reach, how_reach_v, how_thin, how_v,
+    AlongCame, AlongSent, Lacking, ALONG_KEEP_FOR, ALONG_KEEP_MIN, ALONG_KEEP_MOST,
+    ALONG_LACK_MOST, ALONG_MAX_REACH, ALONG_NEWEST,
+};
+
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;

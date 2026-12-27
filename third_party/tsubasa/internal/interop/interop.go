@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-// Package interop runs the localhost-only Go tsubasa v312.25-yamabiko test
+// Package interop runs the localhost-only Go tsubasa v313.05-yamabiko test
 // server used by Swift, Kotlin, and Rust TsubasaCore live interop suites.
 package interop
 
@@ -31,6 +31,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/internal/obfs"
+	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
@@ -158,7 +159,7 @@ func StartLookQUICV1RejectServer(ctx context.Context, psk []byte) (int, error) {
 			if err != nil {
 				return
 			}
-			o := acc.Offer(addr.AddrPort(), buf[:n])
+			o := acc.Offer(addr.AddrPort(), buf[:n], -1)
 			for _, d := range o.Out {
 				_, _ = c.WriteToUDP(d, addr)
 			}
@@ -264,6 +265,158 @@ func StartLossyProxyOpts(ctx context.Context, target *net.UDPAddr, upDropNum, up
 	}()
 
 	return front.LocalAddr().(*net.UDPAddr).Port, nil
+}
+
+// StartMTUProxy forwards client <-> server UDP while dropping any datagram
+// whose UDP payload exceeds maxPayload bytes in either direction, enabling
+// deterministic loopback verification of v313.05 CapProbed PMTU discovery.
+func StartMTUProxy(ctx context.Context, target *net.UDPAddr, maxPayload int) (int, error) {
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return 0, err
+	}
+	var (
+		mu    sync.Mutex
+		flows = make(map[string]*proxyFlow)
+	)
+	go func() {
+		<-ctx.Done()
+		_ = front.Close()
+		mu.Lock()
+		for _, f := range flows {
+			_ = f.back.Close()
+		}
+		mu.Unlock()
+	}()
+	getFlow := func(caddr *net.UDPAddr) (*proxyFlow, error) {
+		key := caddr.String()
+		mu.Lock()
+		if f, ok := flows[key]; ok {
+			mu.Unlock()
+			return f, nil
+		}
+		back, derr := net.DialUDP("udp4", nil, target)
+		if derr != nil {
+			mu.Unlock()
+			return nil, derr
+		}
+		cpAddr := *caddr
+		f := &proxyFlow{back: back, client: &cpAddr}
+		flows[key] = f
+		mu.Unlock()
+		go func(fl *proxyFlow) {
+			buf := make([]byte, 65535)
+			for {
+				n, rerr := fl.back.Read(buf)
+				if rerr != nil {
+					return
+				}
+				if maxPayload > 0 && n > maxPayload {
+					continue
+				}
+				_, _ = front.WriteToUDP(buf[:n], fl.client)
+			}
+		}(f)
+		return f, nil
+	}
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, rerr := front.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			if maxPayload > 0 && n > maxPayload {
+				continue
+			}
+			fl, ferr := getFlow(addr)
+			if ferr != nil {
+				continue
+			}
+			_, _ = fl.back.Write(buf[:n])
+		}
+	}()
+	return front.LocalAddr().(*net.UDPAddr).Port, nil
+}
+
+// MeshInteropInfo describes an ephemeral localhost v313.05 mesh anchor server.
+type MeshInteropInfo struct {
+	Port      int
+	Owner     string
+	NodeID    string
+	NodeName  string
+	JoinLine  string
+	ShareLine string
+}
+
+// StartMeshInterop starts an ephemeral localhost-only v313.05 mesh node with an
+// active invitation and guest share pointing at its loopback UDP port.
+func StartMeshInterop(ctx context.Context, psk []byte, echoAddr *net.UDPAddr) (*MeshInteropInfo, error) {
+	dirPath, err := os.MkdirTemp("", "tsubasa-interop-mesh-*")
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = os.RemoveAll(dirPath)
+	}()
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = sock.Close()
+	}()
+	port := sock.LocalAddr().(*net.UDPAddr).Port
+	nodeName := "interop-mesh"
+	dir := mesh.Dir(dirPath)
+	now := time.Now()
+	owner, err := dir.Found(nodeName, mesh.Own|mesh.Serves, now)
+	if err != nil {
+		return nil, err
+	}
+	m, err := dir.Open(now)
+	if err != nil {
+		return nil, err
+	}
+	atAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	if _, err := m.Do(mesh.Ask{Do: "change", Who: nodeName, At: []string{atAddr}}, now); err != nil {
+		return nil, err
+	}
+	invAns, err := m.Do(mesh.Ask{Do: "invite", Can: "own"}, now)
+	if err != nil {
+		return nil, err
+	}
+	shareAns, err := m.Do(mesh.Ask{Do: "share", Only: []mesh.Given{{Of: nodeName, What: mesh.Anywhere}}}, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := dir.Keep(m); err != nil {
+		return nil, err
+	}
+	users := relay.NewUsers()
+	mcfg := relay.Config{
+		PSK:     psk,
+		MaxWire: 1360,
+		Policy:  sizing.Auto,
+		Reorder: true,
+		Streams: true,
+		Users:   users,
+	}
+	rm := relay.NewMesh(m, dir.Keep, mcfg)
+	rm.Runs = "tsubasa-interop " + version.Version
+	mcfg.Mesh = rm
+	srv := relay.NewServer(sock, echoAddr, mcfg)
+	go func() { _ = srv.Run(ctx) }()
+	return &MeshInteropInfo{
+		Port:      port,
+		Owner:     owner.String(),
+		NodeID:    m.Self().String(),
+		NodeName:  nodeName,
+		JoinLine:  invAns.Line,
+		ShareLine: shareAns.Line,
+	}, nil
 }
 
 func pickRoutableIPv4() string {
@@ -414,6 +567,7 @@ func Main() {
 	dropEvery := flag.Int("drop-every", 7, "drop 1 out of every N downstream packets on lossy_port (0 disables)")
 	bidir := flag.Bool("bidir", false, "also drop upstream packets on lossy_port at -drop-every")
 	fakeTCPPort := flag.Int("faketcp-port", 0, "optional Fake-TCP listen port (requires root/CAP_NET_RAW on Linux; 0 disables)")
+	meshOn := flag.Bool("mesh", false, "also start an ephemeral localhost v313.05 mesh node and emit mesh_* fields")
 	flag.Parse()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -425,8 +579,8 @@ func Main() {
 		panic(err)
 	}
 
-	// 1. Primary v312.25 auto-disguise UDP+Streams+PQ+Cap312+CapBack server.
-	// Serves Cap312 (plain, obfs=none/tls, look=quic + CapBack 0-RTT resume) AND
+	// 1. Primary v313.05 auto-disguise UDP+Streams+1-RTT-PQ+Cap312+CapBack+CapAlong+CapWaits+CapDatagramPacket+CapProbed server.
+	// Serves Cap312/v313 (plain, obfs=none/tls, look=quic + hello=browser + CapBack 0-RTT resume) AND
 	// legacy v310.34 non-Cap312 (obfs=quic/dtls/tls/none) clients on the same port.
 	udpSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
@@ -465,6 +619,26 @@ func Main() {
 	obfsTLSCfg := cfg
 	obfsTLSCfg.ObfsPrefix = "tls"
 	go func() { _ = relay.NewServer(obfsTLSSock, echoAddr, obfsTLSCfg).Run(ctx) }()
+
+	// 2b. v313.05 default ModePlain UDP egress server (ObfsPrefix: "", zero fixed prefix).
+	obfsPlainSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		panic(err)
+	}
+	defer obfsPlainSock.Close()
+	obfsPlainCfg := cfg
+	obfsPlainCfg.ObfsPrefix = ""
+	go func() { _ = relay.NewServer(obfsPlainSock, echoAddr, obfsPlainCfg).Run(ctx) }()
+
+	// 2c. Legacy generation-FEC fallback server (Without: crypto.CapAlong).
+	noAlongSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		panic(err)
+	}
+	defer noAlongSock.Close()
+	noAlongCfg := cfg
+	noAlongCfg.Without = crypto.CapAlong
+	go func() { _ = relay.NewServer(noAlongSock, echoAddr, noAlongCfg).Run(ctx) }()
 
 	// 3. Non-Cap312 fallback UDP server (Without: crypto.Cap312) for v310 backward-compat tests.
 	noCap312Sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -526,6 +700,10 @@ func Main() {
 	if err != nil {
 		panic(err)
 	}
+	shortMTUPort, err := StartMTUProxy(ctx, udpAddr, 1300)
+	if err != nil {
+		panic(err)
+	}
 
 	// 6. Real tsubasa TCP/TLS StreamServer with local HTTP masquerade backend.
 	masqBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -562,7 +740,7 @@ func Main() {
 	noPQCfg.Without = crypto.CapPQ
 	go func() { _ = relay.NewServer(noPQSock, echoAddr, noPQCfg).Run(ctx) }()
 
-	// 8. Chrome 158 QUIC mimicry + Cap312 + CapBack 0-RTT resume UDP server.
+	// 8. Chrome 159 QUIC mimicry + Cap312 + CapBack + CapTwoKeys (hello=browser) UDP server.
 	lookQUICSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		panic(err)
@@ -587,7 +765,7 @@ func Main() {
 		panic(err)
 	}
 
-	// 11. Raw TCP Chrome 158 TLS 1.3 mimicry StreamServer (Look: "quic", no outer TLS).
+	// 11. Raw TCP Chrome 159 TLS 1.3 mimicry StreamServer (Look: "quic", no outer TLS).
 	lookTCPLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
@@ -618,6 +796,9 @@ func Main() {
 	info := map[string]any{
 		"udp_port":                 udpAddr.Port,
 		"obfs_tls_port":            obfsTLSSock.LocalAddr().(*net.UDPAddr).Port,
+		"obfs_plain_port":          obfsPlainSock.LocalAddr().(*net.UDPAddr).Port,
+		"no_along_port":            noAlongSock.LocalAddr().(*net.UDPAddr).Port,
+		"short_mtu_port":           shortMTUPort,
 		"no_cap312_port":           noCap312Sock.LocalAddr().(*net.UDPAddr).Port,
 		"lossy_port":               lossyPort,
 		"lossy14_bidir_port":       lossy14BidirPort,
@@ -639,8 +820,20 @@ func Main() {
 		"tcp_sink_addr":            tcpSinkAddr,
 		"protocol_version":         crypto.Version,
 		"min_protocol_version":     crypto.MinVersion,
-		"capabilities":             uint32(crypto.Capabilities),
+		"capabilities":             uint64(crypto.Capabilities | crypto.CapAlong),
 		"version":                  version.Version,
+	}
+	if *meshOn {
+		mi, merr := StartMeshInterop(ctx, psk, echoAddr)
+		if merr != nil {
+			panic(merr)
+		}
+		info["mesh_port"] = mi.Port
+		info["mesh_owner"] = mi.Owner
+		info["mesh_node_id"] = mi.NodeID
+		info["mesh_node_name"] = mi.NodeName
+		info["mesh_join_line"] = mi.JoinLine
+		info["mesh_share_line"] = mi.ShareLine
 	}
 	raw, _ := json.Marshal(info)
 	fmt.Println(string(raw))

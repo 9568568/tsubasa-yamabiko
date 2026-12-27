@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-use crate::crypto::{CAP_310, CAP_312, CAP_BACK, CAP_STREAM, PSK_SIZE};
+use crate::crypto::{
+    CAP_310, CAP_312, CAP_BACK, CAP_DATAGRAM_PACKET, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS, PSK_SIZE,
+};
 use crate::faketcp::{AutoAct, AutoIn, AutoPhase, AutoWire, AUTO_EVERY};
 use crate::link::{
     jittered_duration, HARQConfig, LinkEvent, ReorderBuffer, SizeWindowCalibrator, TsubasaLink,
     REPORT_EVERY,
 };
-use crate::mimic::{MimicDataShaper, WireShaper, DEFAULT_SHAPE, EARLY_OVERHEAD};
+use crate::mimic::{HellosCache, MimicDataShaper, WireShaper, DEFAULT_SHAPE, EARLY_OVERHEAD};
 use crate::node::parse_also_endpoints;
 use crate::obfs::{ObfsMode, Obfuscator};
 use crate::routing::SplitRules;
 use crate::stream::{
-    LocalTCPBridge, PathEstimator, StreamConfig, StreamConn, StreamError, StreamStats,
-    TsubasaStream,
+    encode_datagram_packet, parse_datagram_packet, too_long_quic_datagram, LocalTCPBridge,
+    PathEstimator, StreamConfig, StreamConn, StreamError, StreamStats, TsubasaStream,
+    DATAGRAM_PACKET_TAG,
 };
 use crate::transport::faketcp::{
     FakeTcpDialError, FakeTcpDialParams, FakeTcpDialer, FakeTcpWireBackend,
@@ -343,7 +346,7 @@ impl Default for CoreState {
 
 type DeliverFn = Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>;
 
-/// Pure Rust `tsubasa-stealth` VPN Tunnel Engine (Wire v2, 100% compatible with Go `v312.25`).
+/// Pure Rust `tsubasa-stealth` VPN Tunnel Engine (Wire v2, compatible with Go `v312.25` and `v313.05`).
 pub struct TsubasaEngine {
     self_weak: Weak<Self>,
     rt: tokio::runtime::Handle,
@@ -351,6 +354,7 @@ pub struct TsubasaEngine {
     reorder: Mutex<Option<ReorderBuffer>>,
     deliver: Mutex<Option<DeliverFn>>,
     faketcp_dialer: Mutex<Option<FakeTcpDialer>>,
+    hellos: Arc<HellosCache>,
     logger: Arc<RingLogger>,
     idle_wake: Arc<tokio::sync::Notify>,
     timers_disarmed: Arc<AtomicBool>,
@@ -358,7 +362,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.3.2-rust";
+    pub const ENGINE_VERSION: &'static str = "3.4.0-rust";
 
     /// Matches upstream `third_party/tsubasa/relay/warn.go` (`FakeTCPWarning`):
     /// warns when Fake-TCP flows to a non-loopback address open with non-TLS/random-looking bytes.
@@ -464,11 +468,16 @@ impl TsubasaEngine {
             reorder: Mutex::new(None),
             deliver: Mutex::new(None),
             faketcp_dialer: Mutex::new(None),
+            hellos: Arc::new(HellosCache::new()),
             logger: Arc::new(RingLogger::new(RingLogger::DEFAULT_CAPACITY)),
             idle_wake: Arc::new(tokio::sync::Notify::new()),
             timers_disarmed: Arc::new(AtomicBool::new(false)),
             idle_timer_turns: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn hellos_cache(&self) -> &Arc<HellosCache> {
+        &self.hellos
     }
 
     pub fn log(&self, msg: impl AsRef<str>) {
@@ -532,7 +541,7 @@ impl TsubasaEngine {
         } else if cfg.obfs_enabled && !cfg.is_look_tls() {
             Some(Arc::new(Obfuscator::new(
                 &psk,
-                ObfsMode::from_wire_name(&cfg.obfs_prefix),
+                ObfsMode::for_wire(&cfg.obfs_prefix, false),
             )))
         } else {
             None
@@ -629,6 +638,9 @@ impl TsubasaEngine {
             &cfg.look,
             &fake_addr_display,
         ) {
+            self.logger.log(warn);
+        }
+        if let Some(warn) = ObfsMode::prefix_warning(cfg.obfs_enabled, &cfg.obfs_prefix, &mode) {
             self.logger.log(warn);
         }
 
@@ -987,6 +999,8 @@ impl TsubasaEngine {
             let weak_rep = self.self_weak.clone();
             let weak_310 = self.self_weak.clone();
             let weak_312 = self.self_weak.clone();
+            let weak_owed = self.self_weak.clone();
+            let weak_dg = self.self_weak.clone();
             let logger_ref = Arc::clone(&self.logger);
 
             let mut sc_cfg = StreamConfig::new(
@@ -1028,6 +1042,16 @@ impl TsubasaEngine {
                     .upgrade()
                     .is_some_and(|eng| eng.current_link_has(CAP_312))
             }));
+            sc_cfg.owed = Some(Arc::new(move || {
+                weak_owed
+                    .upgrade()
+                    .map_or(0, |eng| eng.current_link_owed())
+            }));
+            sc_cfg.send_datagram_packet = Some(Arc::new(move |sid: u64, payload: &[u8]| {
+                weak_dg.upgrade().map_or(Err(StreamError::Closed), |eng| {
+                    eng.send_datagram_packet(token, sid, payload)
+                })
+            }));
             sc_cfg.overhead = overhead;
             sc_cfg.send_batch = Some(Arc::new(move |pkts: &[Vec<u8>], fillers: &[bool]| {
                 weak_batch
@@ -1042,7 +1066,11 @@ impl TsubasaEngine {
             sc_cfg.initial_rtt_s = init_rtt;
             sc_cfg.initial_mss = if init_mss > 0 { init_mss } else { 1200 };
             sc_cfg.tail_repair = true;
-            sc_cfg.idle_timeout_s = 110.0;
+            sc_cfg.idle_timeout_s = if link.has_capability(CAP_WAITS) {
+                StreamConfig::WAITS_IDLE_TIMEOUT_S
+            } else {
+                StreamConfig::DEFAULT_IDLE_TIMEOUT_S
+            };
             sc_cfg.keepalive_s = if st.keepalive_s > 0.0 && link.peer_announced(CAP_BACK) {
                 0.0
             } else {
@@ -1096,6 +1124,53 @@ impl TsubasaEngine {
     fn current_link_has(&self, cap: u64) -> bool {
         let st = self.state.lock();
         st.running && st.link.as_ref().is_some_and(|l| l.has_capability(cap))
+    }
+
+    fn current_link_owed(&self) -> usize {
+        let st = self.state.lock();
+        if !st.running {
+            return 0;
+        }
+        st.link.as_ref().map_or(0, |l| l.owed())
+    }
+
+    fn send_datagram_packet(
+        &self,
+        token: u32,
+        sid: u64,
+        payload: &[u8],
+    ) -> Result<bool, StreamError> {
+        let now = Instant::now();
+        let (link, tr) = {
+            let mut st = self.state.lock();
+            if !st.running || !st.transport.is_datagram() {
+                return Err(StreamError::Closed);
+            }
+            let Some(ref l) = st.link else {
+                return Err(StreamError::Closed);
+            };
+            if !l.has_capability(CAP_DATAGRAM_PACKET) {
+                return Ok(false);
+            }
+            let link = Arc::clone(l);
+            Self::note_tx_locked(&mut st, now);
+            (link, st.transport.clone())
+        };
+        if too_long_quic_datagram(payload, |n| link.whole(n)) {
+            return Ok(true);
+        }
+        let dg = encode_datagram_packet(token, sid, payload);
+        let wires = link.encode(&dg).map_err(|_| StreamError::Closed)?;
+        for w in wires {
+            Self::send_wire(&w, &tr);
+        }
+        {
+            let mut st = self.state.lock();
+            st.bytes_up = st.bytes_up.wrapping_add(payload.len() as u64);
+            st.stream_bytes_total = st.stream_bytes_total.wrapping_add(payload.len() as u64);
+        }
+        self.arm_active_timers();
+        Ok(true)
     }
 
     fn current_stream_paths(&self) -> (Vec<(u8, Arc<PathEstimator>)>, usize) {
@@ -1500,54 +1575,14 @@ impl TsubasaEngine {
         });
         let look_quic = cfg.is_look_quic();
         let look_name = cfg.effective_look_name().to_string();
+        let udp_obfs_mode = ObfsMode::for_wire(&cfg.obfs_prefix, false);
         // CRITICAL: Only negotiate CAP_312 when look is set OR obfs is disabled OR obfs is none/tls.
         // Legacy obfs=quic/dtls MUST withhold CAP_312 to avoid framing mismatch!
-        let allow_cap312 = look_quic
-            || !cfg.obfs_enabled
-            || ObfsMode::from_wire_name(&cfg.obfs_prefix).supports_cap312();
+        let allow_cap312 = look_quic || !cfg.obfs_enabled || udp_obfs_mode.supports_cap312();
         let allow_cap_back = look_quic;
+        let one_key = self.hellos.one_key(&cfg.server, cfg.hello_browser);
 
-        let (session, p0) = UDPMultiPath::dial_path0(
-            endpoint,
-            psk,
-            shaper.clone(),
-            hop_range,
-            cfg.enable_pq,
-            allow_cap312,
-            allow_cap_back,
-            look_quic,
-            &look_name,
-            timeout_s,
-            Arc::clone(&eff_cancel),
-        )
-        .await?;
-        let hs_rtt = p0.hs_rtt;
-        let rtt_ms = hs_rtt.as_millis() as u64;
-        let seeded_rtt = hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300));
-        let is_312 = session.has_capability(CAP_312);
-        let is_back = look_quic && session.has_capability(CAP_BACK);
-
-        // Select active post-handshake shaper (switches to `.short()` when CAP_312 is negotiated).
-        let active_shaper: Option<Arc<dyn WireShaper>> = if look_quic {
-            let base = MimicDataShaper::new(psk, true);
-            if is_312 {
-                Some(Arc::new(base.short()))
-            } else {
-                Some(Arc::new(base))
-            }
-        } else if cfg.obfs_enabled && !cfg.is_look_tls() {
-            let mode = ObfsMode::from_wire_name(&cfg.obfs_prefix);
-            let base = Obfuscator::new(psk, mode);
-            if is_312 && mode.supports_cap312() {
-                Some(Arc::new(base.short()))
-            } else {
-                Some(Arc::new(base))
-            }
-        } else {
-            None
-        };
-
-        // Resolve optional `also=` extra server addresses for multi-path UDP.
+        // Resolve optional `also=` extra server addresses before dial so 4-port racing can use them.
         let mut also_addrs = parse_also_endpoints(&cfg.also, endpoint.port).unwrap_or_default();
         if also_addrs.is_empty() && !cfg.also.trim().is_empty() {
             for part in cfg.also.split(',') {
@@ -1564,6 +1599,60 @@ impl TsubasaEngine {
             }
         }
         let has_also = !also_addrs.is_empty();
+
+        if look_quic {
+            self.hellos.note_sent(&cfg.server);
+        }
+        let (session, p0) = UDPMultiPath::dial_path0_v313(
+            endpoint,
+            psk,
+            shaper.clone(),
+            hop_range,
+            cfg.enable_pq,
+            allow_cap312,
+            allow_cap_back,
+            cfg.fec_enabled,
+            one_key,
+            cfg.paths,
+            &also_addrs,
+            true,
+            look_quic,
+            &look_name,
+            timeout_s,
+            Arc::clone(&eff_cancel),
+        )
+        .await?;
+        if look_quic {
+            self.hellos
+                .note_answered(&cfg.server, session.peer_announced(CAP_TWO_KEYS));
+        }
+        let hs_rtt = p0.hs_rtt;
+        let rtt_ms = hs_rtt.as_millis() as u64;
+        let seeded_rtt = hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300));
+        let is_312 = session.has_capability(CAP_312);
+        let is_back = look_quic && session.has_capability(CAP_BACK);
+        let p0_route_mtu = p0.route_mtu;
+        let p0_is_v6 = p0.base_ip.is_ipv6();
+
+        // Select active post-handshake shaper (switches to `.short()` when CAP_312 is negotiated).
+        let active_shaper: Option<Arc<dyn WireShaper>> = if look_quic {
+            let base = MimicDataShaper::new(psk, true);
+            if is_312 {
+                Some(Arc::new(base.short()))
+            } else {
+                Some(Arc::new(base))
+            }
+        } else if cfg.obfs_enabled && !cfg.is_look_tls() {
+            let mode = udp_obfs_mode;
+            let base = Obfuscator::new(psk, mode);
+            if is_312 && mode.supports_cap312() {
+                Some(Arc::new(base.short()))
+            } else {
+                Some(Arc::new(base))
+            }
+        } else {
+            None
+        };
 
         let (saved_win, saved_max_wire) = {
             let st = self.state.lock();
@@ -1588,8 +1677,16 @@ impl TsubasaEngine {
         if let Some(ref sh) = active_shaper {
             link.enable_obfs(sh.overhead());
         }
+        if let Some(mtu) = p0_route_mtu {
+            let hdr = if p0_is_v6 { 48 } else { 28 };
+            if mtu > hdr {
+                let _ = link.fits(mtu - hdr);
+            }
+        }
 
-        // Synchronous path-0 two-step CapPQ upgrade BEFORE opening paths 1..N or spawning readers.
+        // Synchronous path-0 two-step CapPQ fallback upgrade BEFORE opening paths 1..N or spawning readers
+        // (skipped when 1-RTT InPieces or QUIC look already upgraded to phase-1 PQ keys).
+        let completed_1rtt_pq = !look_quic && link.secured();
         if link.pq_pending() {
             UDPMultiPath::upgrade_link_udp(
                 &p0.sock,
@@ -1738,6 +1835,7 @@ impl TsubasaEngine {
         }
         if let Some(ref old_l) = old_link {
             link.inherit_rate(old_l);
+            link.inherit_reach(old_l);
             if !old_l.pq_pending() {
                 link.say_in_place_of(old_l);
             }
@@ -1752,13 +1850,14 @@ impl TsubasaEngine {
         self.retire_old_transport(old_tr);
 
         self.logger.log(format!(
-            "UDP connected session={} rtt={}ms paths={} look={} obfs={} cap312={} back={} pq={} maxWire={} streams={}",
+            "UDP connected session={} rtt={}ms paths={} look={} obfs={} cap312={} along={} back={} pq={} maxWire={} streams={}",
             link.id(),
             rtt_ms,
             wire.path_count(),
             if look_quic { "quic" } else { "none" },
-            if look_quic { "mimic-9b" } else { &cfg.obfs_prefix },
+            if look_quic { "mimic-9b" } else { udp_obfs_mode.as_str() },
             if is_312 { "on" } else { "off" },
+            if link.along_active() { "on" } else { "off" },
             if is_back { "on" } else { "off" },
             if link.secured() { "ml-kem-768" } else { "off" },
             saved_max_wire,
@@ -1770,12 +1869,17 @@ impl TsubasaEngine {
             );
         }
 
+        // Post-HS confirmation frame (`link.Here(true)`) after 1-RTT non-look PQ handshake.
+        if completed_1rtt_pq {
+            wire.send(&link.here(true));
+        }
+
         // Push SHAPECFG / FEC declarations immediately on RTT #1 (also piggybacks FIELD_EVERY).
         if let Some(pkt) = link.encode_shape_cfg(saved_win, saved_max_wire) {
             wire.send(&pkt);
         }
 
-        if cfg.fec_enabled && cfg.fec_harq {
+        if cfg.fec_enabled && cfg.fec_harq && !link.along_active() {
             if let Some(pkt) = link.encode_fec_keep(cfg.fec_min, false) {
                 wire.send(&pkt);
             }
@@ -1793,6 +1897,7 @@ impl TsubasaEngine {
                     sc.wake();
                 }
             }));
+            sc.astray();
             sc.ping();
         }
         self.arm_active_timers();
@@ -1911,6 +2016,12 @@ impl TsubasaEngine {
             },
         );
 
+        let has_look = !cfg.look.trim().is_empty();
+        let one_key = self.hellos.one_key(&cfg.server, cfg.hello_browser);
+        if has_look {
+            self.hellos.note_sent(&cfg.server);
+        }
+
         let params = FakeTcpDialParams {
             endpoint: fake_endpoint.clone(),
             psk: psk.to_vec(),
@@ -1919,6 +2030,8 @@ impl TsubasaEngine {
             obfs_enabled: cfg.obfs_enabled,
             obfs_prefix: cfg.obfs_prefix.clone(),
             enable_pq: cfg.enable_pq,
+            fec_enabled: cfg.fec_enabled,
+            one_key,
             timeout: Duration::from_secs_f64(timeout_s.max(1.0)),
             cancel_check: eff_cancel,
             logger: Arc::clone(&self.logger),
@@ -1934,6 +2047,10 @@ impl TsubasaEngine {
                     "faketcp dial task failed: {e}"
                 )))
             })??;
+        if has_look {
+            self.hellos
+                .note_answered(&cfg.server, link.peer_announced(CAP_TWO_KEYS));
+        }
 
         let rtt_ms = hs_rtt.as_millis() as u64;
         link.want_reports(REPORT_EVERY);
@@ -2042,6 +2159,7 @@ impl TsubasaEngine {
         }
         if let Some(ref old_l) = old_link {
             link.inherit_rate(old_l);
+            link.inherit_reach(old_l);
             if !old_l.pq_pending() {
                 link.say_in_place_of(old_l);
             }
@@ -2057,12 +2175,13 @@ impl TsubasaEngine {
 
         let max_wire = link.current_params().max_wire;
         self.logger.log(format!(
-            "Fake-TCP connected endpoint={}:{} session={} rtt={}ms cap312={} pq={} maxWire={} streams={}",
+            "Fake-TCP connected endpoint={}:{} session={} rtt={}ms cap312={} along={} pq={} maxWire={} streams={}",
             fake_endpoint.host,
             fake_endpoint.port,
             link.id(),
             rtt_ms,
             if link.has_capability(CAP_312) { "on" } else { "off" },
+            if link.along_active() { "on" } else { "off" },
             if link.secured() { "ml-kem-768" } else { "off" },
             max_wire,
             if has_streams { "on" } else { "off" }
@@ -2071,7 +2190,7 @@ impl TsubasaEngine {
         if let Some(pkt) = link.encode_shape_cfg(DropWindow::default(), max_wire) {
             wire.send(&pkt);
         }
-        if cfg.fec_enabled && cfg.fec_harq {
+        if cfg.fec_enabled && cfg.fec_harq && !link.along_active() {
             if let Some(pkt) = link.encode_fec_keep(cfg.fec_min, false) {
                 wire.send(&pkt);
             }
@@ -2087,6 +2206,7 @@ impl TsubasaEngine {
                     sc.wake();
                 }
             }));
+            sc.astray();
             sc.ping();
         }
         self.arm_active_timers();
@@ -2165,7 +2285,12 @@ impl TsubasaEngine {
     ) -> Result<(), TsubasaEngineError> {
         let me_rx = Arc::clone(self);
         let me_disc = Arc::clone(self);
-        let (link, stream, hs_rtt) = TCPTLSStream::dial_and_handshake(
+        let has_look = !cfg.look.trim().is_empty();
+        let one_key = self.hellos.one_key(&cfg.server, cfg.hello_browser);
+        if has_look {
+            self.hellos.note_sent(&cfg.server);
+        }
+        let (link, stream, hs_rtt) = TCPTLSStream::dial_and_handshake_v313(
             endpoint,
             psk,
             &cfg.tcp_sni,
@@ -2173,6 +2298,7 @@ impl TsubasaEngine {
             cfg.enable_pq,
             &cfg.look,
             cfg.effective_look_name(),
+            one_key,
             &self.rt,
             Arc::new(move |msg| me_rx.handle_inbound_batch(vec![msg], true)),
             Arc::new(move |reason| {
@@ -2180,6 +2306,10 @@ impl TsubasaEngine {
             }),
         )
         .await?;
+        if has_look {
+            self.hellos
+                .note_answered(&cfg.server, link.peer_announced(CAP_TWO_KEYS));
+        }
 
         link.set_handshake_rtt(hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300)));
         link.want_reports(REPORT_EVERY);
@@ -2328,6 +2458,7 @@ impl TsubasaEngine {
         let mut saw_data = false;
         let mut saw_keepalive = false;
         let mut saw_stream_answer = false;
+        let mut keep_over_anew: Option<bool> = None;
         let mut stream_bytes_down = 0u64;
         let mut stream_packets: Vec<(u8, Vec<u8>)> = Vec::new();
         let mut to_deliver = Vec::with_capacity(batch.len());
@@ -2397,8 +2528,10 @@ impl TsubasaEngine {
                             Self::send_wire(&w, &transport);
                         }
                     }
-                    LinkEvent::Keepalive { .. } => {
-                        if !is_stream {
+                    LinkEvent::Keepalive { over, anew, .. } => {
+                        if over {
+                            keep_over_anew = Some(anew);
+                        } else if !is_stream {
                             saw_keepalive = true;
                         }
                     }
@@ -2426,7 +2559,11 @@ impl TsubasaEngine {
                     | LinkEvent::Ports { .. }
                     | LinkEvent::Hops { .. }
                     | LinkEvent::Place { .. }
-                    | LinkEvent::Addrs { .. } => {
+                    | LinkEvent::Addrs { .. }
+                    | LinkEvent::Map { .. }
+                    | LinkEvent::Via { .. }
+                    | LinkEvent::Have { .. }
+                    | LinkEvent::From { .. } => {
                         saw_progress = true;
                     }
                 }
@@ -2501,6 +2638,19 @@ impl TsubasaEngine {
         if !to_deliver.is_empty() {
             self.deliver_down(to_deliver);
         }
+        if let Some(anew) = keep_over_anew {
+            if let Some(eng) = self.self_weak.upgrade() {
+                let reason = if anew {
+                    "server live reload (KeepOver anew=1)"
+                } else {
+                    "server graceful shutdown (KeepOver anew=0)"
+                };
+                eng.logger
+                    .log(format!("{reason} -> immediate fast reconnect"));
+                eng.trigger_reconnect(reason.into(), false, 0, false);
+            }
+            return;
+        }
         if !is_stream && self.next_active_sleep(now).is_some() {
             self.arm_active_timers();
         }
@@ -2509,12 +2659,46 @@ impl TsubasaEngine {
     fn deliver_down(&self, packets: Vec<Vec<u8>>) {
         let mut valid = Vec::with_capacity(packets.len());
         let mut bytes = 0u64;
+        let mut dg_deliveries: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut dg_bytes = 0u64;
+        let (stream_conn, stream_token) = {
+            let st = self.state.lock();
+            (st.stream_conn.clone(), st.stream_token)
+        };
         for p in packets {
-            if p.is_empty() || p.len() > 4096 || (p[0] >> 4) != 4 {
+            if p.is_empty() {
+                continue;
+            }
+            if p[0] == DATAGRAM_PACKET_TAG {
+                if let Some((tok, sid, body)) = parse_datagram_packet(&p) {
+                    if tok == stream_token && stream_conn.is_some() {
+                        dg_bytes = dg_bytes.wrapping_add(body.len() as u64);
+                        dg_deliveries.push((sid, body.to_vec()));
+                    }
+                }
+                continue;
+            }
+            if p.len() > 4096 || (p[0] >> 4) != 4 {
                 continue;
             }
             bytes = bytes.wrapping_add(p.len() as u64);
             valid.push(p);
+        }
+        if !dg_deliveries.is_empty() {
+            if let Some(sc) = stream_conn {
+                for (sid, body) in dg_deliveries {
+                    sc.deliver_datagram(sid, body);
+                }
+            }
+            let mut st = self.state.lock();
+            st.bytes_down = st.bytes_down.wrapping_add(dg_bytes);
+            st.stream_bytes_total = st.stream_bytes_total.wrapping_add(dg_bytes);
+            st.session_bytes_down = st.session_bytes_down.wrapping_add(dg_bytes);
+            if st.session_bytes_down >= 8192 {
+                st.consecutive_dead_udps = 0;
+                st.consecutive_faketcp_resets = 0;
+                st.faketcp_reset_backoff_ms = 0;
+            }
         }
         if valid.is_empty() {
             return;
@@ -2618,6 +2802,9 @@ impl TsubasaEngine {
             .as_ref()
             .and_then(|rb| rb.deadline())
             .map(|dl| dl.saturating_duration_since(now));
+        let along_wait = link
+            .along_deadline()
+            .map(|dl| dl.saturating_duration_since(now));
 
         let asking_or_due = link.is_asking() || link.is_due();
         let pending_fec = link.has_pending_fec() || link.has_pending_harq();
@@ -2631,7 +2818,10 @@ impl TsubasaEngine {
             None
         };
 
-        for candidate in [reorder_wait, unanswered_wait, autowire_wait].into_iter().flatten() {
+        for candidate in [reorder_wait, along_wait, unanswered_wait, autowire_wait]
+            .into_iter()
+            .flatten()
+        {
             wait = Some(match wait {
                 Some(cur) => cur.min(candidate),
                 None => candidate,
@@ -2700,11 +2890,15 @@ impl TsubasaEngine {
                         }
                     } else {
                         // Dekker check-after-store to eliminate any check-then-sleep lost wakeup.
-                        {
+                        let idle_link = {
                             let mut st = me.state.lock();
                             if st.auto_wire.is_some() && st.auto_wire_idle_since.is_none() {
                                 st.auto_wire_idle_since = Some(Instant::now());
                             }
+                            st.link.clone()
+                        };
+                        if let Some(l) = idle_link {
+                            l.rest(Instant::now());
                         }
                         me.timers_disarmed.store(true, Ordering::SeqCst);
                         if me.next_active_sleep(Instant::now()).is_some() {
@@ -2849,12 +3043,15 @@ impl TsubasaEngine {
         let (Some(link), Some(cfg)) = (link, cfg) else {
             return;
         };
+        if link.along_active() {
+            return;
+        }
 
         if cfg.fec_enabled {
             for w in link.flush() {
                 Self::send_wire(&w, &tr);
             }
-            if cfg.fec_harq && announced_id != link.id() {
+            if cfg.fec_harq && !link.along_active() && announced_id != link.id() {
                 if let Some(pkt) = link.encode_fec_keep(cfg.fec_min, false) {
                     Self::send_wire(&pkt, &tr);
                 }
@@ -2877,6 +3074,9 @@ impl TsubasaEngine {
 
         if matches!(tr, ActiveTransport::Udp(_)) {
             for w in link.path_probes() {
+                Self::send_wire(&w, &tr);
+            }
+            for (_path, w) in link.reach_probes() {
                 Self::send_wire(&w, &tr);
             }
         }
@@ -2987,6 +3187,9 @@ impl TsubasaEngine {
         let (Some(link), Some(cfg)) = (link, cfg) else {
             return;
         };
+        if link.along_active() {
+            return;
+        }
 
         let now = Instant::now();
         let cur_syms = link.symbols_arrived();
@@ -3730,6 +3933,7 @@ mod tests {
             routing_policy: "rule".into(),
             look: String::new(),
             look_name: String::new(),
+            hello_browser: false,
             enable_pq: false,
             fake_tcp_port: 0,
             also: String::new(),

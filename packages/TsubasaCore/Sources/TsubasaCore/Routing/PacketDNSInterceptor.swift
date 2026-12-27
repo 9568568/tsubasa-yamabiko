@@ -55,6 +55,10 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         var pending: [PendingKey: PendingQuery] = [:]
     }
 
+    private struct InternalResolverBox: Sendable {
+        var resolver: (@Sendable (String) -> UInt32?)?
+    }
+
     private let virtualDNSIP: UInt32
     private let remoteDNSIP: UInt32
     private let domesticDNSIPs: [UInt32]
@@ -63,6 +67,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     private let sendToTunnel: @Sendable (Data) -> Void
     private let deliverToTUN: @Sendable ([Data]) -> Void
     private let bindDomesticSocket: (@Sendable (Int32) -> Void)?
+    private let internalResolverLock: OSAllocatedUnfairLock<InternalResolverBox>
 
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
     private let dnsQueue = DispatchQueue(label: "com.yamabiko.smartdns", qos: .userInitiated, attributes: .concurrent)
@@ -73,6 +78,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         domesticDNS: [String] = SplitRules.domesticDNSServers,
         strictPrivacyDNS: Bool = false,
         suppressHTTPSSVCB: Bool = true,
+        internalResolver: (@Sendable (String) -> UInt32?)? = nil,
         bindDomesticSocket: (@Sendable (Int32) -> Void)? = nil,
         sendToTunnel: @escaping @Sendable (Data) -> Void,
         deliverToTUN: @escaping @Sendable ([Data]) -> Void
@@ -83,9 +89,15 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.domesticDNSIPs = parsedDom.isEmpty ? [0xDF05_0505, 0x771D_1D1D] : parsedDom
         self.strictPrivacyDNS = strictPrivacyDNS
         self.suppressHTTPSSVCB = suppressHTTPSSVCB
+        self.internalResolverLock = OSAllocatedUnfairLock(initialState: InternalResolverBox(resolver: internalResolver))
         self.bindDomesticSocket = bindDomesticSocket
         self.sendToTunnel = sendToTunnel
         self.deliverToTUN = deliverToTUN
+    }
+
+    /// Updates the dynamic `*.internal` (and bare single-label) Mesh host resolver live without recreating the interceptor.
+    public func setInternalResolver(_ resolver: (@Sendable (String) -> UInt32?)?) {
+        internalResolverLock.withLock { $0.resolver = resolver }
     }
 
     public func stop() {
@@ -158,6 +170,46 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             // Unparseable DNS payload: fall back cleanly to in-band tunnel DNS.
             forwardInBandToRemote(srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID, qname: "", qtype: 0, dnsPayload: dns, waitForDomestic: false)
             return
+        }
+
+        // v313.05 Mesh `.internal` & bare single-label local host synthesis (`TTL = 30s`, `v313_mesh_spec.md` §1.6.2).
+        let isInternalName = question.qname == "internal" || question.qname.hasSuffix(".internal")
+        let isSingleLabel = !question.qname.isEmpty && !question.qname.contains(".")
+        if isInternalName || isSingleLabel {
+            if let resolver = internalResolverLock.withLock({ $0.resolver }),
+               let meshIPv4 = resolver(question.qname) {
+                let dnsResp: Data?
+                if question.qtype == 1 {
+                    dnsResp = Self.buildSyntheticAResponse(for: dns, ipv4HostOrder: meshIPv4, ttl: 30)
+                } else {
+                    dnsResp = Self.buildEmptyNoErrorResponse(for: dns)
+                }
+                if let dnsResp {
+                    let ipPkt = Self.buildIPv4UDP(
+                        srcIP: virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: dnsResp
+                    )
+                    deliverToTUN([ipPkt])
+                }
+                return
+            }
+            if isInternalName {
+                // Unknown `*.internal` (e.g. corporate zone): forward to domestic/OS DNS rather than NXDOMAIN.
+                dnsQueue.async { [weak self] in
+                    guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
+                    let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700) ?? Self.buildEmptyNoErrorResponse(for: dns)
+                    if let resp {
+                        let ipPkt = Self.buildIPv4UDP(
+                            srcIP: self.virtualDNSIP, srcPort: 53,
+                            dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                            payload: resp
+                        )
+                        self.deliverToTUN([ipPkt])
+                    }
+                }
+                return
+            }
         }
 
         // Fast synthetic empty NOERROR for AAAA (28), and SVCB (64) / HTTPS (65) when suppressHTTPSSVCB is enabled:
@@ -602,6 +654,44 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             if jumps > 128 { return nil }
         }
         return nil
+    }
+
+    /// Builds a valid RFC 1035 synthetic `A` record response (`TTL = 30s`, pointer `0xC00C`) for Mesh `*.internal` names.
+    public static func buildSyntheticAResponse(for req: Data, ipv4HostOrder ip: UInt32, ttl: UInt32 = 30) -> Data? {
+        let b = [UInt8](req)
+        guard b.count >= 17 else { return nil }
+        guard let qEnd = skipDNSName(b, from: 12), qEnd + 4 <= b.count else { return nil }
+        let questionEnd = qEnd + 4
+        var resp = [UInt8](repeating: 0, count: questionEnd + 16)
+        resp[0] = b[0]
+        resp[1] = b[1]
+        resp[2] = 0x85 // QR=1, AA=1, RD=1
+        resp[3] = 0x80 // RA=1, RCODE=0 (NOERROR)
+        resp[4] = 0x00
+        resp[5] = 0x01 // QDCOUNT=1
+        resp[6] = 0x00
+        resp[7] = 0x01 // ANCOUNT=1
+        for i in 12..<questionEnd {
+            resp[i] = b[i]
+        }
+        let a = questionEnd
+        resp[a] = 0xC0
+        resp[a + 1] = 0x0C // compression pointer to QNAME at offset 12
+        resp[a + 2] = 0x00
+        resp[a + 3] = 0x01 // TYPE=A
+        resp[a + 4] = 0x00
+        resp[a + 5] = 0x01 // CLASS=IN
+        resp[a + 6] = UInt8((ttl >> 24) & 0xFF)
+        resp[a + 7] = UInt8((ttl >> 16) & 0xFF)
+        resp[a + 8] = UInt8((ttl >> 8) & 0xFF)
+        resp[a + 9] = UInt8(ttl & 0xFF)
+        resp[a + 10] = 0x00
+        resp[a + 11] = 0x04 // RDLENGTH=4
+        resp[a + 12] = UInt8((ip >> 24) & 0xFF)
+        resp[a + 13] = UInt8((ip >> 16) & 0xFF)
+        resp[a + 14] = UInt8((ip >> 8) & 0xFF)
+        resp[a + 15] = UInt8(ip & 0xFF)
+        return Data(resp)
     }
 
     /// Builds a valid RFC 1035 empty NOERROR response (ANCOUNT = 0) copying the request's question section.

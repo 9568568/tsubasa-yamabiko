@@ -344,6 +344,7 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         const val STARTUP_QUEUE_RTT = 1.25
         const val FULL_ROUNDS = 3
         const val START_GAIN = 2.885
+        const val BESIDE_GAIN = 2.0
         const val CYCLE_ROUNDS = 8
 
         private const val HIGH_GAIN = 2.885
@@ -487,6 +488,8 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     private var cutAtNanos: Long = 0L
     private var qProbeNanos: Long = 0L
     private var queues: Boolean = false
+    internal var besideActive: Boolean = false
+    internal var besideFull: Boolean = false
 
     init {
         enterStartup()
@@ -497,10 +500,24 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     internal val currentCwndGain: Double get() = cwndGain
     internal val isCongested: Boolean get() = congested
 
+    internal fun setBeside(active: Boolean, full: Boolean) {
+        besideActive = active
+        besideFull = full
+        if (mode == Mode.STARTUP && !hold) {
+            val g = if (active) BESIDE_GAIN else HIGH_GAIN
+            pacingGain = g
+            cwndGain = g
+            if (active && full) {
+                filled = true
+            }
+        }
+    }
+
     private fun enterStartup() {
         mode = Mode.STARTUP
-        pacingGain = HIGH_GAIN
-        cwndGain = HIGH_GAIN
+        val g = if (besideActive) BESIDE_GAIN else HIGH_GAIN
+        pacingGain = g
+        cwndGain = g
     }
 
     fun onAck(nowNanos: Long, delivered: Long, rs: RateSample, inflight: Int) {
@@ -1114,8 +1131,9 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
 
     private fun resumeStartup(ceil: Double) {
         mode = Mode.STARTUP
-        pacingGain = HIGH_GAIN
-        cwndGain = HIGH_GAIN
+        val g = if (besideActive) BESIDE_GAIN else HIGH_GAIN
+        pacingGain = g
+        cwndGain = g
         fullBw = 0.0
         fullBwRounds = 0
         inflatedRound = 0

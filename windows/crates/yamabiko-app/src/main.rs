@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod machines_ui;
 mod text_input;
 mod ui;
 mod win_platform;

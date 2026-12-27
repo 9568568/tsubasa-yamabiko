@@ -38,6 +38,8 @@ final class UTUNDevice: @unchecked Sendable {
         var globalEnabled: Bool = false
         var ruleRoutesEnabled: Bool = false
         var installedRuleCIDRs: [IPv4CIDR] = []
+        var installedMeshCIDRs: [String] = []
+        var internalResolverActive: Bool = false
         var physGateway: String?
         var physGatewayV6: String?
         var bypassServerIPs: [String] = []
@@ -360,10 +362,11 @@ final class UTUNDevice: @unchecked Sendable {
         }
     }
 
-    /// Refreshes physical gateway bypass routes when macOS switches Wi-Fi <-> Hotspot / Ethernet while in TUN mode.
+    /// Refreshes physical gateway bypass routes when macOS switches Wi-Fi <-> Hotspot / Ethernet while in TUN mode
+    /// (matching v313.05 `netcfg.Routes` dynamic network recovery), preserving installed Mesh inside routes.
     func refreshPhysicalGatewayIfNeeded(serverHost: String, alsoHosts: [String] = [], dnsServers: [String]) {
         let cur = stateLock.withLock {
-            ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.physGatewayV6, $0.bypassServerIPv6s)
+            ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.physGatewayV6, $0.bypassServerIPv6s, $0.installedMeshCIDRs)
         }
         guard cur.0 else { return }
         guard let newGW = Self.detectDefaultGateway(), !newGW.isEmpty else { return }
@@ -371,9 +374,90 @@ final class UTUNDevice: @unchecked Sendable {
         guard newGW != cur.2 || (!cur.4.isEmpty && newGW6 != cur.3) else { return }
         teardownGlobalRoutes()
         try? setGlobalTUN(enabled: true, serverHost: serverHost, alsoHosts: alsoHosts, dnsServers: dnsServers, ruleMode: cur.1)
+        if !cur.5.isEmpty {
+            // Re-assert Mesh inside routes over 10.0.0.0/8 LAN bypasses.
+            for cidr in cur.5 {
+                _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", cidr])
+                _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", cidr, "-interface", name])
+            }
+        }
+    }
+
+    // MARK: - v313.05 Mesh Inside Routes & `/etc/resolver/internal` Scoped Split DNS
+
+    /// Dynamically reconciles Mesh peer inside IPv4 `/32` and `Behind` subnet routes onto `utunX`.
+    func setMeshRoutes(_ desiredCIDRs: [String]) {
+        let valid = Array(Set(desiredCIDRs.filter { ControlInputValidator.isValidMeshRouteCIDR($0) })).sorted()
+        let prev = stateLock.withLock { st -> [String] in
+            let old = st.installedMeshCIDRs
+            st.installedMeshCIDRs = valid
+            return old
+        }
+        let prevSet = Set(prev)
+        let nextSet = Set(valid)
+        for removed in prevSet.subtracting(nextSet) {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", removed, "-interface", name])
+        }
+        for added in nextSet.subtracting(prevSet) {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", added])
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", added, "-interface", name])
+        }
+    }
+
+    /// Configures macOS `/etc/resolver/internal` and `/etc/resolver/search.internal` (`netcfg/names_darwin.go`).
+    /// Never overwrites files lacking our `# yamabiko\n` header; pass `nil` to cleanly remove.
+    func setInternalResolver(dnsIP: String?) {
+        if let dnsIP, !dnsIP.isEmpty {
+            guard ControlInputValidator.isValidIPv4(dnsIP) else { return }
+            Self.writeManagedResolverFile(name: "internal", content: "nameserver \(dnsIP)\n")
+            Self.writeManagedResolverFile(name: "search.internal", content: "search internal\n")
+            stateLock.withLock { $0.internalResolverActive = true }
+        } else {
+            Self.writeManagedResolverFile(name: "internal", content: "")
+            Self.writeManagedResolverFile(name: "search.internal", content: "")
+            stateLock.withLock { $0.internalResolverActive = false }
+        }
+    }
+
+    /// Crash-safe cleanup of stale `# yamabiko`-owned `/etc/resolver/{internal,search.internal}` files at boot/exit.
+    static func cleanupStaleInternalResolver() {
+        writeManagedResolverFile(name: "internal", content: "")
+        writeManagedResolverFile(name: "search.internal", content: "")
+    }
+
+    private static func writeManagedResolverFile(name: String, content: String) {
+        let header = "# yamabiko\n"
+        let dirPath = "/etc/resolver"
+        let filePath = "\(dirPath)/\(name)"
+        let fm = FileManager.default
+        if let existing = try? Data(contentsOf: URL(fileURLWithPath: filePath)) {
+            guard existing.starts(with: Data(header.utf8)) else {
+                // Respect third-party / user-managed `/etc/resolver` files.
+                return
+            }
+        } else if content.isEmpty {
+            return
+        }
+        if content.isEmpty {
+            try? fm.removeItem(atPath: filePath)
+            return
+        }
+        try? fm.createDirectory(atPath: dirPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let payload = Data((header + content).utf8)
+        try? payload.write(to: URL(fileURLWithPath: filePath), options: [.atomic])
+        _ = Darwin.chmod(filePath, mode_t(0o644))
+    }
+
+    /// Returns the active physical network interface index (`en0`, etc.) so Mesh UDP sockets can bind via `IP_BOUND_IF`.
+    static func physicalInterfaceIndex() -> UInt32? {
+        guard let iface = detectPhysicalDefaultRoute()?.iface, !iface.isEmpty else { return nil }
+        let idx = Darwin.if_nametoindex(iface)
+        return idx > 0 ? idx : nil
     }
 
     func close() {
+        setInternalResolver(dnsIP: nil)
+        setMeshRoutes([])
         teardownGlobalRoutes()
         let shouldCancel = stateLock.withLock { st -> Bool in
             if st.closed { return false }

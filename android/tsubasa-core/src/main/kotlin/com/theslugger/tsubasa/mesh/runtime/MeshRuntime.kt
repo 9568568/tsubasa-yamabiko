@@ -1,0 +1,1650 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package com.theslugger.tsubasa.mesh.runtime
+
+import com.theslugger.tsubasa.crypto.TsubasaCrypto
+import com.theslugger.tsubasa.crypto.TsubasaCryptoException
+import com.theslugger.tsubasa.crypto.TsubasaInitiator
+import com.theslugger.tsubasa.crypto.TsubasaResponder
+import com.theslugger.tsubasa.crypto.TsubasaSession
+import com.theslugger.tsubasa.dht.DHTNode
+import com.theslugger.tsubasa.link.LinkEvent
+import com.theslugger.tsubasa.link.TsubasaLink
+import com.theslugger.tsubasa.mesh.MeshAddr
+import com.theslugger.tsubasa.mesh.MeshAddrPort
+import com.theslugger.tsubasa.mesh.MeshAnswer
+import com.theslugger.tsubasa.mesh.MeshAsk
+import com.theslugger.tsubasa.mesh.MeshCert
+import com.theslugger.tsubasa.mesh.MeshDigest
+import com.theslugger.tsubasa.mesh.MeshDir
+import com.theslugger.tsubasa.mesh.MeshGiven
+import com.theslugger.tsubasa.mesh.MeshGrant
+import com.theslugger.tsubasa.mesh.MeshID
+import com.theslugger.tsubasa.mesh.MeshKind
+import com.theslugger.tsubasa.mesh.MeshLink
+import com.theslugger.tsubasa.mesh.MeshMap
+import com.theslugger.tsubasa.mesh.MeshNode
+import com.theslugger.tsubasa.mesh.MeshOwner
+import com.theslugger.tsubasa.mesh.MeshPlace
+import com.theslugger.tsubasa.mesh.MeshPrefix
+import com.theslugger.tsubasa.mesh.MeshRights
+import com.theslugger.tsubasa.mesh.MeshText
+import com.theslugger.tsubasa.mesh.MeshWhereaboutsCodec
+import com.theslugger.tsubasa.mesh.doAsk
+import com.theslugger.tsubasa.obfs.ObfsMode
+import com.theslugger.tsubasa.obfs.Obfuscator
+import com.theslugger.tsubasa.obfs.ObfuscatorShort
+import com.theslugger.tsubasa.stream.StreamConn
+import com.theslugger.tsubasa.stream.TsubasaStream
+import com.theslugger.tsubasa.wire.FrameCodec
+import java.io.File
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+enum class MeshNetworkState {
+    OFF,
+    JOINING,
+    ACTIVE,
+    REVOKED,
+    EXPIRED
+}
+
+data class MeshPeerSnapshot(
+    val id: String,
+    val name: String,
+    val fqdn: String,
+    val insideIp: String,
+    val rights: String,
+    val rank: Long,
+    val byName: String,
+    val runs: String,
+    val online: Boolean,
+    val direct: Boolean,
+    val viaRelayName: String?,
+    val rttMs: Double,
+    val loss: Double,
+    val isSelf: Boolean,
+    val isExit: Boolean,
+    val isRelay: Boolean,
+    val isGuest: Boolean,
+    val canManage: Boolean,
+    val behind: List<String>,
+    val at: List<String>,
+    val only: List<MeshGiven>,
+    val shareId: String? = null
+)
+
+data class MeshInviteSnapshot(
+    val id: String,
+    val rights: String,
+    val untilMs: Long,
+    val isGuest: Boolean,
+    val only: List<MeshGiven>
+)
+
+data class MeshShareSummary(
+    val shareId: String,
+    val selfName: String,
+    val state: MeshNetworkState,
+    val peers: List<MeshPeerSnapshot>
+)
+
+data class MeshSnapshot(
+    val state: MeshNetworkState = MeshNetworkState.OFF,
+    val selfId: String = "",
+    val selfName: String = "",
+    val selfInsideIp: String = "",
+    val selfRights: String = "",
+    val digestHex: String = "",
+    val peers: List<MeshPeerSnapshot> = emptyList(),
+    val invitations: List<MeshInviteSnapshot> = emptyList(),
+    val shares: List<MeshShareSummary> = emptyList(),
+    val activeExit: MeshExitSpec? = null,
+    val findEnabled: Boolean = true,
+    val handedBytes: Long = 0L,
+    val mapFramesSent: Long = 0L,
+    val localDoorPort: Int = 0
+) {
+    val hasAnyNetwork: Boolean get() = state != MeshNetworkState.OFF || shares.isNotEmpty()
+
+    /** All usable exits across owner network and guest shares (including 2-hop `BY>NAME.internal` routes). */
+    fun availableExitOptions(): List<MeshExitOption> {
+        val allPeers = peers + shares.flatMap { it.peers }
+        val exits = allPeers.filter { !it.isSelf && it.isExit }
+        val relays = allPeers.filter { !it.isSelf && it.isRelay && it.online }
+        val out = ArrayList<MeshExitOption>()
+        for (ex in exits) {
+            out.add(
+                MeshExitOption(
+                    spec = MeshExitSpec(ex.name, null),
+                    online = ex.online,
+                    direct = ex.direct,
+                    rttMs = ex.rttMs,
+                    label = ex.fqdn,
+                    subtitle = if (ex.online) {
+                        if (ex.direct) "直连 · ${ex.rttMs.toInt()} ms" else "经 ${ex.viaRelayName ?: "中继"} · ${ex.rttMs.toInt()} ms"
+                    } else "离线"
+                )
+            )
+            for (r in relays) {
+                if (r.name == ex.name || r.shareId != ex.shareId) continue
+                val estRtt = if (r.rttMs > 0 && ex.rttMs > 0) r.rttMs + ex.rttMs else 0.0
+                out.add(
+                    MeshExitOption(
+                        spec = MeshExitSpec(ex.name, r.name),
+                        online = ex.online && r.online,
+                        direct = false,
+                        rttMs = estRtt,
+                        label = "${r.name} > ${ex.name}.internal",
+                        subtitle = "2 跳盲中继 (经 ${r.name})"
+                    )
+                )
+            }
+        }
+        return out
+    }
+}
+
+data class MeshExitOption(
+    val spec: MeshExitSpec,
+    val online: Boolean,
+    val direct: Boolean,
+    val rttMs: Double,
+    val label: String,
+    val subtitle: String
+)
+
+/** Result of matching an outbound TUN IPv4 address against mesh nodes & `Behind` CIDRs. */
+data class MeshRouteTarget(
+    val networkKey: String, // "" for owner network, else shareId
+    val peerId: MeshID,
+    val peerName: String,
+    val isBehind: Boolean
+)
+
+/**
+ * Multi-network Android native Mesh Engine (`M1–M6`) managing:
+ * - Primary owner network (`<root>/mesh/`)
+ * - Unlimited isolated guest shares (`<root>/shared/<id>/`)
+ * - Single lazy UDP door per network (with `VpnService.protect` hook), 10s UDP `knock()`,
+ *   `FieldHave (0x18)` / `FieldFrom (0x19)`, `TypeMap (0x11)` gossip, `TypeVia (0x12)` 1-hop relay,
+ *   read-only BEP 5/43/44 BitTorrent DHT rendezvous (`findEnabled`), bidirectional `MeshTalk`,
+ *   `NAME.internal` & `BY>NAME.internal` exits, `*.internal` DNS lookup, and `MeshHttpClient` over `tsubasa:`.
+ */
+class MeshRuntime(
+    private val baseDir: File,
+    private val runsVersion: String = "yamabiko 313.05",
+    private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
+    private val log: ((String) -> Unit)? = null,
+    private val onStateChanged: ((MeshSnapshot) -> Unit)? = null
+) {
+    companion object {
+        const val NODE_KEEPALIVE_MS = 10_000L
+        const val NODE_QUIET_MS = 25_000L
+        const val KEEP_AFTER_MS = 60_000L
+        const val WAIT_FOR_NODE_MS = 2_000L
+        const val DIAL_BACKOFF_MIN_MS = 1_000L
+        const val DIAL_BACKOFF_MAX_MS = 30_000L
+        const val DHT_TICK_MS = 5_000L
+        const val DHT_REPUBLISH_MS = 50L * 60L * 1000L
+
+        /** Mesh sessions are always StreamsOnly + Cap312 + CapPQ + CapWaits + CapDatagramPacket. */
+        const val MESH_CAPS: Long =
+            TsubasaCrypto.CAP_PQ or
+                TsubasaCrypto.CAP_STREAM or
+                TsubasaCrypto.CAP_DATAGRAM or
+                TsubasaCrypto.CAP_310 or
+                TsubasaCrypto.CAP_312 or
+                TsubasaCrypto.CAP_WAITS or
+                TsubasaCrypto.CAP_DATAGRAM_PACKET or
+                TsubasaCrypto.CAP_ANY_CUT or
+                TsubasaCrypto.CAP_PROBED
+
+        private val rng = SecureRandom()
+    }
+
+    private val lock = ReentrantLock()
+    private var ownerNet: MeshNetworkInstance? = null
+    private val sharedNets = LinkedHashMap<String, MeshNetworkInstance>()
+    @Volatile private var findEnabled: Boolean = true
+    @Volatile private var activeExit: MeshExitSpec? = null
+    private val started = AtomicBoolean(false)
+
+    private val ownerDir = MeshDir(File(baseDir, "mesh"))
+    private val sharedRootDir = File(baseDir, "shared")
+    private val prefsFile = File(baseDir, "mesh-prefs.txt")
+
+    init {
+        loadPrefs()
+        reloadFromDisk()
+    }
+
+    fun isFindEnabled(): Boolean = findEnabled
+
+    fun setFindEnabled(enabled: Boolean) {
+        findEnabled = enabled
+        savePrefs()
+        lock.withLock {
+            ownerNet?.setFindEnabled(enabled)
+            for (sh in sharedNets.values) sh.setFindEnabled(enabled)
+        }
+        emitSnapshot()
+    }
+
+    fun getActiveExit(): MeshExitSpec? = activeExit
+
+    fun setActiveExit(spec: MeshExitSpec?) {
+        activeExit = spec
+        savePrefs()
+        emitSnapshot()
+    }
+
+    fun start() {
+        if (!started.compareAndSet(false, true)) return
+        lock.withLock {
+            ownerNet?.start()
+            for (sh in sharedNets.values) sh.start()
+        }
+        emitSnapshot()
+    }
+
+    fun stop() {
+        if (!started.compareAndSet(true, false)) return
+        lock.withLock {
+            ownerNet?.stop()
+            for (sh in sharedNets.values) sh.stop()
+        }
+        emitSnapshot()
+    }
+
+    fun protectAllSockets(protector: (DatagramSocket) -> Boolean) {
+        lock.withLock {
+            ownerNet?.door?.protectLiveSocket(protector)
+            for (sh in sharedNets.values) sh.door.protectLiveSocket(protector)
+        }
+    }
+
+    fun handleNetworkChange() {
+        lock.withLock {
+            ownerNet?.onNetworkChanged()
+            for (sh in sharedNets.values) sh.onNetworkChanged()
+        }
+    }
+
+    /** Creates a new owner network with this device as rank-1 founder; returns one-time `tsubasa-owner:...`. */
+    fun createNetwork(machineName: String, nowMs: Long = System.currentTimeMillis()): String {
+        val clean = MeshCert.sanitizeName(machineName.ifBlank { "android" })
+        val owner: MeshOwner = lock.withLock {
+            if (ownerDir.isIn()) throw IllegalStateException("本机已加入主网格，请先退出当前网格")
+            val o = ownerDir.found(clean, MeshRights.OWN, nowMs)
+            val map = ownerDir.open(nowMs) ?: throw IllegalStateException("无法打开新建网格")
+            val inst = createInstance("", ownerDir, map)
+            ownerNet = inst
+            if (started.get()) inst.start()
+            o
+        }
+        emitSnapshot()
+        return owner.toString()
+    }
+
+    /** Joins an existing owner network (`tsubasa-join:`) or adds an isolated guest share (`tsubasa-share:`). */
+    fun join(line: String, machineName: String, nowMs: Long = System.currentTimeMillis()) {
+        val trimmed = line.trim()
+        val clean = MeshCert.sanitizeName(machineName.ifBlank { "android" })
+        lock.withLock {
+            if (MeshText.isShare(trimmed)) {
+                val id = generateShareId()
+                val dir = MeshDir(File(sharedRootDir, id))
+                dir.join(trimmed, clean)
+                val map = dir.open(nowMs) ?: throw IllegalStateException("无法解析分享凭据")
+                val inst = createInstance(id, dir, map)
+                sharedNets[id] = inst
+                if (started.get()) inst.start()
+            } else if (MeshText.isJoin(trimmed)) {
+                if (ownerDir.isIn()) throw IllegalStateException("本机已加入主网格，请先退出当前网格")
+                ownerDir.join(trimmed, clean)
+                val map = ownerDir.open(nowMs) ?: throw IllegalStateException("无法解析邀请凭据")
+                val inst = createInstance("", ownerDir, map)
+                ownerNet = inst
+                if (started.get()) inst.start()
+            } else {
+                throw IllegalArgumentException("仅支持 tsubasa-join: 或 tsubasa-share: 凭据行")
+            }
+        }
+        emitSnapshot()
+    }
+
+    /** Leaves the owner network (archiving to `mesh.left-*`) or removes a specific guest share. */
+    fun leave(shareId: String? = null) {
+        lock.withLock {
+            if (shareId.isNullOrBlank()) {
+                ownerNet?.stop()
+                ownerNet = null
+                ownerDir.leaveAndArchive()
+                if (activeExit != null) activeExit = null
+            } else {
+                val sh = sharedNets.remove(shareId)
+                sh?.stop()
+                sh?.dir?.leaveAndArchive()
+            }
+        }
+        savePrefs()
+        emitSnapshot()
+    }
+
+    /** Runs a `mesh.Ask` mutation (`invite`, `share`, `change`, `out`, `with`) on the owner network. */
+    fun doAsk(ask: MeshAsk, nowMs: Long = System.currentTimeMillis()): MeshAnswer {
+        val ans = lock.withLock {
+            val inst = ownerNet ?: throw IllegalStateException("当前未加入任何主网格")
+            inst.doAsk(ask, nowMs)
+        }
+        emitSnapshot()
+        return ans
+    }
+
+    /** Resolves `NAME.internal` or bare single-label `NAME` to IPv4 host-order `Long` (`10.a.b.c`). */
+    fun resolveInternalHost(qname: String, selfTunIp4: Long? = null): Long? {
+        val lower = qname.trim().lowercase().trimEnd('.')
+        if (lower.isEmpty()) return null
+        val label = when {
+            lower.endsWith(".internal") -> lower.removeSuffix(".internal")
+            !lower.contains('.') -> lower
+            else -> return null
+        }
+        if (label.isEmpty() || label.contains('.')) return null
+        return lock.withLock {
+            ownerNet?.resolveNameIp4(label, selfTunIp4)?.let { return@withLock it }
+            for (sh in sharedNets.values) {
+                sh.resolveNameIp4(label, selfTunIp4)?.let { return@withLock it }
+            }
+            null
+        }
+    }
+
+    /** Matches a TUN destination IPv4 against active mesh node inside IPs and `Behind` CIDRs. */
+    fun routeInsideAddress(dstIp4: Long): MeshRouteTarget? {
+        val addr = MeshAddr.fromIPv4Long(dstIp4)
+        return lock.withLock {
+            ownerNet?.routeInside(addr)?.let { return@withLock it }
+            for (sh in sharedNets.values) {
+                sh.routeInside(addr)?.let { return@withLock it }
+            }
+            null
+        }
+    }
+
+    /** All `/32` peer inside IPs and `Behind` CIDRs across owner + guest networks for VPN TUN routing. */
+    fun insidePrefixes(): List<MeshPrefix> = lock.withLock {
+        val out = LinkedHashSet<MeshPrefix>()
+        ownerNet?.collectInsidePrefixes(out)
+        for (sh in sharedNets.values) sh.collectInsidePrefixes(out)
+        out.toList()
+    }
+
+    /** Opens a stream to a mesh peer (by name or hex ID) for `:port`, `udp::port`, `:`, `tsubasa:`, `ip:`, `host:port`. */
+    fun openStream(peerNameOrId: String, target: String, shareId: String? = null): TsubasaStream {
+        val inst = findInstanceForPeer(peerNameOrId, shareId)
+            ?: throw IllegalStateException("mesh: 未找到节点 $peerNameOrId")
+        return inst.openStreamTo(peerNameOrId, target)
+    }
+
+    /** Opens an internet-egress stream through an active [MeshExitSpec] (`NAME.internal` or `BY>NAME.internal`). */
+    fun openExitStream(spec: MeshExitSpec, target: String): TsubasaStream {
+        val inst = findInstanceForPeer(spec.exitName, null)
+            ?: throw IllegalStateException("mesh: 未找到出口节点 ${spec.exitName}")
+        return if (spec.viaRelayName.isNullOrBlank()) {
+            inst.openStreamTo(spec.exitName, target)
+        } else {
+            inst.openBesideStreamTo(spec.exitName, spec.viaRelayName, target)
+        }
+    }
+
+    /** Returns a [MeshHttpClient] wired to open `tsubasa:` and `:` streams on this runtime. */
+    fun httpClient(): MeshHttpClient = MeshHttpClient(
+        openKeeperStream = { peer -> openStream(peer, MeshTalkTokens.TARGET_KEEPER) },
+        openThingsStream = { peer -> openStream(peer, MeshTalkTokens.TARGET_THINGS) },
+        isDirectPeer = { peer -> isPeerDirect(peer) }
+    )
+
+    fun isPeerDirect(peerNameOrId: String): Boolean = lock.withLock {
+        ownerNet?.isPeerDirect(peerNameOrId) == true ||
+            sharedNets.values.any { it.isPeerDirect(peerNameOrId) }
+    }
+
+    fun snapshot(): MeshSnapshot = lock.withLock {
+        val ownerSnap = ownerNet?.snapshotOwner()
+        val shareSnaps = sharedNets.values.map { it.snapshotShare() }
+        if (ownerSnap != null) {
+            ownerSnap.copy(
+                shares = shareSnaps,
+                activeExit = activeExit,
+                findEnabled = findEnabled
+            )
+        } else {
+            MeshSnapshot(
+                state = MeshNetworkState.OFF,
+                shares = shareSnaps,
+                activeExit = activeExit,
+                findEnabled = findEnabled
+            )
+        }
+    }
+
+    /** Exposes owner map for advanced diagnostics / unit tests. */
+    internal fun ownerInstanceForTest(): MeshNetworkInstance? = lock.withLock { ownerNet }
+
+    private fun emitSnapshot() {
+        onStateChanged?.invoke(snapshot())
+    }
+
+    private fun findInstanceForPeer(peerNameOrId: String, shareId: String?): MeshNetworkInstance? = lock.withLock {
+        if (!shareId.isNullOrBlank()) return@withLock sharedNets[shareId]
+        ownerNet?.let { if (it.hasPeer(peerNameOrId)) return@withLock it }
+        sharedNets.values.firstOrNull { it.hasPeer(peerNameOrId) }
+    }
+
+    private fun reloadFromDisk() {
+        val now = System.currentTimeMillis()
+        lock.withLock {
+            ownerNet?.stop()
+            ownerNet = null
+            if (ownerDir.isIn()) {
+                try {
+                    ownerDir.open(now)?.let { m ->
+                        ownerNet = createInstance("", ownerDir, m)
+                    }
+                } catch (e: Exception) {
+                    log?.invoke("mesh owner load failed: ${e.message}")
+                }
+            }
+            sharedNets.values.forEach { it.stop() }
+            sharedNets.clear()
+            if (sharedRootDir.isDirectory) {
+                sharedRootDir.listFiles()?.sortedBy { it.name }?.forEach { sub ->
+                    if (sub.isDirectory && !sub.name.contains(".left-")) {
+                        val d = MeshDir(sub)
+                        if (d.isIn()) {
+                            try {
+                                d.open(now)?.let { m ->
+                                    sharedNets[sub.name] = createInstance(sub.name, d, m)
+                                }
+                            } catch (e: Exception) {
+                                log?.invoke("mesh share ${sub.name} load failed: ${e.message}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun createInstance(shareId: String, dir: MeshDir, map: MeshMap): MeshNetworkInstance {
+        map.setFinds(findEnabled)
+        map.setRuns(runsVersion, System.currentTimeMillis())
+        map.setTaken { addr, by -> isInsideAddrTakenElsewhere(shareId, addr, by) }
+        return MeshNetworkInstance(
+            shareId = shareId,
+            dir = dir,
+            map = map,
+            runsVersion = runsVersion,
+            initialFindEnabled = findEnabled,
+            udpProtector = udpProtector,
+            log = log,
+            onChanged = { emitSnapshot() }
+        )
+    }
+
+    private fun isInsideAddrTakenElsewhere(myShareId: String, addr: MeshAddr, by: MeshID): Boolean {
+        if (myShareId.isNotEmpty()) {
+            ownerNet?.let { o ->
+                if (o.claimsInsideAddr(addr, by)) return true
+            }
+        }
+        for ((sid, sh) in sharedNets) {
+            if (sid == myShareId) continue
+            if (sh.claimsInsideAddr(addr, by)) return true
+        }
+        return false
+    }
+
+    private fun generateShareId(): String {
+        val ts = (System.currentTimeMillis() / 1000L).toInt()
+        val rand = rng.nextInt(0x10000)
+        return "%08x%04x".format(ts, rand)
+    }
+
+    private fun loadPrefs() {
+        try {
+            if (!prefsFile.exists()) return
+            for (line in prefsFile.readLines(Charsets.UTF_8)) {
+                val eq = line.indexOf('=')
+                if (eq <= 0) continue
+                val k = line.substring(0, eq).trim()
+                val v = line.substring(eq + 1).trim()
+                when (k) {
+                    "find" -> findEnabled = !v.equals("false", ignoreCase = true)
+                    "exit" -> activeExit = if (v.isEmpty()) null else MeshExitSpec.parse(v)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun savePrefs() {
+        try {
+            if (!baseDir.exists()) baseDir.mkdirs()
+            val content = "find=$findEnabled\nexit=${activeExit?.wireString.orEmpty()}\n"
+            prefsFile.writeText(content, Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+}
+
+/**
+ * Live transport/session/gossip/punching/relay/DHT runtime for a single mesh network (owner or guest share).
+ */
+internal class MeshNetworkInstance(
+    val shareId: String,
+    val dir: MeshDir,
+    val map: MeshMap,
+    private val runsVersion: String,
+    initialFindEnabled: Boolean,
+    udpProtector: ((DatagramSocket) -> Boolean)?,
+    private val log: ((String) -> Unit)?,
+    private val onChanged: () -> Unit
+) {
+    private class PeerSession(
+        val peerId: MeshID,
+        val psk: ByteArray,
+        val link: TsubasaLink,
+        val isMine: Boolean,
+        @Volatile var remoteAddr: MeshAddrPort,
+        val viaRelay: MeshID?,
+        val obfLong: Obfuscator,
+        val obfShort: ObfuscatorShort
+    ) {
+        val sid: Long = link.session.id
+        @Volatile var lastHeardMs: Long = System.currentTimeMillis()
+        @Volatile var lastKeepaliveMs: Long = System.currentTimeMillis()
+        @Volatile var lastSentDigest: MeshDigest? = null
+        @Volatile var lastKnockMs: Long = 0L
+        @Volatile var peerDigest: MeshDigest? = null
+        @Volatile var peerHalf: Long = 0L
+        @Volatile var hasHave: Boolean = false
+
+        val isDirect: Boolean get() = viaRelay == null
+
+        fun wrapWire(inner: ByteArray): ByteArray {
+            if (viaRelay != null) return inner // bare inner datagram over TypeVia
+            return if (link.session.shortHeaders) obfShort.wrap(inner) else obfLong.wrap(inner)
+        }
+
+        fun unwrapWire(raw: ByteArray): ByteArray? {
+            if (viaRelay != null) return raw
+            return if (link.session.shortHeaders) {
+                obfShort.unwrap(raw) ?: obfLong.unwrap(raw)
+            } else {
+                obfLong.unwrap(raw)
+            }
+        }
+    }
+
+    private class PendingDial(
+        val peerId: MeshID,
+        val psk: ByteArray,
+        val initiator: TsubasaInitiator,
+        val obf: Obfuscator,
+        val remoteAddr: MeshAddrPort,
+        val viaRelay: MeshID?,
+        val createdMs: Long = System.currentTimeMillis()
+    )
+
+    private class PeerMeta(val peerId: MeshID) {
+        var myHalf: Long = MeshTalkTokens.drawHalf()
+        var lastDialMs: Long = 0L
+        var dialTries: Int = 0
+        var lastDhtLookMs: Long = 0L
+        var lastDhtLeaveMs: Long = 0L
+        var dhtPlaces: List<MeshPlace> = emptyList()
+        var dhtWhenMs: Long = 0L
+    }
+
+    val door = MeshDoor(udpProtector = udpProtector, log = log)
+
+    private val mu = ReentrantLock()
+    private val sessionsByPeer = HashMap<MeshID, PeerSession>()
+    private val sessionsBySid = ConcurrentHashMap<Long, PeerSession>()
+    private val pendingDials = ConcurrentHashMap<String, PendingDial>()
+    private val responders = HashMap<MeshID, Pair<ByteArray, TsubasaResponder>>()
+    private val responderObfs = HashMap<MeshID, Obfuscator>()
+    private val peerMeta = HashMap<MeshID, PeerMeta>()
+    private val mainTalks = HashMap<MeshID, MeshTalk>()
+    private val besideTalks = HashMap<Pair<MeshID, Long>, MeshTalk>()
+    private val besideSessions = HashMap<Pair<MeshID, MeshID>, PeerSession>() // (exitId, relayId)
+    private val seenByPeer = HashMap<MeshID, MeshAddrPort>()
+    @Volatile private var seenByDht: MeshAddrPort? = null
+    @Volatile private var myPlaces: List<MeshPlace> = emptyList()
+    @Volatile private var findEnabled: Boolean = initialFindEnabled
+
+    private val running = AtomicBoolean(false)
+    private var tickExec: ScheduledExecutorService? = null
+    private var tickFuture: ScheduledFuture<*>? = null
+    private var dhtExec: ScheduledExecutorService? = null
+    @Volatile private var dhtNode: DHTNode? = null
+
+    private var lastSavedDigest: MeshDigest = MeshDigest.ZERO
+    private var lastSavedSigned: Int = 0
+    private var saveDueMs: Long = 0L
+    val handedBytes = AtomicLong(0L)
+    val mapFramesSent = AtomicLong(0L)
+
+    init {
+        door.onPacket = { from, pkt -> handleDoorPacket(from, pkt) }
+        mu.withLock {
+            refreshKeyTableLocked(System.currentTimeMillis())
+        }
+    }
+
+    fun setFindEnabled(enabled: Boolean) {
+        findEnabled = enabled
+        mu.withLock { map.setFinds(enabled) }
+    }
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        val staticPort = mu.withLock { map.node(map.self).cert.at.firstOrNull()?.port ?: 0 }
+        try {
+            door.ensureOpen(staticPort)
+        } catch (e: Exception) {
+            log?.invoke("mesh door open failed: ${e.message}")
+        }
+        tickExec = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "tsubasa-mesh-tick-${shareId.ifEmpty { "main" }}").apply { isDaemon = true }
+        }
+        tickFuture = tickExec?.scheduleAtFixedRate({ safeTick() }, 200L, 500L, TimeUnit.MILLISECONDS)
+
+        dhtExec = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "tsubasa-mesh-dht-${shareId.ifEmpty { "main" }}").apply { isDaemon = true }
+        }
+        dhtExec?.scheduleAtFixedRate({ safeDhtTick() }, 3_000L, MeshRuntime.DHT_TICK_MS, TimeUnit.MILLISECONDS)
+        safeTick()
+    }
+
+    fun stop() {
+        if (!running.compareAndSet(false, false)) return
+        tickFuture?.cancel(false)
+        tickExec?.shutdownNow()
+        dhtExec?.shutdownNow()
+        mu.withLock {
+            try { dir.keep(map) } catch (_: Exception) {}
+            dhtNode?.let { try { dir.keepTable(it.known()) } catch (_: Exception) {} }
+            mainTalks.values.forEach { it.close() }
+            mainTalks.clear()
+            besideTalks.values.forEach { it.close() }
+            besideTalks.clear()
+            sessionsByPeer.clear()
+            sessionsBySid.clear()
+            besideSessions.clear()
+            pendingDials.clear()
+        }
+        door.close()
+    }
+
+    fun onNetworkChanged() {
+        val staticPort = mu.withLock { map.node(map.self).cert.at.firstOrNull()?.port ?: 0 }
+        door.rebind(staticPort)
+        mu.withLock {
+            seenByPeer.clear()
+            seenByDht = null
+            recomputePlacesLocked(System.currentTimeMillis())
+            for (pm in peerMeta.values) {
+                pm.lastDialMs = 0L
+                pm.dialTries = 0
+            }
+        }
+    }
+
+    fun doAsk(ask: MeshAsk, nowMs: Long): MeshAnswer {
+        val ans = mu.withLock {
+            map.setFinds(findEnabled)
+            val res = map.doAsk(ask, nowMs)
+            refreshKeyTableLocked(nowMs)
+            persistNowLocked()
+            flushMapDueLocked(nowMs)
+            res
+        }
+        return ans
+    }
+
+    fun hasPeer(nameOrId: String): Boolean = mu.withLock {
+        map.findNode(nameOrId) != null
+    }
+
+    fun isPeerDirect(nameOrId: String): Boolean = mu.withLock {
+        val n = map.findNode(nameOrId) ?: return@withLock false
+        sessionsByPeer[n.id]?.isDirect == true
+    }
+
+    fun claimsInsideAddr(addr: MeshAddr, exceptId: MeshID): Boolean = mu.withLock {
+        val (ids, isBehind) = map.at(addr)
+        !isBehind && ids.any { it != exceptId }
+    }
+
+    fun resolveNameIp4(label: String, selfTunIp4: Long?): Long? = mu.withLock {
+        val n = map.findNode(label) ?: return@withLock null
+        if (n.id == map.self && selfTunIp4 != null) return@withLock selfTunIp4
+        map.inside(n.id)?.toIPv4Long()
+    }
+
+    fun routeInside(addr: MeshAddr): MeshRouteTarget? = mu.withLock {
+        val (ids, isBehind) = map.at(addr)
+        val first = ids.firstOrNull { it != map.self } ?: return@withLock null
+        MeshRouteTarget(shareId, first, map.name(first), isBehind)
+    }
+
+    fun collectInsidePrefixes(out: MutableSet<MeshPrefix>) = mu.withLock {
+        for (n in map.nodes()) {
+            if (n.id == map.self || (n.cert.can and (MeshRights.REVOKED or MeshRights.INVITED)) != 0) continue
+            n.inside?.let { if (it.is4) out.add(MeshPrefix(it, 32)) }
+            for (b in n.cert.behind) {
+                if (b.addr.is4) out.add(b)
+            }
+        }
+    }
+
+    /** Opens a stream on the main talk to [peerNameOrId]. Waits up to 3s for FieldHave half agreement. */
+    fun openStreamTo(peerNameOrId: String, target: String): TsubasaStream {
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (true) {
+            val talk = mu.withLock {
+                val n = map.findNode(peerNameOrId)
+                    ?: throw IllegalStateException("mesh: 未知节点 $peerNameOrId")
+                val sess = sessionsByPeer[n.id]
+                if (sess != null && sess.hasHave && map.isIn() && map.knows(n.id)) {
+                    ensureMainTalkLocked(n.id, sess)
+                } else null
+            }
+            if (talk != null) return talk.open(target)
+            if (System.currentTimeMillis() >= deadline) {
+                val talkFallback = mu.withLock {
+                    val n = map.findNode(peerNameOrId)
+                        ?: throw IllegalStateException("mesh: 未知节点 $peerNameOrId")
+                    val sess = sessionsByPeer[n.id]
+                        ?: throw IllegalStateException("mesh: 节点 ${n.cert.name} 当前离线")
+                    ensureMainTalkLocked(n.id, sess)
+                }
+                return talkFallback.open(target)
+            }
+            try { Thread.sleep(30) } catch (_: InterruptedException) { break }
+        }
+        throw IllegalStateException("mesh: 连接节点 $peerNameOrId 超时")
+    }
+
+    /**
+     * Opens a stream on a dedicated `beside` talk routed exclusively via [relayName] (`BY>NAME.internal`),
+     * matching Go `relay/nodeexit.go:startsOwn`.
+     */
+    fun openBesideStreamTo(exitName: String, relayName: String, target: String): TsubasaStream {
+        val talk = mu.withLock {
+            val exitNode = map.findNode(exitName)
+                ?: throw IllegalStateException("mesh: 未知出口节点 $exitName")
+            val relayNode = map.findNode(relayName)
+                ?: throw IllegalStateException("mesh: 未知中继节点 $relayName")
+            if ((exitNode.cert.can and (MeshRights.EXIT or MeshRights.REVOKED)) != MeshRights.EXIT) {
+                throw IllegalStateException("mesh: 节点 $exitName 未启用出口权限")
+            }
+            if ((relayNode.cert.can and (MeshRights.RELAY or MeshRights.REVOKED)) != MeshRights.RELAY) {
+                throw IllegalStateException("mesh: 节点 $relayName 未启用中继权限")
+            }
+            val sess = besideSessions[exitNode.id to relayNode.id]
+                ?: sessionsByPeer[exitNode.id]?.takeIf { it.viaRelay == relayNode.id }
+                ?: run {
+                    // Kick off relay-only handshake via relayNode
+                    val psk = map.shared(exitNode.id)
+                        ?: throw IllegalStateException("mesh: 无权连接出口节点 $exitName")
+                    initiateHandshakeLocked(exitNode.id, psk, MeshVia.byWay(relayNode.id), relayNode.id)
+                    throw IllegalStateException("mesh: 正在经 $relayName 建立到 $exitName 的盲中继会话，请稍候重试")
+                }
+            val meta = peerMeta.getOrPut(exitNode.id) { PeerMeta(exitNode.id) }
+            val existing = besideTalks.entries.firstOrNull { (k, t) ->
+                k.first == exitNode.id && t.isClient && !t.conn.isClosed
+            }?.value
+            if (existing != null) return@withLock existing
+            val tok = MeshTalkTokens.besideOf(meta.myHalf)
+            val t = createTalkLocked(exitNode.id, tok, isClient = true, peerHalf = sess.peerHalf, sess = sess, isExit = true)
+            besideTalks[exitNode.id to tok] = t
+            t
+        }
+        return talk.open(target)
+    }
+
+    // ---- Periodic Maintenance Tick ----
+
+    private fun safeTick() {
+        if (!running.get()) return
+        val now = System.currentTimeMillis()
+        val knocks = ArrayList<MeshAddrPort>()
+        var changed = false
+
+        mu.withLock {
+            // 1. Prune timed-out pending handshakes
+            pendingDials.entries.removeIf { now - it.value.createdMs > 12_000L }
+
+            // 2. Keepalive & silent session cleanup
+            val deadPeers = ArrayList<MeshID>()
+            for ((peerId, s) in sessionsByPeer) {
+                val silentMs = now - s.lastHeardMs
+                if (s.link.isGone || silentMs > MeshRuntime.NODE_QUIET_MS) {
+                    deadPeers.add(peerId)
+                    continue
+                }
+                if (now - s.lastKeepaliveMs >= MeshRuntime.NODE_KEEPALIVE_MS) {
+                    s.lastKeepaliveMs = now
+                    sendLinkPacket(s, s.link.keepalive())
+                }
+                for (w in s.link.tell()) sendLinkPacket(s, w)
+
+                // Simultaneous NAT punching: send 8-16B random knock every 10s when relayed
+                if (!s.isDirect && !s.isMine && now - s.lastKnockMs >= MeshDoor.OPEN_EVERY_MS) {
+                    s.lastKnockMs = now
+                    knocks.addAll(meetTargetsLocked(peerId))
+                }
+            }
+            for (dp in deadPeers) {
+                val removed = sessionsByPeer.remove(dp)
+                if (removed != null) {
+                    sessionsBySid.remove(removed.sid)
+                    map.down(dp, now)
+                    changed = true
+                }
+            }
+
+            // 3. Flush due gossip messages & FieldHave declarations
+            flushMapDueLocked(now)
+
+            // 4. Dial offline peers (direct + reflexive + top 2 relays)
+            planDialsLocked(now)
+
+            // 5. Persist map when certs changed or debounce elapsed
+            val curDigest = map.digest()
+            val curSigned = map.signedCount
+            if (curDigest != lastSavedDigest && saveDueMs == 0L) {
+                saveDueMs = now + MeshRuntime.KEEP_AFTER_MS
+            }
+            if (curSigned != lastSavedSigned) {
+                saveDueMs = now
+            }
+            if (saveDueMs > 0L && now >= saveDueMs) {
+                persistNowLocked()
+            }
+        }
+
+        for (k in knocks) door.knock(k)
+        if (changed) onChanged()
+    }
+
+    private fun flushMapDueLocked(nowMs: Long) {
+        val outs = map.due(nowMs) { FrameCodec.MAP_ROOM }
+        for ((peerId, s) in sessionsByPeer) {
+            val dig = map.digestFor(peerId)
+            val meta = peerMeta.getOrPut(peerId) { PeerMeta(peerId) }
+            if (s.lastSentDigest != dig) {
+                s.link.sayHave(dig.bytes, meta.myHalf)
+                s.lastSentDigest = dig
+                for (w in s.link.tell()) sendLinkPacket(s, w)
+            }
+        }
+        for (o in outs) {
+            val s = sessionsByPeer[o.to] ?: continue
+            try {
+                val wire = s.link.encodeMap(o.messages)
+                sendLinkPacket(s, wire)
+                mapFramesSent.incrementAndGet()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun planDialsLocked(nowMs: Long) {
+        val me = map.node(map.self)
+        if ((me.cert.can and MeshRights.REVOKED) != 0) return
+        val targets = map.nodes() + map.invitations(nowMs)
+        val directPeers = sessionsByPeer.values.filter { it.isDirect }.map { it.peerId }.toSet()
+
+        for (n in targets) {
+            if (n.id == map.self) continue
+            val psk = map.shared(n.id) ?: continue
+            if (sessionsByPeer.containsKey(n.id)) continue
+            val meta = peerMeta.getOrPut(n.id) { PeerMeta(n.id) }
+            val backoff = minOf(
+                MeshRuntime.DIAL_BACKOFF_MIN_MS shl meta.dialTries.coerceIn(0, 5),
+                MeshRuntime.DIAL_BACKOFF_MAX_MS
+            )
+            if (meta.lastDialMs > 0L && nowMs - meta.lastDialMs < backoff) continue
+
+            val endpoints = ArrayList<Pair<MeshAddrPort, MeshID?>>()
+            for (a in reachedAt(n)) endpoints.add(a to null)
+            for (m in meetTargetsLocked(n.id)) {
+                if (endpoints.none { it.first == m }) endpoints.add(m to null)
+            }
+            for (rel in MeshVia.rankRelays(map, n.id, directPeers)) {
+                endpoints.add(MeshVia.byWay(rel.relayId) to rel.relayId)
+            }
+            if (endpoints.isEmpty()) continue
+
+            meta.lastDialMs = nowMs
+            meta.dialTries += 1
+            for ((ep, relayId) in endpoints.take(4)) {
+                initiateHandshakeLocked(n.id, psk, ep, relayId)
+            }
+        }
+    }
+
+    private fun initiateHandshakeLocked(peerId: MeshID, psk: ByteArray, ep: MeshAddrPort, relayId: MeshID?) {
+        val init = TsubasaInitiator(psk, caps = MeshRuntime.MESH_CAPS).inPieces()
+        val obf = Obfuscator(psk, ObfsMode.PLAIN)
+        val pd = PendingDial(peerId, psk, init, obf, ep, relayId)
+        val key = "${peerId.toHex()}@${ep}"
+        pendingDials[key] = pd
+        val pieces = init.piecesCount
+        for (i in 0 until pieces) {
+            val hello = init.makeHello()
+            if (relayId != null) {
+                forwardViaLocked(relayId, peerId, 0, hello)
+            } else {
+                door.send(ep, obf.wrap(hello))
+            }
+        }
+    }
+
+    // ---- Packet Ingress on Single Lazy UDP Door ----
+
+    private fun handleDoorPacket(from: MeshAddrPort, pkt: ByteArray) {
+        // 1. Read-only BitTorrent DHT packet?
+        if (pkt.isNotEmpty() && pkt[0] == 'd'.code.toByte()) {
+            val d = dhtNode
+            if (d != null && d.take(from, pkt)) return
+        }
+
+        // 2. Knock packets (8..16B) are intentionally too short for tsubasa; drop silently.
+        if (pkt.size < 24) return
+
+        // 3. Check pending initiator handshake responses
+        for ((key, pd) in pendingDials) {
+            if (pd.viaRelay != null || pd.remoteAddr != from) continue
+            val inner = pd.obf.unwrap(pkt) ?: continue
+            try {
+                val sess = pd.initiator.finish(inner)
+                pendingDials.remove(key)
+                installSession(pd.peerId, pd.psk, sess, isMine = true, remoteAddr = from, viaRelay = null)
+                return
+            } catch (_: TsubasaCryptoException.NeedMore) {
+                return
+            } catch (_: Exception) {}
+        }
+
+        // 4. Try active sessions (fast path by peeking SID via each peer's obfuscator or direct match)
+        val matchedSess = mu.withLock {
+            sessionsByPeer.values.firstOrNull { s ->
+                s.isDirect && s.remoteAddr == from
+            }
+        }
+        if (matchedSess != null) {
+            val inner = matchedSess.unwrapWire(pkt)
+            if (inner != null && dispatchSessionInner(matchedSess, inner, from)) return
+        }
+
+        // Fallback scan if peer roamed IP/port
+        for (s in sessionsBySid.values) {
+            if (!s.isDirect) continue
+            val inner = s.unwrapWire(pkt) ?: continue
+            if (dispatchSessionInner(s, inner, from)) {
+                s.remoteAddr = from
+                return
+            }
+        }
+
+        // 5. Try inbound handshake init against known peers + Outs tombstones
+        val candidates = mu.withLock { responders.entries.map { Triple(it.key, it.value.first, it.value.second) } }
+        for ((peerId, psk, resp) in candidates) {
+            val obf = mu.withLock { responderObfs.getOrPut(peerId) { Obfuscator(psk, ObfsMode.PLAIN) } }
+            val peek = obf.peekSID(pkt)
+            if (peek != 0L) continue
+            val inner = obf.unwrap(pkt) ?: continue
+            if (!TsubasaCrypto.isInit(inner)) continue
+            try {
+                val acc = resp.acceptPieces(inner, from = from.addr.toString())
+                for (r in acc.responses) {
+                    door.send(from, obf.wrap(r))
+                }
+                if (acc.session != null) {
+                    installSession(peerId, psk, acc.session, isMine = false, remoteAddr = from, viaRelay = null)
+                }
+                return
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun installSession(
+        peerId: MeshID,
+        psk: ByteArray,
+        session: TsubasaSession,
+        isMine: Boolean,
+        remoteAddr: MeshAddrPort,
+        viaRelay: MeshID?
+    ) {
+        val link = TsubasaLink(session)
+        link.betweenNodes()
+        if (viaRelay != null) link.setPathRelayed(0, true)
+        val obfLong = Obfuscator(psk, ObfsMode.PLAIN)
+        val obfShort = obfLong.short()
+        val ps = PeerSession(peerId, psk, link, isMine, remoteAddr, viaRelay, obfLong, obfShort)
+        val now = System.currentTimeMillis()
+
+        mu.withLock {
+            if (!isMine && viaRelay == null) {
+                // Tell initiator its reflexive source IP:port (`FieldFrom 0x19`)
+                link.sayFrom(remoteAddr.addr.bytes, remoteAddr.port)
+            }
+            val meta = peerMeta.getOrPut(peerId) { PeerMeta(peerId) }
+            val dig = map.digestFor(peerId)
+            link.sayHave(dig.bytes, meta.myHalf)
+            ps.lastSentDigest = dig
+
+            if (viaRelay != null && besideSessions.containsKey(peerId to viaRelay)) {
+                besideSessions[peerId to viaRelay] = ps
+            }
+            val prev = sessionsByPeer[peerId]
+            if (prev == null || (ps.isDirect && !prev.isDirect) || ps.isMine == prev.isMine) {
+                if (prev != null) sessionsBySid.remove(prev.sid)
+                sessionsByPeer[peerId] = ps
+                sessionsBySid[ps.sid] = ps
+                map.up(peerId, now)
+                mainTalks[peerId]?.migrateSession(
+                    sendPacket = { pkt, filler -> sendStreamOnSession(ps, mainTalks[peerId]!!.token, pkt, filler) },
+                    maxPacket = { ps.link.maxStreamPayload(mainTalks[peerId]!!.token) },
+                    owedBytes = { ps.link.owedBytes() }
+                )
+            }
+            for (w in link.tell()) sendLinkPacket(ps, w)
+            sendLinkPacket(ps, link.keepalive())
+        }
+        onChanged()
+    }
+
+    private fun dispatchSessionInner(ps: PeerSession, inner: ByteArray, from: MeshAddrPort): Boolean {
+        val events = try {
+            ps.link.decode(inner)
+        } catch (_: Exception) {
+            return false
+        }
+        val now = System.currentTimeMillis()
+        ps.lastHeardMs = now
+        var stateChanged = false
+
+        for (ev in events) {
+            when (ev) {
+                is LinkEvent.MapData -> {
+                    mu.withLock {
+                        val wasIn = map.isIn()
+                        if (map.hearMessages(ps.peerId, ev.messages, now)) {
+                            stateChanged = true
+                            if (!wasIn && map.isIn()) {
+                                onEnteredNetworkLocked(now)
+                            } else {
+                                refreshKeyTableLocked(now)
+                                flushMapDueLocked(now)
+                            }
+                        }
+                    }
+                }
+                is LinkEvent.Have -> {
+                    val dig = MeshDigest(ev.digest)
+                    ps.peerDigest = dig
+                    ps.peerHalf = ev.half
+                    ps.hasHave = true
+                    mu.withLock {
+                        val wasIn = map.isIn()
+                        map.have(ps.peerId, dig, now)
+                        if (!wasIn && map.isIn()) {
+                            onEnteredNetworkLocked(now)
+                            stateChanged = true
+                        } else {
+                            if (map.isIn() && map.knows(ps.peerId)) {
+                                ensureMainTalkLocked(ps.peerId, ps)
+                            }
+                            flushMapDueLocked(now)
+                        }
+                    }
+                }
+                is LinkEvent.From -> {
+                    val ip = MeshAddr.fromBytes(ev.addr)
+                    if (ip != null && ip.is4 && ps.isDirect) {
+                        mu.withLock {
+                            val ap = MeshAddrPort(ip, ev.port)
+                            if (seenByPeer[ps.peerId] != ap) {
+                                seenByPeer[ps.peerId] = ap
+                                recomputePlacesLocked(now)
+                            }
+                        }
+                    }
+                }
+                is LinkEvent.Via -> {
+                    handleViaFrame(ps.peerId, MeshID(ev.nodeId), ev.how, ev.datagram)
+                }
+                is LinkEvent.Stream -> {
+                    handleStreamFrame(ps, ev.token, ev.data)
+                }
+                is LinkEvent.Answer -> {
+                    for (w in ps.link.tell()) sendLinkPacket(ps, w)
+                }
+                is LinkEvent.Reported -> {
+                    val rttUs = (ps.link.minRTTSeconds() * 1_000_000.0).toLong()
+                    val (loss, _) = ps.link.inboundLossSample()
+                    val rate = ps.link.btlBwBytesPerSec()
+                    mu.withLock {
+                        map.measured(MeshLink(ps.peerId, rttUs, loss, rate, !ps.isDirect), now)
+                    }
+                }
+                else -> {}
+            }
+        }
+        if (stateChanged) onChanged()
+        return true
+    }
+
+    // ---- Strict 1-Hop TypeVia Handling (`relay/via.go`) ----
+
+    private fun handleViaFrame(fromPeer: MeshID, otherNode: MeshID, how: Int, datagram: ByteArray) {
+        if ((how and MeshVia.VIA_PASSED_ON) == 0) {
+            // Relay forwarding path: enforce Relay right, guest ACL, and single-hop mark
+            mu.withLock {
+                val me = map.node(map.self)
+                val canRelay = (me.cert.can and (MeshRights.RELAY or MeshRights.REVOKED)) == MeshRights.RELAY
+                val guests = buildGuestAclLocked()
+                if (!MeshVia.canForward(canRelay, fromPeer, otherNode, how, guests)) return
+                if (forwardViaLocked(otherNode, fromPeer, how or MeshVia.VIA_PASSED_ON, datagram)) {
+                    handedBytes.addAndGet(datagram.size.toLong())
+                }
+            }
+            return
+        }
+
+        // Delivered to destination after 1 hop (bare inner tsubasa datagram)
+        if ((how and MeshVia.VIA_TO_MAKER) != 0) {
+            // Destined for initiator side
+            for ((key, pd) in pendingDials) {
+                if (pd.viaRelay != fromPeer || pd.peerId != otherNode) continue
+                try {
+                    val sess = pd.initiator.finish(datagram)
+                    pendingDials.remove(key)
+                    installSession(pd.peerId, pd.psk, sess, isMine = true, remoteAddr = MeshVia.byWay(fromPeer), viaRelay = fromPeer)
+                    return
+                } catch (_: TsubasaCryptoException.NeedMore) {
+                    return
+                } catch (_: Exception) {}
+            }
+            val s = mu.withLock { sessionsByPeer[otherNode] } ?: return
+            dispatchSessionInner(s, datagram, MeshVia.byWay(fromPeer))
+        } else {
+            // Destined for responder side
+            if (TsubasaCrypto.isInit(datagram)) {
+                val pair = mu.withLock { responders[otherNode] } ?: return
+                try {
+                    val acc = pair.second.acceptPieces(datagram, from = MeshVia.byWay(fromPeer).addr.toString())
+                    mu.withLock {
+                        for (r in acc.responses) {
+                            forwardViaLocked(fromPeer, otherNode, MeshVia.VIA_TO_MAKER, r)
+                        }
+                    }
+                    if (acc.session != null) {
+                        installSession(otherNode, pair.first, acc.session, isMine = false, remoteAddr = MeshVia.byWay(fromPeer), viaRelay = fromPeer)
+                    }
+                } catch (_: Exception) {}
+                return
+            }
+            val s = mu.withLock { sessionsByPeer[otherNode] } ?: return
+            dispatchSessionInner(s, datagram, MeshVia.byWay(fromPeer))
+        }
+    }
+
+    private fun forwardViaLocked(relayOrTarget: MeshID, destNode: MeshID, how: Int, datagram: ByteArray): Boolean {
+        val relaySess = sessionsByPeer[relayOrTarget] ?: return false
+        if (!relaySess.isDirect) return false // Never nest relays!
+        val wire = try {
+            relaySess.link.encodeVia(destNode.bytes, how, datagram)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        sendLinkPacket(relaySess, wire)
+        return true
+    }
+
+    private fun sendLinkPacket(ps: PeerSession, innerSealed: ByteArray) {
+        if (ps.viaRelay != null) {
+            val how = if (ps.isMine) 0 else MeshVia.VIA_TO_MAKER
+            mu.withLock { forwardViaLocked(ps.viaRelay, ps.peerId, how, innerSealed) }
+        } else {
+            door.send(ps.remoteAddr, ps.wrapWire(innerSealed))
+        }
+    }
+
+    private fun sendStreamOnSession(ps: PeerSession, token: Long, pkt: ByteArray, filler: Boolean): Boolean {
+        return try {
+            val wire = ps.link.encodeStream(token, pkt, filler = filler)
+            sendLinkPacket(ps, wire)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // ---- Talk & Inbound Stream Handling ----
+
+    private fun ensureMainTalkLocked(peerId: MeshID, ps: PeerSession): MeshTalk {
+        val meta = peerMeta.getOrPut(peerId) { PeerMeta(peerId) }
+        val peerHalf = if (ps.hasHave) ps.peerHalf else 0L
+        val token = MeshTalkTokens.mainToken(map.self, meta.myHalf, peerId, peerHalf)
+        val existing = mainTalks[peerId]
+        if (existing != null && existing.token == token && !existing.conn.isClosed) {
+            return existing
+        }
+        existing?.close()
+        val t = createTalkLocked(
+            peerId = peerId,
+            token = token,
+            isClient = map.self < peerId,
+            peerHalf = peerHalf,
+            sess = ps,
+            isExit = false
+        )
+        mainTalks[peerId] = t
+        return t
+    }
+
+    private fun createTalkLocked(
+        peerId: MeshID,
+        token: Long,
+        isClient: Boolean,
+        peerHalf: Long,
+        sess: PeerSession,
+        isExit: Boolean
+    ): MeshTalk {
+        return MeshTalk(
+            peerId = peerId,
+            token = token,
+            isClient = isClient,
+            peerHalf = peerHalf,
+            sendPacket = { pkt, filler -> sendStreamOnSession(sess, token, pkt, filler) },
+            maxPacket = { sess.link.maxStreamPayload(token) },
+            owedBytes = { sess.link.owedBytes() },
+            streamWindow = if (isExit) MeshTalk.EXIT_STREAM_WINDOW else MeshTalk.NON_EXIT_STREAM_WINDOW,
+            connWindow = if (isExit) MeshTalk.EXIT_CONN_WINDOW else MeshTalk.NON_EXIT_CONN_WINDOW,
+            sendBuffer = if (isExit) MeshTalk.EXIT_SEND_BUFFER else MeshTalk.NON_EXIT_SEND_BUFFER,
+            onAccept = { fromId, stream -> handleIncomingStream(fromId, stream) },
+            log = log
+        )
+    }
+
+    private fun handleStreamFrame(ps: PeerSession, token: Long, data: ByteArray) {
+        val talk = mu.withLock {
+            val main = mainTalks[ps.peerId]
+            if (main != null && main.token == token) return@withLock main
+            besideTalks[ps.peerId to token]?.let { return@withLock it }
+            if (MeshTalkTokens.isBeside(token) && StreamConn.begins(data) && map.knows(ps.peerId)) {
+                val t = createTalkLocked(ps.peerId, token, isClient = false, peerHalf = ps.peerHalf, sess = ps, isExit = false)
+                besideTalks[ps.peerId to token] = t
+                return@withLock t
+            }
+            if (!MeshTalkTokens.isBeside(token) && map.knows(ps.peerId)) {
+                return@withLock ensureMainTalkLocked(ps.peerId, ps)
+            }
+            null
+        }
+        talk?.receive(data)
+    }
+
+    private fun handleIncomingStream(from: MeshID, stream: TsubasaStream) {
+        val addr = stream.addr
+        val allowed = mu.withLock { MeshStreamAcl.authorize(map, from, addr) }
+        when (MeshStreamTarget.parse(addr)) {
+            is MeshStreamTarget.Things -> {
+                // Android sandbox acts as mesh consumer: return empty JSON array cleanly
+                try {
+                    stream.write("[]\n".toByteArray(Charsets.UTF_8))
+                    stream.closeWrite()
+                } catch (_: Exception) {}
+                stream.close()
+            }
+            is MeshStreamTarget.Keeper -> {
+                val resp = if (!allowed) {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 55\r\nConnection: close\r\n\r\nthe machine that asks is not one that may see to this one"
+                } else {
+                    val body = """{"program":"yamabiko","version":"313.05","system":"android/arm64","began":"android","on_trial":false}"""
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                }
+                try {
+                    stream.read(4096, timeoutSeconds = 2.0)
+                    stream.write(resp.toByteArray(Charsets.UTF_8))
+                    stream.closeWrite()
+                } catch (_: Exception) {}
+                stream.close()
+            }
+            else -> {
+                // Consumer-only Android VpnService resets unauthorized/unserved inbound dials with resetNotGiven = 5
+                stream.reset(MeshTalkTokens.RESET_NOT_GIVEN)
+            }
+        }
+    }
+
+    // ---- Read-Only BitTorrent DHT Rendezvous (`relay/find.go`) ----
+
+    private fun safeDhtTick() {
+        if (!running.get() || !findEnabled) return
+        val now = System.currentTimeMillis()
+        val (toLook, toLeave) = mu.withLock {
+            // Never use DHT while connected to a static-IP anchor node
+            val hasAnchor = sessionsByPeer.keys.any { id -> map.node(id).cert.at.isNotEmpty() }
+            if (hasAnchor || (map.node(map.self).cert.can and MeshRights.REVOKED) != 0) {
+                return@withLock emptyList<MeshID>() to emptyList<MeshID>()
+            }
+            val look = ArrayList<MeshID>()
+            val leave = ArrayList<MeshID>()
+            for (n in map.nodes() + map.invitations(now)) {
+                if (n.id == map.self || sessionsByPeer.containsKey(n.id)) continue
+                if (map.shared(n.id) == null) continue
+                val pm = peerMeta.getOrPut(n.id) { PeerMeta(n.id) }
+                if (now - pm.lastDhtLookMs >= 15_000L) {
+                    pm.lastDhtLookMs = now
+                    look.add(n.id)
+                }
+                if (myPlaces.isNotEmpty() && now - pm.lastDhtLeaveMs >= MeshRuntime.DHT_REPUBLISH_MS) {
+                    pm.lastDhtLeaveMs = now
+                    leave.add(n.id)
+                }
+            }
+            look.take(3) to leave.take(3)
+        }
+        if (toLook.isEmpty() && toLeave.isEmpty()) return
+
+        val node = ensureDhtNode()
+        for (id in toLook) {
+            val spots = mu.withLock { MeshWhereaboutsCodec.spots(map, id, now) }
+            for (pub in spots) {
+                try {
+                    val (word, _) = node.get(pub) { !running.get() }
+                    val found = mu.withLock { MeshWhereaboutsCodec.found(map, id, word, now) }
+                    if (found != null) {
+                        mu.withLock {
+                            val pm = peerMeta.getOrPut(id) { PeerMeta(id) }
+                            if (found.whenMs > pm.dhtWhenMs) {
+                                pm.dhtWhenMs = found.whenMs
+                                pm.dhtPlaces = found.at
+                                pm.lastDialMs = 0L
+                            }
+                        }
+                        break
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        for (id in toLeave) {
+            val pair = mu.withLock { MeshWhereaboutsCodec.leave(map, id, myPlaces, now) } ?: continue
+            try {
+                node.put(pair.first, { now to pair.second }) { !running.get() }
+            } catch (_: Exception) {}
+        }
+        node.seen()?.let { seen ->
+            mu.withLock {
+                if (seenByDht != seen) {
+                    seenByDht = seen
+                    recomputePlacesLocked(System.currentTimeMillis())
+                }
+            }
+        }
+        try { dir.keepTable(node.known()) } catch (_: Exception) {}
+    }
+
+    private fun ensureDhtNode(): DHTNode {
+        dhtNode?.let { return it }
+        val known = ArrayList<MeshAddrPort>(dir.readTable())
+        for (entry in DHTNode.ENTRIES) {
+            val colon = entry.lastIndexOf(':')
+            if (colon <= 0) continue
+            val host = entry.substring(0, colon)
+            val port = entry.substring(colon + 1).toIntOrNull() ?: continue
+            try {
+                for (ia in InetAddress.getAllByName(host)) {
+                    if (ia is Inet4Address) {
+                        val ap = MeshAddrPort(MeshAddr.fromInetAddress(ia), port)
+                        if (!known.contains(ap)) known.add(ap)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        val created = DHTNode(send = { to, pkt -> door.send(to, pkt) }, initialKnown = known)
+        dhtNode = created
+        return created
+    }
+
+    // ---- Internal Helpers ----
+
+    private fun refreshKeyTableLocked(nowMs: Long) {
+        val active = HashMap<MeshID, ByteArray>()
+        for (n in map.nodes() + map.invitations(nowMs)) {
+            if (n.id == map.self) continue
+            map.shared(n.id)?.let { active[n.id] = it }
+        }
+        for ((id, psk) in map.outs(nowMs)) {
+            if (!active.containsKey(id)) active[id] = psk
+        }
+        responders.entries.removeIf { !active.containsKey(it.key) }
+        responderObfs.entries.removeIf { !active.containsKey(it.key) }
+        for ((id, psk) in active) {
+            val existing = responders[id]
+            if (existing == null || !existing.first.contentEquals(psk)) {
+                responders[id] = psk to TsubasaResponder(psk, caps = MeshRuntime.MESH_CAPS)
+                responderObfs[id] = Obfuscator(psk, ObfsMode.PLAIN)
+            }
+        }
+    }
+
+    private fun buildGuestAclLocked(): Map<MeshID, Set<MeshID>> {
+        val out = HashMap<MeshID, Set<MeshID>>()
+        val allNodes = map.nodes()
+        val now = System.currentTimeMillis()
+        for (g in allNodes + map.invitations(now)) {
+            if (g.cert.isGuest) {
+                out[g.id] = allNodes.filter { map.deal(g.id, it.id) }.map { it.id }.toSet()
+            }
+        }
+        for (id in map.outs(now).keys) {
+            if ((map.node(id).cert.can and (MeshRights.REVOKED or MeshRights.INVITED)) != 0) {
+                out[id] = emptySet()
+            }
+        }
+        return out
+    }
+
+    private fun recomputePlacesLocked(nowMs: Long) {
+        val places = ArrayList<MeshPlace>()
+        val port = door.localPort
+        val (lanV4, globalV6) = MeshDoor.localAddresses()
+        val seen = MeshDoor.agreed(seenByPeer) ?: seenByDht
+        if (seen != null) {
+            places.add(MeshPlace(seen, seen = true))
+            if (lanV4 != null && port > 0 && lanV4 != seen.addr) {
+                places.add(MeshPlace(MeshAddrPort(lanV4, port), near = true))
+            }
+        } else if (lanV4 != null && port > 0 && !lanV4.isLoopback) {
+            places.add(MeshPlace(MeshAddrPort(lanV4, port), near = true))
+        }
+        if (globalV6 != null && port > 0) {
+            places.add(MeshPlace(MeshAddrPort(globalV6, port), seen = true))
+        }
+        if (places != myPlaces) {
+            myPlaces = places
+            map.setReached(places, nowMs)
+        }
+    }
+
+    private fun meetTargetsLocked(peerId: MeshID): List<MeshAddrPort> {
+        val n = map.node(peerId)
+        val hasPublic = reachedAt(n).isNotEmpty()
+        val out = ArrayList<MeshAddrPort>()
+        for (p in n.said.at) {
+            if ((p.seen && !hasPublic) || p.near) {
+                if (!out.contains(p.addr)) out.add(p.addr)
+            }
+        }
+        peerMeta[peerId]?.dhtPlaces?.forEach { p ->
+            if (!out.contains(p.addr)) out.add(p.addr)
+        }
+        return out
+    }
+
+    private fun reachedAt(n: MeshNode): List<MeshAddrPort> {
+        val out = ArrayList<MeshAddrPort>(n.cert.at)
+        for (p in n.said.at) {
+            if (!p.seen && !p.near && !out.contains(p.addr)) out.add(p.addr)
+        }
+        return out
+    }
+
+    private fun onEnteredNetworkLocked(nowMs: Long) {
+        // Transition from bootstrap invitation key to permanent self key:
+        // drop bootstrap sessions so we immediately re-handshake under permanent pairwise PSKs!
+        persistNowLocked()
+        val oldPeers = sessionsByPeer.keys.toList()
+        for (pid in oldPeers) {
+            sessionsByPeer.remove(pid)?.let { sessionsBySid.remove(it.sid) }
+            map.down(pid, nowMs)
+        }
+        pendingDials.clear()
+        mainTalks.values.forEach { it.close() }
+        mainTalks.clear()
+        for (pm in peerMeta.values) {
+            pm.lastDialMs = 0L
+            pm.dialTries = 0
+        }
+        refreshKeyTableLocked(nowMs)
+        planDialsLocked(nowMs)
+    }
+
+    private fun persistNowLocked() {
+        try {
+            dir.keep(map)
+            lastSavedDigest = map.digest()
+            lastSavedSigned = map.signedCount
+            saveDueMs = 0L
+        } catch (e: Exception) {
+            log?.invoke("mesh keep failed: ${e.message}")
+        }
+    }
+
+    // ---- Snapshots ----
+
+    fun snapshotOwner(): MeshSnapshot = mu.withLock {
+        val now = System.currentTimeMillis()
+        val me = map.node(map.self)
+        val state = computeStateLocked(me, now)
+        val peers = buildPeerSnapshotsLocked(shareIdOverride = null)
+        val names = map.nodes().associate { it.id to it.cert.name }
+        val invs = map.invitations(now).map { inv ->
+            MeshInviteSnapshot(
+                id = inv.id.toHex(),
+                rights = MeshRights.format(inv.cert.can and MeshRights.INVITED.inv()),
+                untilMs = inv.cert.untilMs(),
+                isGuest = inv.cert.isGuest,
+                only = inv.cert.only.map { MeshGiven(names[it.of] ?: it.of.toHex(), it.what) }
+            )
+        }
+        MeshSnapshot(
+            state = state,
+            selfId = map.self.toHex(),
+            selfName = me.cert.name,
+            selfInsideIp = me.inside?.toString().orEmpty(),
+            selfRights = MeshRights.format(me.cert.can),
+            digestHex = map.digest().toHex(),
+            peers = peers,
+            invitations = invs,
+            handedBytes = handedBytes.get(),
+            mapFramesSent = mapFramesSent.get(),
+            localDoorPort = door.localPort
+        )
+    }
+
+    fun snapshotShare(): MeshShareSummary = mu.withLock {
+        val now = System.currentTimeMillis()
+        val me = map.node(map.self)
+        MeshShareSummary(
+            shareId = shareId,
+            selfName = me.cert.name,
+            state = computeStateLocked(me, now),
+            peers = buildPeerSnapshotsLocked(shareIdOverride = shareId).filter { !it.isSelf }
+        )
+    }
+
+    private fun computeStateLocked(me: MeshNode, nowMs: Long): MeshNetworkState = when {
+        map.late(nowMs) -> MeshNetworkState.EXPIRED
+        (me.cert.can and MeshRights.REVOKED) != 0 -> MeshNetworkState.REVOKED
+        !map.isIn() -> MeshNetworkState.JOINING
+        else -> MeshNetworkState.ACTIVE
+    }
+
+    private fun buildPeerSnapshotsLocked(shareIdOverride: String?): List<MeshPeerSnapshot> {
+        val allNodes = map.nodes().filter { (it.cert.can and MeshRights.REVOKED) == 0 }
+        val names = allNodes.associate { it.id to it.cert.name }
+        val me = map.node(map.self)
+        val canManage = (me.cert.can and MeshRights.MANAGE) != 0
+        return allNodes.map { n ->
+            val isSelf = n.id == map.self
+            val sess = sessionsByPeer[n.id]
+            val online = isSelf || sess != null
+            val direct = isSelf || (sess?.isDirect == true)
+            val viaName = sess?.viaRelay?.let { names[it] ?: it.toHex() }
+            val rttMs = when {
+                isSelf -> 0.0
+                sess != null -> {
+                    val m = sess.link.minRTTSeconds()
+                    if (m > 0.0) m * 1000.0 else (map.way(map.self, n.id)?.rttMs ?: 0.0)
+                }
+                else -> map.way(map.self, n.id)?.rttMs ?: 0.0
+            }
+            val loss = sess?.link?.inboundLossSample()?.first ?: (map.way(map.self, n.id)?.loss ?: 0.0)
+            val allAt = (n.cert.at.map { it.toString() } + n.said.at.map { it.addr.toString() }).distinct()
+            MeshPeerSnapshot(
+                id = n.id.toHex(),
+                name = n.cert.name,
+                fqdn = "${n.cert.name}.internal",
+                insideIp = n.inside?.toString().orEmpty(),
+                rights = MeshRights.format(n.cert.can),
+                rank = n.cert.rank,
+                byName = if (n.cert.by.isZero) "owner" else (names[n.cert.by] ?: n.cert.by.toHex()),
+                runs = if (isSelf) runsVersion else n.said.runs,
+                online = online,
+                direct = direct,
+                viaRelayName = viaName,
+                rttMs = rttMs,
+                loss = loss,
+                isSelf = isSelf,
+                isExit = (n.cert.can and MeshRights.EXIT) != 0,
+                isRelay = (n.cert.can and MeshRights.RELAY) != 0,
+                isGuest = n.cert.isGuest,
+                canManage = !isSelf && canManage,
+                behind = n.cert.behind.map { it.toString() },
+                at = allAt,
+                only = n.cert.only.map { MeshGiven(names[it.of] ?: it.of.toHex(), it.what) },
+                shareId = shareIdOverride
+            )
+        }.sortedWith(compareByDescending<MeshPeerSnapshot> { it.isSelf }.thenByDescending { it.online }.thenBy { it.rttMs }.thenBy { it.name })
+    }
+}

@@ -32,6 +32,8 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="tsubasa" />
+                <data android:scheme="tsubasa-join" />
+                <data android:scheme="tsubasa-share" />
             </intent-filter>
         </activity>
 

@@ -225,7 +225,7 @@ impl WireShaper for MimicDataShaper {
         for i in 0..self.inner {
             out[at + i] ^= m[i];
         }
-        out[0] = 0x40 | (m[self.inner] & 0x3f);
+        out[0] = 0x40 | (m[self.inner] & 0x1f);
         out
     }
 
@@ -279,7 +279,7 @@ mod tests {
 
         let wire_c2s = cli.wrap(&pkt);
         assert_eq!(wire_c2s.len(), pkt.len() + 9);
-        assert_eq!(wire_c2s[0] & 0xc0, 0x40);
+        assert_eq!(wire_c2s[0] & 0xe0, 0x40, "PR #45: QUIC spin bit (bit 5) must be 0");
         assert_eq!(&wire_c2s[1..9], &conn_id(&psk, 0x1234_5678, 2));
         assert_eq!(srv.peek_sid(&wire_c2s), Some(0x1234_5678));
         assert_eq!(srv.unwrap(&wire_c2s).unwrap(), pkt);
@@ -292,6 +292,7 @@ mod tests {
         // Server -> Client 1-byte overhead.
         let wire_s2c = srv.wrap(&pkt);
         assert_eq!(wire_s2c.len(), pkt.len() + 1);
+        assert_eq!(wire_s2c[0] & 0xe0, 0x40, "PR #45: server QUIC spin bit (bit 5) must be 0");
         assert_eq!(cli.peek_sid(&wire_s2c), Some(0x1234_5678));
         assert_eq!(cli.unwrap(&wire_s2c).unwrap(), pkt);
 

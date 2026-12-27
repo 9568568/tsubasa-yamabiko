@@ -8,6 +8,7 @@ import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.crypto.TsubasaInitiator
 import com.theslugger.tsubasa.crypto.TsubasaSession
 import com.theslugger.tsubasa.link.LinkEvent
+import com.theslugger.tsubasa.link.ReachProber
 import com.theslugger.tsubasa.link.TsubasaLink
 import com.theslugger.tsubasa.mimic.MimicClientHandshake
 import com.theslugger.tsubasa.mimic.MimicDataShaper
@@ -17,14 +18,18 @@ import com.theslugger.tsubasa.obfs.Obfuscator
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -87,21 +92,27 @@ internal class UDPSocketSlot(
                 onDatagram(inner)
             } catch (_: SocketTimeoutException) {
                 continue
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 if (closed.get()) break
+                if (isMessageTooLong(e)) continue
             }
         }
     }
 
     override fun send(sealed: ByteArray): Boolean {
         if (closed.get()) return false
-        return try {
-            val wire = shaper?.wrap(sealed) ?: sealed
-            socket.send(DatagramPacket(wire, wire.size))
-            true
-        } catch (_: Exception) {
-            false
+        val wire = shaper?.wrap(sealed) ?: sealed
+        val pkt = DatagramPacket(wire, wire.size)
+        for (attempt in 0 until 4) {
+            try {
+                socket.send(pkt)
+                return true
+            } catch (e: Exception) {
+                if (isMessageTooLong(e) && attempt < 3) continue
+                return false
+            }
         }
+        return false
     }
 
     override fun close() {
@@ -113,6 +124,22 @@ internal class UDPSocketSlot(
     }
 
     companion object {
+        internal fun isMessageTooLong(e: Throwable): Boolean {
+            val m = e.message?.lowercase() ?: return false
+            return m.contains("message too long") || m.contains("emsgsize") || m.contains("wsaemsgsize")
+        }
+
+        internal fun routeMTU(sock: DatagramSocket): Int {
+            return try {
+                val local = sock.localAddress ?: return 0
+                val ni = NetworkInterface.getByInetAddress(local) ?: return 0
+                val mtu = ni.mtu
+                if (mtu >= 576) mtu else 0
+            } catch (_: Exception) {
+                0
+            }
+        }
+
         fun dialRaw(
             addr: InetAddress,
             port: Int,
@@ -159,6 +186,8 @@ internal class LookFlowSlot(
     override val pathIndex: Int,
     private val psk: ByteArray,
     private val serverName: String,
+    private val serverKey: String,
+    private val hello: String,
     private val caps: Long,
     private val session: TsubasaSession,
     private val link: TsubasaLink,
@@ -251,13 +280,15 @@ internal class LookFlowSlot(
         } catch (_: Exception) {
             return false
         }
+        val oneKey = HelloCache.shouldUseOneKey(serverKey, hello)
         val (hs, flight) = try {
             MimicClientHandshake.start(
                 psk = psk,
                 serverName = serverName,
                 caps = caps,
                 pathJoin = PathJoin(session.id, pathIndex, back = true),
-                returns = true
+                returns = true,
+                oneKey = oneKey
             )
         } catch (_: Exception) {
             try { sock.close() } catch (_: Exception) {}
@@ -470,6 +501,8 @@ internal class UDPMultiPath private constructor(
     private val capBack: Boolean,
     private val psk: ByteArray,
     private val lookName: String,
+    private val serverKey: String,
+    private val hello: String,
     private val session: TsubasaSession,
     private val link: TsubasaLink,
     private val caps: Long,
@@ -627,6 +660,8 @@ internal class UDPMultiPath private constructor(
                     pathIndex = targetPath,
                     psk = psk,
                     serverName = lookName,
+                    serverKey = serverKey,
+                    hello = hello,
                     caps = caps,
                     session = session,
                     link = link,
@@ -648,6 +683,8 @@ internal class UDPMultiPath private constructor(
                             sock = sock,
                             psk = psk,
                             serverName = lookName,
+                            serverKey = serverKey,
+                            hello = hello,
                             caps = caps,
                             timeoutSeconds = withinSec,
                             isCancelled = { lock.withLock { closed } },
@@ -690,6 +727,9 @@ internal class UDPMultiPath private constructor(
         const val FLOW_SAYS_MS = 27_000L
         const val FLOW_OVER_MS = 29_000L
         const val KEYS_FOR_MS = 24L * 3600_000L
+        const val ASKS_FROM = 4
+        const val ASKS_MOST = 8
+        const val ASK_GAP_MS = 4L
         private const val PQ_TIMEOUT_NANOS = 8_000_000_000L
         private const val LOOK_RESEND_MS = 300L
 
@@ -721,7 +761,9 @@ internal class UDPMultiPath private constructor(
             shaper: WireShaper?,
             look: String = "",
             lookName: String = "",
+            hello: String = "",
             pqEnabled: Boolean = true,
+            fecEnabled: Boolean = true,
             allowCapBack: Boolean = true,
             flowOverMs: Long = FLOW_OVER_MS,
             extraEndpoints: List<ServerEndpoint> = emptyList(),
@@ -738,9 +780,20 @@ internal class UDPMultiPath private constructor(
             onFlowBack: (() -> Unit)? = null
         ): DialResult {
             val baseAddr = resolvePreferIPv4(endpoint.host)
-            val firstPort = hopRange?.let { randomPort(it) } ?: endpoint.port
-            val firstSock = UDPSocketSlot.dialRaw(baseAddr, firstPort, protector)
+            val serverKey = "${endpoint.host}:${endpoint.port}"
             val isLookQuic = look.equals("quic", ignoreCase = true)
+
+            // Resolve `also=` extra server addresses upfront so 4-port racing & multipath share them.
+            val resolvedAlso = ArrayList<Pair<InetAddress, Int>>()
+            for (extra in extraEndpoints) {
+                try {
+                    val addr = resolvePreferIPv4(extra.host)
+                    if (addr == baseAddr && extra.port == endpoint.port) continue
+                    if (resolvedAlso.none { it.first == addr && it.second == extra.port }) {
+                        resolvedAlso.add(addr to extra.port)
+                    }
+                } catch (_: Exception) {}
+            }
 
             // CRITICAL: obfs.Short supports ModePlain (0B) and ModeTLS (5B) ONLY.
             // Withhold Cap312 when legacy obfs=quic/dtls is active so v312.25 server keeps legacy Obfuscator!
@@ -748,34 +801,83 @@ internal class UDPMultiPath private constructor(
                 (shaper is Obfuscator && (shaper.mode == ObfsMode.PLAIN || shaper.mode == ObfsMode.TLS))
 
             var announcedCaps = (if (pqEnabled) TsubasaCrypto.CAP_PQ else 0L) or
-                TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM or TsubasaCrypto.CAP_310
+                TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM or TsubasaCrypto.CAP_310 or
+                TsubasaCrypto.CAP_TWO_KEYS or TsubasaCrypto.CAP_WAITS or
+                TsubasaCrypto.CAP_DATAGRAM_PACKET or TsubasaCrypto.CAP_ANY_CUT or TsubasaCrypto.CAP_PROBED
+            if (fecEnabled) announcedCaps = announcedCaps or TsubasaCrypto.CAP_ALONG
             if (allowCap312) announcedCaps = announcedCaps or TsubasaCrypto.CAP_312
             if (isLookQuic && allowCapBack) announcedCaps = announcedCaps or TsubasaCrypto.CAP_BACK
 
+            val requestedPaths = maxOf(1, minOf(paths, TsubasaCrypto.MAX_PATHS))
+            val totalPaths = maxOf(requestedPaths, minOf(1 + resolvedAlso.size, TsubasaCrypto.MAX_PATHS))
+
+            var winAddr: InetAddress = baseAddr
+            var firstSock: DatagramSocket? = null
+            var firstPort: Int
+            var promotedRunners = ArrayList<Pair<DatagramSocket, Int>>()
+            var session: TsubasaSession
+            var rttNanos: Long
+
             try {
-                val (session, rttNanos) = if (isLookQuic) {
+                if (isLookQuic) {
                     if (lookName.isBlank()) {
                         throw TsubasaEngineException("启用 QUIC 浏览器拟态需要配置伪装域名 (SNI / look_name)")
                     }
-                    performMimicHandshake(
-                        sock = firstSock,
+                    firstPort = hopRange?.let { randomPort(it) } ?: endpoint.port
+                    val sock = UDPSocketSlot.dialRaw(baseAddr, firstPort, protector)
+                    firstSock = sock
+                    val res = performMimicHandshake(
+                        sock = sock,
                         psk = psk,
                         serverName = lookName.trim(),
+                        serverKey = serverKey,
+                        hello = hello,
                         caps = announcedCaps,
                         timeoutSeconds = timeoutSeconds,
                         isCancelled = isCancelled,
                         pathJoin = null
                     )
+                    session = res.first
+                    rttNanos = res.second
+                } else if (pqEnabled && allowCap312) {
+                    // v313.05 1-RTT PQ InPieces + 4-port racing (asksFrom=4, asksMost=8, askGap=4ms)
+                    // with automatic runner-up promotion and clean 2-RTT fallback for <=312.25 servers.
+                    val race = performRacedPiecesHandshake(
+                        baseAddr = baseAddr,
+                        basePort = endpoint.port,
+                        resolvedAlso = resolvedAlso,
+                        hopRange = hopRange,
+                        psk = psk,
+                        shaper = shaper,
+                        caps = announcedCaps,
+                        keepPaths = totalPaths,
+                        timeoutSeconds = timeoutSeconds,
+                        isCancelled = isCancelled,
+                        protector = protector
+                    )
+                    session = race.session
+                    rttNanos = race.rttNanos
+                    winAddr = race.winAddr
+                    firstSock = race.winSocket
+                    firstPort = race.winPort
+                    promotedRunners = race.runners
                 } else {
-                    performHandshake(
-                        sock = firstSock,
+                    firstPort = hopRange?.let { randomPort(it) } ?: endpoint.port
+                    val sock = UDPSocketSlot.dialRaw(baseAddr, firstPort, protector)
+                    firstSock = sock
+                    val res = performHandshake(
+                        sock = sock,
                         psk = psk,
                         shaper = shaper,
                         caps = announcedCaps,
                         timeoutSeconds = timeoutSeconds,
                         isCancelled = isCancelled
                     )
+                    session = res.first
+                    rttNanos = res.second
                 }
+
+                val winSock = firstSock!!
                 val rttMs = maxOf(1, (rttNanos * 1e-6).roundToInt())
 
                 val isShort = session.hasCapability(TsubasaCrypto.CAP_312)
@@ -790,39 +892,46 @@ internal class UDPMultiPath private constructor(
 
                 val link = makeLink(session, rttNanos, activeShaper)
 
-                // Synchronous two-step CapPQ upgrade on path-0 BEFORE opening extra paths or reader threads.
-                if (link.pqPending) {
-                    upgradeLinkUDP(firstSock, activeShaper, link, rttNanos, isCancelled)
+                // Layer 1 Short-MTU: query local interface MTU and apply link.fits() before sending.
+                val localMtu = UDPSocketSlot.routeMTU(winSock)
+                if (localMtu >= 576) {
+                    val ipOverhead = if (winAddr is Inet6Address) 48 else 28
+                    val wireCap = localMtu - ipOverhead
+                    if (wireCap >= ReachProber.REACH_MIN) {
+                        link.fits(wireCap)
+                    }
                 }
 
-                // Resolve `also=` extra server addresses cleanly (skipping duplicates/unresolvable hosts).
-                val resolvedAlso = ArrayList<Pair<InetAddress, Int>>()
-                for (extra in extraEndpoints) {
+                if (link.pqPending) {
+                    // Fallback 2-RTT PQ upgrade (for <=312.25 servers or non-pieces handshakes).
+                    upgradeLinkUDP(winSock, activeShaper, link, rttNanos, isCancelled)
+                } else if (!isLookQuic && session.isUpgraded) {
+                    // v313.05 post-1-RTT-PQ confirmation (`link.Here(true)`): informs responder of winning
+                    // port and seeds RTT estimate under PQ phase-1 keys.
                     try {
-                        val addr = resolvePreferIPv4(extra.host)
-                        if (addr == baseAddr && extra.port == endpoint.port) continue
-                        if (resolvedAlso.none { it.first == addr && it.second == extra.port }) {
-                            resolvedAlso.add(addr to extra.port)
-                        }
+                        val herePkt = link.here(want = true)
+                        val wireHere = activeShaper?.wrap(herePkt) ?: herePkt
+                        winSock.send(DatagramPacket(wireHere, wireHere.size))
                     } catch (_: Exception) {}
                 }
 
-                val requestedPaths = maxOf(1, minOf(paths, TsubasaCrypto.MAX_PATHS))
-                val totalPaths = maxOf(requestedPaths, minOf(1 + resolvedAlso.size, TsubasaCrypto.MAX_PATHS))
-                val extraTargets = ArrayList<Pair<InetAddress, Int>>(maxOf(0, totalPaths - 1))
-                for (target in resolvedAlso) {
-                    if (extraTargets.size >= totalPaths - 1) break
-                    extraTargets.add(target)
-                }
-                while (extraTargets.size < totalPaths - 1) {
-                    val p = hopRange?.let { randomPort(it) } ?: endpoint.port
-                    extraTargets.add(baseAddr to p)
-                }
-
                 val useCapBack = isLookQuic && allowCapBack && session.hasCapability(TsubasaCrypto.CAP_BACK)
-                val slots = ArrayList<UDPPathSlot>(1 + extraTargets.size)
+                val slots = ArrayList<UDPPathSlot>(totalPaths)
 
                 if (useCapBack) {
+                    for ((s, _) in promotedRunners) {
+                        try { s.close() } catch (_: Exception) {}
+                    }
+                    promotedRunners.clear()
+                    val extraTargets = ArrayList<Pair<InetAddress, Int>>(maxOf(0, totalPaths - 1))
+                    for (target in resolvedAlso) {
+                        if (extraTargets.size >= totalPaths - 1) break
+                        extraTargets.add(target)
+                    }
+                    while (extraTargets.size < totalPaths - 1) {
+                        val p = hopRange?.let { randomPort(it) } ?: endpoint.port
+                        extraTargets.add(baseAddr to p)
+                    }
                     val path0Shaper = (activeShaper as? MimicDataShaper)
                         ?: MimicDataShaper(psk, client = true).let { if (isShort) it.short() else it }
                     slots.add(
@@ -832,6 +941,8 @@ internal class UDPMultiPath private constructor(
                             pathIndex = 0,
                             psk = psk.copyOf(),
                             serverName = lookName.trim(),
+                            serverKey = serverKey,
+                            hello = hello,
                             caps = announcedCaps,
                             session = session,
                             link = link,
@@ -841,7 +952,7 @@ internal class UDPMultiPath private constructor(
                             onDatagram = onDatagram,
                             onSessionGone = onSessionGone,
                             onFlowBack = onFlowBack,
-                            initialSocket = firstSock,
+                            initialSocket = winSock,
                             initialShaper = path0Shaper
                         )
                     )
@@ -856,6 +967,8 @@ internal class UDPMultiPath private constructor(
                                     pathIndex = pathIdx,
                                     psk = psk.copyOf(),
                                     serverName = lookName.trim(),
+                                    serverKey = serverKey,
+                                    hello = hello,
                                     caps = announcedCaps,
                                     session = session,
                                     link = link,
@@ -874,16 +987,40 @@ internal class UDPMultiPath private constructor(
                         }
                     }
                 } else {
-                    val extraSocks = ArrayList<Triple<DatagramSocket, Int, Int>>(extraTargets.size)
-                    for (idx in extraTargets.indices) {
-                        val (targetAddr, targetPort) = extraTargets[idx]
-                        try {
-                            val s = UDPSocketSlot.dialRaw(targetAddr, targetPort, protector)
-                            extraSocks.add(Triple(s, targetPort, idx + 1))
-                        } catch (_: Exception) {
-                            continue
+                    val extraSocks = ArrayList<Triple<DatagramSocket, Int, Int>>(maxOf(0, totalPaths - 1))
+                    var nextPathIdx = 1
+                    // Promote winning-host runner-up sockets directly as paths 1..k (0-RTT promotion).
+                    for ((rs, rp) in promotedRunners) {
+                        if (extraSocks.size >= totalPaths - 1) {
+                            try { rs.close() } catch (_: Exception) {}
+                        } else {
+                            extraSocks.add(Triple(rs, rp, nextPathIdx))
+                            nextPathIdx += 1
                         }
                     }
+                    promotedRunners.clear()
+
+                    // Dial any remaining paths (e.g. `also=` addresses or remaining requested paths).
+                    for (target in resolvedAlso) {
+                        if (extraSocks.size >= totalPaths - 1) break
+                        if (target.first == winAddr && extraSocks.isNotEmpty()) continue
+                        try {
+                            val s = UDPSocketSlot.dialRaw(target.first, target.second, protector)
+                            extraSocks.add(Triple(s, target.second, nextPathIdx))
+                            nextPathIdx += 1
+                        } catch (_: Exception) {}
+                    }
+                    while (extraSocks.size < totalPaths - 1) {
+                        val p = hopRange?.let { randomPort(it) } ?: endpoint.port
+                        try {
+                            val s = UDPSocketSlot.dialRaw(winAddr, p, protector)
+                            extraSocks.add(Triple(s, p, nextPathIdx))
+                            nextPathIdx += 1
+                        } catch (_: Exception) {
+                            break
+                        }
+                    }
+
                     if (isLookQuic && extraSocks.isNotEmpty()) {
                         val withinSec = maxOf(0.3, (2.0 * rttNanos * 1e-9) + 0.3)
                         val latch = CountDownLatch(extraSocks.size)
@@ -894,6 +1031,8 @@ internal class UDPMultiPath private constructor(
                                         sock = extraSock,
                                         psk = psk,
                                         serverName = lookName.trim(),
+                                        serverKey = serverKey,
+                                        hello = hello,
                                         caps = announcedCaps,
                                         timeoutSeconds = withinSec,
                                         isCancelled = isCancelled,
@@ -912,14 +1051,14 @@ internal class UDPMultiPath private constructor(
                         latch.await((withinSec * 1000.0).toLong() + 500L, TimeUnit.MILLISECONDS)
                     }
 
-                    slots.add(UDPSocketSlot(firstSock, firstPort, 0, activeShaper, onDatagram))
+                    slots.add(UDPSocketSlot(winSock, firstPort, 0, activeShaper, onDatagram))
                     for ((s, p, pathIdx) in extraSocks) {
                         slots.add(UDPSocketSlot(s, p, pathIdx, activeShaper, onDatagram))
                     }
                 }
 
                 val wire = UDPMultiPath(
-                    baseAddr = baseAddr,
+                    baseAddr = winAddr,
                     hopRange = hopRange,
                     hopIntervalSeconds = hopIntervalSeconds,
                     shaper = activeShaper,
@@ -927,6 +1066,8 @@ internal class UDPMultiPath private constructor(
                     capBack = useCapBack,
                     psk = psk.copyOf(),
                     lookName = lookName.trim(),
+                    serverKey = serverKey,
+                    hello = hello,
                     session = session,
                     link = link,
                     caps = announcedCaps,
@@ -943,8 +1084,294 @@ internal class UDPMultiPath private constructor(
                 )
                 return DialResult(session, link, wire, activeShaper, rttMs, rttNanos)
             } catch (e: Exception) {
-                try { firstSock.close() } catch (_: Exception) {}
+                try { firstSock?.close() } catch (_: Exception) {}
+                for ((rs, _) in promotedRunners) {
+                    try { rs.close() } catch (_: Exception) {}
+                }
                 throw e
+            }
+        }
+
+        private class RaceResult(
+            val session: TsubasaSession,
+            val rttNanos: Long,
+            val winAddr: InetAddress,
+            val winSocket: DatagramSocket,
+            val winPort: Int,
+            val runners: ArrayList<Pair<DatagramSocket, Int>>
+        )
+
+        private class AskSlot(
+            val askIdx: Int,
+            val hostIdx: Int,
+            val addr: InetAddress,
+            val port: Int,
+            val socket: DatagramSocket
+        ) {
+            val heard = AtomicInteger(0)
+            var reader: Thread? = null
+        }
+
+        private class HostRaceState(
+            val hostIdx: Int,
+            val addr: InetAddress,
+            val slots: MutableList<AskSlot> = ArrayList(),
+            val attempts: MutableList<Pair<TsubasaInitiator, Long>> = ArrayList(),
+            var partInit: TsubasaInitiator? = null,
+            var partRttNanos: Long = 0L,
+            var partNextAtNanos: Long = 0L,
+            var partDeadlineNanos: Long = 0L
+        ) {
+            fun bestSlot(): AskSlot {
+                var best = slots[0]
+                for (i in 1 until slots.size) {
+                    val s = slots[i]
+                    val sh = s.heard.get()
+                    val bh = best.heard.get()
+                    if (sh > bh || (sh == bh && s.askIdx < best.askIdx)) {
+                        best = s
+                    }
+                }
+                return best
+            }
+        }
+
+        /**
+         * 1-RTT PQ `InPieces` + 4-port racing (`asksFrom=4`, `asksMost=8`, `askGap=4ms`) matching
+         * Go `relay/askports.go` + `relay/relay.go:2852-3095` (v313.05).
+         */
+        private fun performRacedPiecesHandshake(
+            baseAddr: InetAddress,
+            basePort: Int,
+            resolvedAlso: List<Pair<InetAddress, Int>>,
+            hopRange: IntRange?,
+            psk: ByteArray,
+            shaper: WireShaper?,
+            caps: Long,
+            keepPaths: Int,
+            timeoutSeconds: Double,
+            isCancelled: () -> Boolean,
+            protector: ((DatagramSocket) -> Boolean)?
+        ): RaceResult {
+            val places = ArrayList<Pair<InetAddress, Int>>()
+            places.add(baseAddr to basePort)
+            for (p in resolvedAlso) {
+                if (places.none { it.first == p.first && it.second == p.second }) {
+                    places.add(p)
+                }
+            }
+            val uniqueHosts = ArrayList<InetAddress>()
+            for ((a, _) in places) {
+                if (uniqueHosts.none { it == a }) uniqueHosts.add(a)
+            }
+            val hostStates = Array(uniqueHosts.size) { idx -> HostRaceState(idx, uniqueHosts[idx]) }
+            val askCount = minOf(ASKS_FROM * uniqueHosts.size, ASKS_MOST)
+            val allSlots = ArrayList<AskSlot>(askCount)
+            val stopReaders = AtomicBoolean(false)
+            val rxQueue = LinkedBlockingQueue<Pair<Int, ByteArray>>()
+            val anyHeard = AtomicBoolean(false)
+
+            var success = false
+            try {
+                for (i in 0 until askCount) {
+                    val place = places[i % places.size]
+                    val targetPort = if (place.first == baseAddr && hopRange != null) randomPort(hopRange) else place.second
+                    val sock = try {
+                        UDPSocketSlot.dialRaw(place.first, targetPort, protector)
+                    } catch (e: Exception) {
+                        if (allSlots.isEmpty()) throw e
+                        continue
+                    }
+                    try { sock.soTimeout = 15 } catch (_: Exception) {}
+                    val hIdx = uniqueHosts.indexOfFirst { it == place.first }.coerceAtLeast(0)
+                    val slot = AskSlot(i, hIdx, place.first, targetPort, sock)
+                    allSlots.add(slot)
+                    hostStates[hIdx].slots.add(slot)
+                }
+
+                for (slot in allSlots) {
+                    val t = Thread({
+                        val buf = ByteArray(2048)
+                        val pkt = DatagramPacket(buf, buf.size)
+                        while (!stopReaders.get()) {
+                            try {
+                                pkt.length = buf.size
+                                slot.socket.receive(pkt)
+                                val len = pkt.length
+                                if (len <= 0) continue
+                                val resp = if (shaper != null) {
+                                    shaper.unwrap(buf, 0, len) ?: continue
+                                } else {
+                                    buf.copyOf(len)
+                                }
+                                anyHeard.set(true)
+                                rxQueue.offer(slot.askIdx to resp)
+                            } catch (_: SocketTimeoutException) {
+                                continue
+                            } catch (_: Exception) {
+                                if (stopReaders.get()) break
+                            }
+                        }
+                    }, "yamabiko-race-rx-${slot.askIdx}").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    slot.reader = t
+                }
+
+                fun sendPiecesOn(slot: AskSlot, init: TsubasaInitiator, count: Int) {
+                    for (k in 0 until count) {
+                        val hello = init.makeHello()
+                        val wire = shaper?.wrap(hello) ?: hello
+                        try {
+                            slot.socket.send(DatagramPacket(wire, wire.size))
+                        } catch (_: Exception) {}
+                    }
+                }
+
+                val deadlineNanos = System.nanoTime() + (timeoutSeconds * 1_000_000_000.0).toLong()
+                var retryWaitMs = 250L
+                var nextRetryNanos = 0L
+
+                while (System.nanoTime() < deadlineNanos) {
+                    if (isCancelled()) throw TsubasaEngineException("连接已取消")
+                    val now = System.nanoTime()
+
+                    // Handle partial NeedMore retransmissions first (`pqWait(rtt)`).
+                    var anyPartialActive = false
+                    for (hs in hostStates) {
+                        val pInit = hs.partInit
+                        if (pInit != null) {
+                            if (now >= hs.partDeadlineNanos) {
+                                hs.partInit = null
+                            } else {
+                                anyPartialActive = true
+                                if (now >= hs.partNextAtNanos && hs.slots.isNotEmpty()) {
+                                    sendPiecesOn(hs.bestSlot(), pInit, pInit.piecesCount)
+                                    hs.partNextAtNanos = now + TsubasaLink.pqWaitNanos(hs.partRttNanos)
+                                }
+                            }
+                        }
+                    }
+
+                    // Launch initial or retry wave across all racing sockets when no partial response is pending.
+                    if (!anyPartialActive && now >= nextRetryNanos) {
+                        val waveInits = Array(hostStates.size) { hIdx ->
+                            if (hostStates[hIdx].slots.isEmpty()) null
+                            else TsubasaInitiator(psk, caps = caps).inPieces()
+                        }
+                        val sentAt = System.nanoTime()
+                        for (hIdx in hostStates.indices) {
+                            val init = waveInits[hIdx] ?: continue
+                            val hs = hostStates[hIdx]
+                            hs.attempts.add(init to sentAt)
+                            while (hs.attempts.size > 16) {
+                                val evicted = hs.attempts.removeAt(0)
+                                evicted.first.destroy()
+                            }
+                        }
+                        for (sIdx in allSlots.indices) {
+                            if (sIdx > 0 && anyHeard.get()) break
+                            val slot = allSlots[sIdx]
+                            val init = waveInits[slot.hostIdx] ?: continue
+                            sendPiecesOn(slot, init, init.piecesCount)
+                            if (sIdx + 1 < allSlots.size && !anyHeard.get()) {
+                                val stagger = Random.nextLong(0L, ASK_GAP_MS + 1L)
+                                if (stagger > 0L) {
+                                    try { Thread.sleep(stagger) } catch (_: InterruptedException) { break }
+                                }
+                            }
+                        }
+                        nextRetryNanos = minOf(deadlineNanos, System.nanoTime() + retryWaitMs * 1_000_000L)
+                        retryWaitMs = minOf(retryWaitMs * 2L, 2000L)
+                    }
+
+                    var waitUntil = deadlineNanos
+                    if (!anyPartialActive) waitUntil = minOf(waitUntil, nextRetryNanos)
+                    for (hs in hostStates) {
+                        if (hs.partInit != null) {
+                            waitUntil = minOf(waitUntil, hs.partNextAtNanos, hs.partDeadlineNanos)
+                        }
+                    }
+                    val pollMs = maxOf(1L, minOf(25L, (waitUntil - System.nanoTime()) / 1_000_000L))
+                    val item = rxQueue.poll(pollMs, TimeUnit.MILLISECONDS) ?: continue
+
+                    val slot = allSlots.firstOrNull { it.askIdx == item.first } ?: continue
+                    val hs = hostStates[slot.hostIdx]
+                    val resp = item.second
+                    val recvNow = System.nanoTime()
+
+                    for (i in hs.attempts.indices.reversed()) {
+                        val (att, attSentAt) = hs.attempts[i]
+                        try {
+                            val sess = att.finish(resp)
+                            slot.heard.incrementAndGet()
+                            val rtt = maxOf(1_000L, recvNow - attSentAt)
+
+                            // Stop racing readers cleanly before handing promoted sockets to UDPSocketSlot.
+                            stopReaders.set(true)
+                            // Choose promoted runner-ups of winning host (sorted by heard DESC, askIdx ASC).
+                            val keepRunners = if (sess.isUpgraded) maxOf(0, keepPaths - 1) else 0
+                            val candidates = hs.slots.filter { it !== slot }
+                                .sortedWith(compareByDescending<AskSlot> { it.heard.get() }.thenBy { it.askIdx })
+                            val promoted = candidates.take(keepRunners)
+                            val promotedSet = HashSet<AskSlot>(1 + promoted.size).apply {
+                                add(slot)
+                                addAll(promoted)
+                            }
+                            for (other in allSlots) {
+                                if (!promotedSet.contains(other)) {
+                                    try { other.socket.close() } catch (_: Exception) {}
+                                }
+                            }
+                            for (kept in promotedSet) {
+                                try { kept.reader?.join(80L) } catch (_: InterruptedException) {}
+                                try { kept.socket.soTimeout = 0 } catch (_: Exception) {}
+                            }
+                            for (h in hostStates) {
+                                for ((a, _) in h.attempts) {
+                                    if (a !== att) a.destroy()
+                                }
+                            }
+                            val runnerList = ArrayList<Pair<DatagramSocket, Int>>(promoted.size)
+                            for (p in promoted) runnerList.add(p.socket to p.port)
+                            success = true
+                            return RaceResult(sess, rtt, slot.addr, slot.socket, slot.port, runnerList)
+                        } catch (_: TsubasaCryptoException.NeedMore) {
+                            slot.heard.incrementAndGet()
+                            if (hs.partInit == null) {
+                                val rtt = maxOf(1_000L, recvNow - attSentAt)
+                                hs.partInit = att
+                                hs.partRttNanos = rtt
+                                hs.partNextAtNanos = recvNow + TsubasaLink.pqWaitNanos(rtt)
+                                hs.partDeadlineNanos = recvNow + PQ_TIMEOUT_NANOS
+                            }
+                            break
+                        } catch (_: TsubasaCryptoException.AuthFailed) {
+                            continue
+                        } catch (_: TsubasaCryptoException.ShortPacket) {
+                            continue
+                        } catch (u: TsubasaCryptoException.UnsupportedVersion) {
+                            throw TsubasaEngineException(
+                                "协议版本不兼容：服务端支持 v${u.peerMin}..v${u.peerMax}，客户端需要 Wire v2（请同步更新服务端或客户端）",
+                                u
+                            )
+                        } catch (e: Exception) {
+                            throw TsubasaEngineException("握手失败: ${e.message}", e)
+                        }
+                    }
+                }
+                throw TsubasaEngineException("握手超时，服务器无响应")
+            } finally {
+                if (!success) {
+                    stopReaders.set(true)
+                    for (slot in allSlots) {
+                        try { slot.socket.close() } catch (_: Exception) {}
+                    }
+                    for (hs in hostStates) {
+                        for ((att, _) in hs.attempts) att.destroy()
+                    }
+                }
             }
         }
 
@@ -1026,16 +1453,20 @@ internal class UDPMultiPath private constructor(
             sock: DatagramSocket,
             psk: ByteArray,
             serverName: String,
+            serverKey: String = "",
+            hello: String = "",
             caps: Long,
             timeoutSeconds: Double,
             isCancelled: () -> Boolean,
             pathJoin: PathJoin?
         ): Pair<TsubasaSession, Long> {
+            val oneKey = HelloCache.shouldUseOneKey(serverKey, hello)
             val (hs, initialFlight) = MimicClientHandshake.start(
                 psk = psk,
                 serverName = serverName,
                 caps = caps,
-                pathJoin = pathJoin
+                pathJoin = pathJoin,
+                oneKey = oneKey
             )
             try {
                 fun sendFlight(ds: List<ByteArray>) {
@@ -1061,6 +1492,9 @@ internal class UDPMultiPath private constructor(
                     if (isCancelled()) throw TsubasaEngineException("连接已取消")
                     val now = System.nanoTime()
                     if (now >= endNanos) {
+                        if (pathJoin == null && serverKey.isNotEmpty()) {
+                            HelloCache.recordUnanswered(serverKey)
+                        }
                         throw TsubasaEngineException("QUIC 拟态握手超时，服务器无响应")
                     }
                     if (now >= nextRetryNanos) {
@@ -1093,6 +1527,9 @@ internal class UDPMultiPath private constructor(
                     }
                     if (sess != null) {
                         val rttNanos = maxOf(1_000L, System.nanoTime() - startNanos)
+                        if (pathJoin == null && serverKey.isNotEmpty()) {
+                            HelloCache.recordSuccess(serverKey, sess.peerAnnounced(TsubasaCrypto.CAP_TWO_KEYS))
+                        }
                         try {
                             val second = hs.secondFlight()
                             if (second.isNotEmpty()) sendFlight(second)

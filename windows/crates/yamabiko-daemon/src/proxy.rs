@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tsubasa_core::mesh::MeshManager;
 use tsubasa_core::{PacketDNSInterceptor, SplitRules, TsubasaEngine, TsubasaStream};
 
 /// Well-spaced high ports across distinct bands so Windows Hyper-V / WSL2 / WinNAT
@@ -50,6 +51,7 @@ struct ProxyState {
     remote_dns: Vec<Ipv4Addr>,
     netstack: Option<Arc<UserspaceNetStack>>,
     engine: Option<Arc<TsubasaEngine>>,
+    mesh: Option<Arc<MeshManager>>,
     cache: HashMap<String, DnsCacheEntry>,
     direct_cache: HashMap<String, DirectDecisionEntry>,
     stop_notify: Option<Arc<Notify>>,
@@ -75,6 +77,7 @@ impl LocalProxyServer {
                 remote_dns: vec![Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)],
                 netstack: None,
                 engine: None,
+                mesh: None,
                 cache: HashMap::new(),
                 direct_cache: HashMap::new(),
                 stop_notify: None,
@@ -194,6 +197,10 @@ impl LocalProxyServer {
             task.abort();
             let _ = task.await;
         }
+    }
+
+    pub fn set_mesh(&self, mesh: Option<Arc<MeshManager>>) {
+        self.state.lock().mesh = mesh;
     }
 
     pub fn set_rule_mode(&self, enabled: bool) {
@@ -619,13 +626,35 @@ impl LocalProxyServer {
         if host.is_empty() {
             return Err("empty host".into());
         }
-        let engine = self.state.lock().engine.clone();
+        let (engine, mesh) = {
+            let st = self.state.lock();
+            (st.engine.clone(), st.mesh.clone())
+        };
         let use_streams = engine.as_ref().is_some_and(|e| e.streams_available());
+
+        // 0. Mesh `*.internal` peer target -> open direct MeshTalk `:port` stream!
+        let lower_host = host.to_ascii_lowercase();
+        if let Some(ref mgr) = mesh {
+            if let Some(peer_label) = lower_host.strip_suffix(".internal") {
+                if let Some((rt, peer_id)) = mgr.resolve_peer_by_name(peer_label) {
+                    if let Ok(stream) = rt.open_stream(peer_id, &format!(":{port}")) {
+                        return Ok(OutboundTarget::Stream(stream));
+                    }
+                }
+            }
+        }
 
         // IPv6 literal?
         if let Ok(ip6) = host.parse::<Ipv6Addr>() {
             if is_local_or_private_ipv6(ip6) {
                 return Ok(OutboundTarget::DirectV6(ip6));
+            }
+            if let Some(ref mgr) = mesh {
+                if !mgr.active_exit().is_empty() {
+                    if let Ok(s) = mgr.open_active_exit_stream(&format!("[{ip6}]:{port}")) {
+                        return Ok(OutboundTarget::Stream(s));
+                    }
+                }
             }
             if use_streams {
                 let eng = engine.unwrap();
@@ -635,6 +664,18 @@ impl LocalProxyServer {
                 return Ok(OutboundTarget::Stream(s));
             }
             return Err("IPv6 target unsupported without CAP_STREAM".into());
+        }
+
+        // Active Mesh Exit (`NAME.internal` or `BY>NAME.internal`) takes precedence for remote targets.
+        if let Some(ref mgr) = mesh {
+            if !mgr.active_exit().is_empty() {
+                if let Some(direct_ip) = self.try_resolve_direct_for_stream(host).await {
+                    return Ok(OutboundTarget::DirectV4(direct_ip));
+                }
+                if let Ok(s) = mgr.open_active_exit_stream(&format!("{host}:{port}")) {
+                    return Ok(OutboundTarget::Stream(s));
+                }
+            }
         }
 
         if use_streams {

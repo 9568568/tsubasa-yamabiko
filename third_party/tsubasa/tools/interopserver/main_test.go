@@ -250,13 +250,20 @@ func TestV312InteropEndpointsEndToEnd(t *testing.T) {
 		cLook.Look = "quic"
 		cLook.LookName = "interop.test.local"
 		cLook.Rests = true
-		echoCheck(t, srvAddr, cLook, "cap312-look-quic")
+		cLook.TwoKeys = true
+		echoCheck(t, srvAddr, cLook, "cap313-look-quic-two-keys")
 
-		// 4. Plain (no obfs) Cap312 client on the SAME port
+		// 4. Plain (no obfs) Cap312/v313 client (1-RTT PQ + CapAlong + CapWaits + CapProbed) on the SAME port
 		cBare := baseCfg
 		cBare.Obfs = false
 		cBare.ObfsPrefix = ""
-		echoCheck(t, srvAddr, cBare, "cap312-bare")
+		echoCheck(t, srvAddr, cBare, "cap313-bare-1rtt-pq-along")
+
+		// 5. v313 default ModePlain obfs (ObfsPrefix == "") on the SAME port
+		cPlain := baseCfg
+		cPlain.Obfs = true
+		cPlain.ObfsPrefix = ""
+		echoCheck(t, srvAddr, cPlain, "cap313-obfs-plain")
 	})
 
 	t.Run("no_cap312_port", func(t *testing.T) {
@@ -400,7 +407,7 @@ func TestV312InteropEndpointsEndToEnd(t *testing.T) {
 		if err := cli.Start(ctx); err != nil {
 			t.Fatalf("look_tls start: %v", err)
 		}
-		want := []byte("hello-look-tls-chrome158")
+		want := []byte("hello-look-tls-chrome159")
 		appIn <- want
 		select {
 		case got := <-appOut:
@@ -409,6 +416,34 @@ func TestV312InteropEndpointsEndToEnd(t *testing.T) {
 			}
 		case <-time.After(4 * time.Second):
 			t.Fatal("look_tls echo timed out")
+		}
+	})
+
+	t.Run("no_along_and_short_mtu_and_mesh", func(t *testing.T) {
+		srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srvSock.Close()
+		noAlongCfg := baseCfg
+		noAlongCfg.Without = crypto.CapAlong
+		go func() { _ = relay.NewServer(srvSock, echoAddr, noAlongCfg).Run(ctx) }()
+		echoCheck(t, srvSock.LocalAddr().(*net.UDPAddr), baseCfg, "no-along-legacy-fec")
+
+		mtuPort, err := interop.StartMTUProxy(ctx, srvSock.LocalAddr().(*net.UDPAddr), 1300)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shortCfg := baseCfg
+		shortCfg.MaxWire = 1260
+		echoCheck(t, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: mtuPort}, shortCfg, "short-mtu-proxy-echo")
+
+		mi, err := interop.StartMeshInterop(ctx, psk, echoAddr)
+		if err != nil {
+			t.Fatalf("StartMeshInterop: %v", err)
+		}
+		if mi.Port <= 0 || mi.JoinLine == "" || mi.ShareLine == "" || mi.Owner == "" {
+			t.Fatalf("unexpected MeshInteropInfo: %+v", mi)
 		}
 	})
 }

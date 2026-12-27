@@ -49,7 +49,7 @@ for sig in [SIGINT, SIGTERM] {
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 3.0) {
             _exit(0)
         }
-        controller.disconnect()
+        controller.shutdown()
         FakeTCPTransport.cleanupAllActive()
         server.stop()
         exit(0)

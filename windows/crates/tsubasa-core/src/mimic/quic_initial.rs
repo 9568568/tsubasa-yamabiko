@@ -451,6 +451,60 @@ pub fn append_crypto_frame(
     out.extend_from_slice(data);
 }
 
+/// Encodes an RFC 9000 multi-range ACK frame covering every received packet number (`quicassemble.go:ackFrame`).
+///
+/// Examples (verified against Go `v313.05`):
+/// - `[1, 2]` -> `02 02 00 00 01`
+/// - `[1, 3, 4]` -> `02 04 00 01 01 00 00`
+pub fn ack_frame(numbers: &[u64]) -> Vec<u8> {
+    if numbers.is_empty() {
+        return vec![FRAME_ACK as u8, 0, 0, 0, 0];
+    }
+    let mut sorted = numbers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    // Group contiguous runs in descending order: (lo, hi).
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut hi = *sorted.last().unwrap();
+    let mut lo = hi;
+    for &n in sorted[..sorted.len() - 1].iter().rev() {
+        if n + 1 == lo {
+            lo = n;
+        } else {
+            runs.push((lo, hi));
+            hi = n;
+            lo = n;
+        }
+    }
+    runs.push((lo, hi));
+
+    let mut out = Vec::with_capacity(5 + 2 * runs.len());
+    out.push(FRAME_ACK as u8);
+    append_varint(&mut out, runs[0].1, 0); // Largest Acknowledged
+    append_varint(&mut out, 0, 0); // ACK Delay = 0
+    append_varint(&mut out, (runs.len() - 1) as u64, 0); // ACK Range Count
+    append_varint(&mut out, runs[0].1 - runs[0].0, 0); // First ACK Range
+    let mut prev_lo = runs[0].0;
+    for &(r_lo, r_hi) in &runs[1..] {
+        let gap = prev_lo - r_hi - 2;
+        let len = r_hi - r_lo;
+        append_varint(&mut out, gap, 0);
+        append_varint(&mut out, len, 0);
+        prev_lo = r_lo;
+    }
+    out
+}
+
+/// Chrome 159 packet number length rule (`quicassemble.go:numberLen`): 2 bytes when `pn == 2`, else 1.
+#[inline]
+pub fn number_len(pn: u64) -> usize {
+    if pn == 2 {
+        2
+    } else {
+        1
+    }
+}
+
 #[derive(Default)]
 pub struct CryptoStream {
     parts: Vec<(u64, Vec<u8>)>,
@@ -488,40 +542,65 @@ impl CryptoStream {
     }
 }
 
-// MARK: - Chaff & Initial Flight Assembly
+// MARK: - Chaff & Initial Flight Assembly (Chrome 159 layout, `chaff.go` + `quicassemble.go`)
 
 #[inline]
 pub fn chaff_share(room: usize) -> usize {
     room.saturating_sub(CHAFF_RESERVE)
 }
 
-pub fn chaff_payload(rng: &mut impl Rng, piece: &[u8], off: usize, room: usize) -> Vec<u8> {
+/// Scatters one or more `(slice, stream_offset)` runs across `2..=10` shortest-varint CRYPTO
+/// frames plus `2..=10` PING frames and random PADDING (`chaff.go:scatter`).
+pub fn chaff_payload_runs(
+    rng: &mut impl Rng,
+    runs: &[(&[u8], usize)],
+    room: usize,
+) -> Vec<u8> {
+    let total_len: usize = runs.iter().map(|(s, _)| s.len()).sum();
     assert!(
-        piece.len() <= chaff_share(room),
+        total_len <= chaff_share(room),
         "mimic: more of the stream than a datagram's share"
     );
-    let n_frames = rng.gen_range(3..=10usize).min(piece.len());
-    let n_pings = rng.gen_range(2..=8usize);
-
-    let mut cuts = BTreeSet::new();
-    while cuts.len() + 1 < n_frames {
-        cuts.insert(rng.gen_range(1..piece.len()));
-    }
-    let mut at = Vec::with_capacity(n_frames + 1);
-    at.push(0usize);
-    at.extend(cuts);
-    at.push(piece.len());
-
-    let mut frames = Vec::with_capacity(n_frames + n_pings);
+    let n_pings = rng.gen_range(2..=10usize);
+    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(10 + n_pings);
     let mut used = 0usize;
-    for i in 0..at.len() - 1 {
-        if at[i] == at[i + 1] {
+
+    let run_count = runs.iter().filter(|(s, _)| !s.is_empty()).count().max(1);
+    let target_total = rng.gen_range(2..=10usize).min(total_len.max(1));
+    let mut rem_frames = target_total.max(run_count);
+
+    for (idx, &(piece, off)) in runs.iter().enumerate() {
+        if piece.is_empty() {
             continue;
         }
-        let mut f = Vec::new();
-        append_crypto_frame(&mut f, (off + at[i]) as u64, &piece[at[i]..at[i + 1]], 0, 2);
-        used += f.len();
-        frames.push(f);
+        let runs_left = runs[idx + 1..].iter().filter(|(s, _)| !s.is_empty()).count();
+        let max_for_this = rem_frames.saturating_sub(runs_left).min(piece.len()).max(1);
+        let n_frames = if runs_left == 0 {
+            max_for_this
+        } else {
+            rng.gen_range(1..=max_for_this)
+        };
+        rem_frames = rem_frames.saturating_sub(n_frames);
+
+        let mut cuts = BTreeSet::new();
+        while cuts.len() + 1 < n_frames {
+            cuts.insert(rng.gen_range(1..piece.len()));
+        }
+        let mut at = Vec::with_capacity(n_frames + 1);
+        at.push(0usize);
+        at.extend(cuts);
+        at.push(piece.len());
+
+        for i in 0..at.len() - 1 {
+            if at[i] == at[i + 1] {
+                continue;
+            }
+            let mut f = Vec::new();
+            // Chrome 159: shortest-varint CRYPTO frame lengths (`len_size = 0`).
+            append_crypto_frame(&mut f, (off + at[i]) as u64, &piece[at[i]..at[i + 1]], 0, 0);
+            used += f.len();
+            frames.push(f);
+        }
     }
     for _ in 0..n_pings {
         frames.push(vec![FRAME_PING as u8]);
@@ -543,6 +622,10 @@ pub fn chaff_payload(rng: &mut impl Rng, piece: &[u8], off: usize, room: usize) 
     payload
 }
 
+pub fn chaff_payload(rng: &mut impl Rng, piece: &[u8], off: usize, room: usize) -> Vec<u8> {
+    chaff_payload_runs(rng, &[(piece, off)], room)
+}
+
 pub struct FlightParams<'a> {
     pub dcid: &'a [u8],
     pub scid: &'a [u8],
@@ -550,20 +633,40 @@ pub struct FlightParams<'a> {
     pub datagram_size: usize,
     pub first_packet: u64,
     pub use_chaff: bool,
+    /// Chrome 159 `front` split point (`55..=86`, fixed per handshake across resends; `0` = draw randomly).
+    pub front: usize,
 }
 
 #[inline]
 pub fn initial_header_overhead(dcid: &[u8], scid: &[u8]) -> usize {
-    initial_header_overhead_with_token(dcid, scid, &[])
+    initial_header_overhead_with_token_pn(dcid, scid, &[], 1)
 }
 
 #[inline]
 pub fn initial_header_overhead_with_token(dcid: &[u8], scid: &[u8], token: &[u8]) -> usize {
-    1 + 4 + 1 + dcid.len() + 1 + scid.len() + varint_len(token.len() as u64) + token.len() + 2 + 1
+    initial_header_overhead_with_token_pn(dcid, scid, token, 1)
+}
+
+#[inline]
+pub fn initial_header_overhead_with_token_pn(
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    pn_len: usize,
+) -> usize {
+    1 + 4
+        + 1
+        + dcid.len()
+        + 1
+        + scid.len()
+        + varint_len(token.len() as u64)
+        + token.len()
+        + 2
+        + pn_len
 }
 
 pub fn build_initial_header(dcid: &[u8], scid: &[u8], payload_len: usize, pn: u64) -> Vec<u8> {
-    build_initial_header_with_token(dcid, scid, &[], payload_len, pn)
+    build_initial_header_with_token_pn(dcid, scid, &[], payload_len, pn, 1)
 }
 
 pub fn build_initial_header_with_token(
@@ -573,8 +676,22 @@ pub fn build_initial_header_with_token(
     payload_len: usize,
     pn: u64,
 ) -> Vec<u8> {
-    let mut h = Vec::with_capacity(initial_header_overhead_with_token(dcid, scid, token));
-    h.push(0xc0);
+    build_initial_header_with_token_pn(dcid, scid, token, payload_len, pn, 1)
+}
+
+pub fn build_initial_header_with_token_pn(
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    payload_len: usize,
+    pn: u64,
+    pn_len: usize,
+) -> Vec<u8> {
+    let pn_len = pn_len.clamp(1, 4);
+    let mut h = Vec::with_capacity(initial_header_overhead_with_token_pn(
+        dcid, scid, token, pn_len,
+    ));
+    h.push(0xc0 | ((pn_len - 1) as u8));
     h.extend_from_slice(&1u32.to_be_bytes());
     h.push(dcid.len() as u8);
     h.extend_from_slice(dcid);
@@ -583,7 +700,9 @@ pub fn build_initial_header_with_token(
     append_varint(&mut h, token.len() as u64, 0);
     h.extend_from_slice(token);
     append_varint(&mut h, payload_len as u64, 2);
-    h.push(pn as u8);
+    for shift in (0..pn_len).rev() {
+        h.push((pn >> (8 * shift)) as u8);
+    }
     h
 }
 
@@ -598,52 +717,146 @@ pub fn assemble_client_initial(
     if p.dcid.len() > 20 || p.scid.len() > 20 {
         return Err(MimicError::InvalidArg("CID > 20 bytes".into()));
     }
-    let overhead = initial_header_overhead_with_token(p.dcid, p.scid, p.token);
-    let room = p.datagram_size.saturating_sub(overhead + AEAD_OVERHEAD);
-    if room < 64 {
+    let base_ovh = initial_header_overhead_with_token_pn(p.dcid, p.scid, p.token, 1);
+    let base_room = p.datagram_size.saturating_sub(base_ovh + AEAD_OVERHEAD);
+    if base_room < 64 {
         return Err(MimicError::InvalidArg("DatagramSize too small".into()));
     }
     if hello.len() > MAX_CRYPTO_STREAM {
         return Err(MimicError::InvalidArg("ClientHello exceeds bound".into()));
     }
-    let max_datagrams = hello.len() / (room - 16) + 2;
+    let mut rng = rand::thread_rng();
+
+    // Chrome 159 head+tail / middle split (`chaff.go`):
+    // Packet 0 carries `[0..front)` AND `[end..n)`; Packet 1+ carry `[front..end)`.
+    if p.use_chaff {
+        let mut out = Vec::new();
+        let mut pn = p.first_packet;
+        let room_for = |packet_num: u64| -> (usize, usize) {
+            let pnl = number_len(packet_num);
+            let ovh = initial_header_overhead_with_token_pn(p.dcid, p.scid, p.token, pnl);
+            (pnl, p.datagram_size.saturating_sub(ovh + AEAD_OVERHEAD))
+        };
+        let (pnl0, room0) = room_for(pn);
+        let share0 = chaff_share(room0);
+        if hello.len() <= share0 {
+            let frames = chaff_payload_runs(&mut rng, &[(hello, 0)], room0);
+            let hdr = build_initial_header_with_token_pn(
+                p.dcid,
+                p.scid,
+                p.token,
+                pnl0 + frames.len() + AEAD_OVERHEAD,
+                pn,
+                pnl0,
+            );
+            let pkt = secrets.client.seal(&hdr, pnl0, pn, &frames)?;
+            if pkt.len() != p.datagram_size {
+                return Err(MimicError::InvalidArg("assembled datagram wrong size".into()));
+            }
+            return Ok(vec![pkt]);
+        }
+
+        let front = if p.front > 0 {
+            p.front
+        } else {
+            rng.gen_range(55..=86usize)
+        }
+        .min(hello.len() - 1)
+        .min(share0.saturating_sub(1));
+
+        let (_, room1) = room_for(pn + 1);
+        let share1 = chaff_share(room1);
+        let tail_room0 = share0.saturating_sub(front);
+        let end = if hello.len() <= share0 + share1 {
+            let mid_take = (hello.len() - front).min(share1);
+            let candidate = front + mid_take;
+            if candidate == hello.len() && hello.len() - front > 1 {
+                // Keep a non-empty tail on packet 0 when hello barely exceeds 1 packet.
+                let min_tail = ((hello.len() - front) / 4).min(tail_room0).max(1);
+                hello.len() - min_tail
+            } else {
+                candidate
+            }
+        } else {
+            hello.len().saturating_sub(tail_room0)
+        };
+
+        // Packet 0: head [0..front) + tail [end..hello.len())
+        let runs0 = [(&hello[..front], 0usize), (&hello[end..], end)];
+        let frames0 = chaff_payload_runs(&mut rng, &runs0, room0);
+        let hdr0 = build_initial_header_with_token_pn(
+            p.dcid,
+            p.scid,
+            p.token,
+            pnl0 + frames0.len() + AEAD_OVERHEAD,
+            pn,
+            pnl0,
+        );
+        let pkt0 = secrets.client.seal(&hdr0, pnl0, pn, &frames0)?;
+        if pkt0.len() != p.datagram_size {
+            return Err(MimicError::InvalidArg("assembled datagram wrong size".into()));
+        }
+        out.push(pkt0);
+        pn += 1;
+
+        // Packet 1..: middle [front..end)
+        let mut off = front;
+        while off < end {
+            let (pnl, room) = room_for(pn);
+            let take = chaff_share(room).min(end - off);
+            let frames = chaff_payload_runs(&mut rng, &[(&hello[off..off + take], off)], room);
+            let hdr = build_initial_header_with_token_pn(
+                p.dcid,
+                p.scid,
+                p.token,
+                pnl + frames.len() + AEAD_OVERHEAD,
+                pn,
+                pnl,
+            );
+            let pkt = secrets.client.seal(&hdr, pnl, pn, &frames)?;
+            if pkt.len() != p.datagram_size {
+                return Err(MimicError::InvalidArg("assembled datagram wrong size".into()));
+            }
+            out.push(pkt);
+            off += take;
+            pn += 1;
+        }
+        return Ok(out);
+    }
+
+    let max_datagrams = hello.len() / (base_room - 16) + 2;
     let mut out = Vec::new();
     let mut off = 0usize;
     let mut pn = p.first_packet;
     let mut first = true;
-    let mut rng = rand::thread_rng();
 
     while first || off < hello.len() {
         first = false;
         if out.len() >= max_datagrams {
             return Err(MimicError::InvalidArg("flight exceeded max datagrams".into()));
         }
-        let frames = if p.use_chaff {
-            let take = chaff_share(room).min(hello.len() - off);
-            let f = chaff_payload(&mut rng, &hello[off..off + take], off, room);
+        let pnl = number_len(pn);
+        let ovh = initial_header_overhead_with_token_pn(p.dcid, p.scid, p.token, pnl);
+        let room = p.datagram_size.saturating_sub(ovh + AEAD_OVERHEAD);
+        let mut f = Vec::with_capacity(room);
+        let crypto_hdr = 1 + varint_len(off as u64) + 2;
+        let take = room.saturating_sub(crypto_hdr).min(hello.len() - off);
+        if take > 0 {
+            append_crypto_frame(&mut f, off as u64, &hello[off..off + take], 0, 2);
             off += take;
-            f
-        } else {
-            let mut f = Vec::with_capacity(room);
-            let crypto_hdr = 1 + varint_len(off as u64) + 2;
-            let take = room.saturating_sub(crypto_hdr).min(hello.len() - off);
-            if take > 0 {
-                append_crypto_frame(&mut f, off as u64, &hello[off..off + take], 0, 2);
-                off += take;
-            }
-            if f.len() < room {
-                f.resize(room, 0);
-            }
-            f
-        };
-        let hdr = build_initial_header_with_token(
+        }
+        if f.len() < room {
+            f.resize(room, 0);
+        }
+        let hdr = build_initial_header_with_token_pn(
             p.dcid,
             p.scid,
             p.token,
-            1 + frames.len() + AEAD_OVERHEAD,
+            pnl + f.len() + AEAD_OVERHEAD,
             pn,
+            pnl,
         );
-        let pkt = secrets.client.seal(&hdr, 1, pn, &frames)?;
+        let pkt = secrets.client.seal(&hdr, pnl, pn, &f)?;
         if pkt.len() != p.datagram_size {
             return Err(MimicError::InvalidArg("assembled datagram wrong size".into()));
         }
@@ -661,7 +874,8 @@ pub fn initial_packet(
     frames: &[u8],
     size: usize,
 ) -> Result<Vec<u8>, MimicError> {
-    let overhead = initial_header_overhead(dcid, scid);
+    let pnl = number_len(pn);
+    let overhead = initial_header_overhead_with_token_pn(dcid, scid, &[], pnl);
     if size < overhead + AEAD_OVERHEAD {
         return Err(MimicError::ShortPacket);
     }
@@ -672,8 +886,15 @@ pub fn initial_packet(
     let mut padded = Vec::with_capacity(room);
     padded.extend_from_slice(frames);
     padded.resize(room, 0);
-    let hdr = build_initial_header(dcid, scid, 1 + padded.len() + AEAD_OVERHEAD, pn);
-    let pkt = keys.seal(&hdr, 1, pn, &padded)?;
+    let hdr = build_initial_header_with_token_pn(
+        dcid,
+        scid,
+        &[],
+        pnl + padded.len() + AEAD_OVERHEAD,
+        pn,
+        pnl,
+    );
+    let pkt = keys.seal(&hdr, pnl, pn, &padded)?;
     if pkt.len() != size {
         return Err(MimicError::InvalidArg("initial packet wrong size".into()));
     }
@@ -685,6 +906,7 @@ pub struct OpenedInitial {
     pub dcid: Vec<u8>,
     pub scid: Vec<u8>,
     pub largest_pn: u64,
+    pub numbers: Vec<u64>,
 }
 
 pub fn open_initial(
@@ -697,6 +919,7 @@ pub fn open_initial(
     let mut hdr_dcid = Vec::new();
     let mut hdr_scid = Vec::new();
     let mut largest = 0u64;
+    let mut numbers = Vec::new();
 
     for &d in datagrams {
         let mut off = 0usize;
@@ -716,6 +939,7 @@ pub fn open_initial(
             let k = keys.as_ref().unwrap();
             let (_, pn, payload) = k.open(&d[off..off + h.end], h.pn_offset, -1)?;
             largest = largest.max(pn);
+            numbers.push(pn);
             let frames = parse_frames(&payload)?;
             for f in frames {
                 if f.frame_type == FRAME_CRYPTO {
@@ -730,6 +954,7 @@ pub fn open_initial(
         dcid: hdr_dcid,
         scid: hdr_scid,
         largest_pn: largest,
+        numbers,
     })
 }
 

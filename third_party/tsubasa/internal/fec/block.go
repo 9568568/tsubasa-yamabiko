@@ -2,7 +2,10 @@
 
 package fec
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 // Block is a fixed set of sources, of which repairs are made, as many as are
 // ever wanted: where an Encoder decides at sealing how many repairs a
@@ -20,6 +23,10 @@ type Block struct {
 	// among them as it is given (lengths), the sources themselves.
 	src  [][]byte
 	lens []int
+	// What the last repairs were made in, and the next are (Repairs).
+	reps []Repair
+	rows [][]byte
+	buf  []byte
 }
 
 // Repair is a repair of a Block as it arrived: the seed of its coefficients
@@ -103,18 +110,21 @@ func (b *Block) E() int { return b.e }
 // equations (but for a clash of seeds, one in four thousand million).
 func (b *Block) Repair(r int) (seed uint32, coded []byte) {
 	rep := b.Repairs(r, 1)[0]
-	return rep.Seed, rep.Coded
+	return rep.Seed, slices.Clone(rep.Coded)
 }
 
 // Repairs makes repairs r0 to r0+n-1 of the block, as Repair makes each, at
 // once: each source is read once for as many of them as the kernel adds it
-// into together (Together).
+// into together (Together). They stand until the next are made, in their place.
 func (b *Block) Repairs(r0, n int) []Repair {
-	reps := make([]Repair, n)
-	rows := make([][]byte, 2*n)
-	dsts, cs := rows[:n:n], rows[n:]
 	stride := wide(b.e)
-	buf := wideBuf(n * stride)
+	if n > len(b.reps) {
+		b.reps, b.rows, b.buf = make([]Repair, n), make([][]byte, 2*n), wideBuf(n*stride)
+	} else {
+		clear(b.buf[:n*stride]) // the kernels add to what is there
+	}
+	reps, buf := b.reps[:n], b.buf
+	dsts, cs := b.rows[:n:n], b.rows[n:2*n]
 	coeffs := scratch(n * b.k)
 	defer coeffs.release()
 	for i := range reps {

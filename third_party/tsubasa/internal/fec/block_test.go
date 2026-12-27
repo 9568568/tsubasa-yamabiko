@@ -143,10 +143,10 @@ func TestBlockRepairsTogetherAreTheRepairsOneByOne(t *testing.T) {
 		src[i] = make([]byte, 1+rng.Intn(700))
 		rng.Read(src[i])
 	}
-	b := NewBlock(src)
-	for _, n := range []int{1, 2, 3, 4, 5, 9} {
+	b, one := NewBlock(src), NewBlock(src)
+	for _, n := range []int{1, 2, 9, 3, 4, 5} { // fewer after more: in the same memory
 		for i, rep := range b.Repairs(3, n) {
-			seed, coded := b.Repair(3 + i)
+			seed, coded := one.Repair(3 + i)
 			if rep.Seed != seed || !bytes.Equal(rep.Coded, coded) {
 				t.Fatalf("repair %d of %d made together differs from the one made alone", i, n)
 			}

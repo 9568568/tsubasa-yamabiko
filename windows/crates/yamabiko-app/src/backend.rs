@@ -7,6 +7,9 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tsubasa_core::mesh::{
+    Ask, Given, MachineRef, MeshStatusView, QrMatrix, RemoteTrialResult,
+};
 use tsubasa_core::{
     derive_psk_hex, parse_port_range, AppConfig, AppearancePreference, LogsSnapshot, NodeConfig,
     RoutingPolicy, Scorecard, ScorecardEvaluator, ServerEndpoint, SplitRules, TelemetrySnapshot,
@@ -106,9 +109,77 @@ struct DaemonStatusDTO {
     http_port: u16,
     #[serde(rename = "isService")]
     is_service: Option<bool>,
+    #[serde(rename = "bootStart", default)]
+    boot_start: bool,
     #[allow(dead_code)]
     version: String,
     telemetry: TelemetrySnapshot,
+}
+
+#[derive(Debug, Clone)]
+pub struct GeneratedTicket {
+    pub line: String,
+    pub is_share: bool,
+    pub is_server: bool,
+    pub server_cmd: String,
+    pub qr: Option<QrMatrix>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteInspectState {
+    pub target_name: String,
+    pub active_pane: String,
+    pub busy: bool,
+    pub about_json: String,
+    pub things_json: String,
+    pub connections_json: String,
+    pub logs_text: String,
+    pub settings_json: String,
+    pub update_status: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemovePreviewState {
+    pub target_name: String,
+    pub downstream: Vec<MachineRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRespDTO {
+    #[allow(dead_code)]
+    ok: bool,
+    mesh: MeshStatusView,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshNewRespDTO {
+    #[allow(dead_code)]
+    ok: bool,
+    owner_key: String,
+    mesh: MeshStatusView,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshAskRespDTO {
+    #[allow(dead_code)]
+    ok: bool,
+    answer: tsubasa_core::mesh::Answer,
+    mesh: MeshStatusView,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteDataRespDTO {
+    #[allow(dead_code)]
+    ok: bool,
+    data: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteTrialRespDTO {
+    #[allow(dead_code)]
+    ok: bool,
+    trial: RemoteTrialResult,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +264,13 @@ pub struct UiSnapshot {
     pub node_probes: HashMap<String, NodeProbeState>,
     pub toast: Option<String>,
     pub version_error: Option<String>,
+    pub service_boot_start: bool,
+    pub mesh: MeshStatusView,
+    pub mesh_busy: bool,
+    pub mesh_created_owner_key: Option<String>,
+    pub mesh_ticket: Option<GeneratedTicket>,
+    pub mesh_remote: Option<RemoteInspectState>,
+    pub mesh_remove_preview: Option<RemovePreviewState>,
 }
 
 struct SharedState {
@@ -202,6 +280,7 @@ struct SharedState {
     is_busy: bool,
     daemon_online: bool,
     service_installed: bool,
+    service_boot_start: bool,
     active_daemon_port: u16,
     tun_name: String,
     telemetry: TelemetrySnapshot,
@@ -225,6 +304,12 @@ struct SharedState {
     psk_cache: HashMap<String, String>,
     child_daemon: Option<Child>,
     poll_failures: u8,
+    mesh: MeshStatusView,
+    mesh_busy: bool,
+    mesh_created_owner_key: Option<String>,
+    mesh_ticket: Option<GeneratedTicket>,
+    mesh_remote: Option<RemoteInspectState>,
+    mesh_remove_preview: Option<RemovePreviewState>,
 }
 
 pub struct Backend {
@@ -283,6 +368,7 @@ impl Backend {
             is_busy: false,
             daemon_online: false,
             service_installed: false,
+            service_boot_start: false,
             active_daemon_port: USER_DAEMON_PORT,
             tun_name: String::new(),
             telemetry: TelemetrySnapshot::default(),
@@ -306,6 +392,16 @@ impl Backend {
             psk_cache: HashMap::new(),
             child_daemon: None,
             poll_failures: 0,
+            mesh: MeshStatusView {
+                state: "off".into(),
+                find_enabled: true,
+                ..MeshStatusView::default()
+            },
+            mesh_busy: false,
+            mesh_created_owner_key: None,
+            mesh_ticket: None,
+            mesh_remote: None,
+            mesh_remove_preview: None,
         }));
 
         let window_visible = Arc::new(AtomicBool::new(true));
@@ -397,6 +493,13 @@ impl Backend {
             node_probes: st.node_probes.clone(),
             toast: st.toast.as_ref().map(|(m, _, _)| m.clone()),
             version_error: st.version_error.clone(),
+            service_boot_start: st.service_boot_start,
+            mesh: st.mesh.clone(),
+            mesh_busy: st.mesh_busy,
+            mesh_created_owner_key: st.mesh_created_owner_key.clone(),
+            mesh_ticket: st.mesh_ticket.clone(),
+            mesh_remote: st.mesh_remote.clone(),
+            mesh_remove_preview: st.mesh_remove_preview.clone(),
         }
     }
 
@@ -1158,6 +1261,18 @@ impl Backend {
                 if let Ok(dto) = resp.json::<DaemonStatusDTO>().await {
                     self.state.lock().poll_failures = 0;
                     self.apply_status(dto);
+                    if let Ok(mresp) = self
+                        .authed_get(port, "/mesh")
+                        .timeout(Duration::from_millis(1500))
+                        .send()
+                        .await
+                    {
+                        if mresp.status().is_success() {
+                            if let Ok(mdto) = mresp.json::<MeshRespDTO>().await {
+                                self.state.lock().mesh = mdto.mesh;
+                            }
+                        }
+                    }
                 }
             }
             _ => {
@@ -1196,6 +1311,7 @@ impl Backend {
                     st.service_installed = true;
                 }
             }
+            st.service_boot_start = dto.boot_start;
             st.is_connected = dto.running;
             st.tun_name = dto.tun_name.unwrap_or_default();
             if let Some(ref pol) = dto.routing_policy {
@@ -1343,5 +1459,616 @@ impl Backend {
             .json(&body)
             .send()
             .await;
+    }
+
+    // MARK: - Mesh IPC Actions (`Machines` UI)
+
+    pub fn dismiss_owner_key(&self) {
+        self.state.lock().mesh_created_owner_key = None;
+    }
+
+    pub fn dismiss_generated_ticket(&self) {
+        self.state.lock().mesh_ticket = None;
+    }
+
+    pub fn dismiss_remove_preview(&self) {
+        self.state.lock().mesh_remove_preview = None;
+    }
+
+    pub fn close_remote_inspector(&self) {
+        self.state.lock().mesh_remote = None;
+    }
+
+    pub fn trigger_mesh_refresh(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            if let Ok(resp) = me.authed_get(port, "/mesh").send().await {
+                if resp.status().is_success() {
+                    if let Ok(dto) = resp.json::<MeshRespDTO>().await {
+                        me.state.lock().mesh = dto.mesh;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn trigger_mesh_create(self: &Arc<Self>, name: String) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            me.state.lock().mesh_busy = true;
+            let port = match me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await {
+                Ok(p) => p,
+                Err(e) => {
+                    me.state.lock().mesh_busy = false;
+                    me.show_toast(format!("启动守护进程失败：{e}"));
+                    return;
+                }
+            };
+            me.state.lock().active_daemon_port = port;
+            let body = serde_json::json!({ "name": name.trim() });
+            match me.authed_post(port, "/mesh/new").json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshNewRespDTO>().await {
+                        let mut st = me.state.lock();
+                        st.mesh = dto.mesh;
+                        st.mesh_created_owner_key = Some(dto.owner_key);
+                        st.mesh_busy = false;
+                        drop(st);
+                        me.show_toast("已创建 Mesh 网络，请立即安全备份网络根密钥！");
+                    } else {
+                        me.state.lock().mesh_busy = false;
+                    }
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "创建网络失败".into());
+                    me.state.lock().mesh_busy = false;
+                    me.show_toast(msg);
+                }
+                Err(e) => {
+                    me.state.lock().mesh_busy = false;
+                    me.show_toast(format!("创建网络失败：{e}"));
+                }
+            }
+        });
+    }
+
+    pub fn trigger_mesh_join(self: &Arc<Self>, line: String, name: String) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            me.state.lock().mesh_busy = true;
+            let port = match me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await {
+                Ok(p) => p,
+                Err(e) => {
+                    me.state.lock().mesh_busy = false;
+                    me.show_toast(format!("启动守护进程失败：{e}"));
+                    return;
+                }
+            };
+            me.state.lock().active_daemon_port = port;
+            let body = serde_json::json!({ "line": line.trim(), "name": name.trim() });
+            match me.authed_post(port, "/mesh/join").json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshRespDTO>().await {
+                        me.state.lock().mesh = dto.mesh;
+                    }
+                    me.state.lock().mesh_busy = false;
+                    me.show_toast("已提交加入 Mesh 网络");
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "加入失败".into());
+                    me.state.lock().mesh_busy = false;
+                    me.show_toast(msg);
+                }
+                Err(e) => {
+                    me.state.lock().mesh_busy = false;
+                    me.show_toast(format!("加入失败：{e}"));
+                }
+            }
+        });
+    }
+
+    pub fn trigger_mesh_leave(self: &Arc<Self>, shared_id: Option<String>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let body = serde_json::json!({ "shared_id": shared_id });
+            match me.authed_post(port, "/mesh/leave").json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshRespDTO>().await {
+                        let mut st = me.state.lock();
+                        st.mesh = dto.mesh;
+                        st.mesh_ticket = None;
+                        st.mesh_remote = None;
+                    }
+                    me.show_toast("已退出 / 移除共享网络");
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "操作失败".into());
+                    me.show_toast(msg);
+                }
+                Err(e) => me.show_toast(format!("操作失败：{e}")),
+            }
+        });
+    }
+
+    pub fn trigger_mesh_invite(self: &Arc<Self>, is_server: bool, public_at: String) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let at_list = if is_server && !public_at.trim().is_empty() {
+                Some(vec![public_at.trim().to_string()])
+            } else {
+                None
+            };
+            let ask = Ask {
+                action: "invite".into(),
+                can: if is_server { "server".into() } else { "own".into() },
+                at: at_list,
+                ..Ask::default()
+            };
+            match me.authed_post(port, "/mesh/ask").json(&ask).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshAskRespDTO>().await {
+                        let line = dto.answer.line;
+                        let qr = if !is_server {
+                            QrMatrix::encode(line.as_bytes()).ok()
+                        } else {
+                            None
+                        };
+                        let server_cmd = if is_server {
+                            format!("tsubasa-tun mesh join /etc/tsubasa/mesh {line}")
+                        } else {
+                            String::new()
+                        };
+                        let mut st = me.state.lock();
+                        st.mesh = dto.mesh;
+                        st.mesh_ticket = Some(GeneratedTicket {
+                            line,
+                            is_share: false,
+                            is_server,
+                            server_cmd,
+                            qr,
+                        });
+                    }
+                    me.show_toast("已生成 24 小时单机邀请码");
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "生成邀请失败".into());
+                    me.show_toast(msg);
+                }
+                Err(e) => me.show_toast(format!("生成邀请失败：{e}")),
+            }
+        });
+    }
+
+    pub fn trigger_mesh_share(self: &Arc<Self>, target_node: String, whats: Vec<String>) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let grants: Vec<Given> = whats
+                .into_iter()
+                .map(|w| w.trim().to_string())
+                .filter(|w| !w.is_empty())
+                .map(|w| Given {
+                    of: target_node.clone(),
+                    what: w,
+                })
+                .collect();
+            if grants.is_empty() {
+                me.show_toast("请至少填写一个共享端口（如 :8096）或出口 (*)");
+                return;
+            }
+            let ask = Ask {
+                action: "share".into(),
+                only: Some(grants),
+                ..Ask::default()
+            };
+            match me.authed_post(port, "/mesh/ask").json(&ask).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshAskRespDTO>().await {
+                        let line = dto.answer.line;
+                        let qr = QrMatrix::encode(line.as_bytes()).ok();
+                        let mut st = me.state.lock();
+                        st.mesh = dto.mesh;
+                        st.mesh_ticket = Some(GeneratedTicket {
+                            line,
+                            is_share: true,
+                            is_server: false,
+                            server_cmd: String::new(),
+                            qr,
+                        });
+                    }
+                    me.show_toast("已生成 24 小时访客共享码");
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "生成共享码失败".into());
+                    me.show_toast(msg);
+                }
+                Err(e) => me.show_toast(format!("生成共享码失败：{e}")),
+            }
+        });
+    }
+
+    pub fn trigger_mesh_set_find(self: &Arc<Self>, enabled: bool) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let body = serde_json::json!({ "enabled": enabled });
+            if let Ok(resp) = me.authed_post(port, "/mesh/find").json(&body).send().await {
+                if resp.status().is_success() {
+                    if let Ok(dto) = resp.json::<MeshRespDTO>().await {
+                        me.state.lock().mesh = dto.mesh;
+                    }
+                    me.show_toast(if enabled {
+                        "已开启 DHT 无服务器节点发现"
+                    } else {
+                        "已关闭 DHT 节点发现"
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn trigger_mesh_set_exit(self: &Arc<Self>, exit_spec: String) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let body = serde_json::json!({ "exit": exit_spec });
+            match me.authed_post(port, "/mesh/exit").json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshRespDTO>().await {
+                        let label = if dto.mesh.active_exit.is_empty() {
+                            "直连 (Direct)".to_string()
+                        } else {
+                            dto.mesh.active_exit.clone()
+                        };
+                        me.state.lock().mesh = dto.mesh;
+                        me.show_toast(format!("Mesh 出口已切换 -> {label}"));
+                    }
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "切换 Mesh 出口失败".into());
+                    me.show_toast(msg);
+                }
+                Err(e) => me.show_toast(format!("切换 Mesh 出口失败：{e}")),
+            }
+        });
+    }
+
+    pub fn trigger_mesh_preview_remove(self: &Arc<Self>, who: String) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let ask = Ask {
+                action: "with".into(),
+                who: who.clone(),
+                ..Ask::default()
+            };
+            match me.authed_post(port, "/mesh/ask").json(&ask).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshAskRespDTO>().await {
+                        me.state.lock().mesh_remove_preview = Some(RemovePreviewState {
+                            target_name: who,
+                            downstream: dto.answer.with,
+                        });
+                    }
+                }
+                _ => {
+                    me.state.lock().mesh_remove_preview = Some(RemovePreviewState {
+                        target_name: who,
+                        downstream: Vec::new(),
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn trigger_mesh_remove(
+        self: &Arc<Self>,
+        who: String,
+        stay: Vec<String>,
+        owner_key: String,
+    ) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let ask = Ask {
+                action: "out".into(),
+                who: who.clone(),
+                stay,
+                key: owner_key.trim().to_string(),
+                ..Ask::default()
+            };
+            match me.authed_post(port, "/mesh/ask").json(&ask).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshAskRespDTO>().await {
+                        let mut st = me.state.lock();
+                        st.mesh = dto.mesh;
+                        st.mesh_remove_preview = None;
+                        if st
+                            .mesh_remote
+                            .as_ref()
+                            .is_some_and(|r| r.target_name == who)
+                        {
+                            st.mesh_remote = None;
+                        }
+                    }
+                    me.show_toast(format!("已吊销 / 移除节点「{who}」"));
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "移除节点失败".into());
+                    me.show_toast(msg);
+                }
+                Err(e) => me.show_toast(format!("移除节点失败：{e}")),
+            }
+        });
+    }
+
+    pub fn trigger_mesh_remote_inspect(self: &Arc<Self>, target: String, pane: String) {
+        {
+            let mut st = self.state.lock();
+            let cur = st.mesh_remote.get_or_insert_with(|| RemoteInspectState {
+                target_name: target.clone(),
+                active_pane: pane.clone(),
+                busy: true,
+                about_json: String::new(),
+                things_json: String::new(),
+                connections_json: String::new(),
+                logs_text: String::new(),
+                settings_json: String::new(),
+                update_status: String::new(),
+                last_error: None,
+            });
+            if cur.target_name != target {
+                cur.target_name = target.clone();
+                cur.about_json.clear();
+                cur.things_json.clear();
+                cur.connections_json.clear();
+                cur.logs_text.clear();
+                cur.settings_json.clear();
+                cur.update_status.clear();
+            }
+            cur.active_pane = pane.clone();
+            cur.busy = true;
+            cur.last_error = None;
+        }
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                if let Some(ref mut r) = me.state.lock().mesh_remote {
+                    r.busy = false;
+                }
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let kind = match pane.as_str() {
+                "things" | "connections" | "logs" | "settings" | "update_check" | "about" => {
+                    pane.as_str()
+                }
+                _ => "about",
+            };
+            let body = serde_json::json!({ "target": target, "kind": kind, "after": 0 });
+            match me
+                .authed_post(port, "/mesh/remote/inspect")
+                .timeout(Duration::from_secs(15))
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshRemoteDataRespDTO>().await {
+                        let pretty = serde_json::to_string_pretty(&dto.data)
+                            .unwrap_or_else(|_| dto.data.to_string());
+                        let mut st = me.state.lock();
+                        if let Some(ref mut r) = st.mesh_remote {
+                            match kind {
+                                "about" => r.about_json = pretty,
+                                "things" => r.things_json = pretty,
+                                "connections" => r.connections_json = pretty,
+                                "logs" => r.logs_text = pretty,
+                                "settings" => r.settings_json = pretty,
+                                "update_check" => r.update_status = pretty,
+                                _ => {}
+                            }
+                            r.busy = false;
+                            r.last_error = None;
+                        }
+                    } else if let Some(ref mut r) = me.state.lock().mesh_remote {
+                        r.busy = false;
+                    }
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| format!("HTTP {code}"));
+                    if let Some(ref mut r) = me.state.lock().mesh_remote {
+                        r.busy = false;
+                        r.last_error = Some(msg);
+                    }
+                }
+                Err(e) => {
+                    if let Some(ref mut r) = me.state.lock().mesh_remote {
+                        r.busy = false;
+                        r.last_error = Some(e.to_string());
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn trigger_mesh_remote_update(self: &Arc<Self>, target: String) {
+        if let Some(ref mut r) = self.state.lock().mesh_remote {
+            r.busy = true;
+            r.update_status = "正在远程下载并执行 60s 试运行升级…".into();
+            r.last_error = None;
+        }
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let body = serde_json::json!({ "target": target });
+            match me
+                .authed_post(port, "/mesh/remote/update")
+                .timeout(Duration::from_secs(360))
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(dto) = resp.json::<MeshRemoteTrialRespDTO>().await {
+                        let summary = format!(
+                            "升级成功并已确认提交 (release={}, direct={})",
+                            dto.trial.release, dto.trial.straight
+                        );
+                        if let Some(ref mut r) = me.state.lock().mesh_remote {
+                            r.busy = false;
+                            r.update_status = summary.clone();
+                        }
+                        me.show_toast(summary);
+                    }
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "远程更新失败（节点将自动回滚）".into());
+                    if let Some(ref mut r) = me.state.lock().mesh_remote {
+                        r.busy = false;
+                        r.last_error = Some(msg.clone());
+                    }
+                    me.show_toast(msg);
+                }
+                Err(e) => {
+                    if let Some(ref mut r) = me.state.lock().mesh_remote {
+                        r.busy = false;
+                        r.last_error = Some(e.to_string());
+                    }
+                    me.show_toast(format!("远程更新失败：{e}"));
+                }
+            }
+        });
+    }
+
+    pub fn trigger_mesh_remote_restart(self: &Arc<Self>, target: String) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Ok(port) = me.ensure_daemon_for_mode(WinRoutingMode::Proxy).await else {
+                return;
+            };
+            me.state.lock().active_daemon_port = port;
+            let body = serde_json::json!({ "target": target });
+            match me
+                .authed_post(port, "/mesh/remote/restart")
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    me.show_toast("已向远端节点发送重启指令");
+                }
+                Ok(resp) => {
+                    let msg = resp
+                        .json::<DaemonErrDTO>()
+                        .await
+                        .ok()
+                        .and_then(|d| d.error)
+                        .unwrap_or_else(|| "重启失败".into());
+                    me.show_toast(msg);
+                }
+                Err(e) => me.show_toast(format!("重启失败：{e}")),
+            }
+        });
+    }
+
+    pub fn trigger_set_service_boot(self: &Arc<Self>, enabled: bool) {
+        let me = Arc::clone(self);
+        self.rt.spawn(async move {
+            let port = me.state.lock().active_daemon_port;
+            let body = serde_json::json!({ "enabled": enabled });
+            match me
+                .authed_post(port, "/service/boot")
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    me.state.lock().service_boot_start = enabled;
+                    me.show_toast(if enabled {
+                        "已开启 YamabikoService 开机自启"
+                    } else {
+                        "已关闭开机自启（手动启动）"
+                    });
+                }
+                _ => me.show_toast("修改服务开机启动失败"),
+            }
+        });
     }
 }

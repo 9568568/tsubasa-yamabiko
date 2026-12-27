@@ -3,35 +3,39 @@
 # Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
 # Upstream source: https://github.com/AFK-in-RL/tsubasa (PolyForm Noncommercial License 1.0.0)
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一键部署脚本 (v312.25-yamabiko / 原版 312.25 自动拟态 + Cap312/CapBack + 三栈回落)
+# Yamabiko / Tsubasa 自建节点一键部署脚本 (v313.05-yamabiko / 原版 313.05 + Mesh + -firewall + 三栈回落)
 #
 # 功能特性:
-#   - 严格基于上游 AFK-in-RL/tsubasa v312.25+ 主线（锁定上游 Commit SHA 0fcb1e0，Wire Protocol v2、Cap312 8B 短包头与多路径流条带、CapBack 浏览器生命周期 0-RTT 恢复、服务端自动识别客户端伪装、Fake-TCP IPv4/IPv6 + TSO/sendmmsg + BE_LIBERAL、VAES/AVX-512 加解密与 4-way FEC 零分配优化、Linux UDP GRO/GSO、自适应内存守护、-control 控制面），零改动协议栈核心，仅叠加移动/非 Root TCP/TLS 回落、限流 HTTP 伪装与 QUIC/DTLS 非 Cap312 兼容层
-#   - 服务端默认自动识别客户端伪装（同端口同时服务纯流、-obfs、-look quic 与 Fake-TCP TLS 客户端），开启 -streams、-multi、-fec、-control
-#   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300)
-#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP/TLS 双栈回落 + 限流 HTTP 伪装；启用 --look quic 时免本地证书直接模拟 --look-site 的 Chrome 158 TLS 1.3 握手
-#   - 可选 --faketcp-port 开启 UDP + TCP/TLS + Fake-TCP 三栈共存 (共享同一 TUN 网卡与 v312.25 协议引擎)
+#   - 严格基于上游 AFK-in-RL/tsubasa v313.05 主线（锁定上游 Commit SHA 14fe23b，Wire Protocol v2、1-RTT PQ 握手、CapAlong 流式交织 UDP FEC、CapWaits 24 小时休眠保活、CapTwoKeys Chrome 159 拟态、CapProbed 主动 PMTU、内核原生 TCP Fake-TCP + TCP_REPAIR 接管、-firewall nftables 泛洪防护 + OpenNAT + Flowtable、-mesh 私有组网、SIGHUP 0.2s 热升级），零改动协议栈核心，仅叠加移动/非 Root TCP/TLS 回落、限流 HTTP 伪装、QUIC/DTLS 兼容层与防上游 -update 覆盖保护
+#   - 服务端默认自动识别客户端伪装（同端口同时服务纯流、-obfs、-look quic 与 Fake-TCP TLS 客户端），开启 -streams、-multi、-fec、-control 与 -firewall
+#   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300，priority -92 位于 OpenNAT -95 与 nobodys -90 之间 + filter prerouting -150 陌生源限速)
+#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP/TLS 双栈回落 + 限流 HTTP 伪装；启用 --look quic 时免本地证书直接模拟 --look-site 的 Chrome 159 TLS 1.3 握手
+#   - 可选 --faketcp-port 开启 UDP + TCP/TLS + Fake-TCP 三栈共存 (共享同一 TUN 网卡与 v313.05 协议引擎，Fake-TCP 独占内核 TCP 监听 + TCP_REPAIR 接管)
+#   - 可选 --mesh / --mesh-new / --mesh-join / --out 启用私有 Mesh 组网与多跳盲中继出口
 #   - 可选 --domain 自动申请 Let's Encrypt 证书并开启续签自动重启，或 --cert/--key 复用已有证书
 #   - 自动放行本机已启用的 UFW (含 tsub0 -> WAN 转发规则) / firewalld / iptables/ip6tables 的 UDP 与 TCP 端口
-#   - 自动适配低内存 VPS (编译降并发/临时 swap + 运行期 LZ4 zram + GOMEMLIMIT + -conn-window 16M)
-#   - 供应链与输入安全加固：严格 CLI 参数校验、Go 工具链 SHA-256 校验、上游 Git Commit SHA 校验、GOTOOLCHAIN=local、无预测 /tmp 路径、无 shell 展开 systemd ExecStart、CAP_NET_BIND_SERVICE + SIGHUP ExecReload
+#   - 自动适配不同内存 VPS（<=600 MiB: 140MiB + -conn-window 16M + LZ4 zram/swap；<=1200 MiB: 400MiB；>1200 MiB: 省略 GOMEMLIMIT 由上游 heedMemory 自动按 75% 内存/cgroup 调节）
+#   - 供应链与输入安全加固：严格 CLI 参数校验、Go 工具链 SHA-256 校验、上游 Git Commit SHA 校验、GOTOOLCHAIN=local、无预测 /tmp 路径、无 shell 展开 hardened systemd 单元 + SIGHUP 0.2s 无损热升级
 #   - 部署完毕自动验收并输出可直接导入全平台 Yamabiko 客户端的 tsubasa:// 链接
 #
 # 用法示例:
-#   bash install-node.sh                                              # 默认一键安装 (v312.25 自动拟态 + UDP/TCP-TLS 双栈 + 端口跳跃)
-#   bash install-node.sh --look quic                                  # 启用 Chrome 158 TLS 1.3 TCP 回落拟态 (默认伪装 www.cloudflare.com:443，免证书)
+#   bash install-node.sh                                              # 默认一键安装 (v313.05 自动拟态 + UDP/TCP-TLS 双栈 + 端口跳跃 + -firewall)
+#   bash install-node.sh --look quic                                  # 启用 Chrome 159 TLS 1.3 TCP 回落拟态 (默认伪装 www.cloudflare.com:443，免证书)
 #   bash install-node.sh --look quic --faketcp-port 443               # Chrome 拟态 + UDP/TLS/Fake-TCP 三栈同服
 #   bash install-node.sh --look-site www.cloudflare.com:443 --faketcp-port 443  # 自动拟态 + 自定义伪装站 + 三栈同服
+#   bash install-node.sh --mesh /etc/tsubasa/mesh --mesh-new          # 初始化并启用 Mesh 私有网络（打印一次 Owner 根密钥）
+#   TSUBASA_MESH_JOIN='tsubasa-join:...' bash install-node.sh --mesh /etc/tsubasa/mesh  # 加入已有 Mesh 网络
 #   bash install-node.sh --name 香港节点                               # 指定客户端显示备注名
 #   bash install-node.sh --domain vpn.example.com                     # 使用 Let's Encrypt 证书开启 CA 认证 TCP/TLS 回落
 #   bash install-node.sh --port 25300 --hop 25000-25999               # 自定义端口与跳跃段
 #   bash install-node.sh --no-hop                                     # 关闭端口跳跃
+#   bash install-node.sh --no-firewall                                # 关闭 tsubasa-tun 内置 nftables 规则 (-firewall=false)
 #   TSUBASA_PSK='YourStrongSecretKey' bash install-node.sh            # 通过环境变量传入密钥 (避免出现在 ps 进程列表)
-#   bash install-node.sh --upgrade                                    # 无损升级二进制 (保留密钥与配置；可叠加 --look/--look-site/--faketcp-port/--tcp-port 变更参数)
+#   bash install-node.sh --upgrade                                    # 无损升级二进制 (>=313.05 且参数未变时走 systemctl reload 0.2s 热升级)
 #   bash install-node.sh --upgrade --allow-protocol-upgrade           # 确认从 Wire v1 跨代升级至 Wire v2
 #   bash install-node.sh --show-link                                  # 重新打印 tsubasa:// 分享链接
-#   bash install-node.sh --status                                     # 查看运行状态、在线用户/流统计、网卡与跳跃计数
-#   bash install-node.sh --uninstall                                  # 完整卸载节点服务、zram/swap 与配置
+#   bash install-node.sh --status                                     # 查看运行状态、在线用户/流统计、防火墙表、Mesh 状态、网卡与跳跃计数
+#   bash install-node.sh --uninstall                                  # 完整卸载节点服务、nft 表、zram/swap 与配置
 # ==============================================================================
 
 set -euo pipefail
@@ -41,8 +45,8 @@ export PYTHONUTF8=1
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
 DEFAULT_TSUBASA_REF="main"
 TSUBASA_REF="${DEFAULT_TSUBASA_REF}"
-TSUBASA_COMMIT="0fcb1e03fa8871aedeba6797a397129bd3f711ff"
-BUILD_VERSION="312.25-yamabiko"
+TSUBASA_COMMIT="14fe23b6c97e052e3ea99b532b4bebc17daf7b01"
+BUILD_VERSION="313.05-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -83,6 +87,11 @@ NODE_NAME=""
 WAN_IF=""
 PREBUILT_BIN=""
 ALLOW_PROTOCOL_UPGRADE="0"
+MESH_DIR=""
+MESH_JOIN=""
+MESH_NEW="0"
+MESH_OUT=""
+ENABLE_FIREWALL="1"
 REF_EXPLICIT="0"
 COMMIT_EXPLICIT="0"
 PORT_EXPLICIT="0"
@@ -93,6 +102,9 @@ LOOK_SITE_EXPLICIT="0"
 MASQUERADE_EXPLICIT="0"
 HOP_EXPLICIT="0"
 TUN_ADDR_EXPLICIT="0"
+MESH_DIR_EXPLICIT="0"
+MESH_OUT_EXPLICIT="0"
+FIREWALL_EXPLICIT="0"
 
 WORK_TMP_DIR=""
 BUILD_TMP_DIR=""
@@ -140,7 +152,7 @@ trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-Yamabiko / Tsubasa 自建节点一键部署脚本 (v312.25-yamabiko)
+Yamabiko / Tsubasa 自建节点一键部署脚本 (v313.05-yamabiko)
 
 用法:
   bash install-node.sh [选项]
@@ -149,10 +161,16 @@ Yamabiko / Tsubasa 自建节点一键部署脚本 (v312.25-yamabiko)
   --port <端口>            主监听 UDP 端口 (默认: 15300)
   --tcp-port <端口>        TCP/TLS 回落监听端口 (默认与 --port 相同，默认开启双栈)
   --faketcp-port <端口|段> 可选 Fake-TCP 监听端口或范围 (如 443、15301 或 15400-15463，最多 64 端口，须与 --port/--tcp-port 不同，开启三栈共存；--upgrade 时传 none 可关闭)
-  --look <auto|none|quic>  拟态与 TCP 回落模式 (默认: auto；v312.25 UDP/Fake-TCP 始终自动识别全部客户端伪装；quic 使 TCP 回落免本地证书直接模拟 --look-site 的 Chrome 158 TLS 1.3 握手)
+  --look <auto|none|quic>  拟态与 TCP 回落模式 (默认: auto；v313.05 UDP/Fake-TCP 始终自动识别全部客户端伪装；quic 使 TCP 回落免本地证书直接模拟 --look-site 的 Chrome 159 TLS 1.3 握手)
   --look-site <host:port>  主动探测伪装目标站点 (auto/none 与 quic 模式均可设置；--look quic 默认 www.cloudflare.com:443)
-  --hop <起始-结束>        UDP 端口跳跃范围 (默认: 15000-15999)
+  --hop <起始-结束>        UDP 端口跳跃范围 (默认: 15000-15999；nftables priority -92 + 陌生源限速)
   --no-hop                 禁用 UDP 端口跳跃
+  --firewall               启用 tsubasa-tun 内置 nftables 泛洪防护/OpenNAT/Flowtable 加速 (默认开启)
+  --no-firewall            禁用 tsubasa-tun 内置 nftables 规则 (传递 -firewall=false)
+  --mesh <目录|none>       启用私有 Mesh 网络目录 (例如 /etc/tsubasa/mesh；未初始化时需配合 --mesh-new 或 --mesh-join；--upgrade 时传 none 可关闭)
+  --mesh-new               在 --mesh 目录初始化新的 Mesh 网络 (仅打印一次 Owner 根密钥，请离线妥善备份)
+  --mesh-join <口令>       使用 tsubasa-join:... 或 tsubasa-share:... 口令加入已有 Mesh 网络 (推荐使用环境变量 TSUBASA_MESH_JOIN 避免暴露在 ps 中)
+  --out <目标|none>        配合 --mesh 使用，指定客户端外网出口节点 (格式: NAME 或 BY>NAME；传 none 恢复直出)
   --domain <域名>          通过 Certbot 自动签发 Let's Encrypt 证书 (不传则自动生成自签 ECDSA P-256 证书)
   --cert <路径>            复用已有 TLS 证书链绝对路径 (需配合 --key)
   --key <路径>             复用已有 TLS 私钥绝对路径 (需配合 --cert)
@@ -164,15 +182,15 @@ Yamabiko / Tsubasa 自建节点一键部署脚本 (v312.25-yamabiko)
   --tun-addr <CIDR>        服务端 TUN 网段 (默认: 10.9.0.1/24)
   --wan-if <网卡名>        手动指定公网出口网卡 (默认自动识别默认路由网卡)
   --ref <tag/branch>       上游 tsubasa 源码版本 (默认: main；自定义时需同时指定 --commit)
-  --commit <40位SHA>       锁定上游 tsubasa Git Commit SHA (默认锁定 v312.25+ 上游提交 0fcb1e0)
+  --commit <40位SHA>       锁定上游 tsubasa Git Commit SHA (默认锁定 v313.05 上游提交 14fe23b)
   --binary <路径>          直接使用预编译好的 tsubasa-tun 二进制 (跳过 Go 编译；支持原地传入 /usr/local/bin/tsubasa-tun)
 
 运维动作:
-  --upgrade                无损升级服务端二进制并平滑重启 (保留原配置与密钥；显式传入的 --look/--look-site/--faketcp-port/--tcp-port/--port/--masquerade-url 会生效)
+  --upgrade                无损升级服务端二进制 (旧版 >=313.05 且参数/单元未变时自动走 systemctl reload 0.2s 热升级；显式传入的 --look/--look-site/--faketcp-port/--tcp-port/--port/--mesh/--out/--firewall/--no-firewall 会生效)
   --allow-protocol-upgrade 配合 --upgrade 使用，确认从 Wire Protocol v1 跨代升级至 v2 (将断开旧版 v1 客户端)
   --show-link              打印当前节点的 tsubasa:// 导入链接
-  --status                 查看服务状态、控制面用户/流统计、虚拟网卡、端口跳跃计数与近期日志
-  --uninstall              完整卸载 tsubasa-tun、端口跳跃服务、zram/swap 与配置文件
+  --status                 查看服务状态、控制面用户/流统计、nftables 防火墙表、Mesh 节点、虚拟网卡、端口跳跃计数与近期日志
+  --uninstall              完整卸载 tsubasa-tun、端口跳跃服务、全部残留 nft 表、zram/swap 与配置文件
   -h, --help               显示本帮助信息
 EOF
 }
@@ -187,6 +205,12 @@ parse_args() {
             --look-site)  [[ $# -ge 2 ]] || die "--look-site 需要参数"; LOOK_SITE="$2"; LOOK_SITE_EXPLICIT="1"; shift 2 ;;
             --hop)        [[ $# -ge 2 ]] || die "--hop 需要参数"; HOP_RANGE="$2"; ENABLE_HOP="1"; HOP_EXPLICIT="1"; shift 2 ;;
             --no-hop)     ENABLE_HOP="0"; HOP_EXPLICIT="1"; shift ;;
+            --firewall)   ENABLE_FIREWALL="1"; FIREWALL_EXPLICIT="1"; shift ;;
+            --no-firewall) ENABLE_FIREWALL="0"; FIREWALL_EXPLICIT="1"; shift ;;
+            --mesh)       [[ $# -ge 2 ]] || die "--mesh 需要参数"; MESH_DIR="$2"; [[ "${MESH_DIR}" == "none" ]] && MESH_DIR=""; MESH_DIR_EXPLICIT="1"; shift 2 ;;
+            --mesh-join)  [[ $# -ge 2 ]] || die "--mesh-join 需要参数"; MESH_JOIN="$2"; shift 2 ;;
+            --mesh-new)   MESH_NEW="1"; shift ;;
+            --out)        [[ $# -ge 2 ]] || die "--out 需要参数"; MESH_OUT="$2"; [[ "${MESH_OUT}" == "none" ]] && MESH_OUT=""; MESH_OUT_EXPLICIT="1"; shift 2 ;;
             --domain)     [[ $# -ge 2 ]] || die "--domain 需要参数"; DOMAIN="$2"; shift 2 ;;
             --cert)       [[ $# -ge 2 ]] || die "--cert 需要参数"; CERT_PATH="$2"; shift 2 ;;
             --key)        [[ $# -ge 2 ]] || die "--key 需要参数"; KEY_PATH="$2"; shift 2 ;;
@@ -209,9 +233,12 @@ parse_args() {
         esac
     done
 
-    # 优先使用 --psk，否则从环境变量 TSUBASA_PSK 读取，避免密钥出现在 ps 进程参数中
+    # 优先使用 --psk / --mesh-join，否则从环境变量读取，避免敏感凭据暴露在 ps 进程参数中
     if [[ -z "${CUSTOM_PSK}" && -n "${TSUBASA_PSK:-}" ]]; then
         CUSTOM_PSK="${TSUBASA_PSK}"
+    fi
+    if [[ -z "${MESH_JOIN}" && -n "${TSUBASA_MESH_JOIN:-}" ]]; then
+        MESH_JOIN="${TSUBASA_MESH_JOIN}"
     fi
 }
 
@@ -348,9 +375,35 @@ validate_node_name() {
         && (( ${#n} <= 128 ))
 }
 
+validate_mesh_out() {
+    local v="$1"
+    validate_no_traversal "${v}" && match_strict "${v}" '^[A-Za-z0-9._-]+(>[A-Za-z0-9._-]+)?$'
+}
+
+validate_mesh_join_line() {
+    local line="$1"
+    (( ${#line} >= 45 && ${#line} <= 2048 )) \
+        && match_strict "${line}" '^tsubasa-(join|share):[A-Za-z0-9_-]+$'
+}
+
+warn_blocked_look_site() {
+    local site="${1:-}"
+    [[ -n "${site}" ]] || return 0
+    local host="${site%:*}"
+    host="$(printf '%s' "${host}" | tr '[:upper:]' '[:lower:]')"
+    case "${host}" in
+        www.google.com|google.com|www.youtube.com|youtube.com|www.facebook.com|facebook.com)
+            warn "伪装站点 ${site} 的 SNI 在部分审查网络下会被直接丢弃并封禁客户端 IP:端口 3 分钟；建议改用 www.cloudflare.com:443、www.fastly.com:443 或 developer.mozilla.org:443"
+            ;;
+    esac
+}
+
 validate_exec_token() {
     local tok="$1"
-    validate_no_traversal "${tok}" && match_strict "${tok}" '^[A-Za-z0-9._:/+@=,-]+$'
+    validate_no_traversal "${tok}" && {
+        match_strict "${tok}" '^[A-Za-z0-9._:/+@=,-]+$' \
+        || match_strict "${tok}" '^[A-Za-z0-9._-]+>[A-Za-z0-9._-]+$'
+    }
 }
 
 validate_supply_chain_inputs() {
@@ -425,6 +478,23 @@ validate_inputs() {
     if [[ -n "${NODE_NAME}" ]]; then
         validate_node_name "${NODE_NAME}" || die "无效节点备注名 (--name 禁止换行、控制字符及特殊符号)"
     fi
+    if [[ -n "${MESH_DIR}" ]]; then
+        validate_abs_path "${MESH_DIR}" || die "无效 Mesh 目录绝对路径 (--mesh): ${MESH_DIR}"
+    fi
+    if [[ "${MESH_NEW}" == "1" && -n "${MESH_JOIN}" ]]; then
+        die "--mesh-new 与 --mesh-join 不能同时使用"
+    fi
+    if [[ ( "${MESH_NEW}" == "1" || -n "${MESH_JOIN}" ) && -z "${MESH_DIR}" ]]; then
+        die "--mesh-new / --mesh-join 必须同时指定 --mesh <目录>"
+    fi
+    if [[ -n "${MESH_JOIN}" ]]; then
+        validate_mesh_join_line "${MESH_JOIN}" || die "无效 Mesh 加入/分享口令 (须以 tsubasa-join: 或 tsubasa-share: 开头)"
+    fi
+    if [[ -n "${MESH_OUT}" ]]; then
+        validate_mesh_out "${MESH_OUT}" || die "无效 --out 目标 (--out 须为 NAME 或 BY>NAME): ${MESH_OUT}"
+        [[ -n "${MESH_DIR}" ]] || die "--out 必须配合 --mesh <目录> 使用"
+    fi
+    warn_blocked_look_site "${LOOK_SITE}"
     validate_supply_chain_inputs
 }
 
@@ -478,6 +548,19 @@ validate_upgrade_inputs() {
     if [[ -n "${NODE_NAME}" ]]; then
         validate_node_name "${NODE_NAME}" || die "无效节点备注名 (--name)"
     fi
+    if [[ -n "${MESH_DIR}" ]]; then
+        validate_abs_path "${MESH_DIR}" || die "无效 Mesh 目录绝对路径 (--mesh): ${MESH_DIR}"
+    fi
+    if [[ "${MESH_NEW}" == "1" && -n "${MESH_JOIN}" ]]; then
+        die "--mesh-new 与 --mesh-join 不能同时使用"
+    fi
+    if [[ -n "${MESH_JOIN}" ]]; then
+        validate_mesh_join_line "${MESH_JOIN}" || die "无效 Mesh 加入/分享口令 (须以 tsubasa-join: 或 tsubasa-share: 开头)"
+    fi
+    if [[ -n "${MESH_OUT}" ]]; then
+        validate_mesh_out "${MESH_OUT}" || die "无效 --out 目标 (--out 须为 NAME 或 BY>NAME): ${MESH_OUT}"
+    fi
+    warn_blocked_look_site "${LOOK_SITE}"
     validate_supply_chain_inputs
 }
 
@@ -534,6 +617,58 @@ detect_default_node_name() {
 sanitize_name() {
     # 去除空白、换行与影响 URI/env 解析的特殊字符，保持中文/字母/数字可读性
     printf '%s' "$1" | tr -d '\r\n' | tr '[:space:]' '-' | tr -d '#?&/$`"'\''\\%|;<>'
+}
+
+sanitize_mesh_name() {
+    # Mesh 节点名须符合 DNS 标签规则: 小写 [a-z0-9-]，1..63 字符，首尾非 '-'
+    local raw="$1" out
+    out="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
+    out="${out:0:63}"
+    out="${out%-}"
+    if [[ -z "${out}" ]]; then
+        out="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
+        out="${out:0:63}"
+        out="${out%-}"
+    fi
+    echo "${out:-yamabiko-node}"
+}
+
+setup_mesh_dir() {
+    local display_name="$1"
+    [[ -n "${MESH_DIR}" ]] || return 0
+    validate_abs_path "${MESH_DIR}" || die "无效 Mesh 目录路径: ${MESH_DIR}"
+    local bin_help=""
+    bin_help="$("${BIN_PATH}" -h 2>&1 || true)"
+    if ! printf '%s' "${bin_help}" | grep -q -- '-mesh'; then
+        die "当前 tsubasa-tun 二进制不支持 -mesh，请升级至 v313.05-yamabiko 或重新编译"
+    fi
+    install -d -m 0700 "${MESH_DIR}"
+    local mesh_node_name
+    mesh_node_name="$(sanitize_mesh_name "${display_name}")"
+
+    if [[ "${MESH_NEW}" == "1" ]]; then
+        if [[ -f "${MESH_DIR}/network" || -f "${MESH_DIR}/map" ]]; then
+            die "Mesh 目录 ${MESH_DIR} 已初始化，拒绝重复执行 --mesh-new（如需重建请先备份并清空该目录）"
+        fi
+        local owner_key=""
+        owner_key="$("${BIN_PATH}" mesh new "${MESH_DIR}" "${mesh_node_name}")" \
+            || die "tsubasa-tun mesh new 初始化失败 (${MESH_DIR})"
+        printf '\n'
+        printf "${C_RED}======================================================================${C_RESET}\n"
+        printf "${C_RED}${C_BOLD}  [重要备份] Mesh 网络已初始化！Owner 根密钥仅显示这一次且不落盘：${C_RESET}\n"
+        printf "${C_RED}  %s${C_RESET}\n" "${owner_key}"
+        printf "${C_RED}  请立即将其离线妥善保存！任何拥有此密钥的人均可接管整个 Mesh 网络。${C_RESET}\n"
+        printf "${C_RED}======================================================================${C_RESET}\n\n"
+        ok "Mesh 网络已初始化: 目录=${MESH_DIR}, 节点名=${mesh_node_name}"
+    elif [[ -n "${MESH_JOIN}" ]]; then
+        "${BIN_PATH}" mesh join "${MESH_DIR}" "${MESH_JOIN}" -name "${mesh_node_name}" \
+            || die "tsubasa-tun mesh join 失败 (${MESH_DIR})"
+        ok "Mesh 加入凭据已写入: 目录=${MESH_DIR}, 节点名=${mesh_node_name}"
+    fi
+
+    if [[ ! -f "${MESH_DIR}/network" ]]; then
+        die "Mesh 目录 ${MESH_DIR} 尚未初始化（缺少 ${MESH_DIR}/network）；请同时传入 --mesh-new 或 --mesh-join <LINE>（或设置环境变量 TSUBASA_MESH_JOIN）"
+    fi
 }
 
 read_env_var() {
@@ -683,12 +818,20 @@ write_env_file_atomic() {
 
 write_tun_service() {
     local -a args=("$@")
-    local tok exec_args=""
+    local tok exec_args="" protect_home="1"
     for tok in "${args[@]}"; do
         validate_exec_token "${tok}" || die "拒绝写入不安全的 systemd 启动参数: ${tok}"
+        if [[ "${tok}" == /root || "${tok}" == /root/* || "${tok}" == /home || "${tok}" == /home/* ]]; then
+            protect_home="0"
+        fi
         exec_args="${exec_args} ${tok}"
     done
     [[ -n "${exec_args}" ]] || die "systemd 启动参数为空"
+
+    local protect_home_line=""
+    if [[ "${protect_home}" == "1" ]]; then
+        protect_home_line=$'ProtectHome=yes\n'
+    fi
 
     cat > "${TUN_SERVICE}" <<EOF
 [Unit]
@@ -697,7 +840,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=exec
 RuntimeDirectory=tsubasa
 RuntimeDirectoryMode=0750
 EnvironmentFile=${ENV_FILE}
@@ -705,10 +848,17 @@ ExecStart=${BIN_PATH}${exec_args}
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=5s
-LimitNOFILE=65536
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
-
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+${protect_home_line}
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -917,7 +1067,7 @@ build_or_install_binary() {
     fi
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko ${BUILD_VERSION} 兼容层（TCP/TLS 回落 + 限流 HTTP 伪装 + Chrome TLS 1.3 流拟态 + QUIC/DTLS 非 Cap312 兼容 + DisablePQ/Without + 三栈 -faketcp-listen，协议栈 100% 原版 v312.25）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容层（TCP/TLS 回落 + 限流 HTTP 伪装 + Chrome 159 TLS 1.3 流拟态 + QUIC/DTLS 非 Cap312 兼容 + DisablePQ/Without + 三栈 -faketcp-listen + 防上游 -update 覆盖保护，协议栈 100% 原版 v313.05）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -1135,423 +1285,6 @@ func ServerTLSConfigFiles(certFile, keyFile string) (*tls.Config, error) {
 		MinVersion:     tls.VersionTLS12,
 		NextProtos:     []string{"http/1.1"},
 	}, nil
-}
-''')
-
-write_file('internal/mimic/tlslook_stream.go', r'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
-package mimic
-
-import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hkdf"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
-	"errors"
-	"fmt"
-	"io"
-	mrand "math/rand/v2"
-	"net"
-	"slices"
-	"sync"
-	"time"
-
-	"github.com/AFK-in-RL/tsubasa/crypto"
-)
-
-// Stream-oriented Chrome 158 TLS 1.3 mimicry over a real TCP connection,
-// carried forward as a Yamabiko overlay for mobile/non-root TCP fallback where
-// raw Fake-TCP sockets are unavailable.
-
-const (
-	recMaxPlain      = 1 << 14
-	tlsFlightRecords = 8
-	tlsPendMax       = recMaxPlain
-)
-
-// tlsStreams are the two directions' stream ciphers of a connection.
-func tlsStreams(psk, ephC, ephS []byte) (c2s, s2c cipher.Stream, err error) {
-	one := func(label string) (cipher.Stream, error) {
-		k, err := hkdf.Expand(sha256.New, psk, label+string(ephC)+string(ephS), 32)
-		if err != nil {
-			return nil, err
-		}
-		b, err := aes.NewCipher(k)
-		if err != nil {
-			return nil, err
-		}
-		return cipher.NewCTR(b, make([]byte, aes.BlockSize)), nil
-	}
-	if c2s, err = one("tsubasa tls stream c2s|"); err != nil {
-		return nil, nil, err
-	}
-	s2c, err = one("tsubasa tls stream s2c|")
-	return c2s, s2c, err
-}
-
-// TLSConn is a connection after the handshake: what is written to it goes out
-// as application-data records and what is read comes from them. One reader and
-// one writer may use it at the same time.
-type TLSConn struct {
-	net.Conn
-	rmu    sync.Mutex
-	in     cipher.Stream
-	remain int // bytes of the record being read that have not been read yet
-	skip   int // application-data records still to discard: a client's Finished
-
-	wmu      sync.Mutex
-	wwake    *sync.Cond
-	out      cipher.Stream
-	pend     []byte
-	poff     int
-	flushing bool
-	werr     error
-	wbuf     []byte
-}
-
-func newTLSConn(conn net.Conn, in, out cipher.Stream, skip int) *TLSConn {
-	c := &TLSConn{Conn: conn, in: in, out: out, skip: skip}
-	c.wwake = sync.NewCond(&c.wmu)
-	return c
-}
-
-// readRecordSeen reads one record's header and body from r, appending every
-// byte read to *seen when seen is not nil.
-func readRecordSeen(r io.Reader, limit int, seen *[]byte) (typ byte, body []byte, err error) {
-	var hdr [recHeaderLen]byte
-	n, err := io.ReadFull(r, hdr[:])
-	if seen != nil {
-		*seen = append(*seen, hdr[:n]...)
-	}
-	if err != nil {
-		return 0, nil, err
-	}
-	size := int(binary.BigEndian.Uint16(hdr[3:]))
-	if hdr[1] != 3 || size == 0 || size > limit {
-		return 0, nil, fmt.Errorf("mimic: a record of type %d, version %#x and %d bytes", hdr[0], hdr[1:3], size)
-	}
-	body = make([]byte, size)
-	n, err = io.ReadFull(r, body)
-	if seen != nil {
-		*seen = append(*seen, body[:n]...)
-	}
-	return hdr[0], body, err
-}
-
-func (c *TLSConn) Read(p []byte) (int, error) {
-	c.rmu.Lock()
-	defer c.rmu.Unlock()
-	for c.remain == 0 {
-		var hdr [recHeaderLen]byte
-		if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
-			return 0, err
-		}
-		size := int(binary.BigEndian.Uint16(hdr[3:]))
-		if hdr[1] != 3 || size == 0 {
-			return 0, fmt.Errorf("mimic: a record of type %d, version %#x and %d bytes", hdr[0], hdr[1:3], size)
-		}
-		switch {
-		case hdr[0] == recChangeCipherSpec, hdr[0] == recApplicationData && c.skip > 0:
-			if hdr[0] == recApplicationData {
-				c.skip--
-			}
-			if _, err := io.CopyN(io.Discard, c.Conn, int64(size)); err != nil {
-				return 0, err
-			}
-		case hdr[0] != recApplicationData:
-			return 0, fmt.Errorf("mimic: a record of type %d after the handshake", hdr[0])
-		default:
-			c.remain = size
-		}
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	n, err := c.Conn.Read(p[:min(len(p), c.remain)])
-	c.in.XORKeyStream(p[:n], p[:n])
-	c.remain -= n
-	if n > 0 {
-		err = nil
-	}
-	return n, err
-}
-
-func (c *TLSConn) Write(p []byte) (int, error) {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	for c.werr == nil && len(c.pend)-c.poff >= tlsPendMax {
-		c.wwake.Wait()
-	}
-	if c.werr != nil {
-		return 0, c.werr
-	}
-	if c.poff > 0 && len(c.pend)+len(p) > cap(c.pend) {
-		c.pend = c.pend[:copy(c.pend, c.pend[c.poff:])]
-		c.poff = 0
-	}
-	c.pend = append(c.pend, p...)
-	if !c.flushing {
-		c.flushing = true
-		go c.flush()
-	}
-	return len(p), nil
-}
-
-func (c *TLSConn) flush() {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	for c.werr == nil && c.poff < len(c.pend) {
-		chunk := c.pend[c.poff:min(len(c.pend), c.poff+recMaxPlain)]
-		c.wbuf = append(c.wbuf[:0], recApplicationData, 3, 3, byte(len(chunk)>>8), byte(len(chunk)))
-		c.wbuf = append(c.wbuf, chunk...)
-		c.out.XORKeyStream(c.wbuf[recHeaderLen:], c.wbuf[recHeaderLen:])
-		if c.poff += len(chunk); c.poff == len(c.pend) {
-			c.pend, c.poff = c.pend[:0], 0
-		}
-		c.wwake.Broadcast()
-		c.wmu.Unlock()
-		_, err := c.Conn.Write(c.wbuf)
-		c.wmu.Lock()
-		if err != nil {
-			c.werr = err
-		}
-		c.wwake.Broadcast()
-	}
-	c.flushing = false
-	c.wwake.Broadcast()
-}
-
-// Flush waits until everything written has been handed to the network, or fails.
-func (c *TLSConn) Flush() error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	for c.werr == nil && (c.flushing || c.poff < len(c.pend)) {
-		c.wwake.Wait()
-	}
-	return c.werr
-}
-
-// TLSClientHandshake opens a session over conn for psk, as a browser opens a
-// TLS 1.3 connection to serverName.
-func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName string) (*TLSConn, *crypto.Session, error) {
-	hi, err := crypto.NewHybridInitiator(psk)
-	if err != nil {
-		return nil, nil, err
-	}
-	init, err := hi.Init(echPayloadLens[mrand.IntN(len(echPayloadLens))] - echNonceLen)
-	if err != nil {
-		return nil, nil, err
-	}
-	var random [32]byte
-	sessionID, enc, cfg := make([]byte, 32), make([]byte, 32), make([]byte, 1)
-	for _, b := range [][]byte{random[:], sessionID, enc, cfg} {
-		if _, err := rand.Read(b); err != nil {
-			return nil, nil, err
-		}
-	}
-	hello, err := tmpl.Build(Fill{
-		Random:     random,
-		SessionID:  sessionID,
-		ServerName: serverName,
-		HybridKey:  append(append([]byte(nil), init.KEMKey...), init.X25519...),
-		X25519Key:  init.X25519,
-		ECHPayload: echBody(cfg[0], enc, append(append([]byte(nil), init.Nonce...), init.Sealed...)),
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	ch, _, err := ParseClientHello(hello)
-	if err != nil {
-		return nil, nil, err
-	}
-	if _, err := conn.Write(appendRecord(nil, recHandshake, 0x0301, hello)); err != nil {
-		return nil, nil, err
-	}
-
-	typ, body, err := readRecordSeen(conn, recMaxCipher, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	if typ != recHandshake {
-		return nil, nil, fmt.Errorf("mimic: the server's first record is of type %d", typ)
-	}
-	sh, n, err := ParseServerHello(body)
-	if err != nil || n != len(body) {
-		return nil, nil, errors.New("mimic: the server's first record is not a ServerHello")
-	}
-	if err := CheckServerHello(ch, sh); err != nil {
-		return nil, nil, err
-	}
-	ks, ok := sh.ServerKeyShare()
-	if !ok || ks.Group != GroupX25519MLKEM768 || len(ks.Key) != hybridServerShareLen {
-		return nil, nil, errors.New("mimic: the ServerHello has no hybrid key share")
-	}
-	ct, ephS := ks.Key[:crypto.HybridKEMCipherSize], ks.Key[crypto.HybridKEMCipherSize:]
-	var sess *crypto.Session
-	for seen := 0; sess == nil; {
-		if typ, body, err = readRecordSeen(conn, recMaxCipher, nil); err != nil {
-			if seen > 0 {
-				return nil, nil, fmt.Errorf("%w: no reply among the server's %d records (%v)", crypto.ErrAuth, seen, err)
-			}
-			return nil, nil, err
-		}
-		if typ == recChangeCipherSpec {
-			continue
-		}
-		if seen++; typ != recApplicationData || seen > tlsFlightRecords {
-			return nil, nil, fmt.Errorf("%w: no reply among the server's first records", crypto.ErrAuth)
-		}
-		if len(body) < tlsReplyMin {
-			continue
-		}
-		sess, err = hi.Finish(&crypto.HybridReply{X25519: ephS, KEMCipher: ct, Nonce: body[:echNonceLen], Sealed: body[echNonceLen:]})
-		if err != nil && !errors.Is(err, crypto.ErrAuth) {
-			return nil, nil, err
-		}
-	}
-	c2s, s2c, err := tlsStreams(psk, init.X25519, ephS)
-	if err != nil {
-		return nil, nil, err
-	}
-	fin := make([]byte, tlsFinishedLen(sh.Suite))
-	if _, err := rand.Read(fin); err != nil {
-		return nil, nil, err
-	}
-	out := appendRecord(nil, recChangeCipherSpec, 0x0303, []byte{1})
-	if _, err := conn.Write(appendRecord(out, recApplicationData, 0x0303, fin)); err != nil {
-		return nil, nil, err
-	}
-	return newTLSConn(conn, s2c, c2s, 0), sess, nil
-}
-
-// AcceptTLS reads the opening of a TCP connection and, if it is a ClientHello
-// carrying a valid hybrid init under one of the server's passwords, answers it
-// and returns the TLSConn, session, and key index.
-func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n int) []byte) (tc *TLSConn, sess *crypto.Session, key int, seen []byte, err error) {
-	notOurs := func(why any) (*TLSConn, *crypto.Session, int, []byte, error) {
-		return nil, nil, 0, seen, fmt.Errorf("%w: %v", ErrNotOurs, why)
-	}
-	typ, body, err := readRecordSeen(conn, recHeaderLen+maxHello, &seen)
-	if err != nil {
-		return notOurs(err)
-	}
-	if typ != recHandshake || len(body) < 4 || body[0] != 1 || 4+(int(body[1])<<16|int(body[2])<<8|int(body[3])) != len(body) {
-		return notOurs("the first record is not one ClientHello")
-	}
-	ch, _, err := ParseClientHello(body)
-	if err != nil {
-		return notOurs(err)
-	}
-	init, suite, ok := hybridInitOf(ch)
-	if !ok || len(ch.SessionID) != 32 {
-		return notOurs("no hybrid init in the hello")
-	}
-	sizes, at := []int{tlsFlightMin + mrand.IntN(tlsFlightMax-tlsFlightMin+1)}, 0
-	if shape, ok := s.tlsFlight(ch.ServerName()); ok {
-		if isTLS13Suite(shape.Suite) && slices.Contains(ch.CipherSuites, shape.Suite) {
-			suite = shape.Suite
-		}
-		if i := slices.IndexFunc(shape.Records, func(n int) bool { return n >= tlsReplyMin && n <= recMaxCipher }); i >= 0 {
-			sizes, at = shape.Records, i
-		}
-	}
-	reply, sess, key, err := s.resp.AcceptHybrid(init, -1, sizes[at]-echNonceLen)
-	if reply == nil {
-		return notOurs(err)
-	}
-	if refuse != nil && refuse(key) {
-		return nil, nil, key, seen, ErrRefusedKey
-	}
-	refusal := err
-
-	var random [32]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return nil, nil, 0, nil, err
-	}
-	sh, err := BuildServerHello(ServerHelloFill{
-		Random:      random,
-		SessionID:   ch.SessionID,
-		Suite:       suite,
-		Group:       GroupX25519MLKEM768,
-		KeyExchange: append(append([]byte(nil), reply.KEMCipher...), reply.X25519...),
-	})
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	out := appendRecord(nil, recHandshake, 0x0303, sh)
-	out = appendRecord(out, recChangeCipherSpec, 0x0303, []byte{1})
-	for _, n := range sizes[:at] {
-		filler := make([]byte, n)
-		if _, err := rand.Read(filler); err != nil {
-			return nil, nil, 0, nil, err
-		}
-		out = appendRecord(out, recApplicationData, 0x0303, filler)
-	}
-	out = appendRecord(out, recApplicationData, 0x0303, append(append([]byte(nil), reply.Nonce...), reply.Sealed...))
-	if refusal != nil {
-		_, _ = conn.Write(out)
-		return nil, nil, key, nil, refusal
-	}
-	c2s, s2c, err := tlsStreams(s.key(key), init.X25519, reply.X25519)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	for _, n := range sizes[at+1:] {
-		if junk == nil {
-			break
-		}
-		body := junk(n)
-		if len(body) != n || n > recMaxPlain {
-			break
-		}
-		s2c.XORKeyStream(body, body)
-		out = appendRecord(out, recApplicationData, 0x0303, body)
-	}
-	if _, err := conn.Write(out); err != nil {
-		return nil, nil, 0, nil, err
-	}
-	return newTLSConn(conn, c2s, s2c, 1), sess, key, nil, nil
-}
-
-// SpliceTCP carries a connection that is not ours to the real site: head, the
-// bytes already read from conn, then everything either end sends, until one of
-// them closes or neither has sent anything for idle.
-func SpliceTCP(conn net.Conn, head []byte, site net.Conn, idle time.Duration) {
-	defer conn.Close()
-	defer site.Close()
-	if len(head) > 0 {
-		_ = site.SetWriteDeadline(time.Now().Add(idle))
-		if _, err := site.Write(head); err != nil {
-			return
-		}
-	}
-	done := make(chan struct{}, 2)
-	pipe := func(dst, src net.Conn) {
-		buf := make([]byte, 32<<10)
-		for {
-			_ = src.SetReadDeadline(time.Now().Add(idle))
-			n, err := src.Read(buf)
-			if n > 0 {
-				_ = dst.SetWriteDeadline(time.Now().Add(idle))
-				if _, werr := dst.Write(buf[:n]); werr != nil {
-					break
-				}
-			}
-			if err != nil {
-				break
-			}
-		}
-		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = tc.CloseWrite()
-		}
-		done <- struct{}{}
-	}
-	go pipe(site, conn)
-	go pipe(conn, site)
-	<-done
-	<-done
 }
 ''')
 
@@ -1787,12 +1520,24 @@ import (
 var _ Transport = (*StreamClient)(nil)
 
 const (
-	streamHandshakeTimeout = 10 * time.Second
-	streamReconnectMin     = 200 * time.Millisecond
-	streamReconnectMax     = 5 * time.Second
-	streamBeat             = 5 * time.Second
-	streamPulseTick        = 50 * time.Millisecond
+	streamHandshakeTimeout   = 10 * time.Second
+	streamReconnectMin       = 200 * time.Millisecond
+	streamReconnectMax       = 5 * time.Second
+	streamBeat               = 5 * time.Second
+	streamPulseTick          = 50 * time.Millisecond
+	maxStreamHandshakePieces = 32
 )
+
+func streamRemoteUDPAddr(addr net.Addr) *net.UDPAddr {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		return a
+	case *net.TCPAddr:
+		return &net.UDPAddr{IP: a.IP, Port: a.Port, Zone: a.Zone}
+	default:
+		return &net.UDPAddr{}
+	}
+}
 
 type namedRunError struct {
 	name string
@@ -2083,13 +1828,54 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 		if _, err := io.ReadFull(conn, buf[:msgLen]); err != nil {
 			return
 		}
-		resp, se, k, err := s.keys.accept(s.cfg, buf[:msgLen], -1, conn.RemoteAddr())
-		if err != nil {
+		remoteUDP := streamRemoteUDPAddr(conn.RemoteAddr())
+		resp, se, k, err := s.keys.accept(s.cfg, buf[:msgLen], -1, remoteUDP)
+		if errors.Is(err, crypto.ErrMore) {
+			only := -1
+			if k != nil {
+				only = k.at
+			}
+			for _, r := range resp {
+				if werr := sc.WriteMsg(r); werr != nil {
+					return
+				}
+			}
+			for range maxStreamHandshakePieces {
+				n, rerr := sc.ReadMsg(buf)
+				if rerr != nil {
+					return
+				}
+				resp, se, k, err = s.keys.accept(s.cfg, buf[:n], only, remoteUDP)
+				if k != nil {
+					only = k.at
+				}
+				for _, r := range resp {
+					if werr := sc.WriteMsg(r); werr != nil {
+						return
+					}
+				}
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, crypto.ErrMore) {
+					if n, due := s.keys.failed.count(time.Now()); due {
+						s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
+					}
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+			sess, key = se, k
+		} else if err != nil {
 			if n, due := s.keys.failed.count(time.Now()); due {
 				s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
 			}
-			if resp != nil {
-				_ = sc.WriteMsg(resp)
+			if len(resp) > 0 {
+				for _, r := range resp {
+					_ = sc.WriteMsg(r)
+				}
 				return
 			}
 			if s.cfg.TCPMasquerade != "" {
@@ -2099,11 +1885,14 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 				s.serveMasquerade(ctx, conn, pre)
 			}
 			return
+		} else {
+			for _, r := range resp {
+				if err := sc.WriteMsg(r); err != nil {
+					return
+				}
+			}
+			sess, key = se, k
 		}
-		if err := sc.WriteMsg(resp); err != nil {
-			return
-		}
-		sess, key = se, k
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return
@@ -2228,10 +2017,14 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 			}
 		}
 	}()
-	deliver := func(reply []byte) {
+	deliver := func(reply []byte, _ *outgoing) {
+		if len(replies) == cap(replies) {
+			return
+		}
+		cp := append([]byte(nil), reply...)
 		select {
 		case <-done:
-		case replies <- reply:
+		case replies <- cp:
 		default:
 		}
 	}
@@ -2265,15 +2058,17 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 					s.hub.unregister(ip, pulse)
 				}
 				for _, ip := range word {
-					if hasAddr(innerAddrs, ip) {
-						s.hub.register(ip, pulse, deliver)
+					if hasAddr(innerAddrs, ip) && s.hub.register(ip, pulse, deliver) {
+						s.cfg.logf("stream client claims server's own tunnel address %v", ip)
 					}
 				}
 			}
 			if now := time.Now(); ev.Type == link.EventKeepalive || ev.Type == link.EventData && now.Sub(reclaimed) >= reclaimEvery {
 				reclaimed = now
 				for _, ip := range innerAddrs {
-					s.hub.reclaim(ip, pulse, deliver)
+					if s.hub.reclaim(ip, pulse, deliver) {
+						s.cfg.logf("two clients share tunnel address %v (stream session %d)", ip, l.ID())
+					}
 				}
 			}
 			if ev.Type != link.EventData {
@@ -2285,7 +2080,9 @@ func (s *StreamServer) serveHub(sc *streamconn.Conn, l *link.Link, key *serverKe
 			if src, _, ok := innerIPs(ev.Data); ok &&
 				!hasAddr(innerAddrs, src) && len(innerAddrs) < maxInnerAddrs {
 				innerAddrs = append(innerAddrs, src)
-				s.hub.register(src, pulse, deliver)
+				if s.hub.register(src, pulse, deliver) {
+					s.cfg.logf("stream client claims server's own tunnel address %v", src)
+				}
 			}
 			_ = s.hub.fromClient(pulse, ev.Data, s.cfg.ClientToClient, s.cfg.logf)
 		}
@@ -2300,27 +2097,7 @@ func newStreamServerHub(ln net.Listener, hub *tunHub, cfg Config) *StreamServer 
 	return s
 }
 
-// RunDualTunServer serves VPN clients over both a datagram wire (UDP, fake-TCP,
-// or v312.25 ListenWire "auto" UDP+fake-TCP) and a TCP/TLS stream listener at
-// once, sharing one TUN device through a single demultiplexing hub. An optional
-// streamCfg overrides cfg for the TCP/TLS StreamServer (e.g. clearing Look when
-// tcpLn already terminates outer TLS).
-func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, dev tunDevice, cfg Config, streamCfg ...Config) error {
-	hub := newTunHub(dev)
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	sCfg := cfg
-	if len(streamCfg) > 0 {
-		sCfg = streamCfg[0]
-	}
-	sCfg.Transport = "udp"
-	wireSrv := newMultiTunServerHub(wire, hub, cfg)
-	strSrv := newStreamServerHub(tcpLn, hub, sCfg)
-	alsoCarried(runCtx, hub, cfg)
-	errs := make(chan namedRunError, 3)
-	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
-	go func() { errs <- namedRunError{"wire", wireSrv.Run(runCtx)} }()
-	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
+func waitNamedServers(ctx context.Context, cancel context.CancelFunc, errs <-chan namedRunError, count int) error {
 	var first namedRunError
 	received := 0
 	select {
@@ -2329,7 +2106,7 @@ func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, 
 		received = 1
 	}
 	cancel()
-	for received < 3 {
+	for received < count {
 		<-errs
 		received++
 	}
@@ -2342,12 +2119,53 @@ func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, 
 	return fmt.Errorf("%s: %w", first.name, first.err)
 }
 
+// RunDualTunServer serves VPN clients over both a datagram wire (UDP, fake-TCP,
+// or ListenWire "auto" UDP+fake-TCP) and a TCP/TLS stream listener at once,
+// sharing one TUN device through a single demultiplexing hub. An optional
+// streamCfg overrides cfg for the TCP/TLS StreamServer (e.g. clearing Look when
+// tcpLn already terminates outer TLS).
+func RunDualTunServer(ctx context.Context, wire packetWire, tcpLn net.Listener, dev tunDevice, cfg Config, streamCfg ...Config) error {
+	return RunDualTunServerWith(ctx, wire, tcpLn, dev, cfg, nil, streamCfg...)
+}
+
+// RunDualTunServerWith is RunDualTunServer with an optional begins hook invoked
+// on the primary wire Server before it runs (enabling Hold/GoOn live reloads).
+func RunDualTunServerWith(ctx context.Context, wire packetWire, tcpLn net.Listener, dev tunDevice, cfg Config, begins func(*Server), streamCfg ...Config) error {
+	hub := newTunHub(dev)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sCfg := cfg
+	if len(streamCfg) > 0 {
+		sCfg = streamCfg[0]
+	}
+	sCfg.Transport = "udp"
+	sCfg.Mesh = nil
+	sCfg.Carried = nil
+	sCfg.FreePorts = nil
+	wireSrv := newMultiTunServerHub(wire, hub, cfg)
+	wireSrv.hubExternal = false // wireSrv drives hub.run, alsoCarried, and Hold()/GoOn()
+	strSrv := newStreamServerHub(tcpLn, hub, sCfg)
+	if begins != nil {
+		begins(wireSrv)
+	}
+	errs := make(chan namedRunError, 2)
+	go func() { errs <- namedRunError{"wire", wireSrv.Run(runCtx)} }()
+	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
+	return waitNamedServers(ctx, cancel, errs, 2)
+}
+
 // RunTripleTunServer serves VPN clients over UDP, TCP/TLS stream, and a
 // distinct fake-TCP listener simultaneously, sharing one TUN device through a
-// single demultiplexing hub. Both UDP and fake-TCP benefit from full v312.25
-// auto-disguise, Cap312, CapBack, TSO/sendmmsg, and SynToken/sitestack, while
-// tcpLn serves mobile/non-root TCP/TLS fallback + masquerade.
+// single demultiplexing hub. Both UDP and fake-TCP benefit from full v313.05
+// auto-disguise, Cap312, CapBack, CapAlong, TSO/sendmmsg, and kernel Fake-TCP
+// takeover, while tcpLn serves mobile/non-root TCP/TLS fallback + masquerade.
 func RunTripleTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, ftcp packetWire, dev tunDevice, cfg Config, streamCfg ...Config) error {
+	return RunTripleTunServerWith(ctx, udp, tcpLn, ftcp, dev, cfg, nil, streamCfg...)
+}
+
+// RunTripleTunServerWith is RunTripleTunServer with an optional begins hook
+// invoked on the primary UDP Server before it runs (enabling Hold/GoOn live reloads).
+func RunTripleTunServerWith(ctx context.Context, udp packetWire, tcpLn net.Listener, ftcp packetWire, dev tunDevice, cfg Config, begins func(*Server), streamCfg ...Config) error {
 	hub := newTunHub(dev)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -2358,36 +2176,58 @@ func RunTripleTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener,
 		sCfg = streamCfg[0]
 	}
 	sCfg.Transport = "udp"
+	sCfg.Mesh = nil
+	sCfg.Carried = nil
+	sCfg.FreePorts = nil
 	ftCfg := cfg
 	ftCfg.Transport = "faketcp"
+	ftCfg.Mesh = nil
+	ftCfg.Carried = nil
+	ftCfg.FreePorts = nil
 	udpSrv := newMultiTunServerHub(udp, hub, udpCfg)
+	udpSrv.hubExternal = false // udpSrv drives hub.run, alsoCarried, Mesh, and Hold()/GoOn()
 	strSrv := newStreamServerHub(tcpLn, hub, sCfg)
 	ftSrv := newMultiTunServerHub(ftcp, hub, ftCfg)
-	alsoCarried(runCtx, hub, udpCfg)
-	errs := make(chan namedRunError, 4)
-	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
+	if begins != nil {
+		begins(udpSrv)
+	}
+	errs := make(chan namedRunError, 3)
 	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
 	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
 	go func() { errs <- namedRunError{"fake-TCP", ftSrv.Run(runCtx)} }()
-	var first namedRunError
-	received := 0
-	select {
-	case <-ctx.Done():
-	case first = <-errs:
-		received = 1
+	return waitNamedServers(ctx, cancel, errs, 3)
+}
+
+// RunDualUDPFakeTCPServer serves VPN clients over UDP and a distinct-port
+// fake-TCP listener simultaneously, sharing one TUN hub without conflating
+// their advertised port lists (unlike JoinFakeTCP which assumes same-port auto).
+func RunDualUDPFakeTCPServer(ctx context.Context, udp, ftcp packetWire, dev tunDevice, cfg Config) error {
+	return RunDualUDPFakeTCPServerWith(ctx, udp, ftcp, dev, cfg, nil)
+}
+
+// RunDualUDPFakeTCPServerWith is RunDualUDPFakeTCPServer with an optional
+// begins hook invoked on the primary UDP Server before it runs.
+func RunDualUDPFakeTCPServerWith(ctx context.Context, udp, ftcp packetWire, dev tunDevice, cfg Config, begins func(*Server)) error {
+	hub := newTunHub(dev)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	udpCfg := cfg
+	udpCfg.Transport = "udp"
+	ftCfg := cfg
+	ftCfg.Transport = "faketcp"
+	ftCfg.Mesh = nil
+	ftCfg.Carried = nil
+	ftCfg.FreePorts = nil
+	udpSrv := newMultiTunServerHub(udp, hub, udpCfg)
+	udpSrv.hubExternal = false // udpSrv drives hub.run, alsoCarried, Mesh, and Hold()/GoOn()
+	ftSrv := newMultiTunServerHub(ftcp, hub, ftCfg)
+	if begins != nil {
+		begins(udpSrv)
 	}
-	cancel()
-	for received < 4 {
-		<-errs
-		received++
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if first.err == nil {
-		return fmt.Errorf("%s stopped unexpectedly", first.name)
-	}
-	return fmt.Errorf("%s: %w", first.name, first.err)
+	errs := make(chan namedRunError, 2)
+	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
+	go func() { errs <- namedRunError{"fake-TCP", ftSrv.Run(runCtx)} }()
+	return waitNamedServers(ctx, cancel, errs, 2)
 }
 
 // StreamClient carries one application over a stream-transport session.
@@ -2481,7 +2321,7 @@ func (c *StreamClient) connect(ctx context.Context) (*streamClientSession, error
 		return &streamClientSession{conn: conn, sc: streamconn.New(tc, maxDatagram), link: l}, nil
 	}
 
-	init, err := c.cfg.newInitiator()
+	init, err := c.cfg.newStreamInitiator()
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -2889,75 +2729,540 @@ func (s *StreamServer) liveBytes(sk *serverKey) (in, out uint64, sessions int) {
 func (s *StreamServer) flowsOf(func(FlowStat)) {}
 ''')
 
+write_file('internal/mimic/tlslook_stream.go', r'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package mimic
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	mrand "math/rand/v2"
+	"net"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/AFK-in-RL/tsubasa/crypto"
+)
+
+// Stream-oriented Chrome 159 TLS 1.3 mimicry over a real TCP connection,
+// carried forward as a Yamabiko overlay for mobile/non-root TCP fallback where
+// raw Fake-TCP sockets are unavailable.
+
+const (
+	recMaxPlain      = 1 << 14
+	tlsFlightRecords = 8
+	tlsPendMax       = recMaxPlain
+)
+
+// tlsStreams are the two directions' stream ciphers of a connection.
+func tlsStreams(psk, ephC, ephS []byte) (c2s, s2c cipher.Stream, err error) {
+	one := func(label string) (cipher.Stream, error) {
+		k, err := hkdf.Expand(sha256.New, psk, label+string(ephC)+string(ephS), 32)
+		if err != nil {
+			return nil, err
+		}
+		b, err := aes.NewCipher(k)
+		if err != nil {
+			return nil, err
+		}
+		return cipher.NewCTR(b, make([]byte, aes.BlockSize)), nil
+	}
+	if c2s, err = one("tsubasa tls stream c2s|"); err != nil {
+		return nil, nil, err
+	}
+	s2c, err = one("tsubasa tls stream s2c|")
+	return c2s, s2c, err
+}
+
+// TLSConn is a connection after the handshake: what is written to it goes out
+// as application-data records and what is read comes from them. One reader and
+// one writer may use it at the same time.
+type TLSConn struct {
+	net.Conn
+	rmu    sync.Mutex
+	in     cipher.Stream
+	remain int // bytes of the record being read that have not been read yet
+	skip   int // application-data records still to discard: a client's Finished
+
+	wmu      sync.Mutex
+	wwake    *sync.Cond
+	out      cipher.Stream
+	pend     []byte
+	poff     int
+	flushing bool
+	werr     error
+	wbuf     []byte
+}
+
+func newTLSConn(conn net.Conn, in, out cipher.Stream, skip int) *TLSConn {
+	c := &TLSConn{Conn: conn, in: in, out: out, skip: skip}
+	c.wwake = sync.NewCond(&c.wmu)
+	return c
+}
+
+// readRecordSeen reads one record's header and body from r, appending every
+// byte read to *seen when seen is not nil.
+func readRecordSeen(r io.Reader, limit int, seen *[]byte) (typ byte, body []byte, err error) {
+	var hdr [recHeaderLen]byte
+	n, err := io.ReadFull(r, hdr[:])
+	if seen != nil {
+		*seen = append(*seen, hdr[:n]...)
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	size := int(binary.BigEndian.Uint16(hdr[3:]))
+	if hdr[1] != 3 || size == 0 || size > limit {
+		return 0, nil, fmt.Errorf("mimic: a record of type %d, version %#x and %d bytes", hdr[0], hdr[1:3], size)
+	}
+	body = make([]byte, size)
+	n, err = io.ReadFull(r, body)
+	if seen != nil {
+		*seen = append(*seen, body[:n]...)
+	}
+	return hdr[0], body, err
+}
+
+func (c *TLSConn) Read(p []byte) (int, error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	for c.remain == 0 {
+		var hdr [recHeaderLen]byte
+		if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
+			return 0, err
+		}
+		size := int(binary.BigEndian.Uint16(hdr[3:]))
+		if hdr[1] != 3 || size == 0 {
+			return 0, fmt.Errorf("mimic: a record of type %d, version %#x and %d bytes", hdr[0], hdr[1:3], size)
+		}
+		switch {
+		case hdr[0] == recChangeCipherSpec, hdr[0] == recApplicationData && c.skip > 0:
+			if hdr[0] == recApplicationData {
+				c.skip--
+			}
+			if _, err := io.CopyN(io.Discard, c.Conn, int64(size)); err != nil {
+				return 0, err
+			}
+		case hdr[0] != recApplicationData:
+			return 0, fmt.Errorf("mimic: a record of type %d after the handshake", hdr[0])
+		default:
+			c.remain = size
+		}
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := c.Conn.Read(p[:min(len(p), c.remain)])
+	c.in.XORKeyStream(p[:n], p[:n])
+	c.remain -= n
+	if n > 0 {
+		err = nil
+	}
+	return n, err
+}
+
+func (c *TLSConn) Write(p []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	for c.werr == nil && len(c.pend)-c.poff >= tlsPendMax {
+		c.wwake.Wait()
+	}
+	if c.werr != nil {
+		return 0, c.werr
+	}
+	if c.poff > 0 && len(c.pend)+len(p) > cap(c.pend) {
+		c.pend = c.pend[:copy(c.pend, c.pend[c.poff:])]
+		c.poff = 0
+	}
+	c.pend = append(c.pend, p...)
+	if !c.flushing {
+		c.flushing = true
+		go c.flush()
+	}
+	return len(p), nil
+}
+
+func (c *TLSConn) flush() {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	for c.werr == nil && c.poff < len(c.pend) {
+		chunk := c.pend[c.poff:min(len(c.pend), c.poff+recMaxPlain)]
+		c.wbuf = append(c.wbuf[:0], recApplicationData, 3, 3, byte(len(chunk)>>8), byte(len(chunk)))
+		c.wbuf = append(c.wbuf, chunk...)
+		c.out.XORKeyStream(c.wbuf[recHeaderLen:], c.wbuf[recHeaderLen:])
+		if c.poff += len(chunk); c.poff == len(c.pend) {
+			c.pend, c.poff = c.pend[:0], 0
+		}
+		c.wwake.Broadcast()
+		c.wmu.Unlock()
+		_, err := c.Conn.Write(c.wbuf)
+		c.wmu.Lock()
+		if err != nil {
+			c.werr = err
+		}
+		c.wwake.Broadcast()
+	}
+	c.flushing = false
+	c.wwake.Broadcast()
+}
+
+// Flush waits until everything written has been handed to the network, or fails.
+func (c *TLSConn) Flush() error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	for c.werr == nil && (c.flushing || c.poff < len(c.pend)) {
+		c.wwake.Wait()
+	}
+	return c.werr
+}
+
+// TLSClientHandshake opens a session over conn for psk, as a browser opens a
+// TLS 1.3 connection to serverName.
+func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName string) (*TLSConn, *crypto.Session, error) {
+	hi, err := crypto.NewHybridInitiator(psk)
+	if err != nil {
+		return nil, nil, err
+	}
+	init, err := hi.Init(echPayloadLens[mrand.IntN(len(echPayloadLens))] - echNonceLen)
+	if err != nil {
+		return nil, nil, err
+	}
+	var random [32]byte
+	sessionID, cfg := make([]byte, 32), make([]byte, 1)
+	for _, b := range [][]byte{random[:], sessionID, cfg} {
+		if _, err := rand.Read(b); err != nil {
+			return nil, nil, err
+		}
+	}
+	alone, enc, err := shares(init.X25519, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	hello, err := tmpl.Build(Fill{
+		Random:     random,
+		SessionID:  sessionID,
+		ServerName: serverName,
+		HybridKey:  append(append([]byte(nil), init.KEMKey...), init.X25519...),
+		X25519Key:  alone,
+		ECHPayload: echBody(cfg[0], enc, append(append([]byte(nil), init.Nonce...), init.Sealed...)),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	ch, _, err := ParseClientHello(hello)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := conn.Write(appendRecord(nil, recHandshake, 0x0301, hello)); err != nil {
+		return nil, nil, err
+	}
+
+	typ, body, err := readRecordSeen(conn, recMaxCipher, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if typ != recHandshake {
+		return nil, nil, fmt.Errorf("mimic: the server's first record is of type %d", typ)
+	}
+	sh, n, err := ParseServerHello(body)
+	if err != nil || n != len(body) {
+		return nil, nil, errors.New("mimic: the server's first record is not a ServerHello")
+	}
+	if err := CheckServerHello(ch, sh); err != nil {
+		return nil, nil, err
+	}
+	ks, ok := sh.ServerKeyShare()
+	if !ok || ks.Group != GroupX25519MLKEM768 || len(ks.Key) != hybridServerShareLen {
+		return nil, nil, errors.New("mimic: the ServerHello has no hybrid key share")
+	}
+	ct, ephS := ks.Key[:crypto.HybridKEMCipherSize], ks.Key[crypto.HybridKEMCipherSize:]
+	var sess *crypto.Session
+	for seen := 0; sess == nil; {
+		if typ, body, err = readRecordSeen(conn, recMaxCipher, nil); err != nil {
+			if seen > 0 {
+				return nil, nil, fmt.Errorf("%w: no reply among the server's %d records (%v)", crypto.ErrAuth, seen, err)
+			}
+			return nil, nil, err
+		}
+		if typ == recChangeCipherSpec {
+			continue
+		}
+		if seen++; typ != recApplicationData || seen > tlsFlightRecords {
+			return nil, nil, fmt.Errorf("%w: no reply among the server's first records", crypto.ErrAuth)
+		}
+		if len(body) < tlsReplyMin {
+			continue
+		}
+		sess, err = hi.Finish(&crypto.HybridReply{X25519: ephS, KEMCipher: ct, Nonce: body[:echNonceLen], Sealed: body[echNonceLen:]})
+		if err != nil && !errors.Is(err, crypto.ErrAuth) {
+			return nil, nil, err
+		}
+	}
+	c2s, s2c, err := tlsStreams(psk, init.X25519, ephS)
+	if err != nil {
+		return nil, nil, err
+	}
+	fin := make([]byte, tlsFinishedLen(sh.Suite))
+	if _, err := rand.Read(fin); err != nil {
+		return nil, nil, err
+	}
+	out := appendRecord(nil, recChangeCipherSpec, 0x0303, []byte{1})
+	if _, err := conn.Write(appendRecord(out, recApplicationData, 0x0303, fin)); err != nil {
+		return nil, nil, err
+	}
+	return newTLSConn(conn, s2c, c2s, 0), sess, nil
+}
+
+// AcceptTLS reads the opening of a TCP connection and, if it is a ClientHello
+// carrying a valid hybrid init under one of the server's passwords, answers it
+// and returns the TLSConn, session, and key index.
+func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n int) []byte) (tc *TLSConn, sess *crypto.Session, key int, seen []byte, err error) {
+	notOurs := func(why any) (*TLSConn, *crypto.Session, int, []byte, error) {
+		return nil, nil, 0, seen, fmt.Errorf("%w: %v", ErrNotOurs, why)
+	}
+	typ, body, err := readRecordSeen(conn, recHeaderLen+maxHello, &seen)
+	if err != nil {
+		return notOurs(err)
+	}
+	if typ != recHandshake || len(body) < 4 || body[0] != 1 || 4+(int(body[1])<<16|int(body[2])<<8|int(body[3])) != len(body) {
+		return notOurs("the first record is not one ClientHello")
+	}
+	ch, _, err := ParseClientHello(body)
+	if err != nil {
+		return notOurs(err)
+	}
+	init, suite, ok := hybridInitOf(ch)
+	if !ok || len(ch.SessionID) != 32 {
+		return notOurs("no hybrid init in the hello")
+	}
+	sizes, at := []int{tlsFlightMin + mrand.IntN(tlsFlightMax-tlsFlightMin+1)}, 0
+	if shape, ok := s.tlsFlight(ch.ServerName()); ok {
+		if isTLS13Suite(shape.Suite) && slices.Contains(ch.CipherSuites, shape.Suite) {
+			suite = shape.Suite
+		}
+		if i := slices.IndexFunc(shape.Records, func(n int) bool { return n >= tlsReplyMin && n <= recMaxCipher }); i >= 0 {
+			sizes, at = shape.Records, i
+		}
+	}
+	reply, sess, key, err := s.resp.AcceptHybrid(init, -1, sizes[at]-echNonceLen)
+	if reply == nil {
+		return notOurs(err)
+	}
+	if refuse != nil && refuse(key) {
+		return nil, nil, key, seen, ErrRefusedKey
+	}
+	refusal := err
+
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return nil, nil, 0, nil, err
+	}
+	sh, err := BuildServerHello(ServerHelloFill{
+		Random:      random,
+		SessionID:   ch.SessionID,
+		Suite:       suite,
+		Group:       GroupX25519MLKEM768,
+		KeyExchange: append(append([]byte(nil), reply.KEMCipher...), reply.X25519...),
+	})
+	if err != nil {
+		return nil, nil, 0, nil, err
+	}
+	out := appendRecord(nil, recHandshake, 0x0303, sh)
+	out = appendRecord(out, recChangeCipherSpec, 0x0303, []byte{1})
+	for _, n := range sizes[:at] {
+		filler := make([]byte, n)
+		if _, err := rand.Read(filler); err != nil {
+			return nil, nil, 0, nil, err
+		}
+		out = appendRecord(out, recApplicationData, 0x0303, filler)
+	}
+	out = appendRecord(out, recApplicationData, 0x0303, append(append([]byte(nil), reply.Nonce...), reply.Sealed...))
+	if refusal != nil {
+		_, _ = conn.Write(out)
+		return nil, nil, key, nil, refusal
+	}
+	c2s, s2c, err := tlsStreams(s.key(key), init.X25519, reply.X25519)
+	if err != nil {
+		return nil, nil, 0, nil, err
+	}
+	for _, n := range sizes[at+1:] {
+		if junk == nil {
+			break
+		}
+		body := junk(n)
+		if len(body) != n || n > recMaxPlain {
+			break
+		}
+		s2c.XORKeyStream(body, body)
+		out = appendRecord(out, recApplicationData, 0x0303, body)
+	}
+	if _, err := conn.Write(out); err != nil {
+		return nil, nil, 0, nil, err
+	}
+	return newTLSConn(conn, c2s, s2c, 1), sess, key, nil, nil
+}
+
+// SpliceTCP carries a connection that is not ours to the real site: head, the
+// bytes already read from conn, then everything either end sends, until one of
+// them closes or neither has sent anything for idle.
+func SpliceTCP(conn net.Conn, head []byte, site net.Conn, idle time.Duration) {
+	defer conn.Close()
+	defer site.Close()
+	if len(head) > 0 {
+		_ = site.SetWriteDeadline(time.Now().Add(idle))
+		if _, err := site.Write(head); err != nil {
+			return
+		}
+	}
+	done := make(chan struct{}, 2)
+	pipe := func(dst, src net.Conn) {
+		buf := make([]byte, 32<<10)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(idle))
+			n, err := src.Read(buf)
+			if n > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idle))
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+		done <- struct{}{}
+	}
+	go pipe(site, conn)
+	go pipe(conn, site)
+	<-done
+	<-done
+}
+''')
+
+patch('version/version.go', [
+    ('//\n// What two ends need in common is still what they settle in the handshake\n// (crypto.Version and the capabilities), not this.\nvar Version = "313-dev"\n\n// String is the line a command prints for -version. Its last item is what does\n// the error correction\'s arithmetic on this processor (gfni512, gfni, avx2,\n',
+     '//\n// What two ends need in common is still what they settle in the handshake\n// (crypto.Version and the capabilities), not this.\nvar Version = "313.05-yamabiko"\n\n// String is the line a command prints for -version. Its last item is what does\n// the error correction\'s arithmetic on this processor (gfni512, gfni, avx2,\n'),
+])
+
 patch('internal/obfs/obfs.go', [
-    ('\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n)\n',
-     '\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n\tModeQUIC              // RFC 9000 QUIC 1-RTT short header (01xxxxxx + 4-byte pseudo-DCID)\n\tModeDTLS              // DTLS 1.2 application-data record header (17 fe fd 00 01)\n)\n'),
-    ('\tcase ModeTLS:\n\t\treturn "tls"\n\tdefault:\n\t\treturn "mode?"\n',
-     '\tcase ModeTLS:\n\t\treturn "tls"\n\tcase ModeQUIC:\n\t\treturn "quic"\n\tcase ModeDTLS:\n\t\treturn "dtls"\n\tdefault:\n\t\treturn "mode?"\n'),
-    ('type Obfuscator struct {\n\tctr  *vaes.CTR\n\tmode atomic.Int32 // Mode\n}\n\n// New derives an AES-256 obfuscation key from the PSK (domain-separated from the\n// data-plane keys) and returns an Obfuscator using the given initial mode.\nfunc New(psk []byte, mode Mode) *Obfuscator {\n\tkey := sha256.Sum256(append([]byte("tsubasa-obfs-v1\\x00"), psk...))\n\to := &Obfuscator{ctr: vaes.NewCTR(key[:])}\n\to.mode.Store(int32(mode))\n\treturn o\n}\n',
-     'type Obfuscator struct {\n\tctr     *vaes.CTR\n\tcidMask [4]byte      // PSK-derived mask turning session IDs into opaque QUIC DCIDs\n\tmode    atomic.Int32 // Mode\n}\n\n// New derives an AES-256 obfuscation key from the PSK (domain-separated from the\n// data-plane keys) and returns an Obfuscator using the given initial mode.\nfunc New(psk []byte, mode Mode) *Obfuscator {\n\tkey := sha256.Sum256(append([]byte("tsubasa-obfs-v1\\x00"), psk...))\n\tcidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\\x00"), psk...))\n\to := &Obfuscator{ctr: vaes.NewCTR(key[:])}\n\tcopy(o.cidMask[:], cidHash[:4])\n\to.mode.Store(int32(mode))\n\treturn o\n}\n'),
-    ('func (o *Obfuscator) wrap(out, pkt []byte) {\n\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tif o.Mode() == ModeTLS {\n\t\trecord(out)\n\t\tmustRand(nonce)\n\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}\n\to.xor(nonce, body, pkt)\n}\n',
-     'func (o *Obfuscator) wrap(out, pkt []byte) {\n\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tswitch o.Mode() {\n\tcase ModeTLS:\n\t\trecord(out)\n\t\tmustRand(nonce)\n\tcase ModeQUIC:\n\t\t// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,\n\t\t// remaining 6 bits protected/random, followed by a 4-byte DCID.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t\tout[0] = 0x40 | (out[0] & 0x3F)\n\t\tif len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {\n\t\t\tout[1] = pkt[0] ^ o.cidMask[0]\n\t\t\tout[2] = pkt[1] ^ o.cidMask[1]\n\t\t\tout[3] = pkt[2] ^ o.cidMask[2]\n\t\t\tout[4] = pkt[3] ^ o.cidMask[3]\n\t\t}\n\tcase ModeDTLS:\n\t\t// DTLS 1.2 Application Data magic + version + epoch 1.\n\t\tout[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01\n\t\tmustRand(nonce)\n\tdefault:\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}\n\to.xor(nonce, body, pkt)\n}\n'),
+    ('const (\n\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n)\n\n// String renders a Mode for logs/scorecards.\n',
+     'const (\n\tModePlain Mode = iota // random prefix: the whole datagram uniformly random\n\tModeTLS               // a TLS application-data record header\n\tModeQUIC              // RFC 9000 QUIC 1-RTT short header (01xxxxxx + 4-byte pseudo-DCID)\n\tModeDTLS              // DTLS 1.2 application-data record header (17 fe fd 00 01)\n)\n\n// String renders a Mode for logs/scorecards.\n'),
+    ('\t\treturn "plain"\n\tcase ModeTLS:\n\t\treturn "tls"\n\tdefault:\n\t\treturn "mode?"\n\t}\n',
+     '\t\treturn "plain"\n\tcase ModeTLS:\n\t\treturn "tls"\n\tcase ModeQUIC:\n\t\treturn "quic"\n\tcase ModeDTLS:\n\t\treturn "dtls"\n\tdefault:\n\t\treturn "mode?"\n\t}\n'),
+    ('// Obfuscator wraps/unwraps wire datagrams. Safe for concurrent use; the mode\n// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tctr  *vaes.CTR\n\tmode atomic.Int32 // Mode\n}\n\n// New derives an AES-256 obfuscation key from the PSK (domain-separated from the\n// data-plane keys) and returns an Obfuscator using the given initial mode.\nfunc New(psk []byte, mode Mode) *Obfuscator {\n\tkey := sha256.Sum256(append([]byte("tsubasa-obfs-v1\\x00"), psk...))\n\to := &Obfuscator{ctr: vaes.NewCTR(key[:])}\n\to.mode.Store(int32(mode))\n\treturn o\n}\n',
+     '// Obfuscator wraps/unwraps wire datagrams. Safe for concurrent use; the mode\n// may be changed concurrently with Wrap/Unwrap.\ntype Obfuscator struct {\n\tctr     *vaes.CTR\n\tcidMask [4]byte      // PSK-derived mask turning session IDs into opaque QUIC DCIDs\n\tmode    atomic.Int32 // Mode\n}\n\n// New derives an AES-256 obfuscation key from the PSK (domain-separated from the\n// data-plane keys) and returns an Obfuscator using the given initial mode.\nfunc New(psk []byte, mode Mode) *Obfuscator {\n\tkey := sha256.Sum256(append([]byte("tsubasa-obfs-v1\\x00"), psk...))\n\tcidHash := sha256.Sum256(append([]byte("tsubasa-cid-v1\\x00"), psk...))\n\to := &Obfuscator{ctr: vaes.NewCTR(key[:])}\n\tcopy(o.cidMask[:], cidHash[:4])\n\to.mode.Store(int32(mode))\n\treturn o\n}\n'),
+    ('func (o *Obfuscator) wrap(out, pkt []byte) {\n\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tif o.Mode() == ModeTLS {\n\t\trecord(out)\n\t\tmustRand(nonce)\n\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}\n',
+     'func (o *Obfuscator) wrap(out, pkt []byte) {\n\tnonce := out[prefixLen : prefixLen+nonceLen]\n\tbody := out[prefixLen+nonceLen:]\n\tswitch o.Mode() {\n\tcase ModeTLS:\n\t\trecord(out)\n\t\tmustRand(nonce)\n\tcase ModeQUIC:\n\t\t// RFC 9000 QUIC 1-RTT Short Header: Header Form=0, Fixed Bit=1,\n\t\t// remaining 6 bits protected/random, followed by a 4-byte DCID.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t\tout[0] = 0x40 | (out[0] & 0x3F)\n\t\tif len(pkt) >= 4 && (pkt[0]|pkt[1]|pkt[2]|pkt[3]) != 0 {\n\t\t\tout[1] = pkt[0] ^ o.cidMask[0]\n\t\t\tout[2] = pkt[1] ^ o.cidMask[1]\n\t\t\tout[3] = pkt[2] ^ o.cidMask[2]\n\t\t\tout[4] = pkt[3] ^ o.cidMask[3]\n\t\t}\n\tcase ModeDTLS:\n\t\t// DTLS 1.2 Application Data magic + version + epoch 1.\n\t\tout[0], out[1], out[2], out[3], out[4] = 0x17, 0xfe, 0xfd, 0x00, 0x01\n\t\tmustRand(nonce)\n\tdefault:\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}\n'),
 ])
 
 patch('relay/config.go', [
-    ('\tif c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" {\n\t\treturn fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)\n\t}\n',
-     '\tif c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" && c.ObfsPrefix != "quic" && c.ObfsPrefix != "dtls" {\n\t\treturn fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)\n\t}\n'),
+    ('\tif c.Paths < 0 || c.Paths > crypto.MaxPaths {\n\t\treturn fmt.Errorf("relay config: paths %d out of range 1..%d", c.Paths, crypto.MaxPaths)\n\t}\n\tif c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" {\n\t\treturn fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)\n\t}\n\tswitch c.Look {\n',
+     '\tif c.Paths < 0 || c.Paths > crypto.MaxPaths {\n\t\treturn fmt.Errorf("relay config: paths %d out of range 1..%d", c.Paths, crypto.MaxPaths)\n\t}\n\tif c.ObfsPrefix != "" && c.ObfsPrefix != "none" && c.ObfsPrefix != "tls" && c.ObfsPrefix != "quic" && c.ObfsPrefix != "dtls" {\n\t\treturn fmt.Errorf("relay config: invalid obfs prefix %q", c.ObfsPrefix)\n\t}\n\tswitch c.Look {\n'),
 ])
 
 patch('relay/obfswire.go', [
-    ('// obfsMode maps Config.ObfsPrefix to an obfs.Mode.\nfunc (c Config) obfsMode() obfs.Mode {\n\tif c.ObfsPrefix == "tls" {\n\t\treturn obfs.ModeTLS\n\t}\n\treturn obfs.ModePlain\n}\n',
-     '// obfsMode maps Config.ObfsPrefix to an obfs.Mode.\nfunc (c Config) obfsMode() obfs.Mode {\n\tswitch c.ObfsPrefix {\n\tcase "tls":\n\t\treturn obfs.ModeTLS\n\tcase "quic":\n\t\treturn obfs.ModeQUIC\n\tcase "dtls":\n\t\treturn obfs.ModeDTLS\n\tdefault:\n\t\treturn obfs.ModePlain\n\t}\n}\n'),
-])
-
-patch('relay/relay.go', [
-    ('\tObfs       bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)\n\tObfsPrefix string        // obfs prefix: "" / "none" (random) or "tls" (each datagram begins like a TLS record)\n',
-     '\tObfs          bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)\n\tObfsPrefix    string        // obfs prefix: "" / "none" (random), "tls", "quic", or "dtls"\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n'),
-    ('\twithout  crypto.Caps                               // tests: what this end does not announce, as an older one\n',
-     '\tDisablePQ bool                                      // do not announce the post-quantum exchange (crypto.CapPQ)\n\tWithout   crypto.Caps                               // do not announce these capabilities (for interop/compatibility tests)\n\twithout   crypto.Caps                               // tests: what this end does not announce, as an older one\n'),
+    ('// the wire. In places a TCP flow is blocked whose first data looks random, and not one that begins\n// as TLS; over UDP nothing begins as a TLS record does.\nfunc (c Config) obfsMode() obfs.Mode {\n\tif c.ObfsPrefix == "tls" || c.ObfsPrefix == "" && c.Transport == "faketcp" {\n\t\treturn obfs.ModeTLS\n\t}\n\treturn obfs.ModePlain\n}\n\n// newObf builds the Obfuscator an initiator OWNS across re-handshakes, so an\n',
+     '// the wire. In places a TCP flow is blocked whose first data looks random, and not one that begins\n// as TLS; over UDP nothing begins as a TLS record does.\nfunc (c Config) obfsMode() obfs.Mode {\n\tswitch c.ObfsPrefix {\n\tcase "tls":\n\t\treturn obfs.ModeTLS\n\tcase "quic":\n\t\treturn obfs.ModeQUIC\n\tcase "dtls":\n\t\treturn obfs.ModeDTLS\n\tcase "":\n\t\tif c.Transport == "faketcp" {\n\t\t\treturn obfs.ModeTLS\n\t\t}\n\t\treturn obfs.ModePlain\n\tdefault:\n\t\treturn obfs.ModePlain\n\t}\n}\n\n// newObf builds the Obfuscator an initiator OWNS across re-handshakes, so an\n'),
 ])
 
 patch('relay/pq.go', [
-    ('// announced is caps as this configuration announces them: tests take parts out.\nfunc (c Config) announced(caps crypto.Caps) crypto.Caps {\n\tif c.bare {\n\t\tcaps |= crypto.CapCarry\n\t}\n\tif c.relays {\n\t\tcaps |= crypto.CapHops\n\t}\n\treturn caps &^ c.without\n}\n\n// newInitiator is a handshake initiator announcing what this configuration does.\nfunc (c Config) newInitiator() (*crypto.Initiator, error) {\n\ti, err := crypto.NewInitiator(c.PSK)\n\tif err == nil && (c.without != 0 || c.bare) {\n\t\ti.Announce(c.announced(crypto.Capabilities))\n\t}\n\treturn i, err\n}\n',
-     '// announced is caps as this configuration announces them: tests take parts out.\nfunc (c Config) announced(caps crypto.Caps) crypto.Caps {\n\tif c.bare {\n\t\tcaps |= crypto.CapCarry\n\t}\n\tif c.relays {\n\t\tcaps |= crypto.CapHops\n\t}\n\twithout := c.without | c.Without\n\tif c.DisablePQ {\n\t\twithout |= crypto.CapPQ\n\t}\n\treturn caps &^ without\n}\n\n// newInitiator is a handshake initiator announcing what this configuration does.\nfunc (c Config) newInitiator() (*crypto.Initiator, error) {\n\ti, err := crypto.NewInitiator(c.PSK)\n\tif err == nil && (c.without != 0 || c.Without != 0 || c.DisablePQ || c.bare) {\n\t\ti.Announce(c.announced(crypto.Capabilities))\n\t}\n\treturn i, err\n}\n'),
+    ('\treturn nil\n}\n\n// announced is caps as this configuration announces them: tests take parts out.\nfunc (c Config) announced(caps crypto.Caps) crypto.Caps {\n\tif c.bare {\n',
+     '\treturn nil\n}\n\n// withoutMask combines the internal test mask with exported compatibility flags.\nfunc (c Config) withoutMask() crypto.Caps {\n\twithout := c.without | c.Without\n\tif c.DisablePQ {\n\t\twithout |= crypto.CapPQ\n\t}\n\treturn without\n}\n\n// announced is caps as this configuration announces them: tests take parts out.\nfunc (c Config) announced(caps crypto.Caps) crypto.Caps {\n\tif c.bare {\n'),
+    ('\tif c.FEC.Enabled {\n\t\tcaps |= crypto.CapAlong\n\t}\n\treturn caps &^ c.without\n}\n\n// newInitiator is a handshake initiator announcing what this configuration does.\n',
+     '\tif c.FEC.Enabled {\n\t\tcaps |= crypto.CapAlong\n\t}\n\treturn caps &^ c.withoutMask()\n}\n\n// newInitiator is a handshake initiator announcing what this configuration does.\n'),
+    ('\tif err == nil {\n\t\ti.Announce(c.announced(crypto.Capabilities))\n\t}\n\tif err == nil && c.without&(crypto.CapPQ|crypto.Cap312) == 0 {\n\t\terr = i.InPieces()\n\t}\n\treturn i, err\n}\n',
+     '\tif err == nil {\n\t\ti.Announce(c.announced(crypto.Capabilities))\n\t}\n\tif err == nil && c.withoutMask()&(crypto.CapPQ|crypto.Cap312) == 0 {\n\t\terr = i.InPieces()\n\t}\n\treturn i, err\n}\n\n// newStreamInitiator is a single-message handshake initiator for reliable TCP/TLS\n// stream transports (stream.go). It deliberately omits InPieces() so StreamClient\n// sends a single Init datagram and upgrades PQ via upgradeLink, staying 100%\n// compatible with v312/v313 StreamServer and native mobile StreamClient builds.\nfunc (c Config) newStreamInitiator() (*crypto.Initiator, error) {\n\ti, err := crypto.NewInitiator(c.PSK)\n\tif err == nil {\n\t\ti.Announce(c.announced(crypto.Capabilities))\n\t}\n\treturn i, err\n}\n'),
+])
+
+patch('relay/relay.go', [
+    ('\tServers    func(netip.Addr) bool\n\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs       bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)\n\tObfsPrefix string        // what a datagram begins with under Obfs: "none", nothing that is known; "tls", as a TLS record does; "", what suits the wire (obfsMode)\n\t// Look (Client) is how the wire looks to someone watching it. "": as Obfs\n\t// says. "quic": a session opens as a browser\'s QUIC handshake and every\n\t// packet after is a QUIC short-header packet, in the obfuscation\'s place.\n',
+     '\tServers    func(netip.Addr) bool\n\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs          bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)\n\tObfsPrefix    string        // what a datagram begins with under Obfs: "", "none", "tls", "quic", or "dtls" (obfsMode)\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look (Client) is how the wire looks to someone watching it. "": as Obfs\n\t// says. "quic": a session opens as a browser\'s QUIC handshake and every\n\t// packet after is a QUIC short-header packet, in the obfuscation\'s place.\n'),
+    ("\toneKey   bool                                           // the look's hello is one for a server that takes no browser's (Hellos)\n\tgone     func(*link.Link)                               // told that a server does not have the session any more\n\tback     func()                                         // told that a flow has come back\n\twithout  crypto.Caps                                    // tests: what this end does not announce, as an older one\n\tjudgeOn  int                                            // tests: packets a path is judged on (link.JudgeOn); 0 for the link's own\n\tmtu      int                                            // how long a packet may be on the way to the server; 0: nobody says (routeMTU)\n\twayOutOf func(server *net.UDPAddr) (net.IP, int, error) // tests: wayOut\n",
+     "\toneKey   bool                                           // the look's hello is one for a server that takes no browser's (Hellos)\n\tgone     func(*link.Link)                               // told that a server does not have the session any more\n\tback     func()                                         // told that a flow has come back\n\tDisablePQ bool                                           // do not announce the post-quantum exchange (crypto.CapPQ)\n\tWithout   crypto.Caps                                    // do not announce these capabilities (for interop/compatibility tests)\n\twithout   crypto.Caps                                    // tests: what this end does not announce, as an older one\n\tjudgeOn  int                                            // tests: packets a path is judged on (link.JudgeOn); 0 for the link's own\n\tmtu      int                                            // how long a packet may be on the way to the server; 0: nobody says (routeMTU)\n\twayOutOf func(server *net.UDPAddr) (net.IP, int, error) // tests: wayOut\n"),
+])
+
+patch('relay/hub.go', [
+    ('}\n\n// newMultiTunServerHub builds a multi-client UDP server bound to an existing hub\n// whose reader is driven externally (the dual UDP+TCP orchestrator).\nfunc newMultiTunServerHub(conn packetWire, hub *tunHub, cfg Config) *Server {\n\thub.own = cfg.Inner\n\ts := NewServer(conn, nil, cfg)\n\ts.hub = hub\n\ts.hubExternal = true\n\thub.node = cfg.Mesh\n\tup := &hubUpstream{h: hub}\n\ts.newUpstream = func(context.Context, uint32) (upConn, error) { return up, nil }\n\treturn s\n',
+     '}\n\n// newMultiTunServerHub builds a multi-client UDP server bound to an existing hub\n// whose reader is driven externally (the dual UDP+TCP / triple orchestrator).\nfunc newMultiTunServerHub(conn packetWire, hub *tunHub, cfg Config) *Server {\n\tif len(cfg.Inner) > 0 {\n\t\thub.own = cfg.Inner\n\t}\n\ts := NewServer(conn, nil, cfg)\n\ts.hub = hub\n\ts.hubExternal = true\n\tif cfg.Mesh != nil {\n\t\thub.node = cfg.Mesh\n\t}\n\tup := &hubUpstream{h: hub}\n\ts.newUpstream = func(context.Context, uint32) (upConn, error) { return up, nil }\n\treturn s\n'),
 ])
 
 patch('relay/users.go', [
-    ('type Users struct {\n\tmu      sync.Mutex\n\tservers []*Server\n}\n\n// NewUsers is a control for the servers made with it in Config.Users.\nfunc NewUsers() *Users { return &Users{} }\n\nfunc (u *Users) add(s *Server) {\n\tu.mu.Lock()\n\tu.servers = append(u.servers, s)\n\tu.mu.Unlock()\n}\n',
-     'type Users struct {\n\tmu      sync.Mutex\n\tservers []peerServer\n}\n\n// peerServer is a server that tells its clients by their keys.\ntype peerServer interface {\n\tring() *keyring\n\tconfig() Config\n\tcloseRemoved() int                                      // closes what the keys removed had open; the sessions closed\n\tliveBytes(sk *serverKey) (in, out uint64, sessions int) // of its open sessions under sk\n\tflowsOf(add func(FlowStat))\n}\n\n// NewUsers is a control for the servers made with it in Config.Users.\nfunc NewUsers() *Users { return &Users{} }\n\nfunc (u *Users) add(s peerServer) {\n\tu.mu.Lock()\n\tu.servers = append(u.servers, s)\n\tu.mu.Unlock()\n}\n'),
-    ('\tcfg := u.servers[0].cfg\n\tcfg.Peers = peers\n\tif len(cfg.PSK) == 0 && len(peers) == 0 {\n\t\treturn res, errors.New("relay: no shared password and no clients: nobody would be served")\n\t}\n\tif err := cfg.validatePeers(); err != nil {\n\t\treturn res, err\n\t}\n\tadded, removed := map[string][]*serverKey{}, map[string][]*serverKey{}\n\tfor _, s := range u.servers {\n\t\ta, r := s.keys.update(s.cfg, peers)\n\t\tres.SessionsClosed += s.closeRemoved()\n',
-     '\tcfg := u.servers[0].config()\n\tcfg.Peers = peers\n\tif len(cfg.PSK) == 0 && len(peers) == 0 {\n\t\treturn res, errors.New("relay: no shared password and no clients: nobody would be served")\n\t}\n\tif err := cfg.validatePeers(); err != nil {\n\t\treturn res, err\n\t}\n\tadded, removed := map[string][]*serverKey{}, map[string][]*serverKey{}\n\tfor _, s := range u.servers {\n\t\ta, r := s.ring().update(s.config(), peers)\n\t\tres.SessionsClosed += s.closeRemoved()\n'),
-    ('\tfor _, s := range u.servers {\n\t\tfor _, sk := range s.keys.list() {\n\t\t\tif sk.removed.Load() {\n',
-     '\tfor _, s := range u.servers {\n\t\tfor _, sk := range s.ring().list() {\n\t\t\tif sk.removed.Load() {\n'),
-    ('// ---- Server ----\n\n// closeRemoved closes the sessions of keys removed, and their streams.\n',
-     '// ---- Server ----\n\nfunc (s *Server) ring() *keyring { return s.keys }\nfunc (s *Server) config() Config { return s.cfg }\n\n// closeRemoved closes the sessions of keys removed, and their streams.\n'),
+    ('// the shared key, when there is one, is the client "".\ntype Users struct {\n\tmu      sync.Mutex\n\tservers []*Server\n\tpeers   []Peer // as last reloaded; nil: those the servers were made with\n\tnodes   []Peer // the keys of the network\'s nodes (Mesh)\n}\n\n// NewUsers is a control for the servers made with it in Config.Users.\nfunc NewUsers() *Users { return &Users{} }\n\nfunc (u *Users) add(s *Server) {\n\tu.mu.Lock()\n\tu.servers = append(u.servers, s)\n\tu.mu.Unlock()\n',
+     '// the shared key, when there is one, is the client "".\ntype Users struct {\n\tmu      sync.Mutex\n\tservers []peerServer\n\tpeers   []Peer // as last reloaded; nil: those the servers were made with\n\tnodes   []Peer // the keys of the network\'s nodes (Mesh)\n}\n\n// peerServer is a server that tells its clients by their keys.\ntype peerServer interface {\n\tring() *keyring\n\tconfig() Config\n\tcloseRemoved() int                                      // closes what the keys removed had open; the sessions closed\n\tliveBytes(sk *serverKey) (in, out uint64, sessions int) // of its open sessions under sk\n\tflowsOf(add func(FlowStat))\n}\n\n// NewUsers is a control for the servers made with it in Config.Users.\nfunc NewUsers() *Users { return &Users{} }\n\nfunc (u *Users) add(s peerServer) {\n\tu.mu.Lock()\n\tu.servers = append(u.servers, s)\n\tu.mu.Unlock()\n'),
+    ('func (u *Users) Reload(peers []Peer) (Reloaded, error) {\n\tu.mu.Lock()\n\tdefer u.mu.Unlock()\n\tif len(u.servers) > 0 && len(u.servers[0].cfg.PSK) == 0 && len(peers) == 0 {\n\t\treturn Reloaded{}, errors.New("relay: no shared password and no clients: nobody would be served")\n\t}\n\tres, err := u.takeLocked(peers, u.nodes)\n',
+     'func (u *Users) Reload(peers []Peer) (Reloaded, error) {\n\tu.mu.Lock()\n\tdefer u.mu.Unlock()\n\tif len(u.servers) > 0 && len(u.servers[0].config().PSK) == 0 && len(peers) == 0 {\n\t\treturn Reloaded{}, errors.New("relay: no shared password and no clients: nobody would be served")\n\t}\n\tres, err := u.takeLocked(peers, u.nodes)\n'),
+    ('\tdefer u.mu.Unlock()\n\tpeers := u.peers\n\tif peers == nil && len(u.servers) > 0 {\n\t\tpeers = u.servers[0].cfg.Peers\n\t}\n\t_, err := u.takeLocked(peers, nodes)\n\tif err == nil {\n',
+     '\tdefer u.mu.Unlock()\n\tpeers := u.peers\n\tif peers == nil && len(u.servers) > 0 {\n\t\tpeers = u.servers[0].config().Peers\n\t}\n\t_, err := u.takeLocked(peers, nodes)\n\tif err == nil {\n'),
+    ('\t\treturn res, errors.New("relay: no server to reload")\n\t}\n\tpeers := append(slices.Clone(clients), nodes...)\n\tcfg := u.servers[0].cfg\n\tcfg.Peers = peers\n\tif err := cfg.validatePeers(); err != nil {\n\t\treturn res, err\n\t}\n\tadded, removed := map[string][]*serverKey{}, map[string][]*serverKey{}\n\tfor _, s := range u.servers {\n\t\ta, r := s.keys.update(s.cfg, peers)\n\t\tres.SessionsClosed += s.closeRemoved()\n\t\tfor _, sk := range a {\n\t\t\tadded[sk.name] = append(added[sk.name], sk)\n',
+     '\t\treturn res, errors.New("relay: no server to reload")\n\t}\n\tpeers := append(slices.Clone(clients), nodes...)\n\tcfg := u.servers[0].config()\n\tcfg.Peers = peers\n\tif err := cfg.validatePeers(); err != nil {\n\t\treturn res, err\n\t}\n\tadded, removed := map[string][]*serverKey{}, map[string][]*serverKey{}\n\tfor _, s := range u.servers {\n\t\ta, r := s.ring().update(s.config(), peers)\n\t\tres.SessionsClosed += s.closeRemoved()\n\t\tfor _, sk := range a {\n\t\t\tadded[sk.name] = append(added[sk.name], sk)\n'),
+    ('\tdefer u.mu.Unlock()\n\tby := map[string]*UserStat{}\n\tfor _, s := range u.servers {\n\t\tfor _, sk := range s.keys.list() {\n\t\t\tif sk.removed.Load() {\n\t\t\t\tcontinue\n\t\t\t}\n',
+     '\tdefer u.mu.Unlock()\n\tby := map[string]*UserStat{}\n\tfor _, s := range u.servers {\n\t\tfor _, sk := range s.ring().list() {\n\t\t\tif sk.removed.Load() {\n\t\t\t\tcontinue\n\t\t\t}\n'),
+    ('}\n\n// ---- Server ----\n\n// closeRemoved closes the sessions of keys removed, and their streams.\nfunc (s *Server) closeRemoved() int {\n',
+     '}\n\n// ---- Server ----\n\nfunc (s *Server) ring() *keyring { return s.keys }\nfunc (s *Server) config() Config { return s.cfg }\n\n// closeRemoved closes the sessions of keys removed, and their streams.\nfunc (s *Server) closeRemoved() int {\n'),
 ])
 
-patch('cmd/tsubasa-tun/main.go', [
-    ('\t"bytes"\n\t"context"\n\t"errors"\n\t"flag"\n\t"fmt"\n\t"log"\n\t"net"\n\t"net/netip"\n\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strings"\n\t"syscall"\n\t"time"\n\n\t"github.com/AFK-in-RL/tsubasa/conf"\n\t"github.com/AFK-in-RL/tsubasa/crypto"\n\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n',
-     '\t"bytes"\n\t"context"\n\t"crypto/tls"\n\t"errors"\n\t"flag"\n\t"fmt"\n\t"log"\n\t"net"\n\t"net/netip"\n\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strconv"\n\t"strings"\n\t"syscall"\n\t"time"\n\n\t"github.com/AFK-in-RL/tsubasa/conf"\n\t"github.com/AFK-in-RL/tsubasa/crypto"\n\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/streamconn"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n'),
-    ('\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls (the peer decodes either, so it need NOT match)")\n',
-     '\tobfsPrefix := flag.String("obfs-prefix", "none", "obfs prefix for this node\'s egress: none|tls|quic|dtls (the peer decodes any, so it need NOT match)")\n'),
-    ('\tcarryPassword := flag.String("carry-password", "", "server: the password of the chain\'s last hop (prefer TSUBASA_CARRY_PASSWORD). The chain\'s, and none of the server\'s own: a relay that held one of those could answer the server\'s clients in its place")\n',
-     '\tcarryPassword := flag.String("carry-password", "", "server: the password of the chain\'s last hop (prefer TSUBASA_CARRY_PASSWORD). The chain\'s, and none of the server\'s own: a relay that held one of those could answer the server\'s clients in its place")\n\ttcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback for iOS/Android, sharing one TUN (implies -multi)")\n\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP or Chrome TLS 1.3 mimicry with -look)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\tfaketcpListen := flag.String("faketcp-listen", "", "server: also accept fake-TCP flows here (e.g. :443 or :15400-15463), sharing one TUN with UDP and optional -tcp-listen (implies -multi; must not overlap -tcp-listen port)")\n'),
-    ('\tif err := validateTransportFlags(*mode, *transport); err != nil {\n\t\tlog.Fatal("tsubasa-tun: " + err.Error())\n\t}\n',
-     '\tif err := validateTransportFlags(*mode, *transport, *listen, *tcpListen); err != nil {\n\t\tlog.Fatal("tsubasa-tun: " + err.Error())\n\t}\n\tif err := validateFakeTCPListenFlags(*mode, *transport, *tcpListen, *faketcpListen); err != nil {\n\t\tlog.Fatal("tsubasa-tun: " + err.Error())\n\t}\n\tif *mode == "server" && (*tcpCert != "") != (*tcpKey != "") {\n\t\tlog.Fatal("tsubasa-tun: -tcp-cert and -tcp-key must be set together")\n\t}\n'),
-    ('\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n',
-     '\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tcfg.TCPMasquerade = *tcpMasquerade\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n'),
-    ('\tif err := cfg.Validate(); err != nil {\n\t\tlog.Fatalf("tsubasa-tun: %v", err)\n\t}\n',
-     '\tif err := cfg.Validate(); err != nil {\n\t\tlog.Fatalf("tsubasa-tun: %v", err)\n\t}\n\tif *mode == "server" && *faketcpListen != "" {\n\t\tftCfg := cfg\n\t\tftCfg.Transport = "faketcp"\n\t\tif err := ftCfg.Validate(); err != nil {\n\t\t\tlog.Fatalf("tsubasa-tun: -faketcp-listen: %v", err)\n\t\t}\n\t}\n'),
-    ('\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway,\n\t\t\ttunSubnet: tunSubnet, multi: *multi,\n\t\t})\n',
-     '\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway,\n\t\t\ttunSubnet: tunSubnet, multi: *multi, tcpListen: *tcpListen,\n\t\t\ttcpCert: *tcpCert, tcpKey: *tcpKey, faketcpListen: *faketcpListen,\n\t\t})\n'),
-    ('type tunServerOptions struct {\n\tlisten, transport, tunSubnet string\n\tidle                         time.Duration\n\tgateway, multi               bool\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n\tcfg.Idle = opts.idle\n\tif opts.gateway {\n\t\trevert, err := netcfg.SetupGateway(opts.tunSubnet)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("gateway setup: %w", err)\n\t\t}\n\t\tdefer revert() // runs before main reports any later listener/runtime error\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tconn, err := relay.ListenWire(opts.listen, opts.transport, false)\n\tif err != nil {\n\t\treturn fmt.Errorf("listen (%s): %w", opts.transport, err)\n\t}\n\tdefer conn.Close()\n\tnewServer := relay.NewTunServer\n\tif opts.multi || opts.transport == "auto" { // auto has always taken several\n\t\tnewServer = relay.NewMultiTunServer\n\t}\n\tsrv := newServer(conn, dev, cfg)\n\tlog.Printf("tsubasa-tun server [%s]: %s <- wire | %s -> kernel | gateway=%v multi=%v", opts.transport, conn.LocalAddr(), dev.Name(), opts.gateway, opts.multi)\n\treturn srv.Run(ctx)\n}\n\nfunc validateTransportFlags(mode, transport string) error {\n\tif mode != "client" && mode != "server" {\n\t\treturn fmt.Errorf("-mode must be client or server")\n\t}\n\tswitch transport {\n\tcase "udp", "faketcp", "auto":\n\tdefault:\n\t\treturn fmt.Errorf("invalid -transport %q (want udp, faketcp, or auto)", transport)\n\t}\n\treturn nil\n}\n',
-     'type tunServerOptions struct {\n\tlisten, transport, tunSubnet string\n\tidle                         time.Duration\n\tgateway, multi               bool\n\ttcpListen, tcpCert, tcpKey   string\n\tfaketcpListen                string\n}\n\nfunc listenTCPStream(addr, certFile, keyFile string) (net.Listener, error) {\n\tif certFile != "" {\n\t\ttlsConf, err := streamconn.ServerTLSConfigFiles(certFile, keyFile)\n\t\tif err != nil {\n\t\t\treturn nil, fmt.Errorf("TCP TLS: %w", err)\n\t\t}\n\t\treturn tls.Listen("tcp", addr, tlsConf)\n\t}\n\treturn net.Listen("tcp", addr)\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n\tcfg.Idle = opts.idle\n\tif opts.gateway {\n\t\trevert, err := netcfg.SetupGateway(opts.tunSubnet)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("gateway setup: %w", err)\n\t\t}\n\t\tdefer revert() // runs before main reports any later listener/runtime error\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.faketcpListen != "" || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tif opts.tcpListen != "" {\n\t\ttcpLn, err := listenTCPStream(opts.tcpListen, opts.tcpCert, opts.tcpKey)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("TCP listen: %w", err)\n\t\t}\n\t\tdefer tcpLn.Close()\n\t\tstrCfg := cfg\n\t\tif opts.tcpCert != "" {\n\t\t\tstrCfg.Look = ""\n\t\t}\n\t\tif opts.faketcpListen != "" {\n\t\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t\t}\n\t\t\tdefer udpConn.Close()\n\t\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t\t}\n\t\t\tdefer ftConn.Close()\n\t\t\tlog.Printf("tsubasa-tun triple server: UDP %s + TCP %s (tls=%v masquerade=%q) + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\t\treturn relay.RunTripleTunServer(ctx, udpConn, tcpLn, ftConn, dev, cfg, strCfg)\n\t\t}\n\t\twire, err := relay.ListenWire(opts.listen, opts.transport, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("listen (%s): %w", opts.transport, err)\n\t\t}\n\t\tdefer wire.Close()\n\t\tlog.Printf("tsubasa-tun dual server [%s]: %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n\t\t\topts.transport, wire.LocalAddr(), opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServer(ctx, wire, tcpLn, dev, cfg, strCfg)\n\t}\n\tif opts.faketcpListen != "" {\n\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t}\n\t\tdefer udpConn.Close()\n\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t}\n\t\tdefer ftConn.Close()\n\t\twire := relay.JoinFakeTCP(udpConn, ftConn)\n\t\tsrv := relay.NewMultiTunServer(wire, dev, cfg)\n\t\tlog.Printf("tsubasa-tun server [udp+faketcp]: UDP %s + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\treturn srv.Run(ctx)\n\t}\n\tconn, err := relay.ListenWire(opts.listen, opts.transport, false)\n\tif err != nil {\n\t\treturn fmt.Errorf("listen (%s): %w", opts.transport, err)\n\t}\n\tdefer conn.Close()\n\tnewServer := relay.NewTunServer\n\tif opts.multi || opts.transport == "auto" {\n\t\tnewServer = relay.NewMultiTunServer\n\t}\n\tsrv := newServer(conn, dev, cfg)\n\tlog.Printf("tsubasa-tun server [%s]: %s <- wire | %s -> kernel | gateway=%v multi=%v", opts.transport, conn.LocalAddr(), dev.Name(), opts.gateway, opts.multi)\n\treturn srv.Run(ctx)\n}\n\nfunc validateTransportFlags(mode, transport, listen, tcpListen string) error {\n\tif mode != "client" && mode != "server" {\n\t\treturn fmt.Errorf("-mode must be client or server")\n\t}\n\tswitch transport {\n\tcase "udp", "faketcp", "auto":\n\tdefault:\n\t\treturn fmt.Errorf("invalid -transport %q (want udp, faketcp, or auto)", transport)\n\t}\n\tif mode == "server" && tcpListen != "" && (transport == "auto" || transport == "faketcp") {\n\t\tlo, hi, err := parsePortRange(listen, "-listen")\n\t\tif err == nil {\n\t\t\tif _, tcpPortStr, serr := net.SplitHostPort(tcpListen); serr == nil {\n\t\t\t\tif tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= lo && tcpPort <= hi {\n\t\t\t\t\treturn fmt.Errorf("-tcp-listen %q overlaps -listen %q under -transport %s (fake-TCP and TCP/TLS stream listener must use distinct TCP ports)", tcpListen, listen, transport)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc parsePortRange(addr, flagName string) (first, last int, err error) {\n\thost, ports, err := net.SplitHostPort(addr)\n\tif err != nil {\n\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %w", flagName, addr, err)\n\t}\n\tif host != "" {\n\t\tif _, perr := netip.ParseAddr(host); perr != nil {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %w", flagName, addr, perr)\n\t\t}\n\t}\n\tif a, b, ranged := strings.Cut(ports, "-"); ranged {\n\t\tfirst, err1 := strconv.Atoi(a)\n\t\tlast, err2 := strconv.Atoi(b)\n\t\tif err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: port range must be FIRST-LAST within 1..65535", flagName, addr)\n\t\t}\n\t\tif last-first+1 > 64 {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %d ports exceeds maximum of 64", flagName, addr, last-first+1)\n\t\t}\n\t\treturn first, last, nil\n\t}\n\tp, err := strconv.Atoi(ports)\n\tif err != nil || p < 1 || p > 65535 {\n\t\treturn 0, 0, fmt.Errorf("invalid %s %q: port must be in 1..65535", flagName, addr)\n\t}\n\treturn p, p, nil\n}\n\nfunc validateFakeTCPListenFlags(mode, transport, tcpListen, faketcpListen string) error {\n\tif mode != "server" || faketcpListen == "" {\n\t\treturn nil\n\t}\n\tif transport != "udp" {\n\t\treturn fmt.Errorf("-transport %s cannot be combined with -faketcp-listen (use -transport udp with -faketcp-listen, or omit -faketcp-listen for -transport %s)", transport, transport)\n\t}\n\tftFirst, ftLast, err := parsePortRange(faketcpListen, "-faketcp-listen")\n\tif err != nil {\n\t\treturn err\n\t}\n\tif tcpListen != "" {\n\t\t_, tcpPortStr, err := net.SplitHostPort(tcpListen)\n\t\tif err == nil {\n\t\t\tif tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= ftFirst && tcpPort <= ftLast {\n\t\t\t\treturn fmt.Errorf("-faketcp-listen %q overlaps -tcp-listen %q (fake-TCP raw sockets and RST-drop rules must use distinct TCP port(s))", faketcpListen, tcpListen)\n\t\t\t}\n\t\t}\n\t}\n\treturn nil\n}\n'),
+patch('internal/update/update.go', [
+    ('\t"strconv"\n\t"strings"\n\t"time"\n)\n\n// from is where the releases are, those of a program under the name of what it is of.\nvar from = "https://github.com/AFK-in-RL/"\n\n// author is the public half of the key that releases are signed with, in base64.\nvar author = "7tXwC482GPdghpxmsA3+QikhSb1YNlTJG3cONZZF/pc="\n\nconst (\n\tmostOfList    = 64 << 10\n',
+     '\t"strconv"\n\t"strings"\n\t"time"\n\n\t"github.com/AFK-in-RL/tsubasa/version"\n)\n\n// from is where the releases are, those of a program under the name of what it is of.\n// Blank in custom Yamabiko fork builds so upstream AFK-in-RL/tsubasa binaries cannot\n// overwrite the custom TCP/TLS & Fake-TCP overlays; override via -ldflags for\n// self-hosted Yamabiko-signed releases.\nvar from = ""\n\n// author is the public half of the key that releases are signed with, in base64.\n// Blank in custom Yamabiko fork builds; override via -ldflags with a Yamabiko Ed25519 key.\nvar author = ""\n\n// Disabled reports whether self-update from remote releases is disabled in this build.\nfunc Disabled() bool { return from == "" || author == "" }\n\nfunc errDisabled() error {\n\treturn fmt.Errorf("custom fork build (%s): upstream AFK-in-RL/tsubasa -update is disabled to protect TCP/TLS & Fake-TCP overlays; upgrade with yamabiko-node-install.sh --upgrade", version.Version)\n}\n\nconst (\n\tmostOfList    = 64 << 10\n'),
+    ('\n// Newest is the number of a program\'s newest release.\nfunc Newest(ctx context.Context, program string) (string, error) {\n\tc := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}\n\tat := from + set(program) + "/releases/latest" // which leads on to that of the release\n\tq, err := http.NewRequestWithContext(ctx, http.MethodHead, at, nil)\n',
+     '\n// Newest is the number of a program\'s newest release.\nfunc Newest(ctx context.Context, program string) (string, error) {\n\tif Disabled() {\n\t\treturn "", errDisabled()\n\t}\n\tc := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}\n\tat := from + set(program) + "/releases/latest" // which leads on to that of the release\n\tq, err := http.NewRequestWithContext(ctx, http.MethodHead, at, nil)\n'),
+    ('\n// Get gets those files of a release of a program that are to take the place of these.\nfunc (f Files) Get(ctx context.Context, program, release string) (err error) {\n\tctx, cancel := context.WithTimeout(ctx, mostOfTime)\n\tdefer cancel()\n\tat := from + set(program) + "/releases/download/v" + release + "/"\n',
+     '\n// Get gets those files of a release of a program that are to take the place of these.\nfunc (f Files) Get(ctx context.Context, program, release string) (err error) {\n\tif Disabled() {\n\t\treturn errDisabled()\n\t}\n\tctx, cancel := context.WithTimeout(ctx, mostOfTime)\n\tdefer cancel()\n\tat := from + set(program) + "/releases/download/v" + release + "/"\n'),
+])
+
+patch('anew/anew.go', [
+    ('\t\tSay(w, v, nil)\n\t})\n\tmux.HandleFunc("GET /v1/update", func(w http.ResponseWriter, q *http.Request) {\n\t\trelease, err := update.Newest(q.Context(), r.program)\n\t\tSay(w, map[string]any{"release": release, "newer": update.Newer(release, version.Version)}, err)\n\t})\n',
+     '\t\tSay(w, v, nil)\n\t})\n\tmux.HandleFunc("GET /v1/update", func(w http.ResponseWriter, q *http.Request) {\n\t\tif update.Disabled() {\n\t\t\tSay(w, map[string]any{"release": "", "newer": false, "custom_build": true}, nil)\n\t\t\treturn\n\t\t}\n\t\trelease, err := update.Newest(q.Context(), r.program)\n\t\tSay(w, map[string]any{"release": release, "newer": update.Newer(release, version.Version)}, err)\n\t})\n'),
 ])
 
 patch('cmd/tsubasa-tun/modeflags.go', [
-    ('var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}\n\n\t// Flags of the TCP channel that releases before 312 had: passed over, and the log says so.\n\tretiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}\n)\n',
-     'var (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "faketcp-listen", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "link"}\n\n\tretiredFlags []string\n)\n'),
+    ('// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}\n\n\t// Flags of the TCP channel that releases before 312 had: passed over, and the log says so.\n\tretiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}\n)\n\n// wrongModeFlags lists a warning for each flag set (on the command line or by\n',
+     '// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "faketcp-listen", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}\n\n\tretiredFlags []string\n)\n\n// wrongModeFlags lists a warning for each flag set (on the command line or by\n'),
 ])
 
-print("Yamabiko 312.25-yamabiko (pure upstream v312.25 + triple-stack overlay) patches applied cleanly.")
+patch('cmd/tsubasa-tun/main.go', [
+    ('import (\n\t"bytes"\n\t"context"\n\t"encoding/gob"\n\t"errors"\n\t"flag"\n',
+     'import (\n\t"bytes"\n\t"context"\n\t"crypto/tls"\n\t"encoding/gob"\n\t"errors"\n\t"flag"\n'),
+    ('\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strings"\n\t"sync/atomic"\n\t"syscall"\n',
+     '\t"os"\n\t"os/signal"\n\t"runtime/debug"\n\t"strconv"\n\t"strings"\n\t"sync/atomic"\n\t"syscall"\n'),
+    ('\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n)\n',
+     '\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/streamconn"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n)\n'),
+    ('\tlook := flag.String("look", "", "client: how the wire looks to someone watching it: empty, as -obfs says; quic, a session opens as a browser\'s QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation\'s place. The handshake\'s datagrams are 1250 bytes, so the path must carry those. A server older than 312.25 has to be given it too. Server: only what -link prints for its clients; it answers each in whatever look the client has")\n\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the name of the site the handshake asks for: one that serves HTTP/3, and that someone here might plausibly ask the server\'s address for. A server with no -look-site carries strangers there")\n\tlookSite := flag.String("look-site", "", "server: "+"the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients\' looks ask for (-look-name, look-name in yamabiko), once one has, at port 443")\n\tobfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record\'s header under TCP headers. The other end reads either")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least, streams on all that add something. 1 = one path")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n\treorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")\n',
+     '\tlook := flag.String("look", "", "client: how the wire looks to someone watching it: empty, as -obfs says; quic, a session opens as a browser\'s QUIC handshake and every packet after is a QUIC short-header packet, in the obfuscation\'s place. The handshake\'s datagrams are 1250 bytes, so the path must carry those. A server older than 312.25 has to be given it too. Server: only what -link prints for its clients; it answers each in whatever look the client has")\n\tlookName := flag.String("look-name", "", "client: "+"with -look quic: the name of the site the handshake asks for: one that serves HTTP/3, and that someone here might plausibly ask the server\'s address for. A server with no -look-site carries strangers there")\n\tlookSite := flag.String("look-site", "", "server: "+"the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients\' looks ask for (-look-name, look-name in yamabiko), once one has, at port 443")\n\tobfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, tls, quic, or dtls. Left out it is what suits the wire: nothing over UDP, and a TLS record\'s header under TCP headers. The other end reads any")\n\tpaths := flag.Int("paths", 1, "client: sockets to open to the server, each a path of the one session with a source port of its own. Routers send different source ports over different links, which lose differently: each end measures every path and sends on those that lose least, streams on all that add something. 1 = one path")\n\treorder := flag.Bool("reorder", true, "resequence the received inner stream so path reordering doesn\'t make the inner TCP false-retransmit (each end, for what it receives; in-order traffic is unaffected)")\n\treorderHold := flag.Duration("reorder-hold", 0, "how long the receiver waits for a missing datagram before giving it up and passing on what is held behind it (0 = the default, 40ms)")\n'),
+    ('\tclientToClient := flag.Bool("client-to-client", false, "server: clients reach each other through the server: a packet from one for another\'s inner address is handed to that client here, on any system and without -gateway. Off, such a packet is dropped and a stream to another client\'s address refused (implies -multi)")\n\tcarryListen := flag.String("carry-listen", "", "server: also take clients that come through a chain of relays which carries their sessions (a client\'s -via). The chain\'s last hop comes here as to a tsubasa-server, under -carry-password, and a client that came through it is a client like the others, under its own password (implies -multi). HOST:FIRST-LAST listens on a range of ports")\n\tcarryPassword := flag.String("carry-password", "", "server: the password of the chain\'s last hop (prefer TSUBASA_CARRY_PASSWORD). The chain\'s, and none of the server\'s own: a relay that held one of those could answer the server\'s clients in its place")\n\tvia := flag.String("via", "", "client: reach the server through a chain of relays that carries the session: the address(es) of the chain\'s first relay, comma-separated for failover, in place of -server. The session is with the server at the chain\'s end (its -carry-listen), under -password, and no relay reads it or passes for the client. What is set for the wire (-fec, -obfs, -look, -transport, -paths, -window, -cc) is then for the hop to the first relay, under -via-password")\n\tviaPassword := flag.String("via-password", "", "client: the password of the chain\'s first relay (prefer TSUBASA_VIA_PASSWORD)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n',
+     '\tclientToClient := flag.Bool("client-to-client", false, "server: clients reach each other through the server: a packet from one for another\'s inner address is handed to that client here, on any system and without -gateway. Off, such a packet is dropped and a stream to another client\'s address refused (implies -multi)")\n\tcarryListen := flag.String("carry-listen", "", "server: also take clients that come through a chain of relays which carries their sessions (a client\'s -via). The chain\'s last hop comes here as to a tsubasa-server, under -carry-password, and a client that came through it is a client like the others, under its own password (implies -multi). HOST:FIRST-LAST listens on a range of ports")\n\tcarryPassword := flag.String("carry-password", "", "server: the password of the chain\'s last hop (prefer TSUBASA_CARRY_PASSWORD). The chain\'s, and none of the server\'s own: a relay that held one of those could answer the server\'s clients in its place")\n\ttcpListen := flag.String("tcp-listen", "", "server: also accept the TCP/TLS stream transport here (e.g. :443) — the UDP-blocked fallback for iOS/Android, sharing one TUN (implies -multi)")\n\ttcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP or Chrome TLS 1.3 mimicry with -look)")\n\ttcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")\n\ttcpMasquerade := flag.String("tcp-masquerade", "", "server: reverse-proxy non-tsubasa TCP/TLS probes to this URL (e.g. https://news.ycombinator.com/)")\n\tfaketcpListen := flag.String("faketcp-listen", "", "server: also accept fake-TCP flows here (e.g. :443 or :15400-15463), sharing one TUN with UDP and optional -tcp-listen (implies -multi; must not overlap -tcp-listen port)")\n\tvia := flag.String("via", "", "client: reach the server through a chain of relays that carries the session: the address(es) of the chain\'s first relay, comma-separated for failover, in place of -server. The session is with the server at the chain\'s end (its -carry-listen), under -password, and no relay reads it or passes for the client. What is set for the wire (-fec, -obfs, -look, -transport, -paths, -window, -cc) is then for the hop to the first relay, under -via-password")\n\tviaPassword := flag.String("via-password", "", "client: the password of the chain\'s first relay (prefer TSUBASA_VIA_PASSWORD)")\n\troutes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; \'0.0.0.0/0\' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, \'::/0\' for all of it)")\n'),
+    ('\t\t}\n\t}\n\n\tif err := validateTransportFlags(*mode, *transport); err != nil {\n\t\tanew.Fatalf("tsubasa-tun: %v", err)\n\t}\n\tfor _, w := range wrongModeFlags(flag.CommandLine, *mode) {\n\t\tlog.Printf("tsubasa-tun: %s", w)\n',
+     '\t\t}\n\t}\n\n\tif err := validateTransportFlags(*mode, *transport, *listen, *tcpListen); err != nil {\n\t\tanew.Fatalf("tsubasa-tun: %v", err)\n\t}\n\tif err := validateFakeTCPListenFlags(*mode, *transport, *tcpListen, *faketcpListen); err != nil {\n\t\tanew.Fatalf("tsubasa-tun: %v", err)\n\t}\n\tif *mode == "server" && (*tcpCert != "") != (*tcpKey != "") {\n\t\tanew.Fatalf("tsubasa-tun: -tcp-cert and -tcp-key must be set together")\n\t}\n\tfor _, w := range wrongModeFlags(flag.CommandLine, *mode) {\n\t\tlog.Printf("tsubasa-tun: %s", w)\n'),
+    ('\t\tcfg.ClientToClient = *clientToClient\n\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tanew.Fatalf("tsubasa-tun: -max-rate: %v", err)\n\t\t}\n',
+     '\t\tcfg.ClientToClient = *clientToClient\n\t\tcfg.NoTailRepair = !*tailRepair\n\t\tcfg.LookTarget = *lookSite\n\t\tcfg.TCPMasquerade = *tcpMasquerade\n\t\tif cfg.MaxRate, err = relay.ParseRate(*maxRate); err != nil {\n\t\t\tanew.Fatalf("tsubasa-tun: -max-rate: %v", err)\n\t\t}\n'),
+    ('\t}\n\tif err := cfg.Validate(); err != nil {\n\t\tanew.Fatalf("tsubasa-tun: %v", err)\n\t}\n\t// A chain that carries sessions: its last hop, at a server; its first, at\n\t// a client.\n',
+     '\t}\n\tif err := cfg.Validate(); err != nil {\n\t\tanew.Fatalf("tsubasa-tun: %v", err)\n\t}\n\tif *mode == "server" && *faketcpListen != "" {\n\t\tftCfg := cfg\n\t\tftCfg.Transport = "faketcp"\n\t\tif err := ftCfg.Validate(); err != nil {\n\t\t\tanew.Fatalf("tsubasa-tun: -faketcp-listen: %v", err)\n\t\t}\n\t}\n\t// A chain that carries sessions: its last hop, at a server; its first, at\n\t// a client.\n'),
+    ('\t\tif *carryListen != "" {\n\t\t\tif err := relay.CanListen(*carryListen); err != nil {\n\t\t\t\tanew.Fatalf("tsubasa-tun: -carry-listen: %v", err)\n\t\t\t}\n\t\t}\n\t\tif *controlAddr != "" {\n',
+     '\t\tif *carryListen != "" {\n\t\t\tif err := relay.CanListen(*carryListen); err != nil {\n\t\t\t\tanew.Fatalf("tsubasa-tun: -carry-listen: %v", err)\n\t\t\t}\n\t\t}\n\t\tif *faketcpListen != "" {\n\t\t\tif err := relay.CanListen(*faketcpListen); err != nil {\n\t\t\t\tanew.Fatalf("tsubasa-tun: -faketcp-listen: %v", err)\n\t\t\t}\n\t\t}\n\t\tif *tcpListen != "" {\n\t\t\tif _, err := net.ResolveTCPAddr("tcp", *tcpListen); err != nil {\n\t\t\t\tanew.Fatalf("tsubasa-tun: -tcp-listen: %v", err)\n\t\t\t}\n\t\t\tif *tcpCert != "" {\n\t\t\t\tif _, err := streamconn.ServerTLSConfigFiles(*tcpCert, *tcpKey); err != nil {\n\t\t\t\t\tanew.Fatalf("tsubasa-tun: TCP TLS: %v", err)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tif *controlAddr != "" {\n'),
+    ('\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway, firewall: *firewall,\n\t\t\ttunSubnet: tunSubnet, multi: *multi,\n\t\t\tbegins: func(srv *relay.Server) {\n\t\t\t\tif goesOn {\n\t\t\t\t\tlog.Printf("tsubasa-tun server: goes on with %d connection(s) that clients have open, and %d socket(s) of theirs", len(held.Conns), len(socks))\n',
+     '\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway, firewall: *firewall,\n\t\t\ttunSubnet: tunSubnet, multi: *multi,\n\t\t\ttcpListen: *tcpListen, tcpCert: *tcpCert, tcpKey: *tcpKey, faketcpListen: *faketcpListen,\n\t\t\tbegins: func(srv *relay.Server) {\n\t\t\t\tif goesOn {\n\t\t\t\t\tlog.Printf("tsubasa-tun server: goes on with %d connection(s) that clients have open, and %d socket(s) of theirs", len(held.Conns), len(socks))\n'),
+    ('\tlisten, transport, tunSubnet string\n\tidle                         time.Duration\n\tgateway, multi, firewall     bool\n\tbegins                       func(*relay.Server) // told of it before it runs\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n',
+     '\tlisten, transport, tunSubnet string\n\tidle                         time.Duration\n\tgateway, multi, firewall     bool\n\ttcpListen, tcpCert, tcpKey   string\n\tfaketcpListen                string\n\tbegins                       func(*relay.Server) // told of it before it runs\n}\n\nfunc listenTCPStream(addr, certFile, keyFile string) (net.Listener, error) {\n\tif certFile != "" {\n\t\ttlsConf, err := streamconn.ServerTLSConfigFiles(certFile, keyFile)\n\t\tif err != nil {\n\t\t\treturn nil, fmt.Errorf("TCP TLS: %w", err)\n\t\t}\n\t\treturn tls.Listen("tcp", addr, tlsConf)\n\t}\n\treturn net.Listen("tcp", addr)\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n'),
+    ('\t\t\tdefer netcfg.ShortWay(dev.Name())()\n\t\t}\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tconn, err := relay.ListenWire(opts.listen, opts.transport, false)\n\tif err != nil {\n',
+     '\t\t\tdefer netcfg.ShortWay(dev.Name())()\n\t\t}\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.faketcpListen != "" || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tif opts.tcpListen != "" {\n\t\ttcpLn, err := listenTCPStream(opts.tcpListen, opts.tcpCert, opts.tcpKey)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("TCP listen: %w", err)\n\t\t}\n\t\tdefer tcpLn.Close()\n\t\tstrCfg := cfg\n\t\tif opts.tcpCert != "" {\n\t\t\t// Outer TLS already terminates on tcpLn; do not run inner Chrome mimic TLS.\n\t\t\tstrCfg.Look = ""\n\t\t}\n\t\tif opts.faketcpListen != "" {\n\t\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t\t}\n\t\t\tdefer udpConn.Close()\n\t\t\tif opts.firewall {\n\t\t\t\tdefer relay.SetupHost(udpConn, &cfg)()\n\t\t\t}\n\t\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t\t}\n\t\t\tdefer ftConn.Close()\n\t\t\tlog.Printf("tsubasa-tun triple server: UDP %s + TCP %s (tls=%v masquerade=%q) + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\t\treturn relay.RunTripleTunServerWith(ctx, udpConn, tcpLn, ftConn, dev, cfg, opts.begins, strCfg)\n\t\t}\n\t\twire, err := relay.ListenWire(opts.listen, opts.transport, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("listen (%s): %w", opts.transport, err)\n\t\t}\n\t\tdefer wire.Close()\n\t\tif opts.firewall {\n\t\t\tdefer relay.SetupHost(wire, &cfg)()\n\t\t}\n\t\tlog.Printf("tsubasa-tun dual server [%s]: %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n\t\t\topts.transport, wire.LocalAddr(), opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServerWith(ctx, wire, tcpLn, dev, cfg, opts.begins, strCfg)\n\t}\n\tif opts.faketcpListen != "" {\n\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t}\n\t\tdefer udpConn.Close()\n\t\tif opts.firewall {\n\t\t\tdefer relay.SetupHost(udpConn, &cfg)()\n\t\t}\n\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t}\n\t\tdefer ftConn.Close()\n\t\tlog.Printf("tsubasa-tun server [udp+faketcp]: UDP %s + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualUDPFakeTCPServerWith(ctx, udpConn, ftConn, dev, cfg, opts.begins)\n\t}\n\tconn, err := relay.ListenWire(opts.listen, opts.transport, false)\n\tif err != nil {\n'),
+    ('\treturn srv.Run(ctx)\n}\n\nfunc validateTransportFlags(mode, transport string) error {\n\tif mode != "client" && mode != "server" {\n\t\treturn fmt.Errorf("-mode must be client or server")\n\t}\n',
+     '\treturn srv.Run(ctx)\n}\n\nfunc validateTransportFlags(mode, transport, listen, tcpListen string) error {\n\tif mode != "client" && mode != "server" {\n\t\treturn fmt.Errorf("-mode must be client or server")\n\t}\n'),
+    ('\tcase "udp", "faketcp", "auto":\n\tdefault:\n\t\treturn fmt.Errorf("invalid -transport %q (want udp, faketcp, or auto)", transport)\n\t}\n\treturn nil\n}\n',
+     '\tcase "udp", "faketcp", "auto":\n\tdefault:\n\t\treturn fmt.Errorf("invalid -transport %q (want udp, faketcp, or auto)", transport)\n\t}\n\tif mode == "server" && tcpListen != "" && (transport == "auto" || transport == "faketcp") {\n\t\tlo, hi, err := parsePortRange(listen, "-listen")\n\t\tif err == nil {\n\t\t\tif _, tcpPortStr, serr := net.SplitHostPort(tcpListen); serr == nil {\n\t\t\t\tif tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= lo && tcpPort <= hi {\n\t\t\t\t\treturn fmt.Errorf("-tcp-listen %q overlaps -listen %q under -transport %s (fake-TCP and TCP/TLS stream listener must use distinct TCP ports)", tcpListen, listen, transport)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc parsePortRange(addr, flagName string) (first, last int, err error) {\n\thost, ports, err := net.SplitHostPort(addr)\n\tif err != nil {\n\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %w", flagName, addr, err)\n\t}\n\tif host != "" {\n\t\tif _, perr := netip.ParseAddr(host); perr != nil {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %w", flagName, addr, perr)\n\t\t}\n\t}\n\tif a, b, ranged := strings.Cut(ports, "-"); ranged {\n\t\tfirst, err1 := strconv.Atoi(a)\n\t\tlast, err2 := strconv.Atoi(b)\n\t\tif err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: port range must be FIRST-LAST within 1..65535", flagName, addr)\n\t\t}\n\t\tif last-first+1 > 64 {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %d ports exceeds maximum of 64", flagName, addr, last-first+1)\n\t\t}\n\t\treturn first, last, nil\n\t}\n\tp, err := strconv.Atoi(ports)\n\tif err != nil || p < 1 || p > 65535 {\n\t\treturn 0, 0, fmt.Errorf("invalid %s %q: port must be in 1..65535", flagName, addr)\n\t}\n\treturn p, p, nil\n}\n\nfunc validateFakeTCPListenFlags(mode, transport, tcpListen, faketcpListen string) error {\n\tif mode != "server" || faketcpListen == "" {\n\t\treturn nil\n\t}\n\tif transport != "udp" {\n\t\treturn fmt.Errorf("-transport %s cannot be combined with -faketcp-listen (use -transport udp with -faketcp-listen, or omit -faketcp-listen for -transport %s)", transport, transport)\n\t}\n\tftFirst, ftLast, err := parsePortRange(faketcpListen, "-faketcp-listen")\n\tif err != nil {\n\t\treturn err\n\t}\n\tif tcpListen != "" {\n\t\t_, tcpPortStr, err := net.SplitHostPort(tcpListen)\n\t\tif err == nil {\n\t\t\tif tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= ftFirst && tcpPort <= ftLast {\n\t\t\t\treturn fmt.Errorf("-faketcp-listen %q overlaps -tcp-listen %q (fake-TCP listener and TCP/TLS stream listener must use distinct TCP port(s))", faketcpListen, tcpListen)\n\t\t\t}\n\t\t}\n\t}\n\treturn nil\n}\n'),
+])
+
+print("Yamabiko 313.05-yamabiko (pure upstream v313.05 + triple-stack overlay + update guard) patches applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM；临时 swap 位于 0700 私有 mktemp 目录)
@@ -3251,6 +3556,8 @@ configure_services() {
     final_name="$(sanitize_name "${final_name}")"
 
     # 组装严格校验的服务端启动参数数组 (直接写入 systemd ExecStart，不经过 /bin/sh 词法展开)
+    setup_mesh_dir "${final_name}"
+
     local bin_help=""
     bin_help="$("${BIN_PATH}" -h 2>&1 || true)"
     local -a flag_args=(
@@ -3278,7 +3585,7 @@ configure_services() {
         if [[ -n "${TCP_MASQUERADE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then
             flag_args+=(-tcp-masquerade "${TCP_MASQUERADE}")
         fi
-        # v312.25 服务端自动识别客户端伪装（纯流 / -obfs / -look quic / Fake-TCP TLS 同端口共存）
+        # v313.05 服务端自动识别客户端伪装（纯流 / -obfs / -look quic / Fake-TCP TLS 同端口共存）
         flag_args+=(-tun-addr "${TUN_ADDR}" -gateway -multi -streams -fec)
         if [[ -n "${LOOK_SITE}" ]] && printf '%s' "${bin_help}" | grep -q -- '-look-site'; then
             flag_args+=(-look-site "${LOOK_SITE}")
@@ -3294,12 +3601,24 @@ configure_services() {
             fi
         fi
     fi
+    if [[ "${ENABLE_FIREWALL}" == "0" ]] && printf '%s' "${bin_help}" | grep -q -- '-firewall'; then
+        flag_args+=(-firewall=false)
+    fi
+    if [[ -n "${MESH_DIR}" ]]; then
+        flag_args+=(-mesh "${MESH_DIR}")
+        if [[ -n "${MESH_OUT}" ]]; then
+            flag_args+=(-out "${MESH_OUT}")
+        fi
+    fi
     if printf '%s' "${bin_help}" | grep -q -- '-control'; then
         flag_args+=(-control "unix:${CONTROL_SOCK}")
     fi
 
     # 按主机内存自动配置 GOMEMLIMIT + GOGC + -conn-window
-    local ram_mb gomem="768MiB" gogc="100"
+    # <=600 MiB: 140MiB + GOGC=50 + -conn-window 16M + zram/swap
+    # 601..1200 MiB: 400MiB + GOGC=100
+    # >1200 MiB: 省略 GOMEMLIMIT，由上游 heedMemory() 按 75% 物理内存或 cgroup 限额自动调节
+    local ram_mb gomem="" gogc="100"
     ram_mb="$(get_ram_mb)"
     if (( ram_mb <= 600 )); then
         gomem="140MiB"
@@ -3319,10 +3638,13 @@ configure_services() {
     fi
 
     local flags_str="${flag_args[*]}"
+    local gomem_line=""
+    if [[ -n "${gomem}" ]]; then
+        gomem_line=$'GOMEMLIMIT='"${gomem}"$'\n'
+    fi
     write_env_file_atomic <<EOF
 TSUBASA_PASSWORD=${psk}
-GOMEMLIMIT=${gomem}
-GOGC=${gogc}
+${gomem_line}GOGC=${gogc}
 TSUBASA_FLAGS=${flags_str}
 YAMABIKO_PORT=${PORT}
 YAMABIKO_TCP_PORT=${TCP_PORT}
@@ -3334,6 +3656,9 @@ YAMABIKO_TUN_ADDR=${TUN_ADDR}
 YAMABIKO_SNI=${sni_val}
 YAMABIKO_NODE_NAME=${final_name}
 YAMABIKO_WAN_IF=${WAN_IF}
+YAMABIKO_FIREWALL=${ENABLE_FIREWALL}
+YAMABIKO_MESH_DIR=${MESH_DIR}
+YAMABIKO_OUT=${MESH_OUT}
 EOF
 
     write_tun_service "${flag_args[@]}"
@@ -3345,7 +3670,25 @@ EOF
     configure_porthop_service
 }
 
-# 端口跳跃服务 (优先 table inet 支持 IPv4+IPv6 双栈，旧内核自动回落 ip+ip6/ip)
+# 使用独立临时表名校验 nft 规则，避免旧表 tsubasa_hop (priority -100) 仍在内核中时
+# `nft -c -f` 因 chain priority 变更 (-100 -> -92) 误判失败并静默回落到无 stranger 限速的简版
+check_porthop_nft() {
+    local nft_bin="$1"
+    local nft_file="$2"
+    local verbose="${3:-0}"
+    local tmp_nft rc=0
+    tmp_nft="$(mktemp /tmp/tsubasa-porthop-check.XXXXXX)" || return 1
+    sed "s/ tsubasa_hop / tsubasa_hop_chk_$$ /g" "${nft_file}" > "${tmp_nft}"
+    if [[ "${verbose}" == "1" ]]; then
+        "${nft_bin}" -c -f "${tmp_nft}" || rc=$?
+    else
+        "${nft_bin}" -c -f "${tmp_nft}" >/dev/null 2>&1 || rc=$?
+    fi
+    rm -f "${tmp_nft}"
+    return "${rc}"
+}
+
+# 端口跳跃服务 (v313.05: nat prerouting priority -92 位于 OpenNAT -95 与 nobodys -90 之间 + filter prerouting -150 陌生源限速；旧内核自动回落简版)
 configure_porthop_service() {
     if [[ "${ENABLE_HOP}" == "1" ]]; then
         [[ -n "${WAN_IF}" ]] || die "启用端口跳跃时需要已知出口网卡名 (请通过 --wan-if 指定)"
@@ -3355,37 +3698,58 @@ configure_porthop_service() {
 
         cat > "${HOP_NFT_FILE}" <<EOF
 table inet tsubasa_hop {
+    set seen4 { type ipv4_addr; size 16384; flags dynamic,timeout; timeout 10s; }
+    set seen6 { type ipv6_addr; size 16384; flags dynamic,timeout; timeout 10s; }
+    chain stranger {
+        update @seen4 { ip saddr limit rate over 1000/second burst 2000 packets } drop
+        update @seen6 { ip6 saddr and ffff:ffff:ffff:ffff:: limit rate over 1000/second burst 2000 packets } drop
+        limit rate over 10000/second burst 10000 packets drop
+    }
+    chain comes {
+        type filter hook prerouting priority -150; policy accept;
+        ct state new iifname "${WAN_IF}" udp dport ${HOP_RANGE} udp dport != ${PORT} fib daddr type local jump stranger
+    }
     chain prerouting {
-        type nat hook prerouting priority dstnat; policy accept;
+        type nat hook prerouting priority -92; policy accept;
         iifname "${WAN_IF}" udp dport ${HOP_RANGE} counter redirect to :${PORT}
     }
 }
 EOF
-        if ! nft -c -f "${HOP_NFT_FILE}" >/dev/null 2>&1; then
+        if ! check_porthop_nft "${nft_bin}" "${HOP_NFT_FILE}"; then
             cat > "${HOP_NFT_FILE}" <<EOF
+table inet tsubasa_hop {
+    chain prerouting {
+        type nat hook prerouting priority -92; policy accept;
+        iifname "${WAN_IF}" udp dport ${HOP_RANGE} counter redirect to :${PORT}
+    }
+}
+EOF
+            if ! check_porthop_nft "${nft_bin}" "${HOP_NFT_FILE}"; then
+                cat > "${HOP_NFT_FILE}" <<EOF
 table ip tsubasa_hop {
     chain prerouting {
-        type nat hook prerouting priority dstnat; policy accept;
+        type nat hook prerouting priority -92; policy accept;
         iifname "${WAN_IF}" udp dport ${HOP_RANGE} counter redirect to :${PORT}
     }
 }
 table ip6 tsubasa_hop {
     chain prerouting {
-        type nat hook prerouting priority dstnat; policy accept;
+        type nat hook prerouting priority -92; policy accept;
         iifname "${WAN_IF}" udp dport ${HOP_RANGE} counter redirect to :${PORT}
     }
 }
 EOF
-            if ! nft -c -f "${HOP_NFT_FILE}" >/dev/null 2>&1; then
-                cat > "${HOP_NFT_FILE}" <<EOF
+                if ! check_porthop_nft "${nft_bin}" "${HOP_NFT_FILE}"; then
+                    cat > "${HOP_NFT_FILE}" <<EOF
 table ip tsubasa_hop {
     chain prerouting {
-        type nat hook prerouting priority dstnat; policy accept;
+        type nat hook prerouting priority -92; policy accept;
         iifname "${WAN_IF}" udp dport ${HOP_RANGE} counter redirect to :${PORT}
     }
 }
 EOF
-                nft -c -f "${HOP_NFT_FILE}" || die "nft 端口跳跃规则校验失败，请检查 ${HOP_NFT_FILE}"
+                    check_porthop_nft "${nft_bin}" "${HOP_NFT_FILE}" 1 || die "nft 端口跳跃规则校验失败，请检查 ${HOP_NFT_FILE}"
+                fi
             fi
         fi
         chmod 0600 "${HOP_NFT_FILE}"
@@ -3521,10 +3885,16 @@ verify_deployment() {
         journalctl -u tsubasa-porthop.service -n 20 --no-pager >&2 || true
         exit 1
     fi
-    local udp_ok="no" tcp_ok="no" ft_info="" ctl_info="" ctl_sock
+    local udp_ok="no" tcp_ok="no" ft_ok="no" ft_info="" ctl_info="" ctl_sock
     if ss -H -ulnp 2>/dev/null | grep -qE "(:|\])${PORT}[[:space:]]"; then udp_ok="yes"; fi
     if ss -H -tlnp 2>/dev/null | grep -qE "(:|\])${TCP_PORT}[[:space:]]"; then tcp_ok="yes"; fi
-    if [[ -n "${FAKETCP_PORT}" ]]; then ft_info=", FakeTCP:${FAKETCP_PORT}=raw"; fi
+    if [[ -n "${FAKETCP_PORT}" ]]; then
+        local ft_first="${FAKETCP_PORT%-*}"
+        if ss -H -tlnp 2>/dev/null | grep -E "(:|\])${ft_first}[[:space:]]" | grep -q "tsubasa-tun"; then
+            ft_ok="yes"
+        fi
+        ft_info=", FakeTCP:${FAKETCP_PORT}=${ft_ok}"
+    fi
     ctl_sock="$(extract_control_sock "$(read_env_var TSUBASA_FLAGS)")"
     if [[ -S "${ctl_sock}" ]]; then ctl_info=", control=${ctl_sock}"; fi
     ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}'), UDP:${PORT}=${udp_ok}, TCP:${TCP_PORT}=${tcp_ok}${ft_info}${ctl_info}"
@@ -3534,7 +3904,7 @@ verify_deployment() {
 print_share_link() {
     [[ -f "${ENV_FILE}" ]] || die "未找到配置文件 ${ENV_FILE}，请先执行安装"
 
-    local psk port tcp_port faketcp_port hop sni name pub_ip query link flags="" has_tcp="0" masq="" look="" look_site="" look_host="" faketcp_link=""
+    local psk port tcp_port faketcp_port hop sni name pub_ip query link flags="" has_tcp="0" masq="" look="" look_site="" look_host="" faketcp_link="" mesh_dir="" mesh_out="" fw_cfg=""
     psk="$(read_env_var TSUBASA_PASSWORD)"
     port="$(read_env_var YAMABIKO_PORT)"
     tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
@@ -3544,6 +3914,9 @@ print_share_link() {
     look_site="$(read_env_var YAMABIKO_LOOK_SITE)"
     sni="$(read_env_var YAMABIKO_SNI)"
     name="${NODE_NAME:-$(read_env_var YAMABIKO_NODE_NAME)}"
+    mesh_dir="$(read_env_var YAMABIKO_MESH_DIR)"
+    mesh_out="$(read_env_var YAMABIKO_OUT)"
+    fw_cfg="$(read_env_var YAMABIKO_FIREWALL)"
     flags="$(read_env_var TSUBASA_FLAGS)"
 
     if [[ -z "${port}" ]]; then
@@ -3566,6 +3939,12 @@ print_share_link() {
     fi
     if [[ -z "${look_site}" ]]; then
         look_site="$(printf '%s' "${flags}" | sed -nE 's/.*-look-site[[:space:]]+([^[:space:]]+).*/\1/p')"
+    fi
+    if [[ -z "${mesh_dir}" ]]; then
+        mesh_dir="$(printf '%s' "${flags}" | sed -nE 's/.*-mesh[[:space:]]+([^[:space:]]+).*/\1/p')"
+    fi
+    if [[ -z "${mesh_out}" ]]; then
+        mesh_out="$(printf '%s' "${flags}" | sed -nE 's/.*-out[[:space:]]+([^[:space:]]+).*/\1/p')"
     fi
     masq="$(printf '%s' "${flags}" | sed -nE 's/.*-tcp-masquerade[[:space:]]+([^[:space:]]+).*/\1/p')"
     if [[ -z "${sni}" ]]; then
@@ -3592,8 +3971,9 @@ print_share_link() {
     if [[ "${look}" == "quic" ]]; then
         look_host="${look_site%:*}"
         look_host="${look_host:-${sni:-www.cloudflare.com}}"
-        query="look=quic&sni=${look_host}&hop=${hop}"
+        query="look=quic&sni=${look_host}&hello=browser&hop=${hop}"
     else
+        # 保留 obfs=tls 以兼容全代客户端开启混淆（服务端在 UDP 上已采用无固定前缀随机包头）
         query="obfs=tls&hop=${hop}"
         if [[ -n "${sni}" ]]; then
             query="${query}&sni=${sni}"
@@ -3603,7 +3983,7 @@ print_share_link() {
         query="${query}&faketcp=${faketcp_port}"
         local ft_first="${faketcp_port%-*}"
         if [[ "${look}" == "quic" ]]; then
-            faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&look=quic&sni=${look_host}#${name}-FakeTCP"
+            faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&look=quic&sni=${look_host}&hello=browser#${name}-FakeTCP"
         else
             faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&obfs=tls#${name}-FakeTCP"
         fi
@@ -3618,13 +3998,13 @@ print_share_link() {
     printf "  公网地址   : %s:%s (网卡: %s)\n" "${pub_ip}" "${port}" "${WAN_IF:-auto}"
     printf "  端口跳跃   : %s\n" "${hop}"
     if [[ "${look}" == "quic" ]]; then
-        printf "  拟态模式   : v312.25 自动拟态 + Chrome 158 TLS 1.3 TCP 回落 (-look quic, 伪装站点: %s)\n" "${look_site:-${look_host}:443}"
+        printf "  拟态模式   : v313.05 自动拟态 + Chrome 159 TLS 1.3 TCP 回落 (-look quic, 伪装站点: %s)\n" "${look_site:-${look_host}:443}"
     else
-        printf "  拟态模式   : v312.25 自动拟态 (同端口自动识别纯流 / -obfs / -look quic / Fake-TCP TLS%s)\n" "${look_site:+, 伪装站点: ${look_site}}"
+        printf "  拟态模式   : v313.05 自动拟态 (同端口自动识别纯流 / -obfs / -look quic / Fake-TCP TLS%s)\n" "${look_site:+, 伪装站点: ${look_site}}"
     fi
     if [[ "${has_tcp}" == "1" ]]; then
         if [[ "${look}" == "quic" ]]; then
-            printf "  TCP/TLS    : 已开启 (TCP :%s, Chrome TLS 1.3 拟态 -> %s，免本地证书)\n" "${tcp_port}" "${look_site:-${look_host}:443}"
+            printf "  TCP/TLS    : 已开启 (TCP :%s, Chrome 159 TLS 1.3 拟态 -> %s，免本地证书)\n" "${tcp_port}" "${look_site:-${look_host}:443}"
         elif [[ -n "${sni}" ]]; then
             printf "  TCP/TLS    : 已开启 (TCP :%s, SNI: %s%s)\n" "${tcp_port}" "${sni}" "${masq:+, 伪装: ${masq}}"
         else
@@ -3635,10 +4015,18 @@ print_share_link() {
     fi
     if [[ -n "${faketcp_port}" ]]; then
         if [[ "${look}" == "quic" || -n "${look_site}" ]]; then
-            printf "  Fake-TCP   : 已开启 (TCP :%s, IPv4/IPv6 + SYN-ISN 令牌 + Chrome TLS/obfs 自动拟态 + gVisor 主动探测转接，与 UDP/TLS 三栈共享 TUN)\n" "${faketcp_port}"
+            printf "  Fake-TCP   : 已开启 (TCP :%s, 内核原生 TCP 监听 + TCP_REPAIR 接管 + 原生站点透传，与 UDP/TLS 三栈共享 TUN)\n" "${faketcp_port}"
         else
-            printf "  Fake-TCP   : 已开启 (TCP :%s, IPv4/IPv6 + 自动拟态，与 UDP/TLS 三栈共享 TUN)\n" "${faketcp_port}"
+            printf "  Fake-TCP   : 已开启 (TCP :%s, 内核原生 TCP 监听 + TCP_REPAIR 接管 + 自动拟态，与 UDP/TLS 三栈共享 TUN)\n" "${faketcp_port}"
         fi
+    fi
+    if [[ "${fw_cfg}" == "0" ]] || printf '%s' "${flags}" | grep -qE '(^|[[:space:]])-firewall=false([[:space:]]|$)'; then
+        printf "  内置防火墙 : 已关闭 (-firewall=false)\n"
+    else
+        printf "  内置防火墙 : 已开启 (nftables 泛洪防护 + OpenNAT + Flowtable 加速)\n"
+    fi
+    if [[ -n "${mesh_dir}" ]]; then
+        printf "  Mesh 组网  : 已开启 (%s%s)\n" "${mesh_dir}" "${mesh_out:+, 出口 -out=${mesh_out}}"
     fi
     if printf '%s' "${flags}" | grep -qE '(^|[[:space:]])-control([[:space:]]|$)'; then
         printf "  控制接口   : unix:%s (--status 可查 /v1/users 与 /v1/flows)\n" "$(extract_control_sock "${flags}")"
@@ -3676,6 +4064,21 @@ do_upgrade() {
     # 跨代 Wire Protocol 升级门禁 (v1 -> v2 必须显式传入 --allow-protocol-upgrade)
     check_protocol_upgrade_guardrail "pre"
 
+    # 在替换二进制与配置前记录版本与文件摘要，用于判断升级后能否走 systemctl reload 0.2s 热升级
+    local old_ver="" old_num="" old_env_sha="" old_unit_sha=""
+    if [[ -x "${BIN_PATH}" ]]; then
+        old_ver="$("${BIN_PATH}" -version 2>&1 || true)"
+        if [[ "${old_ver}" =~ ([0-9]+\.[0-9]+) ]]; then
+            old_num="${BASH_REMATCH[1]}"
+        fi
+    fi
+    if [[ -f "${ENV_FILE}" ]]; then
+        old_env_sha="$(sha256sum "${ENV_FILE}" 2>/dev/null | awk '{print $1}' || true)"
+    fi
+    if [[ -f "${TUN_SERVICE}" ]]; then
+        old_unit_sha="$(sha256sum "${TUN_SERVICE}" 2>/dev/null | awk '{print $1}' || true)"
+    fi
+
     install_deps 0
     detect_wan_if 2>/dev/null || true
     build_or_install_binary
@@ -3685,7 +4088,7 @@ do_upgrade() {
     install -d -m 0700 "${CONF_DIR}"
     [[ -d "${TLS_DIR}" ]] && chmod 0700 "${TLS_DIR}" 2>/dev/null || true
 
-    local cur_flags existing_port existing_tcp_port existing_faketcp_port existing_hop existing_tun_addr existing_look existing_look_site existing_masq existing_sni need_fw="0" bin_help="" ram_mb
+    local cur_flags existing_port existing_tcp_port existing_faketcp_port existing_hop existing_tun_addr existing_look existing_look_site existing_masq existing_sni existing_mesh_dir existing_mesh_out existing_fw need_fw="0" bin_help="" ram_mb
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
     bin_help="$("${BIN_PATH}" -h 2>&1 || true)"
 
@@ -3772,6 +4175,49 @@ do_upgrade() {
         TUN_ADDR="${existing_tun_addr:-${TUN_ADDR}}"
     fi
 
+    existing_mesh_dir="$(read_env_var YAMABIKO_MESH_DIR)"
+    if [[ -z "${existing_mesh_dir}" ]]; then
+        existing_mesh_dir="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-mesh[[:space:]]+([^[:space:]]+).*/\1/p')"
+    fi
+    if [[ "${MESH_DIR_EXPLICIT}" != "1" ]]; then
+        MESH_DIR="${existing_mesh_dir}"
+    fi
+    if [[ ( "${MESH_NEW}" == "1" || -n "${MESH_JOIN}" ) && -z "${MESH_DIR}" ]]; then
+        die "--mesh-new / --mesh-join 必须同时指定 --mesh <目录>"
+    fi
+
+    existing_mesh_out="$(read_env_var YAMABIKO_OUT)"
+    if [[ -z "${existing_mesh_out}" ]]; then
+        existing_mesh_out="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-out[[:space:]]+([^[:space:]]+).*/\1/p')"
+    fi
+    if [[ "${MESH_OUT_EXPLICIT}" != "1" ]]; then
+        MESH_OUT="${existing_mesh_out}"
+    fi
+    if [[ -z "${MESH_DIR}" ]]; then
+        if [[ "${MESH_OUT_EXPLICIT}" == "1" && -n "${MESH_OUT}" ]]; then
+            die "--out 必须配合 --mesh <目录> 使用"
+        fi
+        MESH_OUT=""
+    fi
+
+    existing_fw="$(read_env_var YAMABIKO_FIREWALL)"
+    if [[ -z "${existing_fw}" ]]; then
+        if printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-firewall=false([[:space:]]|$)'; then
+            existing_fw="0"
+        else
+            existing_fw="1"
+        fi
+    fi
+    if [[ "${FIREWALL_EXPLICIT}" != "1" ]]; then
+        ENABLE_FIREWALL="${existing_fw}"
+    fi
+
+    if [[ -n "${MESH_DIR}" ]]; then
+        local up_display_name="${NODE_NAME:-$(read_env_var YAMABIKO_NODE_NAME)}"
+        up_display_name="${up_display_name:-$(hostname -s 2>/dev/null || echo yamabiko-node)}"
+        setup_mesh_dir "${up_display_name}"
+    fi
+
     existing_hop="$(read_env_var YAMABIKO_HOP)"
     if [[ "${HOP_EXPLICIT}" != "1" ]]; then
         if [[ -n "${existing_hop}" && "${existing_hop}" != "off" ]]; then
@@ -3836,10 +4282,11 @@ do_upgrade() {
     fi
 
     ram_mb="$(get_ram_mb)"
-    local low_ram_flag="0" has_control="0" has_conn_window="0" has_masq_flag="0"
+    local low_ram_flag="0" mid_ram_flag="0" has_control="0" has_conn_window="0" has_masq_flag="0" has_firewall_flag="0"
     if printf '%s' "${bin_help}" | grep -q -- '-control'; then has_control="1"; fi
     if printf '%s' "${bin_help}" | grep -q -- '-conn-window'; then has_conn_window="1"; fi
     if printf '%s' "${bin_help}" | grep -q -- '-tcp-masquerade'; then has_masq_flag="1"; fi
+    if printf '%s' "${bin_help}" | grep -q -- '-firewall'; then has_firewall_flag="1"; fi
     if (( ram_mb <= 600 )); then
         low_ram_flag="1"
         configure_low_ram_swap "${ram_mb}"
@@ -3851,6 +4298,8 @@ Environment=GOGC=50
 MEOF
             systemctl daemon-reload 2>/dev/null || true
         fi
+    elif (( ram_mb <= 1200 )); then
+        mid_ram_flag="1"
     fi
 
     if [[ -n "${cur_flags}" ]]; then
@@ -3860,7 +4309,8 @@ MEOF
             "${PORT}" "${TCP_PORT}" "${FAKETCP_PORT}" "${LOOK}" "${LOOK_SITE}" \
             "${TUN_ADDR}" "${CERT_PATH}" "${KEY_PATH}" "${TCP_MASQUERADE}" \
             "${MASQUERADE_EXPLICIT}" "${CONTROL_SOCK}" \
-            "${has_control}" "${has_conn_window}" "${has_masq_flag}" "${low_ram_flag}" <<'PY'
+            "${has_control}" "${has_conn_window}" "${has_masq_flag}" "${low_ram_flag}" \
+            "${MESH_DIR}" "${MESH_OUT}" "${ENABLE_FIREWALL}" "${has_firewall_flag}" <<'PY'
 import sys
 from pathlib import Path
 
@@ -3881,6 +4331,10 @@ has_control = sys.argv[14] == "1"
 has_conn_window = sys.argv[15] == "1"
 has_masq_flag = sys.argv[16] == "1"
 low_ram = sys.argv[17] == "1"
+mesh_dir = sys.argv[18]
+mesh_out = sys.argv[19]
+enable_fw = sys.argv[20] == "1"
+has_fw_flag = sys.argv[21] == "1"
 
 # Parse existing tokens preserving order and any custom operator flags (-peers, -max-rate, etc.)
 val_flags = {
@@ -3890,10 +4344,11 @@ val_flags = {
     "-carry-listen", "-carry-password", "-idle", "-transport", "-mtu",
     "-policy", "-window", "-fec-gen", "-fec-min", "-fec-target",
     "-reorder-hold", "-reorder-depth", "-config", "-password",
+    "-mesh", "-out",
 }
 bool_flags = {
     "-gateway", "-multi", "-streams", "-fec", "-harq", "-cc", "-obfs",
-    "-reorder", "-tail-repair", "-client-to-client", "-v",
+    "-reorder", "-tail-repair", "-client-to-client", "-firewall", "-v",
 }
 
 pairs = []
@@ -3908,10 +4363,10 @@ while i < len(tokens):
         i += 1
 
 def remove_flag(name):
-    pairs[:] = [p for p in pairs if p[0] != name]
+    pairs[:] = [p for p in pairs if p[0] != name and not p[0].startswith(name + "=")]
 
 def has_flag(name):
-    return any(p[0] == name for p in pairs)
+    return any(p[0] == name or p[0].startswith(name + "=") for p in pairs)
 
 def set_val_flag(name, val):
     for p in pairs:
@@ -3963,6 +4418,21 @@ else:
         elif tcp_masq and not has_flag("-tcp-masquerade"):
             set_val_flag("-tcp-masquerade", tcp_masq)
 
+if has_fw_flag:
+    remove_flag("-firewall")
+    if not enable_fw:
+        pairs.append(["-firewall=false", None])
+
+if mesh_dir:
+    set_val_flag("-mesh", mesh_dir)
+    if mesh_out:
+        set_val_flag("-out", mesh_out)
+    else:
+        remove_flag("-out")
+else:
+    remove_flag("-mesh")
+    remove_flag("-out")
+
 if has_control and not has_flag("-control"):
     set_val_flag("-control", f"unix:{control_sock}")
 
@@ -3996,7 +4466,7 @@ PY
             hop_meta="${HOP_RANGE}"
         fi
 
-        python3 - "${ENV_FILE}" "${cur_flags}" "${PORT}" "${TCP_PORT}" "${TUN_ADDR}" "${low_ram_flag}" "${WAN_IF}" "${LOOK}" "${LOOK_SITE}" "${FAKETCP_PORT}" "${final_sni}" "${hop_meta}" <<'PY'
+        python3 - "${ENV_FILE}" "${cur_flags}" "${PORT}" "${TCP_PORT}" "${TUN_ADDR}" "${low_ram_flag}" "${WAN_IF}" "${LOOK}" "${LOOK_SITE}" "${FAKETCP_PORT}" "${final_sni}" "${hop_meta}" "${mid_ram_flag}" "${ENABLE_FIREWALL}" "${MESH_DIR}" "${MESH_OUT}" <<'PY'
 import os, sys, tempfile
 from pathlib import Path
 
@@ -4011,20 +4481,31 @@ updates = {
     "YAMABIKO_FAKETCP_PORT": sys.argv[10],
     "YAMABIKO_SNI": sys.argv[11],
     "YAMABIKO_HOP": sys.argv[12],
+    "YAMABIKO_FIREWALL": sys.argv[14],
+    "YAMABIKO_MESH_DIR": sys.argv[15],
+    "YAMABIKO_OUT": sys.argv[16],
 }
 low_ram = sys.argv[6] == "1"
+mid_ram = sys.argv[13] == "1"
 wan_if = sys.argv[7]
 if wan_if:
     updates["YAMABIKO_WAN_IF"] = wan_if
 if low_ram:
     updates["GOMEMLIMIT"] = "140MiB"
     updates["GOGC"] = "50"
+elif mid_ram:
+    updates["GOMEMLIMIT"] = "400MiB"
+
+# On >1200 MiB VPSes, omit legacy 768MiB GOMEMLIMIT cap so upstream heedMemory() auto-sizes to 75% RAM/cgroup.
+drop_legacy_gomem = (not low_ram) and (not mid_ram)
 
 lines = p.read_text().splitlines()
 seen = set()
 out = []
 for line in lines:
     key = line.split("=", 1)[0] if "=" in line else ""
+    if drop_legacy_gomem and key == "GOMEMLIMIT" and line.strip() == "GOMEMLIMIT=768MiB":
+        continue
     if key in updates:
         out.append(f"{key}={updates[key]}")
         seen.add(key)
@@ -4049,7 +4530,7 @@ except Exception:
 PY
         chmod 0600 "${ENV_FILE}"
 
-        # 迁移/重写为无 /bin/sh 词法展开的直接 ExecStart 单元文件 (含 CAP_NET_BIND_SERVICE + ExecReload)
+        # 迁移/重写为无 /bin/sh 词法展开的 hardened 直接 ExecStart 单元文件
         write_tun_service "${upgrade_args[@]}"
         systemctl daemon-reload
     fi
@@ -4060,8 +4541,26 @@ PY
         ufw route allow in on tsub0 out on "${WAN_IF}" comment "Yamabiko Tsubasa Forward" >/dev/null 2>&1 || true
     fi
 
-    systemctl restart tsubasa-tun.service
-    if [[ "${PORT_EXPLICIT}" == "1" || "${HOP_EXPLICIT}" == "1" || ( "${ENABLE_HOP}" == "1" && ! -f "${HOP_NFT_FILE}" ) ]]; then
+    local new_env_sha="" new_unit_sha=""
+    new_env_sha="$(sha256sum "${ENV_FILE}" 2>/dev/null | awk '{print $1}' || true)"
+    new_unit_sha="$(sha256sum "${TUN_SERVICE}" 2>/dev/null | awk '{print $1}' || true)"
+
+    if [[ -n "${old_num}" ]] && version_ge "${old_num}" "313.05" \
+       && [[ -n "${old_env_sha}" && "${old_env_sha}" == "${new_env_sha}" ]] \
+       && [[ -n "${old_unit_sha}" && "${old_unit_sha}" == "${new_unit_sha}" ]] \
+       && systemctl is-active --quiet tsubasa-tun.service; then
+        info "检测到运行中版本 (${old_num}) 已 >= 313.05 且配置与 systemd 单元未变，执行 systemctl reload (0.2s 无损热升级)..."
+        systemctl reload tsubasa-tun.service
+    else
+        systemctl restart tsubasa-tun.service
+    fi
+    local hop_needs_upgrade="0"
+    if [[ "${ENABLE_HOP}" == "1" ]]; then
+        if [[ ! -f "${HOP_NFT_FILE}" ]] || ! grep -q 'priority -92' "${HOP_NFT_FILE}" 2>/dev/null; then
+            hop_needs_upgrade="1"
+        fi
+    fi
+    if [[ "${PORT_EXPLICIT}" == "1" || "${HOP_EXPLICIT}" == "1" || "${hop_needs_upgrade}" == "1" ]]; then
         configure_porthop_service
     fi
     verify_deployment
@@ -4085,15 +4584,33 @@ do_status() {
     tcp_listen="$(ss -H -tlnp 2>/dev/null | awk '/tsubasa-tun/ {print $4}' | paste -sd, - || true)"
     printf "UDP 监听  : %s\n" "${udp_listen:-无}"
     printf "TCP 监听  : %s\n" "${tcp_listen:-无}"
-    local st_look st_look_site st_faketcp
+    local st_look st_look_site st_faketcp st_mesh st_out st_port st_fw
     st_look="$(read_env_var YAMABIKO_LOOK)"
     st_look_site="$(read_env_var YAMABIKO_LOOK_SITE)"
     st_faketcp="$(read_env_var YAMABIKO_FAKETCP_PORT)"
+    st_mesh="$(read_env_var YAMABIKO_MESH_DIR)"
+    st_out="$(read_env_var YAMABIKO_OUT)"
+    st_port="$(read_env_var YAMABIKO_PORT)"
+    st_fw="$(read_env_var YAMABIKO_FIREWALL)"
+    if [[ -z "${st_port}" ]]; then
+        st_port="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
+        st_port="${st_port:-15300}"
+    fi
     if [[ "${st_look}" == "quic" ]]; then
         printf "拟态模式  : -look quic (%s)\n" "${st_look_site:-default}"
     fi
     if [[ -n "${st_faketcp}" ]]; then
-        printf "Fake-TCP  : TCP :%s (raw socket)\n" "${st_faketcp}"
+        printf "Fake-TCP  : TCP :%s (内核原生 TCP 监听 + TCP_REPAIR 接管)\n" "${st_faketcp}"
+    fi
+    if [[ "${st_fw}" == "0" ]] || printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-firewall=false([[:space:]]|$)'; then
+        printf "内置防火墙: 已关闭 (-firewall=false)\n"
+    else
+        local nft_tables=""
+        nft_tables="$(nft list tables 2>/dev/null | awk '/tsubasa_/ {print $2 ":" $3}' | paste -sd', ' - || true)"
+        printf "内置防火墙: 已开启 (%s)\n" "${nft_tables:-无活跃 tsubasa_* 表}"
+    fi
+    if [[ -n "${st_mesh}" ]]; then
+        printf "Mesh 组网 : %s%s\n" "${st_mesh}" "${st_out:+ (出口 -out=${st_out})}"
     fi
     if [[ -S "${ctl_sock}" ]]; then
         printf "控制接口  : %s (已就绪)\n" "${ctl_sock}"
@@ -4101,6 +4618,11 @@ do_status() {
         printf "控制接口  : 未就绪 (%s)\n" "${ctl_sock}"
     fi
     printf "可用内存  : %s MiB / %s MiB\n" "$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo '?')" "$(get_ram_mb)"
+
+    if [[ -n "${st_mesh}" && -x "${BIN_PATH}" && -f "${st_mesh}/network" ]]; then
+        printf "\n${C_BOLD}--- Mesh 网络节点 (tsubasa-tun mesh show) ---${C_RESET}\n"
+        "${BIN_PATH}" mesh show "${st_mesh}" 2>/dev/null || printf "  (mesh show 查询失败)\n"
+    fi
 
     if [[ -S "${ctl_sock}" ]] && command -v curl >/dev/null 2>&1; then
         local users_json flows_json
@@ -4187,14 +4709,22 @@ do_uninstall() {
     require_root
     info "开始卸载 Yamabiko / Tsubasa 节点..."
 
-    # 在删除配置目录前提取本节点 TUN 子网、控制面 socket、公网网卡及 swapfile 归属标记
-    local cur_flags tun_addr_cfg ctl_sock wan_if_cfg created_swapfile="0"
+    # 在删除配置目录前提取本节点端口、TUN 子网/网卡名、控制面 socket、公网网卡及 swapfile 归属标记
+    local cur_flags tun_addr_cfg tun_if_cfg port_cfg ctl_sock wan_if_cfg mesh_dir_cfg created_swapfile="0"
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
     tun_addr_cfg="$(read_env_var YAMABIKO_TUN_ADDR)"
     if [[ -z "${tun_addr_cfg}" && -n "${cur_flags}" ]]; then
         tun_addr_cfg="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-tun-addr[[:space:]]+([^[:space:]]+).*/\1/p')"
     fi
     tun_addr_cfg="${tun_addr_cfg:-${TUN_ADDR}}"
+    tun_if_cfg="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-tun[[:space:]]+([^[:space:]]+).*/\1/p')"
+    tun_if_cfg="${tun_if_cfg:-tsub0}"
+    port_cfg="$(read_env_var YAMABIKO_PORT)"
+    if [[ -z "${port_cfg}" && -n "${cur_flags}" ]]; then
+        port_cfg="$(printf '%s' "${cur_flags}" | sed -nE 's/.*-listen[[:space:]]+[^[:space:]]*:([0-9]+).*/\1/p')"
+    fi
+    port_cfg="${port_cfg:-${PORT}}"
+    mesh_dir_cfg="$(read_env_var YAMABIKO_MESH_DIR)"
     ctl_sock="$(extract_control_sock "${cur_flags}")"
 
     wan_if_cfg="$(read_env_var YAMABIKO_WAN_IF)"
@@ -4251,11 +4781,20 @@ PY
     nft delete table inet tsubasa_hop 2>/dev/null || true
     nft delete table ip tsubasa_hop 2>/dev/null || true
     nft delete table ip6 tsubasa_hop 2>/dev/null || true
-    # 严格按本节点 TUN 子网表名清理残留网关 NAT 表，不触碰宿主机其他实例的 tsubasa_gw_* 表
+    # 清理 v313.05 -firewall / OpenNAT / ShortWay 残留 nftables 表 (防止 SIGKILL 遗留)
+    if [[ -n "${port_cfg}" ]]; then
+        nft delete table inet "tsubasa_${port_cfg}" 2>/dev/null || true
+    fi
+    nft delete table inet "tsubasa_way_${tun_if_cfg}" 2>/dev/null || true
+    if [[ "${tun_if_cfg}" != "tsub0" ]]; then
+        nft delete table inet tsubasa_way_tsub0 2>/dev/null || true
+    fi
+    # 严格按本节点 TUN 子网表名清理残留网关 NAT 表与 inet OpenNAT 表，不触碰宿主机其他实例的 tsubasa_gw_* 表
     local gw_fam gw_tbl
     while read -r gw_fam gw_tbl; do
         [[ -n "${gw_fam}" && -n "${gw_tbl}" ]] || continue
         nft delete table "${gw_fam}" "${gw_tbl}" 2>/dev/null || true
+        nft delete table inet "${gw_tbl}" 2>/dev/null || true
     done < <(compute_gateway_nft_tables "${tun_addr_cfg}")
 
     if [[ -S "${ctl_sock}" ]]; then
@@ -4263,6 +4802,9 @@ PY
     fi
     rm -rf "${CONF_DIR}" "${DOC_DIR}"
     rm -f "${BIN_PATH}" "${BIN_PATH}.bak"
+    if [[ -n "${mesh_dir_cfg}" && "${mesh_dir_cfg}" != "${CONF_DIR}" && "${mesh_dir_cfg}" != "${CONF_DIR}/"* && -d "${mesh_dir_cfg}" ]]; then
+        warn "已保留外部 Mesh 目录 ${mesh_dir_cfg}（如需彻底清理请手动删除）"
+    fi
     ok "卸载完成 (未触碰 nginx / xray / Let's Encrypt 证书 / Go 工具链)"
 }
 

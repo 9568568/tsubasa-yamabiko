@@ -8,7 +8,7 @@ import TsubasaCore
 /// Pure Swift `NEPacketTunnelProvider` powered directly by `TsubasaCore`.
 /// Zero Go runtime, zero CGO bridging overhead, ~6-10 MiB steady-state RSS
 /// (leaving ~40+ MiB Jetsam headroom under iOS's 50 MiB extension ceiling).
-public final class PacketTunnelProvider: NEPacketTunnelProvider {
+public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private static let maxWriteBatch = 32
     private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
 
@@ -34,17 +34,160 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let dataplaneFilterLock = OSAllocatedUnfairLock<(linkOnly: LinkOnlyFilter, allowHTTP3: Bool)>(
         initialState: (LinkOnlyFilter(tunAddrCIDR: "10.9.0.42/24"), false)
     )
+    private var mesh: MeshManager?
+    private var activeConfig: TunnelConfig?
+    private var isMeshOnlyMode: Bool = false
+    private var settingsRefreshWorkItem: DispatchWorkItem?
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
 
+    private struct ExtMeshIPCRequest: Decodable {
+        let op: String
+        let name: String?
+        let line: String?
+        let sharedID: String?
+        let ask: MeshAsk?
+        let exit: String?
+        let findEnabled: Bool?
+        let remote: ExtMeshRemoteReq?
+    }
+
+    private struct ExtMeshRemoteReq: Decodable {
+        let node: String
+        let action: String
+        let settings: [String: String?]?
+    }
+
+    private struct ExtMeshNewReply: Encodable {
+        let ok: Bool
+        let key: String
+        let status: MeshStatusSnapshot
+    }
+
+    private struct ExtMeshAskReply: Encodable {
+        let ok: Bool
+        let answer: MeshAnswer
+        let status: MeshStatusSnapshot
+    }
+
+    private struct ExtMeshRemoteReply: Encodable {
+        let ok: Bool
+        let inspect: RemoteNodeInspectSnapshot?
+        let trial: RemoteTrialResult?
+        let error: String?
+    }
+
+    private struct ExtErrorReply: Encodable {
+        let ok: Bool = false
+        let error: String
+    }
+
+    private func ensureMeshManager() -> MeshManager {
+        if let existing = mesh { return existing }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let root = appSupport.appendingPathComponent("YamabikoMesh", isDirectory: true)
+        let mgr = MeshManager(
+            rootURL: root,
+            runsName: "yamabiko-ios 313.05",
+            onChanged: { [weak self] in
+                self?.tunnelQueue.async {
+                    self?.scheduleNetworkSettingsRefresh()
+                }
+            }
+        )
+        mgr.loadAndStart()
+        self.mesh = mgr
+        return mgr
+    }
+
+    private func scheduleNetworkSettingsRefresh() {
+        settingsRefreshWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.stoppingLock.withLock({ $0 }) else { return }
+            let meshMgr = self.ensureMeshManager()
+            let meshCIDRs = meshMgr.statusSnapshot().insideCIDRs
+            if self.isMeshOnlyMode {
+                let tunAddr = self.activeConfig?.tunAddr ?? "10.9.0.42/24"
+                let mtu = self.activeConfig?.tunMTU ?? 1280
+                let settings = self.buildMeshOnlyNetworkSettings(tunAddr: tunAddr, mtu: mtu, meshCIDRs: meshCIDRs)
+                self.setTunnelNetworkSettings(settings) { _ in }
+            } else if let cfg = self.activeConfig, let ep = ServerEndpoint.parse(cfg.server) {
+                let settings = self.buildNetworkSettings(config: cfg, serverHost: ep.host, meshCIDRs: meshCIDRs)
+                self.setTunnelNetworkSettings(settings) { _ in }
+            }
+        }
+        settingsRefreshWorkItem = item
+        tunnelQueue.asyncAfter(deadline: .now() + .milliseconds(250), execute: item)
+    }
+
     public override func startTunnel(
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
-        guard let proto = protocolConfiguration as? NETunnelProviderProtocol,
-              let configJSON = proto.providerConfiguration?["config"] as? String,
+        guard let proto = protocolConfiguration as? NETunnelProviderProtocol else {
+            completionHandler(makeError(code: 1001, message: "缺少有效的隧道配置"))
+            return
+        }
+
+        let meshOnly = (proto.providerConfiguration?["mesh_only"] as? Bool) ?? false
+        let meshMgr = ensureMeshManager()
+        let meshCIDRs = meshMgr.statusSnapshot().insideCIDRs
+
+        if meshOnly {
+            let tunAddr = (proto.providerConfiguration?["tun_addr"] as? String) ?? "10.9.0.42/24"
+            let mtu = 1280
+            let settings = buildMeshOnlyNetworkSettings(tunAddr: tunAddr, mtu: mtu, meshCIDRs: meshCIDRs)
+            self.isMeshOnlyMode = true
+            self.activeConfig = TunnelConfig(name: "Mesh", server: "", pskHex: "", tunAddr: tunAddr, tunMTU: mtu)
+            setTunnelNetworkSettings(settings) { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    completionHandler(error)
+                    return
+                }
+                self.stoppingLock.withLock { $0 = false }
+                self.tunnelQueue.async { [weak self] in
+                    guard let self else {
+                        completionHandler(NSError(domain: "YamabikoTunnel", code: 1004, userInfo: [NSLocalizedDescriptionKey: "隧道已停止"]))
+                        return
+                    }
+                    self.dataplaneFilterLock.withLock {
+                        $0 = (LinkOnlyFilter(tunAddrCIDR: tunAddr), false)
+                    }
+                    let tunIP = tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
+                    meshMgr.attachTUN(adapterIP: tunIP, mtu: mtu) { [weak self] pkts in
+                        self?.writePacketsToFlow(pkts)
+                    }
+                    let vdns = SplitRules.virtualDNSIP(for: tunAddr)
+                    let interceptor = PacketDNSInterceptor(
+                        virtualDNS: vdns,
+                        remoteDNS: "1.1.1.1",
+                        strictPrivacyDNS: false,
+                        suppressHTTPSSVCB: true,
+                        internalResolver: { qname in
+                            meshMgr.resolveInternalIPv4(qname)
+                        },
+                        sendToTunnel: { _ in },
+                        deliverToTUN: { [weak self] pkts in
+                            self?.writePacketsToFlow(pkts)
+                        }
+                    )
+                    let prevInt = self.dnsInterceptorLock.withLock { cur -> PacketDNSInterceptor? in
+                        let old = cur; cur = interceptor; return old
+                    }
+                    prevInt?.stop()
+                    self.startObservingDefaultPath()
+                    self.startReadingPackets()
+                    completionHandler(nil)
+                }
+            }
+            return
+        }
+
+        guard let configJSON = proto.providerConfiguration?["config"] as? String,
               let configData = configJSON.data(using: .utf8),
               let config = try? decoder.decode(TunnelConfig.self, from: configData) else {
             completionHandler(makeError(code: 1001, message: "缺少有效的隧道配置"))
@@ -62,7 +205,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
         }
 
-        let settings = buildNetworkSettings(config: config, serverHost: endpoint.host)
+        self.isMeshOnlyMode = false
+        self.activeConfig = config
+        let settings = buildNetworkSettings(config: config, serverHost: endpoint.host, meshCIDRs: meshCIDRs)
         logger.info("startTunnel server=\(config.server, privacy: .private) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
         setTunnelNetworkSettings(settings) { [weak self] error in
@@ -92,7 +237,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         $0 = (LinkOnlyFilter(tunAddrCIDR: config.tunAddr), config.allowHTTP3)
                     }
 
-                    if config.isRuleMode {
+                    let tunIP = config.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
+                    meshMgr.attachTUN(adapterIP: tunIP, mtu: config.tunMTU) { [weak self] pkts in
+                        self?.writePacketsToFlow(pkts)
+                    }
+
+                    if config.isRuleMode || meshMgr.isActive {
                         let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                         let remoteDNS = config.dns.first ?? "1.1.1.1"
                         let interceptor = PacketDNSInterceptor(
@@ -100,6 +250,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                             remoteDNS: remoteDNS,
                             strictPrivacyDNS: config.strictPrivacyDNS,
                             suppressHTTPSSVCB: !config.allowHTTP3,
+                            internalResolver: { qname in
+                                meshMgr.resolveInternalIPv4(qname)
+                            },
                             sendToTunnel: { [weak self] pkt in
                                 self?.engine.pushPackets([pkt])
                             },
@@ -147,6 +300,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastNEPathSig = ""
 
         tunnelQueue.async { [weak self] in
+            self?.settingsRefreshWorkItem?.cancel()
+            self?.settingsRefreshWorkItem = nil
+            self?.mesh?.stop()
+            self?.mesh = nil
             self?.engine.stop()
             completionHandler()
         }
@@ -173,6 +330,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: ((Data?) -> Void)?
     ) {
         guard let completionHandler else { return }
+        if let first = messageData.first, first == UInt8(ascii: "{") {
+            tunnelQueue.async { [weak self] in
+                guard let self else { completionHandler(nil); return }
+                let resp = self.handleMeshIPC(messageData)
+                completionHandler(resp)
+            }
+            return
+        }
         let cmd = String(data: messageData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? "status"
@@ -189,6 +354,65 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let data = try? self.encoder.encode(self.engine.telemetrySnapshot())
                 completionHandler(data)
             }
+        }
+    }
+
+    private func handleMeshIPC(_ payload: Data) -> Data? {
+        guard let req = try? decoder.decode(ExtMeshIPCRequest.self, from: payload) else {
+            return try? encoder.encode(ExtErrorReply(error: "invalid mesh IPC request"))
+        }
+        let mgr = ensureMeshManager()
+        do {
+            switch req.op {
+            case "status":
+                return try? encoder.encode(mgr.statusSnapshot())
+            case "new":
+                let key = try mgr.createNetwork(name: req.name ?? "")
+                scheduleNetworkSettingsRefresh()
+                return try? encoder.encode(ExtMeshNewReply(ok: true, key: key, status: mgr.statusSnapshot()))
+            case "join":
+                try mgr.join(line: req.line ?? "", name: req.name ?? "")
+                scheduleNetworkSettingsRefresh()
+                return try? encoder.encode(mgr.statusSnapshot())
+            case "leave":
+                try mgr.leave(sharedID: req.sharedID)
+                scheduleNetworkSettingsRefresh()
+                return try? encoder.encode(mgr.statusSnapshot())
+            case "ask":
+                guard let ask = req.ask else { throw MeshError.invalidAsk("missing ask payload") }
+                let ans = try mgr.doAsk(ask)
+                scheduleNetworkSettingsRefresh()
+                return try? encoder.encode(ExtMeshAskReply(ok: true, answer: ans, status: mgr.statusSnapshot()))
+            case "exit":
+                try mgr.selectExit(req.exit ?? "")
+                scheduleNetworkSettingsRefresh()
+                return try? encoder.encode(mgr.statusSnapshot())
+            case "find":
+                mgr.setFindEnabled(req.findEnabled ?? true)
+                return try? encoder.encode(mgr.statusSnapshot())
+            case "remote":
+                guard let r = req.remote else { throw MeshError.invalidAsk("missing remote payload") }
+                switch r.action.lowercased() {
+                case "inspect":
+                    let snap = mgr.inspectRemoteNode(nameOrID: r.node)
+                    return try? encoder.encode(ExtMeshRemoteReply(ok: snap.error == nil, inspect: snap, trial: nil, error: snap.error))
+                case "update":
+                    let trial = try mgr.triggerRemoteUpdate(nameOrID: r.node)
+                    return try? encoder.encode(ExtMeshRemoteReply(ok: true, inspect: nil, trial: trial, error: nil))
+                case "set":
+                    let trial = try mgr.applyRemoteSettings(nameOrID: r.node, changes: r.settings ?? [:])
+                    return try? encoder.encode(ExtMeshRemoteReply(ok: true, inspect: nil, trial: trial, error: nil))
+                case "restart":
+                    try mgr.triggerRemoteRestart(nameOrID: r.node)
+                    return try? encoder.encode(ExtMeshRemoteReply(ok: true, inspect: nil, trial: nil, error: nil))
+                default:
+                    throw MeshError.invalidAsk("unsupported remote action")
+                }
+            default:
+                return try? encoder.encode(ExtErrorReply(error: "unknown mesh op"))
+            }
+        } catch {
+            return try? encoder.encode(ExtErrorReply(error: error.localizedDescription))
         }
     }
 
@@ -231,10 +455,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.packetFlow.writePackets(ipv6Rejects, withProtocols: protos)
                 }
                 if !ipv4.isEmpty {
-                    let interceptor = self.dnsInterceptorLock.withLock { $0 }
-                    let forward = interceptor?.interceptOutbound(ipv4) ?? ipv4
-                    if !forward.isEmpty {
-                        self.engine.pushPackets(forward)
+                    let afterMesh = self.mesh?.interceptTUNOutbound(ipv4) ?? ipv4
+                    if !afterMesh.isEmpty {
+                        let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                        let forward = interceptor?.interceptOutbound(afterMesh) ?? afterMesh
+                        if !forward.isEmpty && !self.isMeshOnlyMode {
+                            self.engine.pushPackets(forward)
+                        }
                     }
                 }
             }
@@ -290,7 +517,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.lastNWPathSig = sig
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
                 self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public)) -> make-before-break reconnect")
-                self.engine.handleNetworkPathChange()
+                if !self.isMeshOnlyMode {
+                    self.engine.handleNetworkPathChange()
+                }
+                self.mesh?.handleNetworkPathChange()
             }
         }
         monitor.start(queue: tunnelQueue)
@@ -310,14 +540,48 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let prev = self.lastNEPathSig
                 self.lastNEPathSig = sig
                 guard !prev.isEmpty, prev != sig, newPath.status == .satisfied else { return }
-                self.engine.handleNetworkPathChange()
+                if !self.isMeshOnlyMode {
+                    self.engine.handleNetworkPathChange()
+                }
+                self.mesh?.handleNetworkPathChange()
             }
         }
     }
 
     // MARK: - Virtual Interface & Routing Settings
 
-    private func buildNetworkSettings(config: TunnelConfig, serverHost: String) -> NEPacketTunnelNetworkSettings {
+    private func buildMeshOnlyNetworkSettings(tunAddr: String, mtu: Int, meshCIDRs: [String]) -> NEPacketTunnelNetworkSettings {
+        let parts = tunAddr.split(separator: "/")
+        let tunIP = parts.first.map(String.init) ?? "10.9.0.42"
+        let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
+        let tunMask = prefixToSubnetMask(prefixLen)
+        let tunNet = networkAddress(ip: tunIP, mask: tunMask)
+
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.9.0.1")
+        settings.mtu = NSNumber(value: max(1200, min(1500, mtu)))
+
+        let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
+        var included: [NEIPv4Route] = [
+            NEIPv4Route(destinationAddress: tunNet, subnetMask: tunMask),
+        ]
+        for cidr in meshCIDRs {
+            let cp = cidr.split(separator: "/")
+            if cp.count == 2, let pref = Int(cp[1]) {
+                included.append(NEIPv4Route(destinationAddress: String(cp[0]), subnetMask: prefixToSubnetMask(pref)))
+            }
+        }
+        ipv4.includedRoutes = included
+        settings.ipv4Settings = ipv4
+
+        let vdns = SplitRules.virtualDNSIP(for: tunAddr)
+        let dns = NEDNSSettings(servers: [vdns])
+        dns.matchDomains = ["internal"]
+        dns.searchDomains = ["internal"]
+        settings.dnsSettings = dns
+        return settings
+    }
+
+    private func buildNetworkSettings(config: TunnelConfig, serverHost: String, meshCIDRs: [String] = []) -> NEPacketTunnelNetworkSettings {
         let parts = config.tunAddr.split(separator: "/")
         let tunIP = parts.first.map(String.init) ?? "10.9.0.42"
         let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
@@ -330,16 +594,28 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.mtu = NSNumber(value: mtu)
 
         let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
-        ipv4.includedRoutes = [
+        var included: [NEIPv4Route] = [
             NEIPv4Route.default(),
             NEIPv4Route(destinationAddress: tunNet, subnetMask: tunMask),
         ]
+        for cidr in meshCIDRs {
+            let cp = cidr.split(separator: "/")
+            if cp.count == 2, let pref = Int(cp[1]) {
+                included.append(NEIPv4Route(destinationAddress: String(cp[0]), subnetMask: prefixToSubnetMask(pref)))
+            }
+        }
+        ipv4.includedRoutes = included
 
         // Keep loopback, LAN, link-local, and VPS endpoint outside the tunnel to prevent routing loops.
-        // Subtract `tunNet/prefixLen` (e.g. 10.9.0.0/24) cleanly out of any containing private block
-        // (e.g. 10.0.0.0/8) so iOS `NEIPv4Settings` NEVER has overlapping included & excluded routes
-        // on `10.x.x.x` campus/enterprise Wi-Fi networks (which could hijack virtual DNS `10.9.0.254`).
+        // Subtract `tunNet/prefixLen` (and active Mesh `10.a.b.c/32` routes!) cleanly out of `10.0.0.0/8`.
         let tunNetU32 = ipv4HostOrder(tunNet) ?? 0x0A09_0000
+        var carveOuts: [(UInt32, Int)] = [(tunNetU32, prefixLen)]
+        for cidr in meshCIDRs {
+            let cp = cidr.split(separator: "/")
+            if cp.count == 2, let netU32 = ipv4HostOrder(String(cp[0])), let p = Int(cp[1]) {
+                carveOuts.append((netU32, p))
+            }
+        }
         let privateLANs: [(UInt32, Int)] = [
             (0x7F00_0000, 8),  // 127.0.0.0/8
             (0x0A00_0000, 8),  // 10.0.0.0/8
@@ -350,7 +626,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         ]
         var excluded: [NEIPv4Route] = []
         for (lanNet, lanPrefix) in privateLANs {
-            for (subNet, subPrefix) in subtractCIDR(baseNet: lanNet, basePrefix: lanPrefix, excludeNet: tunNetU32, excludePrefix: prefixLen) {
+            var pieces: [(UInt32, Int)] = [(lanNet, lanPrefix)]
+            for (cNet, cPref) in carveOuts {
+                var nextPieces: [(UInt32, Int)] = []
+                for (pNet, pPref) in pieces {
+                    nextPieces.append(contentsOf: subtractCIDR(baseNet: pNet, basePrefix: pPref, excludeNet: cNet, excludePrefix: cPref))
+                }
+                pieces = nextPieces
+            }
+            for (subNet, subPrefix) in pieces {
                 excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
             }
         }
@@ -408,11 +692,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv6.excludedRoutes = excludedV6
         settings.ipv6Settings = ipv6
 
-        let activeDNS = config.isRuleMode
+        let activeDNS = (config.isRuleMode || !meshCIDRs.isEmpty)
             ? [SplitRules.virtualDNSIP(for: config.tunAddr)]
             : dnsServers
         let dns = NEDNSSettings(servers: activeDNS)
         dns.matchDomains = [""]
+        dns.searchDomains = ["internal"]
         settings.dnsSettings = dns
         return settings
     }

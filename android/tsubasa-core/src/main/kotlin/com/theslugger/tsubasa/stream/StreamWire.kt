@@ -115,6 +115,7 @@ internal enum class StreamFrameType(val code: Byte) {
 }
 
 internal object StreamWireConstants {
+    const val DATAGRAM_PACKET_TAG: Byte = 0x01
     const val FLAG_FIN = 0x01
     const val FLAG_UNCUT = 0x01
     const val FLAG_BRIEF = 0x02
@@ -461,6 +462,134 @@ internal object StreamWireCodec {
             if (packet[i] != StreamFrameType.GONE.code) return false
         }
         return true
+    }
+
+    /** Returns true if `packet` begins a new stream connection (`pn - below == 1`, `relay/streams.go:125`). */
+    fun begins(packet: ByteArray): Boolean {
+        val own = ownPart(packet) ?: return false
+        if (own.isEmpty()) return false
+        val r = StreamWireReader(own, 0, own.size)
+        val pn = r.readUv()
+        val below = r.readUv()
+        return !r.failed && pn > 0L && (pn - below) == 1L
+    }
+
+    data class DecodedDatagramPacket(val token: Long, val streamId: Long, val payload: ByteArray)
+
+    /**
+     * Encodes a `CapDatagramPacket` (bit 19) tunnel packet payload (`v313_proto_spec.md` §5.2):
+     * `[0x01] [token u32 BE] [stream_id uvarint LEB128] [payload...]`.
+     */
+    fun encodeDatagramPacket(token: Long, streamId: Long, payload: ByteArray): ByteArray {
+        val buf = StreamByteBuf(1 + 4 + uvLen(streamId) + payload.size)
+        buf.appendByte(0x01)
+        appendBE32(buf, token)
+        appendUvarint(buf, streamId)
+        buf.appendBytes(payload)
+        return buf.toByteArray()
+    }
+
+    /** Decodes a `CapDatagramPacket` payload starting with `0x01`, or `null` if invalid/not `0x01`. */
+    fun decodeDatagramPacket(pkt: ByteArray): DecodedDatagramPacket? {
+        if (pkt.size < 6 || pkt[0] != 0x01.toByte()) return null
+        val r = StreamWireReader(pkt, 1, pkt.size)
+        val token = r.readBE32()
+        val streamId = r.readUv()
+        if (r.failed) return null
+        val payload = r.readBytes(r.remaining)
+        return DecodedDatagramPacket(token, streamId, payload)
+    }
+
+    /**
+     * QUIC PMTU guard (`tooLong`, `relay/streams.go:224-227`):
+     * drops QUIC datagrams `> 1200B` (with fixed bit `0x40` set) that wouldn't fit unfragmented
+     * so QUIC PMTU discovery converges cleanly instead of fragmenting.
+     */
+    fun isQuicTooLong(payload: ByteArray, wholeFits: (Int) -> Boolean): Boolean {
+        if (payload.size <= 1200) return false
+        if ((payload[0].toInt() and 0x40) == 0) return false
+        return !wholeFits(payload.size + 28)
+    }
+
+    /**
+     * Mesh node-to-node UDP / `ip:` stream datagram framing (`relay/datagrams.go`, `v313_mesh_spec.md` §1.6.3):
+     * - Whole (`len < maxDgram`): `[0x00] || p`
+     * - Fragmented (up to 255 pieces): `[msg_seq u8 (1..255)] [piece_idx u8] [count u8] || slice`.
+     */
+    object MeshDatagrams {
+        const val PIECE_HEAD = 3
+
+        fun encode(payload: ByteArray, maxDatagram: Int, nextSeq: () -> Int): List<ByteArray> {
+            if (maxDatagram <= PIECE_HEAD) return emptyList()
+            if (payload.size < maxDatagram) {
+                val out = ByteArray(1 + payload.size)
+                out[0] = 0
+                System.arraycopy(payload, 0, out, 1, payload.size)
+                return listOf(out)
+            }
+            val sliceLen = maxDatagram - PIECE_HEAD
+            val count = (payload.size + sliceLen - 1) / sliceLen
+            if (count > 255) return emptyList()
+            val seq = ((nextSeq() - 1) % 255) + 1
+            val out = ArrayList<ByteArray>(count)
+            var off = 0
+            for (idx in 0 until count) {
+                val n = minOf(sliceLen, payload.size - off)
+                val piece = ByteArray(PIECE_HEAD + n)
+                piece[0] = seq.toByte()
+                piece[1] = idx.toByte()
+                piece[2] = count.toByte()
+                System.arraycopy(payload, off, piece, PIECE_HEAD, n)
+                out.add(piece)
+                off += n
+            }
+            return out
+        }
+
+        class Reassembler {
+            private var curSeq = 0
+            private var curCount = 0
+            private var got = 0
+            private var pieces: Array<ByteArray?> = emptyArray()
+
+            fun feed(frame: ByteArray): ByteArray? {
+                if (frame.isEmpty()) return null
+                val seq = frame[0].toInt() and 0xFF
+                if (seq == 0) {
+                    return frame.copyOfRange(1, frame.size)
+                }
+                if (frame.size < PIECE_HEAD) return null
+                val idx = frame[1].toInt() and 0xFF
+                val count = frame[2].toInt() and 0xFF
+                if (count <= 0 || idx >= count) return null
+                if (seq != curSeq || count != curCount) {
+                    curSeq = seq
+                    curCount = count
+                    got = 0
+                    pieces = arrayOfNulls(count)
+                }
+                if (pieces[idx] == null) {
+                    pieces[idx] = frame.copyOfRange(PIECE_HEAD, frame.size)
+                    got += 1
+                }
+                if (got < curCount) return null
+                var total = 0
+                for (p in pieces) total += p?.size ?: 0
+                val out = ByteArray(total)
+                var pos = 0
+                for (p in pieces) {
+                    if (p != null) {
+                        System.arraycopy(p, 0, out, pos, p.size)
+                        pos += p.size
+                    }
+                }
+                curSeq = 0
+                curCount = 0
+                got = 0
+                pieces = emptyArray()
+                return out
+            }
+        }
     }
 
     /**

@@ -56,6 +56,8 @@ internal class PathSet {
         const val JUDGE_SAMPLES = 800.0
         private const val JOIN_DOUBT = 1.5
         const val BUSY_FOR_NANOS = 2_000_000_000L
+        const val LONG_SILENCE_MS = 60_000L // 1m wall-clock silence -> cap dead-path probes to <= 2 (`paths.go:1028`)
+        const val WAY_LOSS_COST_NANOS = 100_000_000L // 100ms per-loss cost for mesh relay paths (`v313_mesh_spec.md` §1.4.4)
         private const val EVAL_EVERY_NANOS = 250_000_000L
         private const val MIN_ANSWER_WAIT_NANOS = 20_000_000L
 
@@ -157,6 +159,7 @@ internal class PathSet {
         var need = 0
         var waitNanos = 0L
         var dead = false
+        var relayed = false
         var answers = 0L
         var late = 0L
         var onTrust = false
@@ -283,6 +286,31 @@ internal class PathSet {
         val a = active
         return if (a.size == 1) a[0]
         else a[Math.floorMod(turn.incrementAndGet(), a.size)]
+    }
+
+    /** Marks whether `path` is a relayed (`TypeVia`) virtual path (`v313_mesh_spec.md` §1.4.4). */
+    fun setRelayed(path: Int, isRelayed: Boolean) = lock.withLock {
+        if (path in send.indices) {
+            send[path].relayed = isRelayed
+        }
+    }
+
+    fun isRelayed(path: Int): Boolean = lock.withLock {
+        path in send.indices && send[path].relayed
+    }
+
+    /** Picks an active non-relayed (direct) path for `TypeVia` forwarding (refusing to nest relays). */
+    fun pickDirect(): Int? {
+        val a = active
+        for (p in a) {
+            if (!isRelayed(p)) return p
+        }
+        return lock.withLock {
+            for (i in send.indices) {
+                if (send[i].open && !send[i].dead && !send[i].relayed) return@withLock i
+            }
+            null
+        }
     }
 
     fun pickSteady(): Int = steady.get()

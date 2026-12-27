@@ -46,9 +46,10 @@ object NodeProber {
         pskHex: String,
         transport: String = "auto",
         obfsEnabled: Boolean = true,
-        obfsPrefix: String = "quic",
+        obfsPrefix: String = "",
         look: String = "",
         lookName: String = "",
+        hello: String = "",
         tcpSNI: String = "",
         tcpInsecure: Boolean = false,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
@@ -75,11 +76,11 @@ object NodeProber {
 
         // Pure TCP/TLS node (not Fake-TCP): probe via TCP/TLS handshake directly.
         if (tr == "tcp" || (effLook == "tls" && !isFakeTCP)) {
-            return probeTCP(ep, psk, effLook, cover, tcpInsecure, timeoutMs, tcpProtector)
+            return probeTCP(ep, psk, effLook, cover, hello, tcpInsecure, timeoutMs, tcpProtector)
         }
 
         // UDP / auto / Fake-TCP (over UDP without raw sockets):
-        val udpRes = probeUDP(ep, psk, obfsEnabled, obfsPrefix, effLook, cover, timeoutMs, udpProtector)
+        val udpRes = probeUDP(ep, psk, obfsEnabled, obfsPrefix, effLook, cover, hello, timeoutMs, udpProtector)
         if (udpRes.status == NodeProbeStatus.REACHABLE) return udpRes
         if (isFakeTCP) {
             return NodeProbeResult(NodeProbeStatus.UNANSWERED_FAKETCP, detail = "Fake-TCP 未响应")
@@ -94,6 +95,7 @@ object NodeProber {
         obfsPrefix: String,
         look: String,
         lookName: String,
+        hello: String,
         timeoutMs: Long,
         udpProtector: ((DatagramSocket) -> Boolean)?
     ): NodeProbeResult {
@@ -109,12 +111,14 @@ object NodeProber {
             udpProtector?.invoke(sock)
             sock.connect(InetSocketAddress(addr, ep.port))
             val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+            val serverKey = "${ep.host}:${ep.port}"
 
             if (look == "quic") {
                 if (lookName.isEmpty()) {
                     return NodeProbeResult(NodeProbeStatus.UNREACHABLE, detail = "缺少 SNI")
                 }
-                val (hs, flight) = MimicClientHandshake.start(psk, lookName)
+                val oneKey = HelloCache.shouldUseOneKey(serverKey, hello)
+                val (hs, flight) = MimicClientHandshake.start(psk, lookName, oneKey = oneKey)
                 try {
                     val startNanos = System.nanoTime()
                     for (d in flight) sock.send(DatagramPacket(d, d.size))
@@ -144,18 +148,22 @@ object NodeProber {
                             continue
                         }
                         if (sess != null) {
+                            HelloCache.recordSuccess(serverKey, sess.peerAnnounced(TsubasaCrypto.CAP_TWO_KEYS))
                             val rtt = maxOf(1, ((System.nanoTime() - startNanos) * 1e-6).roundToInt())
                             return NodeProbeResult(NodeProbeStatus.REACHABLE, rttMs = rtt)
                         }
                     }
+                    HelloCache.recordUnanswered(serverKey)
                     return NodeProbeResult(NodeProbeStatus.UNREACHABLE, detail = "超时")
                 } finally {
                     hs.destroy()
                 }
             }
 
-            val shaper = if (obfsEnabled) Obfuscator(psk, ObfsMode.fromWireName(obfsPrefix)) else null
-            val initiator = TsubasaInitiator(psk, caps = TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM)
+            val shaper = if (obfsEnabled) Obfuscator(psk, ObfsMode.wireAdaptive(obfsPrefix, "udp")) else null
+            // Strip CapPQ on probes so servers never spend ML-KEM-768 work on RTT checks (`v313_proto_spec.md` §1.3).
+            val probeCaps = TsubasaCrypto.CAPABILITIES and TsubasaCrypto.CAP_PQ.inv()
+            val initiator = TsubasaInitiator(psk, caps = probeCaps)
             val hello = initiator.makeHello()
             val wireHello = shaper?.wrap(hello) ?: hello
             val startNanos = System.nanoTime()
@@ -210,6 +218,7 @@ object NodeProber {
         psk: ByteArray,
         look: String,
         sni: String,
+        hello: String,
         insecure: Boolean,
         timeoutMs: Long,
         tcpProtector: ((Socket) -> Boolean)?
@@ -223,6 +232,7 @@ object NodeProber {
                 insecure = insecure,
                 look = look,
                 lookName = sni,
+                hello = hello,
                 pqEnabled = false,
                 protector = tcpProtector,
                 makeLink = { sess, rtt -> com.theslugger.tsubasa.link.TsubasaLink(sess).apply { setHandshakeRTT(rtt) } },

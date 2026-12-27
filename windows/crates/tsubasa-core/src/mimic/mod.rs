@@ -28,15 +28,16 @@ pub use data_shaper::{
     EARLY_HEADER, EARLY_OVERHEAD,
 };
 pub use handshake::{
-    MimicClientHandshake, MimicServer, MimicShape, MimicTlsStream, DEFAULT_SHAPE, HELLO_TAIL,
+    fresh_x25519_public, HellosCache, MimicClientHandshake, MimicServer, MimicShape,
+    MimicTlsStream, DEFAULT_SHAPE, HELLOS_UNANSWERED, HELLO_TAIL,
 };
 pub use quic_initial::{
-    append_crypto_frame, append_varint, assemble_client_initial, build_initial_header,
-    chaff_payload, chaff_share, decode_packet_number, derive_initial_secrets,
-    initial_header_overhead, initial_packet, open_initial, parse_frames, parse_initial_header,
-    read_client_initial, read_varint, varint_len, CryptoStream, FlightParams, InitialHeader,
-    InitialKeys, InitialSecrets, QuicFrame, FRAME_ACK, FRAME_ACK_ECN, FRAME_CONNECTION_CLOSE,
-    FRAME_CRYPTO, FRAME_PADDING, FRAME_PING,
+    ack_frame, append_crypto_frame, append_varint, assemble_client_initial, build_initial_header,
+    chaff_payload, chaff_payload_runs, chaff_share, decode_packet_number, derive_initial_secrets,
+    initial_header_overhead, initial_packet, number_len, open_initial, parse_frames,
+    parse_initial_header, read_client_initial, read_varint, varint_len, CryptoStream,
+    FlightParams, InitialHeader, InitialKeys, InitialSecrets, QuicFrame, FRAME_ACK, FRAME_ACK_ECN,
+    FRAME_CONNECTION_CLOSE, FRAME_CRYPTO, FRAME_PADDING, FRAME_PING,
 };
 
 use crate::crypto::TsubasaCryptoError;

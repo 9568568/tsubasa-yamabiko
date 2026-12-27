@@ -114,6 +114,19 @@ enum StreamStripeMath {
         if p >= 1.0 || reps < need {
             return 0.0
         }
+        // v313.05 O(n) fast path when `cut == 1` (uncut packets): need >= need + srcs arrivals out of reps + srcs.
+        if cut == 1 && srcs > 0 {
+            let needTotal = need + srcs
+            if needTotal <= 0 { return 1.0 }
+            let nTotal = reps + srcs
+            if needTotal > nTotal { return 0.0 }
+            let row = binomRow(n: nTotal, q: 1.0 - p)
+            var sum = 0.0
+            for j in needTotal...nTotal {
+                sum += row[j]
+            }
+            return min(1.0, sum)
+        }
         var atLeast = binomRow(n: reps, q: 1.0 - p)
         var sum = 0.0
         for m in stride(from: reps, through: 0, by: -1) {
