@@ -6,7 +6,7 @@ struct MacSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.3.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.3.2"
     }
 
     var body: some View {

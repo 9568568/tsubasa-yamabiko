@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.3.1-swift"
+    public static let engineVersion = "3.3.2-swift"
 
     /// Maximum idle lifetime of a 0-stream `StreamConn` before lazily rotating its token on the next `openStream`
     /// (stays safely below Go server's `streamIdle = 120s` while keeping background timers at 0 Hz `.distantFuture`).
@@ -1752,7 +1752,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var answerMask: UInt32 = 0
         var maxPath0AckNum: UInt64 = 0
         var streamBytesDown: UInt64 = 0
-        var streamPackets: [Data] = []
+        var streamPackets: [(path: UInt8, data: Data)] = []
         var toDeliver: [Data] = []
         toDeliver.reserveCapacity(batch.count)
         var orderedPayloads: [(seq: UInt32, payload: Data)] = []
@@ -1761,7 +1761,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
 
         for wire in batch {
-            guard let events = try? link.decode(wire) else {
+            guard let (pktPath, events) = try? link.decodeWithPath(wire) else {
                 continue
             }
             anyDecoded = true
@@ -1783,7 +1783,7 @@ public final class TsubasaEngine: @unchecked Sendable {
                     sawStreamFrame = true
                     if let active = activeStream, active.token == token {
                         streamBytesDown &+= UInt64(data.count)
-                        streamPackets.append(data)
+                        streamPackets.append((path: pktPath, data: data))
                     }
 
                 case .fecCfg(let redundancy, let lossPPM):
@@ -1921,7 +1921,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         wireToWake?.setIdle(false)
 
         if let active = activeStream, !streamPackets.isEmpty {
-            active.conn.receiveBatch(streamPackets, path: link.lastStreamReceivePath())
+            active.conn.receiveBatch(streamPackets)
         }
 
         // Answer EventAnswer immediately:

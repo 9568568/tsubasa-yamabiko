@@ -2198,9 +2198,51 @@ impl StreamConnLoop {
         }
     }
 
+    fn free_store_slots(store: &mut RecvStore, set_first: u64, last: u64) {
+        let end = last.min(set_first.saturating_add(MAX_STRIPE_SPAN));
+        for pn in set_first..=end {
+            let drop_len = if let Some(sl) = store.slot_mut(pn) {
+                if sl.first == set_first {
+                    sl.b.take().map_or(0, |v| v.len())
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            store.held = store.held.saturating_sub(drop_len);
+        }
+    }
+
     fn sets_below(&mut self, next: u64) {
-        while self.sets.len() > 1 && self.sets[1].first <= next {
-            self.sets.remove(0);
+        let n = self.sets.partition_point(|s| s.first <= next);
+        if n <= 1 {
+            return;
+        }
+        let mut after = [0u32; 2];
+        let mut w = n;
+        let last = next.saturating_sub(1);
+        for i in (0..n).rev() {
+            let (first, s_next, brief, path) = {
+                let s = &self.sets[i];
+                (s.first, s.next, s.brief, s.path)
+            };
+            let k = usize::from(brief);
+            let bit = 1u32 << (path & 31);
+            if s_next == 0 || (after[k] & bit) == 0 {
+                w -= 1;
+                if w != i {
+                    self.sets.swap(w, i);
+                }
+            } else {
+                Self::free_store_slots(&mut self.store, first, last);
+            }
+            if s_next > 0 {
+                after[k] |= bit;
+            }
+        }
+        if w > 0 {
+            self.sets.drain(0..w);
         }
     }
 
@@ -2211,7 +2253,9 @@ impl StreamConnLoop {
 
     #[inline]
     fn set_fits(&self, first: u64) -> bool {
-        self.find_set(first).is_ok() || self.sets.len() < MAX_RECV_SETS
+        self.find_set(first).is_ok()
+            || self.sets.len() < MAX_RECV_SETS
+            || self.sets.first().is_some_and(|s| first < s.first)
     }
 
     fn set_of_mut(&mut self, first: u64) -> &mut RecvSet {
@@ -2302,9 +2346,12 @@ impl StreamConnLoop {
         }
         let is_member = of != 0;
         let dup = self.store.got(pn);
+        let mut gap = false;
         if !dup {
             if (is_member && (self.store.held > self.recv_cap() || !self.set_fits(of)))
-                || repair_first.is_some_and(|rf| !self.set_fits(rf))
+                || (repair_first.is_some()
+                    && !is_member
+                    && !self.set_fits(repair_first.unwrap()))
             {
                 return;
             }
@@ -2316,7 +2363,7 @@ impl StreamConnLoop {
             } else {
                 None
             };
-            if !self.store.put(pn, keep, of, index) {
+            if !self.store.put(pn, keep, of, index) && repair_first.is_none() {
                 return;
             }
             if is_member {
@@ -2327,16 +2374,24 @@ impl StreamConnLoop {
                 }
             }
         }
+        if is_member && !is_copy {
+            let is_312 = self.reads_312();
+            if let Ok(idx) = self.find_set(of) {
+                let set = &mut self.sets[idx];
+                if is_312 {
+                    set.path = in_path;
+                }
+                gap = index > set.next;
+                set.next = set.next.max(index + 1);
+            }
+        }
 
         let prev_top = self.arr.top;
         let prev_settled = self.arr.settled;
-        let gap = pn > prev_top + 1;
         self.arr.add(pn, now, !dup);
-        if !is_copy && (in_path > 0 || !self.arr.by.is_empty()) {
-            self.arr.add_by(in_path, pn, now, gap);
-        }
+        self.arr.add_by(in_path, pn, now, gap);
         let rtt = self.rtt();
-        if pn > prev_top {
+        if pn > prev_top || gap {
             if self.arr.settle_with_trip(now, rtt) {
                 self.ack_now = true;
             }
@@ -2440,6 +2495,10 @@ impl StreamConnLoop {
         }
         {
             let set = self.set_of_mut(first);
+            if set.uncut && !f.uncut && !f.brief {
+                set.k = 0;
+                set.repairs.clear();
+            }
             if set.k == 0 {
                 set.span = span;
                 set.k = k;
@@ -2576,18 +2635,7 @@ impl StreamConnLoop {
             return;
         };
         let span = self.sets[set_idx].span;
-        for pn in set_first..=set_first + span {
-            let drop_len = if let Some(sl) = self.store.slot_mut(pn) {
-                if sl.first == set_first {
-                    sl.b.take().map_or(0, |v| v.len())
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            self.store.held = self.store.held.saturating_sub(drop_len);
-        }
+        Self::free_store_slots(&mut self.store, set_first, set_first.saturating_add(span));
         self.sets[set_idx].whole = true;
         self.sets[set_idx].repairs.clear();
         self.report_whole();
@@ -2939,7 +2987,24 @@ impl StreamConnLoop {
         }
     }
 
+    fn flying_repairs(&self, reps: &[u64], rep_paths: &[u8]) -> usize {
+        let mut n = 0usize;
+        for (&rpn, &rpath) in reps.iter().zip(rep_paths.iter()).rev() {
+            if rpn < self.far.settled {
+                break;
+            }
+            if rpn >= self.passed_on(rpath) {
+                n += 1;
+            }
+        }
+        n
+    }
+
     fn stripe_count_by_idx(&mut self, idx: usize, packets: usize, repairs: usize, settled: u64) {
+        let rep_fly = {
+            let s = &self.stripes[idx];
+            self.flying_repairs(&s.reps, &s.rep_paths)
+        };
         let mut to_ack = Vec::new();
         let first = {
             let s = &mut self.stripes[idx];
@@ -2952,9 +3017,11 @@ impl StreamConnLoop {
                         to_ack.extend_from_slice(&m.frames);
                     }
                 }
+                s.fly = 0;
+            } else {
+                s.fly = s.members.len() - s.members.partition_point(|m| m.pn < settled);
             }
-            s.fly = s.members.len() - s.members.partition_point(|m| m.pn < settled);
-            s.rep_fly = s.reps.len() - s.reps.partition_point(|&rpn| rpn < settled);
+            s.rep_fly = rep_fly;
             s.first
         };
         for af in to_ack {
@@ -3420,6 +3487,7 @@ impl StreamConnLoop {
                 s.poke = 0;
                 s.members.clear();
                 s.reps.clear();
+                s.rep_paths.clear();
                 s.block = None;
             }
         }
@@ -5687,6 +5755,371 @@ mod tests {
             acc_task.abort();
             fwd1.abort();
             fwd2.abort();
+        });
+    }
+
+    #[test]
+    fn on_repair_uncut_to_halved_resets_stripe_and_rebuilds_lost_packets() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cfg = StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1350));
+            cfg.client = true;
+            cfg.reads_312 = Some(Arc::new(|| true));
+            cfg.idle_timeout_s = 0.0;
+            cfg.keepalive_s = 0.0;
+            let conn = StreamConn::new(cfg, &rt.handle().clone());
+
+            // Construct a 4-packet stripe (k=4, first=1, span=3) where packets 2 and 3 are lost.
+            let chunk0: Vec<u8> = (0..700usize).map(|i| (i * 13 % 251) as u8).collect();
+            let chunk1: Vec<u8> = (0..700usize).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+            let chunk2: Vec<u8> = (0..700usize).map(|i| ((i * 43 + 19) % 251) as u8).collect();
+            let chunk3: Vec<u8> = (0..700usize).map(|i| ((i * 61 + 37) % 251) as u8).collect();
+
+            let build_member = |pn: u64, idx: usize, open: bool, off: u64, data: &[u8], fin: bool| {
+                let mut p = Vec::new();
+                StreamWireCodec::append_uvarint(&mut p, pn);
+                StreamWireCodec::append_uvarint(&mut p, pn - 1);
+                if open {
+                    StreamWireCodec::append_open(&mut p, 2, "halve.local:443");
+                }
+                StreamWireCodec::append_stream(&mut p, 2, off, data, fin);
+                StreamWireCodec::append_member_ex(&mut p, idx, false, pn - 1);
+                p
+            };
+
+            let p0 = build_member(1, 0, true, 0, &chunk0, false);
+            let p1 = build_member(2, 1, false, 700, &chunk1, false);
+            let p2 = build_member(3, 2, false, 1400, &chunk2, false);
+            let p3 = build_member(4, 3, false, 2100, &chunk3, true);
+
+            // Deliver only packets 1 (idx 0) and 4 (idx 3); packets 2 and 3 are lost (missing = 2).
+            conn.receive_on(0, p0.clone());
+            conn.receive_on(0, p3.clone());
+
+            let stream = conn
+                .accept(Some(Duration::from_secs(2)))
+                .await
+                .expect("accept stream 2");
+
+            // Step 1: Sender initially encodes the stripe whole (uncut = true, ~730B repair).
+            // Deliver 1 whole repair (insufficient for missing = 2, so set remains uncut = true).
+            let whole_block = FECBlock::new(&[p0.clone(), p1.clone(), p2.clone(), p3.clone()]);
+            let (_whole_seed, whole_sym) = whole_block.repair(0);
+            let mut whole_rep_pkt = Vec::new();
+            StreamWireCodec::append_uvarint(&mut whole_rep_pkt, 5);
+            StreamWireCodec::append_uvarint(&mut whole_rep_pkt, 4);
+            StreamWireCodec::append_last_repair(
+                &mut whole_rep_pkt,
+                4, // back = pn(5) - first(1)
+                3, // span
+                4, // k
+                false,
+                true, // uncut = true
+                0,
+                &whole_sym,
+            );
+            conn.receive_on(0, whole_rep_pkt);
+
+            // Step 2: Sender hits 2 PTOs / MaxPacket dip and calls halve(), switching the same
+            // stripe to halved repairs (uncut = false, !brief, ~370B each).
+            let mut halves = Vec::with_capacity(8);
+            for raw in [&p0, &p1, &p2, &p3] {
+                let h = raw.len().div_ceil(2);
+                halves.push(raw[..h].to_vec());
+                halves.push(raw[h..].to_vec());
+            }
+            let halved_block = FECBlock::new(&halves);
+            assert!(
+                halved_block.e() < whole_block.e(),
+                "halved repair symbols must be strictly smaller than whole symbols"
+            );
+
+            // Send 4 halved repairs (2 * missing = 4) to rebuild both missing packets.
+            for r in 0..4usize {
+                let (_seed, sym) = halved_block.repair(r);
+                let pn = 6 + r as u64;
+                let mut pkt = Vec::new();
+                StreamWireCodec::append_uvarint(&mut pkt, pn);
+                StreamWireCodec::append_uvarint(&mut pkt, pn - 1);
+                StreamWireCodec::append_last_repair(
+                    &mut pkt,
+                    pn - 1, // back = pn - first(1)
+                    3,      // span
+                    4,      // k
+                    false,  // !brief
+                    false,  // uncut = false (halved)
+                    r,
+                    &sym,
+                );
+                conn.receive_on(0, pkt);
+            }
+
+            // Stream must deliver all 4 chunks + EOF without deadlocking!
+            let mut expected = Vec::with_capacity(2800);
+            expected.extend_from_slice(&chunk0);
+            expected.extend_from_slice(&chunk1);
+            expected.extend_from_slice(&chunk2);
+            expected.extend_from_slice(&chunk3);
+
+            let mut got = Vec::with_capacity(expected.len());
+            loop {
+                let chunk = stream
+                    .read(4096, Some(Duration::from_secs(2)))
+                    .await
+                    .expect("halved repairs must rebuild lost packets without deadlock");
+                if chunk.is_empty() {
+                    break;
+                }
+                got.extend_from_slice(&chunk);
+            }
+            assert_eq!(got, expected);
+            assert_eq!(conn.stats().rebuilt, 2, "both lost source packets must be rebuilt");
+
+            conn.close();
+        });
+    }
+
+    #[test]
+    fn v312_ways_encoding_decoding_parity_with_go() {
+        let t0 = Instant::now();
+        let trip = Duration::from_millis(100);
+
+        // 1. Single-path arrivals: o.below == settled -> append_ways must emit nothing.
+        let mut single = Arrivals::new();
+        for pn in 1..=5 {
+            single.add(pn, t0, true);
+            single.add_by(0, pn, t0, false);
+        }
+        single.settle_with_trip(t0, trip);
+        let mut single_buf = Vec::new();
+        single.append_ways(&mut single_buf);
+        assert!(
+            single_buf.is_empty(),
+            "single-path arrivals with o.below == settled must emit no fWays frame"
+        );
+
+        // 2. Multi-path arrivals (paths 0, 1, 2): verify o.below > settled filter and
+        //    relative encoding `top + 1 - o.below` (NOT absolute o.below!).
+        let mut arr = Arrivals::new();
+        // Path 2 lags at pn=4 (below=5); path 0 reaches pn=9 (below=10); path 1 reaches pn=19 (below=20);
+        // top=25 arrives on path 1 after a delay so global settled stays at min(5, 10, 20) = 5.
+        for &(path, pn, dt_ms) in &[
+            (2u8, 4u64, 0u64),
+            (0u8, 9u64, 0u64),
+            (1u8, 19u64, 0u64),
+            (1u8, 25u64, 10u64),
+            // Make path 1 observe 10ms lateness so pn=25 does not advance below past 20 at t0+10ms.
+            (1u8, 18u64, 10u64),
+        ] {
+            let at = t0 + Duration::from_millis(dt_ms);
+            arr.add(pn, at, true);
+            arr.add_by(path, pn, at, false);
+        }
+        arr.settle_with_trip(t0 + Duration::from_millis(10), trip);
+        assert_eq!(arr.top, 25);
+        assert_eq!(arr.settled, 5, "global settled must follow slowest active path (path 2)");
+        assert_eq!(arr.by[0].as_ref().unwrap().below, 10);
+        assert_eq!(arr.by[1].as_ref().unwrap().below, 20);
+        assert_eq!(arr.by[2].as_ref().unwrap().below, 5);
+
+        let mut ways_wire = Vec::new();
+        arr.append_ways(&mut ways_wire);
+        // Go tally.go:386-403 wire layout:
+        // 0x13 | n=2 | (path=0, top+1-10 = 16) | (path=1, top+1-20 = 6)
+        // Path 2 (below == settled == 5) MUST be omitted!
+        assert_eq!(
+            ways_wire,
+            vec![0x13, 2, 0, 16, 1, 6],
+            "fWays must filter o.below > settled and encode relative top+1-below"
+        );
+
+        // 3. Round-trip parse via StreamWireCodec + ConnInner::read_ways / passed_on.
+        let mut rep = Vec::new();
+        StreamWireCodec::append_tally(
+            &mut rep,
+            &Tally {
+                largest: 25,
+                settled: 5,
+                next: 1,
+                stripes: Vec::new(),
+                more: false,
+            },
+        );
+        rep.extend_from_slice(&ways_wire);
+        let mut pkt = Vec::new();
+        StreamWireCodec::report_part(&mut pkt, &rep);
+
+        let (pn, below, frames) = StreamWireCodec::parse_packet(&pkt).expect("parse report");
+        assert_eq!((pn, below), (0, 0));
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].frame_type, StreamFrameType::Tally);
+        assert_eq!(frames[1].frame_type, StreamFrameType::Ways);
+        assert_eq!(frames[1].data, vec![2, 0, 16, 1, 6]);
+
+        let mut cfg = StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1200));
+        cfg.reads_312 = Some(Arc::new(|| true));
+        let shared = Arc::new(Mutex::new(SharedState {
+            streams: HashMap::new(),
+            next_id: 1,
+            peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+            closed: false,
+            stats: StreamStats::default(),
+            inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
+            ping_pending: false,
+        }));
+        let mut inner = StreamConnLoop::new(
+            Arc::new(cfg),
+            shared,
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
+        );
+        inner.pn = 25;
+        // Seed unacked packets on path 1 (pn=12) and path 2 (pn=13) to verify per-path settle().
+        inner.unacked.push_back(SentPacket {
+            pn: 12,
+            size: 1000,
+            mark: 1,
+            on_path: 1,
+        });
+        inner.unacked.push_back(SentPacket {
+            pn: 13,
+            size: 1000,
+            mark: 1,
+            on_path: 2,
+        });
+        inner.listed = 2000;
+        inner.on_report_frames(&frames, t0 + Duration::from_millis(20));
+
+        assert_eq!(inner.passed_on(0), 10, "path 0 settled = 25 + 1 - 16");
+        assert_eq!(inner.passed_on(1), 20, "path 1 settled = 25 + 1 - 6");
+        assert_eq!(inner.passed_on(2), 5, "omitted path 2 falls back to far.settled");
+        assert_eq!(
+            inner.unacked.len(),
+            1,
+            "pn=12 on path 1 (< ways[1]=20) must settle while pn=13 on path 2 (>= settled=5) stays in flight"
+        );
+        assert_eq!(inner.unacked[0].pn, 13);
+        assert_eq!(
+            inner.flying_repairs(&[15, 16, 21], &[1, 2, 1]),
+            2,
+            "pn=15 on path 1 (<20) settled; pn=16 on path 2 (>=5) and pn=21 on path 1 (>=20) still flying"
+        );
+
+        // Monotonicity: an older ways value (larger short => smaller below) must not regress.
+        inner.read_ways(&[1, 1, 20], 25); // 25 + 1 - 20 = 6 < 20
+        assert_eq!(inner.passed_on(1), 20);
+
+        // Out-of-range short (> largest + 1) must be ignored safely without underflow.
+        inner.read_ways(&[1, 3, 27], 25);
+        assert_eq!(inner.passed_on(3), 5);
+    }
+
+    #[test]
+    fn v312_multipath_interleaved_stripes_sets_below_no_deadlock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cfg = StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1350));
+            cfg.client = true;
+            cfg.reads_312 = Some(Arc::new(|| true));
+            cfg.idle_timeout_s = 0.0;
+            cfg.keepalive_s = 0.0;
+            let conn = StreamConn::new(cfg, &rt.handle().clone());
+
+            // Interleaved stripes on two paths:
+            //   Path 0: stripe first=1, span=4, k=3 -> pn=1 (idx 0), pn=3 (idx 1, LOST), pn=5 (idx 2)
+            //   Path 1: stripe first=2, span=4, k=3 -> pn=2 (idx 0), pn=4 (idx 1), pn=6 (idx 2)
+            let c0 = b"path0-seg0-aaaa".to_vec();
+            let c1 = b"path1-seg0-bbbb".to_vec();
+            let c2 = b"path0-seg1-lost".to_vec();
+            let c3 = b"path1-seg1-dddd".to_vec();
+            let c4 = b"path0-seg2-eeee".to_vec();
+            let c5 = b"path1-seg2-ffff".to_vec();
+
+            let build_pkt = |pn: u64, first: u64, idx: usize, open: bool, off: u64, data: &[u8], fin: bool| {
+                let mut p = Vec::new();
+                StreamWireCodec::append_uvarint(&mut p, pn);
+                StreamWireCodec::append_uvarint(&mut p, pn - 1);
+                if open {
+                    StreamWireCodec::append_open(&mut p, 2, "mp.local:443");
+                }
+                StreamWireCodec::append_stream(&mut p, 2, off, data, fin);
+                StreamWireCodec::append_member_ex(&mut p, idx, false, pn - first);
+                p
+            };
+
+            let p1 = build_pkt(1, 1, 0, true, 0, &c0, false);
+            let p2 = build_pkt(2, 2, 0, false, 15, &c1, false);
+            let p3 = build_pkt(3, 1, 1, false, 30, &c2, false); // LOST on path 0
+            let p4 = build_pkt(4, 2, 1, false, 45, &c3, false);
+            let p5 = build_pkt(5, 1, 2, false, 60, &c4, false);
+            let p6 = build_pkt(6, 2, 2, false, 75, &c5, true);
+
+            // Deliver pn=1, 2, 4, 5, 6 in a multi-path batch (preserving per-packet path IDs!).
+            // Notice next=3 while sets[1].first=2 <= 3 (different path from sets[0].first=1!).
+            conn.receive_batch_on(vec![
+                (0, p1.clone()),
+                (1, p2.clone()),
+                (1, p4.clone()),
+                (0, p5.clone()),
+                (1, p6.clone()),
+            ]);
+
+            let stream = conn
+                .accept(Some(Duration::from_secs(2)))
+                .await
+                .expect("accept stream");
+
+            // Give the run loop a turn to run append_report -> sets_below(next=3).
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            // Now deliver 2 halved repairs for stripe first=1 to rebuild lost pn=3.
+            let mut halves = Vec::with_capacity(6);
+            for raw in [&p1, &p3, &p5] {
+                let h = raw.len().div_ceil(2);
+                halves.push(raw[..h].to_vec());
+                halves.push(raw[h..].to_vec());
+            }
+            let block = FECBlock::new(&halves);
+            for r in 0..2usize {
+                let (_seed, sym) = block.repair(r);
+                let pn = 7 + r as u64;
+                let mut pkt = Vec::new();
+                StreamWireCodec::append_uvarint(&mut pkt, pn);
+                StreamWireCodec::append_uvarint(&mut pkt, pn - 1);
+                StreamWireCodec::append_last_repair(&mut pkt, pn - 1, 4, 3, false, false, r, &sym);
+                conn.receive_on(0, pkt);
+            }
+
+            let mut expected = Vec::new();
+            for c in [&c0, &c1, &c2, &c3, &c4, &c5] {
+                expected.extend_from_slice(c);
+            }
+            let mut got = Vec::new();
+            loop {
+                let chunk = stream
+                    .read(4096, Some(Duration::from_secs(2)))
+                    .await
+                    .expect("stripe 1 must survive sets_below(3) across paths and rebuild pn=3");
+                if chunk.is_empty() {
+                    break;
+                }
+                got.extend_from_slice(&chunk);
+            }
+            assert_eq!(got, expected);
+            assert_eq!(conn.stats().rebuilt, 1);
+
+            conn.close();
         });
     }
 }

@@ -1,4 +1,4 @@
-# Yamabiko (`v3.3.1`)
+# Yamabiko (`v3.3.2`)
 
 > **Languages**: English | [简体中文](README.zh-CN.md)
 
@@ -224,7 +224,7 @@ For full VPS deployment (systemd, triple-stack UDP + Fake-TCP + TCP/TLS, `inet t
 # Run Swift wire verification & live Swift <-> Go interop suite
 (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
 
-# Build Yamabiko.app, YamabikoDaemon, and macos/dist/Yamabiko-macOS-v3.3.1-<arch>.dmg
+# Build Yamabiko.app, YamabikoDaemon, and macos/dist/Yamabiko-macOS-v3.3.2-<arch>.dmg
 ./macos/build.sh
 
 # Optional: also copy Yamabiko.app into /Applications/

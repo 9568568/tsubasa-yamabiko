@@ -36,7 +36,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.3.1-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.3.2-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -1774,7 +1774,7 @@ final class TsubasaCoreTests: XCTestCase {
         // StreamWire v312 frames (0x10-0x1F) round-trip
         var rep: [UInt8] = []
         StreamWireCodec.appendAgain(&rep, thousandths: 125)
-        StreamWireCodec.appendWays(&rep, entries: [(path: 0, below: 42), (path: 2, below: 17)])
+        StreamWireCodec.appendWays(&rep, entries: [(path: 0, short: 42), (path: 2, short: 17)])
         StreamWireCodec.appendCopy(&rep)
         var spkt: [UInt8] = []
         StreamWireCodec.appendReportPart(&spkt, reports: rep)
@@ -1809,5 +1809,404 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertTrue(aw2.isFakeTCP)
         XCTAssertEqual(aw2.step(.init(bytes: 1000, tookSeconds: 2.0, silent: false, back: true)), .toUDP)
         XCTAssertFalse(aw2.isFakeTCP)
+    }
+
+    // MARK: - v3.3.2 P0 Regression Tests (fWays, per-path batch, uncut->halve, iOS Jetsam cap)
+
+    func testV332WaysEncodingDecodingAndPerPathLoss() throws {
+        // 1. StreamArrivals.waysEntries(): filters strictly o.below > settled and emits relative (top + 1 - o.below).
+        var arr = StreamArrivals()
+        let t0: ContinuousClock.Instant = .now
+        // Path 0 delivers packets 10, 20, 30 quickly; Path 1 is slower and only delivered packet 5 so far.
+        arr.add(pn: 5, now: t0, fresh: true)
+        arr.addBy(path: 1, pn: 5, now: t0)
+        arr.add(pn: 10, now: t0 + .milliseconds(10), fresh: true)
+        arr.addBy(path: 0, pn: 10, now: t0 + .milliseconds(10))
+        arr.add(pn: 20, now: t0 + .milliseconds(20), fresh: true)
+        arr.addBy(path: 0, pn: 20, now: t0 + .milliseconds(20))
+        arr.add(pn: 30, now: t0 + .milliseconds(30), fresh: true)
+        arr.addBy(path: 0, pn: 30, now: t0 + .milliseconds(30))
+
+        // At t0 + 40ms with 200ms trip: both paths active (< 200ms), so global settled stays at min(o0.below, o1.below) = 6,
+        // while path 0 (0 lateness) advances o0.below to 31 == top + 1!
+        _ = arr.settle(now: t0 + .milliseconds(40), tripSeconds: 0.200)
+        XCTAssertEqual(arr.top, 30)
+        XCTAssertEqual(arr.settled, 6)
+
+        let entries = arr.waysEntries()
+        // Path 1 has o1.below == 6 == settled -> MUST be excluded (strictly o.below > settled).
+        // Path 0 has o0.below == 31 > 6 -> MUST be emitted as short = 30 + 1 - 31 = 0 (NOT raw 31!).
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].path, 0)
+        XCTAssertEqual(entries[0].short, 0)
+
+        // Add another higher packet on path 2 at t0 + 45ms so path 0's below (31) is strictly < top + 1 (51),
+        // giving non-zero relative short = 50 + 1 - 31 = 20.
+        arr.add(pn: 50, now: t0 + .milliseconds(45), fresh: true)
+        arr.addBy(path: 2, pn: 50, now: t0 + .milliseconds(45))
+        _ = arr.settle(now: t0 + .milliseconds(46), tripSeconds: 0.200)
+        XCTAssertEqual(arr.top, 50)
+        XCTAssertEqual(arr.settled, 6)
+
+        let entries2 = arr.waysEntries()
+        // Path 0: below=31 -> short = 50 + 1 - 31 = 20; Path 2: below=51 -> short = 50 + 1 - 51 = 0; Path 1: below=6 == settled -> excluded.
+        XCTAssertEqual(entries2.map(\.path), [0, 2])
+        XCTAssertEqual(entries2.map(\.short), [20, 0])
+
+        // Wire round-trip through appendWays -> parsePacket -> StreamTallyCodec.readWays(largest:)
+        var rep: [UInt8] = []
+        StreamWireCodec.appendWays(&rep, entries: entries2)
+        let pkt = StreamWireCodec.reportPart(rep)
+        let parsed = try XCTUnwrap(StreamWireCodec.parsePacket(pkt))
+        let waysFrame = try XCTUnwrap(parsed.frames.first { $0.type == .ways })
+        let decoded = StreamTallyCodec.readWays(waysFrame.data, largest: arr.top)
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertEqual(decoded[0].path, 0)
+        XCTAssertEqual(decoded[0].below, 31)
+        XCTAssertEqual(decoded[1].path, 2)
+        XCTAssertEqual(decoded[1].below, 51)
+
+        // Invalid short > largest + 1 must be rejected cleanly by readWays
+        var badRep: [UInt8] = []
+        StreamWireCodec.appendWays(&badRep, entries: [(path: 0, short: 52)])
+        let badParsed = try XCTUnwrap(StreamWireCodec.parsePacket(StreamWireCodec.reportPart(badRep)))
+        let badFrame = try XCTUnwrap(badParsed.frames.first { $0.type == .ways })
+        XCTAssertTrue(StreamTallyCodec.readWays(badFrame.data, largest: 50).isEmpty)
+
+        // 2. Sender-side StreamConn inbound fWays decoding updates ways[path] = max(ways[path], largest + 1 - short).
+        let sentCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let sender = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in
+                sentCount.withLock { $0 += 1 }
+                return true
+            },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1200 },
+            initialMSS: 1200
+        ))
+        defer { sender.close() }
+        let st = try sender.open(addr: "example.com:443")
+        try st.write(Data(repeating: 0x41, count: 6000))
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && sentCount.withLock({ $0 }) < 5 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let sentN = sentCount.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(sentN, 5)
+
+        // Feed a report with TALLY(largest=5, settled=1, next=1) + WAYS(path=0, short=1 => below = 5 + 1 - 1 = 5).
+        var repBytes: [UInt8] = []
+        StreamTallyCodec.appendTally(&repBytes, StreamTally(largest: 5, settled: 1, next: 1, stripes: [], more: false))
+        StreamWireCodec.appendWays(&repBytes, entries: [(path: 0, short: 1)])
+        sender.receive(StreamWireCodec.reportPart(repBytes))
+        let waysSnap = sender.waysSnapshotForTesting()
+        XCTAssertEqual(waysSnap[0], 5, "Inbound fWays must decode below = largest + 1 - short into sender ways[path]")
+    }
+
+    func testV332OnRepairUncutToHalveAndMultiPathSetsBelow() throws {
+        // 1. Verify onRepair uncut -> halved transition rebuilds missing packets without deadlock.
+        let recvConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1300 },
+            initialMSS: 1200
+        ))
+        defer { recvConn.close() }
+
+        let stream = try recvConn.open(addr: "halve-test.local:443")
+        let chunkLen = 900
+        let k = 4
+        var chunks: [Data] = []
+        var ownPackets: [Data] = []
+        for i in 0..<k {
+            let chunk = Data((0..<chunkLen).map { UInt8((i &* 53 &+ $0 &* 11 &+ 3) & 0xFF) })
+            chunks.append(chunk)
+            let pn = UInt64(i + 1)
+            var b: [UInt8] = []
+            StreamWireCodec.appendUvarint(&b, pn)
+            StreamWireCodec.appendUvarint(&b, pn - 1) // watermark = 1
+            StreamWireCodec.appendStream(&b, id: stream.id, off: UInt64(i * chunkLen), data: chunk, fin: i == k - 1)
+            StreamWireCodec.appendMember(&b, index: i, off: pn - 1, brief: false)
+            ownPackets.append(Data(b))
+        }
+
+        // Deliver packets 0 and 3 (pn=1 and pn=4), dropping pn=2 and pn=3 (2 missing packets!).
+        recvConn.receiveBatch([(path: 0, data: ownPackets[0]), (path: 0, data: ownPackets[3])])
+
+        // Phase A: Send 1 WHOLE repair (uncut=true, brief=false) — not enough to solve 2 missing packets,
+        // locking receiver's set into set.uncut == true, set.e == wholeE.
+        let wholeBlock = FECBlock(sources: ownPackets)
+        let wholeRep0 = wholeBlock.repair(0)
+        var wholeRepPkt: [UInt8] = []
+        StreamWireCodec.appendUvarint(&wholeRepPkt, 5)
+        StreamWireCodec.appendUvarint(&wholeRepPkt, 4) // watermark = 1
+        StreamWireCodec.appendLastRepair(
+            &wholeRepPkt,
+            back: 4, // first = 5 - 4 = 1
+            span: 3,
+            k: k,
+            brief: false,
+            uncut: true,
+            r: 0,
+            coded: wholeRep0.coded
+        )
+        recvConn.receive(Data(wholeRepPkt), path: 0)
+
+        // Phase B: Simulate Go `c.halve(s)` — re-encode same 4 packets in HALVES (8 symbols) and send 4 halved repairs
+        // (plus 1 stale in-flight whole repair interleaved to confirm it is safely ignored after transition).
+        var halves: [Data] = []
+        halves.reserveCapacity(2 * k)
+        for p in ownPackets {
+            let h = (p.count + 1) / 2
+            halves.append(Data(p[p.startIndex..<p.startIndex.advanced(by: h)]))
+            halves.append(Data(p[p.startIndex.advanced(by: h)...]))
+        }
+        let halfBlock = FECBlock(sources: halves)
+        var nextPN: UInt64 = 6
+        for r in 0..<4 {
+            let hr = halfBlock.repair(r)
+            var hp: [UInt8] = []
+            StreamWireCodec.appendUvarint(&hp, nextPN)
+            StreamWireCodec.appendUvarint(&hp, nextPN - 1)
+            StreamWireCodec.appendLastRepair(
+                &hp,
+                back: nextPN - 1,
+                span: 3,
+                k: k,
+                brief: false,
+                uncut: false,
+                r: r,
+                coded: hr.coded
+            )
+            recvConn.receive(Data(hp), path: 0)
+            nextPN += 1
+
+            if r == 1 {
+                // Inject stale whole repair mid-halved stream: must be ignored without resetting halved repairs!
+                let staleWhole = wholeBlock.repair(1)
+                var swp: [UInt8] = []
+                StreamWireCodec.appendUvarint(&swp, nextPN)
+                StreamWireCodec.appendUvarint(&swp, nextPN - 1)
+                StreamWireCodec.appendLastRepair(
+                    &swp,
+                    back: nextPN - 1,
+                    span: 3,
+                    k: k,
+                    brief: false,
+                    uncut: true,
+                    r: 1,
+                    coded: staleWhole.coded
+                )
+                recvConn.receive(Data(swp), path: 0)
+                nextPN += 1
+            }
+        }
+
+        var received = Data()
+        while true {
+            let piece = try stream.read(maxBytes: 8192, timeoutSeconds: 3.0)
+            if piece.isEmpty { break }
+            received.append(piece)
+        }
+        var expected = Data()
+        for c in chunks { expected.append(c) }
+        XCTAssertEqual(received, expected, "uncut -> halve() transition must rebuild both missing packets byte-exact")
+        let pubDeadline = Date().addingTimeInterval(0.5)
+        while Date() < pubDeadline && recvConn.stats.rebuilt < 2 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(recvConn.stats.rebuilt, 2)
+
+        // 2. Verify multi-path setsBelow does NOT evict an unfinished stripe on path 0 when path 1 opens a newer stripe <= next.
+        let mpConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1300 },
+            initialMSS: 1200
+        ))
+        defer { mpConn.close() }
+        let mpStream = try mpConn.open(addr: "mp-setsbelow.local:443")
+
+        func makeMemberPkt(pn: UInt64, first: UInt64, idx: Int, off: UInt64, payload: Data, fin: Bool = false) -> Data {
+            var b: [UInt8] = []
+            StreamWireCodec.appendUvarint(&b, pn)
+            StreamWireCodec.appendUvarint(&b, pn - 1)
+            StreamWireCodec.appendStream(&b, id: mpStream.id, off: off, data: payload, fin: fin)
+            StreamWireCodec.appendMember(&b, index: idx, off: pn - first, brief: false)
+            return Data(b)
+        }
+        let d0 = Data(repeating: 0x10, count: 200)
+        let d1 = Data(repeating: 0x20, count: 200)
+        let d2 = Data(repeating: 0x30, count: 200)
+        let d3 = Data(repeating: 0x40, count: 200)
+        let d4 = Data(repeating: 0x50, count: 200)
+
+        // Stripe A (path 0, first=1): members at pn=1 (idx 0), pn=3 (idx 1), pn=5 (idx 2, DROPPED!)
+        let a0 = makeMemberPkt(pn: 1, first: 1, idx: 0, off: 0, payload: d0)
+        let a1 = makeMemberPkt(pn: 3, first: 1, idx: 1, off: 400, payload: d2)
+        let a2 = makeMemberPkt(pn: 5, first: 1, idx: 2, off: 800, payload: d4, fin: true)
+        // Stripe B (path 1, first=2): members at pn=2 (idx 0), pn=4 (idx 1)
+        let b0 = makeMemberPkt(pn: 2, first: 2, idx: 0, off: 200, payload: d1)
+        let b1 = makeMemberPkt(pn: 4, first: 2, idx: 1, off: 600, payload: d3)
+
+        // Deliver pn=1,2,3,4 across paths 0 & 1 (so recvNext()==5 and Stripe B first=2 <= 5).
+        // Add extra packets to force an immediate report turn running setsBelow(5).
+        mpConn.receiveBatch([
+            (path: 0, data: a0),
+            (path: 1, data: b0),
+            (path: 0, data: a1),
+            (path: 1, data: b1),
+        ])
+        Thread.sleep(forTimeInterval: 0.05) // allow ackDue report + setsBelow(5) to execute
+
+        // Now send whole repair for Stripe A (first=1, span=4, k=3) to rebuild missing pn=5.
+        let aBlock = FECBlock(sources: [a0, a1, a2])
+        let aRep = aBlock.repair(0)
+        var repA: [UInt8] = []
+        StreamWireCodec.appendUvarint(&repA, 6)
+        StreamWireCodec.appendUvarint(&repA, 5)
+        StreamWireCodec.appendLastRepair(&repA, back: 5, span: 4, k: 3, brief: false, uncut: true, r: 0, coded: aRep.coded)
+        mpConn.receive(Data(repA), path: 0)
+
+        var mpGot = Data()
+        while true {
+            let chunk = try mpStream.read(maxBytes: 4096, timeoutSeconds: 3.0)
+            if chunk.isEmpty { break }
+            mpGot.append(chunk)
+        }
+        var mpExpected = Data()
+        mpExpected.append(d0); mpExpected.append(d1); mpExpected.append(d2); mpExpected.append(d3); mpExpected.append(d4)
+        XCTAssertEqual(mpGot, mpExpected, "Multi-path setsBelow must not drop path 0's unfinished stripe when path 1 starts a later stripe <= next")
+        let mpPubDeadline = Date().addingTimeInterval(0.5)
+        while Date() < mpPubDeadline && mpConn.stats.rebuilt < 1 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(mpConn.stats.rebuilt, 1)
+        XCTAssertEqual(mpConn.stats.repairsLate, 0)
+    }
+
+    func testV332PerPathReceiveBatchAndDecodeWithPath() throws {
+        // 1. StreamConn.receiveBatch([(path, data)]) must record distinct arriving path IDs per datagram.
+        let conn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1280 }
+        ))
+        defer { conn.close() }
+
+        func makePingPkt(pn: UInt64) -> Data {
+            var b: [UInt8] = []
+            StreamWireCodec.appendUvarint(&b, pn)
+            StreamWireCodec.appendUvarint(&b, 0)
+            b.append(StreamFrameType.ping.rawValue)
+            return Data(b)
+        }
+        conn.receiveBatch([
+            (path: 0, data: makePingPkt(pn: 10)),
+            (path: 2, data: makePingPkt(pn: 11)),
+            (path: 1, data: makePingPkt(pn: 12)),
+            (path: 3, data: makePingPkt(pn: 13)),
+        ])
+        let tops = conn.arrivalPathTopsForTesting()
+        XCTAssertEqual(tops[0], 10)
+        XCTAssertEqual(tops[2], 11)
+        XCTAssertEqual(tops[1], 12)
+        XCTAssertEqual(tops[3], 13)
+
+        // 2. TsubasaLink.decodeWithPath preserves exact per-datagram path across a multi-path batch.
+        let psk = try XCTUnwrap(ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039"))
+        let caps = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram | TsubasaCrypto.cap310 | TsubasaCrypto.cap312
+        let initr = try TsubasaInitiator(psk: psk, caps: caps)
+        let resp = try TsubasaResponder(psk: psk, caps: caps)
+        let (reply, srvSess) = try resp.accept(hello: try initr.makeHello())
+        let cliSess = try initr.finish(response: reply)
+        let cliLink = try TsubasaLink(session: cliSess, maxWire: 1360)
+        let srvLink = try TsubasaLink(session: srvSess, maxWire: 1360)
+        cliLink.openPaths(4)
+        srvLink.openPaths(4)
+
+        let tok: UInt32 = 0x1234_5678
+        let expectedPaths: [UInt8] = [0, 3, 1, 2]
+        let wires = try expectedPaths.enumerated().map { idx, p in
+            try srvLink.encodeStream(on: p, token: tok, packet: makePingPkt(pn: UInt64(idx + 1)))
+        }
+        let decodedPaths = try wires.map { try cliLink.decodeWithPath($0).path }
+        XCTAssertEqual(decodedPaths, expectedPaths)
+    }
+
+    func testV332iOSJetsamConfigRecvCapAndPromptWindows() throws {
+        // 1. Verify tightened iOS Jetsam constants and recvCap bounds.
+        XCTAssertEqual(StreamConfig.iosDefaultConnWindow, 6 << 20)
+        XCTAssertEqual(StreamConfig.iosDefaultStreamWindow, 4 << 20)
+        XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSpan, 32768)
+        XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSets, 512)
+        XCTAssertEqual(StreamConn.iosRecvCapLimit, 14 << 20)
+
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true), 14 << 20)
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true), 14 << 20)
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 4 << 20, isIOS: true), 12 << 20)
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: false), 68 << 20)
+
+        // Verify current platform's StreamConfig defaults.
+        let defCfg = StreamConfig(send: { _, _ in true }, maxPacket: { 1280 })
+        #if os(iOS)
+        XCTAssertEqual(defCfg.connWindow, 6 << 20)
+        XCTAssertEqual(defCfg.streamWindow, 4 << 20)
+        XCTAssertEqual(defCfg.maxRecvSpan, 32768)
+        XCTAssertEqual(defCfg.maxRecvSets, 512)
+        let defConn = StreamConn(config: defCfg)
+        defer { defConn.close() }
+        XCTAssertLessThanOrEqual(defConn.recvCapForTesting(), 14 << 20)
+        #else
+        XCTAssertEqual(defCfg.connWindow, 32 << 20)
+        XCTAssertEqual(defCfg.streamWindow, 16 << 20)
+        XCTAssertEqual(defCfg.maxRecvSpan, 262_144)
+        XCTAssertEqual(defCfg.maxRecvSets, 4096)
+        let defConn = StreamConn(config: defCfg)
+        defer { defConn.close() }
+        XCTAssertEqual(defConn.recvCapForTesting(), 68 << 20)
+        #endif
+
+        // 2. Verify StreamConn configured with iOS windows promptly advertises fWindows(4M, 6M) on packet #1 before fOpen.
+        let firstPktSem = DispatchSemaphore(value: 0)
+        let capturedFirst = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        let iosConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                let isFirst = capturedFirst.withLock { box -> Bool in
+                    if box == nil { box = pkt; return true }
+                    return false
+                }
+                if isFirst { firstPktSem.signal() }
+                return true
+            },
+            maxPacket: { 1280 },
+            streamWindow: StreamConfig.iosDefaultStreamWindow,
+            connWindow: StreamConfig.iosDefaultConnWindow,
+            maxRecvSpan: StreamConfig.iosDefaultMaxRecvSpan,
+            maxRecvSets: StreamConfig.iosDefaultMaxRecvSets
+        ))
+        defer { iosConn.close() }
+
+        let s = try iosConn.open(addr: "ios-windows.local:443")
+        try s.write(Data("GET / HTTP/1.1\r\n\r\n".utf8))
+        XCTAssertEqual(firstPktSem.wait(timeout: .now() + 2.0), .success)
+
+        let pkt1 = try XCTUnwrap(capturedFirst.withLock { $0 })
+        let parsed = try XCTUnwrap(StreamWireCodec.parsePacket(pkt1))
+        XCTAssertEqual(parsed.pn, 1)
+        let winIdx = try XCTUnwrap(parsed.frames.firstIndex { $0.type == .windows })
+        let openIdx = try XCTUnwrap(parsed.frames.firstIndex { $0.type == .open })
+        XCTAssertLessThan(winIdx, openIdx, "fWindows must precede fOpen on packet #1 so server respects 6M/4M immediately")
+        XCTAssertEqual(parsed.frames[winIdx].id, 4 << 20)
+        XCTAssertEqual(parsed.frames[winIdx].max, 6 << 20)
     }
 }

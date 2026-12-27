@@ -12,7 +12,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.3.1-swift (v312.25) + Live Go v312.25-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.3.2-swift (v312.25) + Live Go v312.25-yamabiko verification suite.
 
 private var failures = 0
 
@@ -54,8 +54,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.3.1-swift",
-        "TsubasaEngine.engineVersion == 3.3.1-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.3.2-swift",
+        "TsubasaEngine.engineVersion == 3.3.2-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1128,6 +1128,390 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
         zeroMtuConn.isTimerDisarmed && turns0 == 0 && turns1 == 0,
         "StreamConn maxPacket()==0 + custom fWindows(4M/6M) + 0 streams: strictly 0 Hz (disarmed=\(zeroMtuConn.isTimerDisarmed))"
     )
+
+    check(
+        StreamConfig.iosDefaultConnWindow == (6 << 20)
+            && StreamConfig.iosDefaultStreamWindow == (4 << 20)
+            && StreamConfig.iosDefaultMaxRecvSpan == 32768
+            && StreamConfig.iosDefaultMaxRecvSets == 512
+            && StreamConn.iosRecvCapLimit == (14 << 20)
+            && StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true) == (14 << 20)
+            && StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true) == (14 << 20)
+            && StreamConn.computeRecvCap(connWindow: 4 << 20, isIOS: true) == (12 << 20)
+            && StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: false) == (68 << 20),
+        "v3.3.2 iOS Jetsam bounds & recvCap: connWindow=6MiB, streamWindow=4MiB, maxRecvSpan=32768, maxRecvSets=512, recvCap<=14MiB (macOS=68MiB)"
+    )
+
+    // 2B. v3.3.2 P0 Regression Suite (fWays relative encoding + per-path batch + uncut->halve + multi-path setsBelow + prompt fWindows)
+    do {
+        @Sendable func readUVFrom(_ b: [UInt8], _ idx: inout Int) -> UInt64? {
+            var x: UInt64 = 0
+            var s: UInt64 = 0
+            while idx < b.count {
+                let c = b[idx]
+                idx += 1
+                if c < 0x80 { return x | (UInt64(c) << s) }
+                x |= UInt64(c & 0x7F) << s
+                s += 7
+                if s > 63 { return nil }
+            }
+            return nil
+        }
+        @Sendable func parseTallyAndWays(_ pkt: Data) -> (largest: UInt64, settled: UInt64, ways: [(path: UInt8, short: UInt64)])? {
+            let b = [UInt8](pkt)
+            guard b.count >= 2, b[0] == 0x00 else { return nil }
+            var idx = 1
+            guard let repLen = readUVFrom(b, &idx), idx + Int(repLen) <= b.count else { return nil }
+            let end = idx + Int(repLen)
+            var largest: UInt64 = 0
+            var settled: UInt64 = 0
+            var sawTally = false
+            var ways: [(path: UInt8, short: UInt64)] = []
+            while idx < end {
+                let ft = b[idx]; idx += 1
+                switch ft {
+                case 0x0D: // TALLY
+                    guard let l = readUVFrom(b, &idx),
+                          let sOff = readUVFrom(b, &idx),
+                          let _ = readUVFrom(b, &idx),
+                          let n = readUVFrom(b, &idx) else { return nil }
+                    largest = l
+                    settled = (l &+ 1) &- sOff
+                    sawTally = true
+                    for _ in 0..<(n >> 1) {
+                        guard readUVFrom(b, &idx) != nil, let st = readUVFrom(b, &idx) else { return nil }
+                        if st != 0 { guard readUVFrom(b, &idx) != nil else { return nil } }
+                    }
+                case 0x12: // AGAIN
+                    guard readUVFrom(b, &idx) != nil else { return nil }
+                case 0x13: // WAYS
+                    guard let cnt = readUVFrom(b, &idx) else { return nil }
+                    for _ in 0..<Int(cnt) {
+                        guard idx < end else { return nil }
+                        let path = b[idx]; idx += 1
+                        guard let short = readUVFrom(b, &idx) else { return nil }
+                        ways.append((path: path, short: short))
+                    }
+                case 0x0F, 0x15:
+                    break
+                default:
+                    return nil
+                }
+            }
+            return sawTally ? (largest: largest, settled: settled, ways: ways) : nil
+        }
+        func makePingPkt(pn: UInt64) -> Data {
+            var b: [UInt8] = []
+            appendUvarint(&b, pn)
+            appendUvarint(&b, 0)
+            b.append(0x06) // fPing
+            return Data(b)
+        }
+
+        // (a) + (c): Per-path receiveBatch([(path, data)]) + relative fWays encoding (`top + 1 - below`, strictly `o.below > settled`)
+        let reportsLock = OSAllocatedUnfairLock<[(largest: UInt64, settled: UInt64, ways: [(path: UInt8, short: UInt64)])]>(initialState: [])
+        let waysConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                if let parsed = parseTallyAndWays(pkt) {
+                    reportsLock.withLock { $0.append(parsed) }
+                }
+                return true
+            },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1280 },
+            initialRTTSeconds: 0.250
+        ))
+        defer { waysConn.close() }
+        // Deliver distinct paths in a single batch: path 1 gets pn=5 (slow/lagging), path 0 gets pn=10,20,30, path 2 gets pn=50.
+        waysConn.receiveBatch([
+            (path: 1, data: makePingPkt(pn: 5)),
+            (path: 0, data: makePingPkt(pn: 10)),
+            (path: 0, data: makePingPkt(pn: 20)),
+            (path: 0, data: makePingPkt(pn: 30)),
+            (path: 2, data: makePingPkt(pn: 50)),
+        ])
+        Thread.sleep(forTimeInterval: 0.04) // < 250ms tripSeconds so all 3 paths are active, ackDue (5ms) fires report
+        let reports = reportsLock.withLock { $0 }
+        let matchedWays = reports.first { r in
+            r.largest == 50 && r.settled == 6
+                && r.ways.count == 2
+                && r.ways[0].path == 0 && r.ways[0].short == 20 // 50 + 1 - 31 == 20 (NOT raw 31!)
+                && r.ways[1].path == 2 && r.ways[1].short == 0  // 50 + 1 - 51 == 0  (NOT raw 51!)
+        }
+        check(
+            matchedWays != nil,
+            "v3.3.2 fWays (0x13) relative encoding + o.below > settled filter + per-path receiveBatch: largest=50 settled=6 ways=[(0,short=20),(2,short=0)] (path 1 excluded)"
+        )
+
+        // (c2): TsubasaLink.decodeWithPath preserves exact per-packet path across a 4-path batch
+        let psk = ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039")!
+        let caps = TsubasaCrypto.capStream | TsubasaCrypto.capDatagram | TsubasaCrypto.cap310 | TsubasaCrypto.cap312
+        let initr = try TsubasaInitiator(psk: psk, caps: caps)
+        let resp = try TsubasaResponder(psk: psk, caps: caps)
+        let (reply, srvSess) = try resp.accept(hello: try initr.makeHello())
+        let cliSess = try initr.finish(response: reply)
+        let cliLink = try TsubasaLink(session: cliSess, maxWire: 1360)
+        let srvLink = try TsubasaLink(session: srvSess, maxWire: 1360)
+        cliLink.openPaths(4)
+        srvLink.openPaths(4)
+        let expectedPaths: [UInt8] = [0, 3, 1, 2]
+        let sealedBatch = try expectedPaths.enumerated().map { idx, p in
+            try srvLink.encodeStream(on: p, token: 0xAABB_CCDD, packet: makePingPkt(pn: UInt64(idx + 1)))
+        }
+        let decodedPaths = try sealedBatch.map { try cliLink.decodeWithPath($0).path }
+        check(decodedPaths == expectedPaths, "v3.3.2 TsubasaLink.decodeWithPath preserves exact per-datagram paths \(decodedPaths)")
+
+        // (b): onRepair `uncut -> halve()` transition recovers 2 missing packets cleanly without deadlock
+        let halveConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1300 },
+            initialMSS: 1200
+        ))
+        defer { halveConn.close() }
+        let halveStream = try halveConn.open(addr: "halve-verify.local:443")
+        let chunkLen = 900
+        let k = 4
+        var chunks: [Data] = []
+        var ownPkts: [Data] = []
+        for i in 0..<k {
+            let chunk = Data((0..<chunkLen).map { UInt8((i &* 41 &+ $0 &* 7 &+ 13) & 0xFF) })
+            chunks.append(chunk)
+            let pn = UInt64(i + 1)
+            var b: [UInt8] = []
+            appendUvarint(&b, pn)
+            appendUvarint(&b, pn - 1)
+            b.append(0x01) // fStream
+            b.append(i == k - 1 ? 0x01 : 0x00)
+            appendUvarint(&b, halveStream.id)
+            appendUvarint(&b, UInt64(i * chunkLen))
+            appendUvarint(&b, UInt64(chunk.count))
+            b.append(contentsOf: chunk)
+            b.append(0x0B) // fMember
+            appendUvarint(&b, UInt64(i))
+            appendUvarint(&b, pn - 1)
+            ownPkts.append(Data(b))
+        }
+        func makeLastRepairPkt(pn: UInt64, first: UInt64, span: UInt64, k: Int, uncut: Bool, r: Int, coded: Data) -> Data {
+            var b: [UInt8] = []
+            appendUvarint(&b, pn)
+            appendUvarint(&b, pn - first)
+            b.append(0x1C | (uncut ? 0x01 : 0x00)) // fLastRepair
+            let back = pn - first
+            b.append(UInt8((back >> 16) & 0xFF))
+            b.append(UInt8((back >> 8) & 0xFF))
+            b.append(UInt8(back & 0xFF))
+            b.append(UInt8((span >> 8) & 0xFF))
+            b.append(UInt8(span & 0xFF))
+            b.append(UInt8(k - 1))
+            b.append(UInt8((r >> 8) & 0xFF))
+            b.append(UInt8(r & 0xFF))
+            b.append(contentsOf: coded)
+            return Data(b)
+        }
+        // Deliver pn=1 and pn=4, dropping pn=2 and pn=3 (2 missing).
+        halveConn.receiveBatch([(path: 0, data: ownPkts[0]), (path: 0, data: ownPkts[3])])
+        // Send 1 WHOLE repair (uncut=true) -> locks set into set.uncut=true without completing.
+        let wholeBlock = FECBlock(sources: ownPkts)
+        halveConn.receive(makeLastRepairPkt(pn: 5, first: 1, span: 3, k: k, uncut: true, r: 0, coded: wholeBlock.repair(0).coded), path: 0)
+        // Transition to HALVED repairs (uncut=false) + interleave 1 stale whole repair.
+        var halves: [Data] = []
+        for p in ownPkts {
+            let h = (p.count + 1) / 2
+            halves.append(Data(p[p.startIndex..<p.startIndex.advanced(by: h)]))
+            halves.append(Data(p[p.startIndex.advanced(by: h)...]))
+        }
+        let halfBlock = FECBlock(sources: halves)
+        var rpn: UInt64 = 6
+        for r in 0..<4 {
+            halveConn.receive(makeLastRepairPkt(pn: rpn, first: 1, span: 3, k: k, uncut: false, r: r, coded: halfBlock.repair(r).coded), path: 0)
+            rpn += 1
+            if r == 1 {
+                halveConn.receive(makeLastRepairPkt(pn: rpn, first: 1, span: 3, k: k, uncut: true, r: 1, coded: wholeBlock.repair(1).coded), path: 0)
+                rpn += 1
+            }
+        }
+        var halveGot = Data()
+        while true {
+            let piece = try halveStream.read(maxBytes: 8192, timeoutSeconds: 3.0)
+            if piece.isEmpty { break }
+            halveGot.append(piece)
+        }
+        var halveExpected = Data()
+        for c in chunks { halveExpected.append(c) }
+        let halvePubDeadline = Date().addingTimeInterval(0.5)
+        while Date() < halvePubDeadline && halveConn.stats.rebuilt < 2 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        check(
+            halveGot == halveExpected && halveConn.stats.rebuilt == 2,
+            "v3.3.2 onRepair uncut -> halve() reset: rebuilt 2 missing packets byte-exact (\(halveGot.count) B, rebuilt=\(halveConn.stats.rebuilt), zero deadlock)"
+        )
+
+        // (b2): Multi-path setsBelow must not drop path 0's unfinished stripe when path 1 starts a later stripe <= next
+        let mpConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1300 },
+            initialMSS: 1200
+        ))
+        defer { mpConn.close() }
+        let mpStream = try mpConn.open(addr: "mp-setsbelow.local:443")
+        func makeMpMember(pn: UInt64, first: UInt64, idx: Int, off: UInt64, payload: Data, fin: Bool = false) -> Data {
+            var b: [UInt8] = []
+            appendUvarint(&b, pn)
+            appendUvarint(&b, pn - 1)
+            b.append(0x01)
+            b.append(fin ? 0x01 : 0x00)
+            appendUvarint(&b, mpStream.id)
+            appendUvarint(&b, off)
+            appendUvarint(&b, UInt64(payload.count))
+            b.append(contentsOf: payload)
+            b.append(0x0B)
+            appendUvarint(&b, UInt64(idx))
+            appendUvarint(&b, pn - first)
+            return Data(b)
+        }
+        let d0 = Data(repeating: 0x10, count: 200)
+        let d1 = Data(repeating: 0x20, count: 200)
+        let d2 = Data(repeating: 0x30, count: 200)
+        let d3 = Data(repeating: 0x40, count: 200)
+        let d4 = Data(repeating: 0x50, count: 200)
+        let a0 = makeMpMember(pn: 1, first: 1, idx: 0, off: 0, payload: d0)
+        let a1 = makeMpMember(pn: 3, first: 1, idx: 1, off: 400, payload: d2)
+        let a2 = makeMpMember(pn: 5, first: 1, idx: 2, off: 800, payload: d4, fin: true)
+        let b0 = makeMpMember(pn: 2, first: 2, idx: 0, off: 200, payload: d1)
+        let b1 = makeMpMember(pn: 4, first: 2, idx: 1, off: 600, payload: d3)
+        mpConn.receiveBatch([(path: 0, data: a0), (path: 1, data: b0), (path: 0, data: a1), (path: 1, data: b1)])
+        Thread.sleep(forTimeInterval: 0.05) // triggers report + setsBelow(next=5)
+        let aBlock = FECBlock(sources: [a0, a1, a2])
+        mpConn.receive(makeLastRepairPkt(pn: 6, first: 1, span: 4, k: 3, uncut: true, r: 0, coded: aBlock.repair(0).coded), path: 0)
+        var mpGot = Data()
+        while true {
+            let chunk = try mpStream.read(maxBytes: 4096, timeoutSeconds: 3.0)
+            if chunk.isEmpty { break }
+            mpGot.append(chunk)
+        }
+        var mpExpected = Data()
+        mpExpected.append(d0); mpExpected.append(d1); mpExpected.append(d2); mpExpected.append(d3); mpExpected.append(d4)
+        let mpPubDeadline = Date().addingTimeInterval(0.5)
+        while Date() < mpPubDeadline && mpConn.stats.rebuilt < 1 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        check(
+            mpGot == mpExpected && mpConn.stats.rebuilt == 1 && mpConn.stats.repairsLate == 0,
+            "v3.3.2 multi-path setsBelow preserves path 0 unfinished stripe past path 1 stripe <= next (rebuilt=\(mpConn.stats.rebuilt), repairsLate=\(mpConn.stats.repairsLate))"
+        )
+
+        // (a2): Sender-side inbound fWays (0x13) triggers per-path repair when path 0 passes ahead of global settled
+        let repSentCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let dataSentCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let senderWaysConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                // Check if packet contains a repair frame (0x07, 0x11, 0x14, 0x1C..0x1F)
+                let b = [UInt8](pkt)
+                var idx = 0
+                if !b.isEmpty && b[0] == 0x00 {
+                    idx = 1
+                    if let n = readUVFrom(b, &idx) { idx += Int(n) }
+                }
+                if idx < b.count, readUVFrom(b, &idx) != nil, readUVFrom(b, &idx) != nil, idx < b.count {
+                    let ft = b[idx]
+                    if ft == 0x07 || ft == 0x11 || ft == 0x14 || (ft & 0xFC) == 0x1C {
+                        repSentCount.withLock { $0 += 1 }
+                    } else {
+                        dataSentCount.withLock { $0 += 1 }
+                    }
+                }
+                return true
+            },
+            reads310: { true },
+            reads312: { true },
+            maxPacket: { 1200 },
+            initialMSS: 1200,
+            tailRepair: false
+        ))
+        defer { senderWaysConn.close() }
+        let upS = try senderWaysConn.open(addr: "ways-upload.local:443")
+        try upS.write(Data(repeating: 0x55, count: 5000))
+        let upDeadline = Date().addingTimeInterval(2.0)
+        while Date() < upDeadline && dataSentCount.withLock({ $0 }) < 4 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let sentD = dataSentCount.withLock { $0 }
+        // Feed report: TALLY(largest=sentD, settled=1, next=1, stripes=[]) + WAYS(path=0, short=0 => below = sentD + 1)
+        // Global settled is still 1 (so without fWays, sender thinks all packets are still in flight!).
+        // With fWays advancing path 0 to sentD+1, sender detects path-0 loss and immediately sends FEC repairs!
+        var repIn: [UInt8] = []
+        repIn.append(0x0D) // TALLY
+        appendUvarint(&repIn, UInt64(sentD))         // largest
+        appendUvarint(&repIn, UInt64(sentD) + 1 - 1) // largest+1-settled (settled=1)
+        appendUvarint(&repIn, UInt64(sentD) + 1 - 1) // largest+1-next (next=1)
+        appendUvarint(&repIn, 0)                     // 0 stripes, more=false
+        repIn.append(0x13)                           // WAYS
+        appendUvarint(&repIn, 1)                     // count=1
+        repIn.append(0)                              // path=0
+        appendUvarint(&repIn, 0)                     // short=0 => below = largest + 1
+        var wireRep: [UInt8] = [0x00]
+        appendUvarint(&wireRep, UInt64(repIn.count))
+        wireRep.append(contentsOf: repIn)
+        senderWaysConn.receive(Data(wireRep))
+        let repDeadline = Date().addingTimeInterval(1.0)
+        while Date() < repDeadline && repSentCount.withLock({ $0 }) == 0 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let repsAfterWays = repSentCount.withLock { $0 }
+        check(
+            sentD >= 4 && repsAfterWays > 0,
+            "v3.3.2 sender inbound fWays (0x13) triggers per-path loss repair despite global settled=1 (sent=\(sentD), repairs=\(repsAfterWays))"
+        )
+
+        // (d): StreamConn configured with iOS defaults emits fWindows(4M, 6M) on packet #1 before fOpen
+        let winSem = DispatchSemaphore(value: 0)
+        let firstPktBox = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        let iosWinConn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { pkt, _ in
+                let captured = firstPktBox.withLock { box -> Bool in
+                    if box == nil { box = pkt; return true }
+                    return false
+                }
+                if captured { winSem.signal() }
+                return true
+            },
+            maxPacket: { 1280 },
+            streamWindow: StreamConfig.iosDefaultStreamWindow,
+            connWindow: StreamConfig.iosDefaultConnWindow,
+            maxRecvSpan: StreamConfig.iosDefaultMaxRecvSpan,
+            maxRecvSets: StreamConfig.iosDefaultMaxRecvSets
+        ))
+        defer { iosWinConn.close() }
+        let iosS = try iosWinConn.open(addr: "ios-win.local:443")
+        try iosS.write(Data("hello".utf8))
+        let gotFirst = winSem.wait(timeout: .now() + 2.0) == .success
+        var winFirstOK = false
+        if gotFirst, let pkt = firstPktBox.withLock({ $0 }) {
+            let b = [UInt8](pkt)
+            var idx = 0
+            if let pn = readUVFrom(b, &idx), pn == 1,
+               let _ = readUVFrom(b, &idx),
+               idx < b.count, b[idx] == 0x0E { // fWindows MUST be the very first frame
+                idx += 1
+                if let sw = readUVFrom(b, &idx), let cw = readUVFrom(b, &idx),
+                   sw == StreamConfig.iosDefaultStreamWindow, cw == StreamConfig.iosDefaultConnWindow {
+                    winFirstOK = true
+                }
+            }
+        }
+        check(winFirstOK, "v3.3.2 iOS StreamConn advertises fWindows(4MiB, 6MiB) as first frame of pn=1 before fOpen")
+    }
 }
 
 private struct InteropPorts: Decodable {
@@ -1294,7 +1678,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.3.1-swift (Cap312 + CapBack + CapPQ + Chrome 158) <-> Real Go v312.25-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.3.2-swift (Cap312 + CapBack + CapPQ + Chrome 158) <-> Real Go v312.25-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -1902,6 +2286,55 @@ private func runLiveGoInterop() throws {
             String(
                 format: "30%% bidir loss 4-path Streams (4 x 256 KiB = 1 MiB): 4/4 byte-exact in %dms (%.1f Mbps, rebuilt=%llu)",
                 ms, mbps, st?.rebuilt ?? 0
+            )
+        )
+    }
+
+    // 3E2. 30% Bidirectional Packet Loss + 4-Path Cap312 (`lossy30_port`, obfs=none -> Cap312=ON, fWays + uncut/halve)!
+    if let port30 = ports.lossy30_port, !ports.tcp_bulk_addr.isEmpty {
+        let engine = TsubasaEngine()
+        defer { engine.stop() }
+        let cfg = TunnelConfig(
+            name: "Go-Streams-30pct-Bidir-4Path-Cap312",
+            server: "127.0.0.1:\(port30)",
+            pskHex: pskHex,
+            transport: "udp",
+            portHop: "",
+            paths: 4,
+            obfsEnabled: false,
+            obfsPrefix: "none",
+            pqEnabled: true,
+            fecEnabled: true,
+            fecGen: 8,
+            fecMin: 0,
+            fecMax: 4,
+            fecHARQ: true,
+            reorder: true
+        )
+        try engine.start(config: cfg) { _ in }
+        let perStream = 512 * 1024
+        let group = DispatchGroup()
+        let results = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let t0 = ContinuousClock.now
+        for _ in 0..<4 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                let d = (try? downloadBulkStream(from: engine, addr: ports.tcp_bulk_addr, bytes: perStream, timeout: 25.0)) ?? Data()
+                let ok = verifyBulkPattern(d, expectedCount: perStream)
+                results.withLock { $0.append(ok) }
+            }
+        }
+        _ = group.wait(timeout: .now() + 30.0)
+        let ms = max(1, elapsedMs(since: t0))
+        let passes = results.withLock { $0 }
+        let st = engine.streamStats()
+        let mbps = (Double(4 * perStream) * 8.0) / (Double(ms) * 1000.0)
+        check(
+            engine.isCap312Active && passes.count == 4 && passes.allSatisfy { $0 },
+            String(
+                format: "30%% bidir loss 4-path Cap312 Streams (4 x 512 KiB = 2 MiB): 4/4 byte-exact in %dms (%.1f Mbps, rebuilt=%llu, repairsLate=%llu)",
+                ms, mbps, st?.rebuilt ?? 0, st?.repairsLate ?? 0
             )
         )
     }

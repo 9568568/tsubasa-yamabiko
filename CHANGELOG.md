@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.3.2] - 2026-12-27
+
+### Multi-Path `Cap312` High-Loss Stability & Deadlock Fixes (Swift & Windows Rust)
+- **Swift `Cap312` `fWays` (`0x13`) Relative Encoding & Inbound Decoding (`packages/TsubasaCore`)**: Fixed `StreamArrivals.waysEntries()` to filter strictly `o.below > settled` and encode relative `short = top + 1 - o.below` matching Go `tally.go`, implemented inbound `fWays` decoding (`readWays` / `passed(path:)` / `flying(_:)`), and fixed `settleDue()` multi-path deadline tracking to prevent 0 ms timer spin.
+- **Swift Per-Packet Multi-Path Receive Batching (`TsubasaLink` / `TsubasaEngine` / `StreamConn`)**: Added `TsubasaLink.decodeWithPath(_:)` and `StreamConn.receiveBatch([(path, data)])` so mixed-path datagram batches preserve each packet's authenticated header `path` instead of clobbering the batch with `lastStreamReceivePath()`.
+- **Swift & Windows Rust `onRepair` `uncut -> halve()` Stripe Deadlock Fix + Go-Exact Multi-Path `setsBelow` / `setFits`**: Fixed the critical high-loss FEC stripe deadlock where an `uncut` receive set transitioned to a halved stripe without clearing stale `k`/`repairs` (`if set.uncut && !f.uncut && !f.brief`), aligned `setsBelow` per-path/per-kind (`brief`) eviction + `setFits` bounds (`first < sets[0].first`), per-stripe `set.path`/`set.next`/`gap` tracking, late-repair storage past `maxRecvSpan`, and per-repair `rep_paths` flight accounting with upstream Go `v312.25` in both Swift (`packages/TsubasaCore`) and Windows Rust (`windows/crates/tsubasa-core`). (Android Kotlin audited and confirmed already at bit-exact Go parity.)
+- **iOS `NEPacketTunnelProvider` 50 MiB Jetsam Memory Cap Tightening (`#if os(iOS)`)**: Tightened iOS `StreamConfig` defaults to `connWindow = 6 MiB`, `streamWindow = 4 MiB`, `maxRecvSpan = 32768`, `maxRecvSets = 512`, and capped `recvCap <= 14 MiB` (while preserving macOS desktop defaults at `32 MiB / 16 MiB / 68 MiB`) to prevent Jetsam OOM kills under heavy loss while sustaining >200 Mbps at 230 ms RTT.
+- **Regression Coverage (4-Path 230 ms / 35% Loss)**: Added unit and live Go `v312.25-yamabiko` multi-path lossy interop regression tests across `TsubasaCoreTests`, `TsubasaVerify` (including 4-path 30% bidirectional loss `Cap312` streams), and `tsubasa-core` (`on_repair_uncut_to_halved`, `v312_ways`, and `v312_multipath_interleaved_stripes_sets_below_no_deadlock`).
+- **Versioning**: Bumped client releases to **`3.3.2`** (`3.3.2-swift`, `3.3.2-kotlin`, `3.3.2-rust`, build/versionCode **`37`**).
+
+---
+
 ## [3.3.1] - 2026-12-26
 
 ### Windows WinDivert Fake-TCP & Daemon Control

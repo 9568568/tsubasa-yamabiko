@@ -272,6 +272,8 @@ final class StreamRecvSet {
     var k: Int = 0
     var e: Int = 0
     var got: Int = 0
+    var next: Int = 0
+    var path: UInt8 = 0
     var whole: Bool = false
     var brief: Bool = false
     var uncut: Bool = false

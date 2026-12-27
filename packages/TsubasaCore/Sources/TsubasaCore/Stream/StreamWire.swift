@@ -324,13 +324,13 @@ enum StreamWireCodec {
         appendUvarint(&out, thousandths)
     }
 
-    static func appendWays(_ out: inout [UInt8], entries: [(path: UInt8, below: UInt64)]) {
+    static func appendWays(_ out: inout [UInt8], entries: [(path: UInt8, short: UInt64)]) {
         guard !entries.isEmpty else { return }
         out.append(StreamFrameType.ways.rawValue)
         appendUvarint(&out, UInt64(entries.count))
         for e in entries {
             out.append(e.path)
-            appendUvarint(&out, e.below)
+            appendUvarint(&out, e.short)
         }
     }
 

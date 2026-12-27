@@ -1373,6 +1373,10 @@ public final class TsubasaLink: @unchecked Sendable {
     }
 
     public func decode(_ wire: Data) throws -> [LinkEvent] {
+        try decodeWithPath(wire).events
+    }
+
+    public func decodeWithPath(_ wire: Data) throws -> (path: UInt8, events: [LinkEvent]) {
         let (plain, pk) = try session.openPacket(wire)
         let (body, fields, want) = try FrameCodec.splitFields(plain)
         var parsed = try? FrameCodec.parse(body)
@@ -1395,9 +1399,9 @@ public final class TsubasaLink: @unchecked Sendable {
             if isKEM, let frame = parsed {
                 let reply = pqHandle(frame, pq: pq)
                 if !reply.isEmpty {
-                    return [.reply(reply)]
+                    return (pk.path, [.reply(reply)])
                 }
-                return []
+                return (pk.path, [])
             }
             pq.confirm()
         }
@@ -1486,7 +1490,7 @@ public final class TsubasaLink: @unchecked Sendable {
                 evs.append(.answer(path: pk.path))
             }
         }
-        return evs
+        return (pk.path, evs)
     }
 
     private func route(_ f: ParsedFrame) -> [LinkEvent] {

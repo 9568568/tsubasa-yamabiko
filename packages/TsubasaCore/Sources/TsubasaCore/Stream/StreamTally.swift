@@ -111,21 +111,25 @@ enum StreamTallyCodec {
         }
         return t
     }
-    /// Reads a `Cap312` `fWays` (0x13) payload into `(path, below)` pairs.
-    static func readWays(_ data: Data) -> [(path: UInt8, below: UInt64)] {
+    /// Reads a `Cap312` `fWays` (0x13) payload (`n | n × (path, largest+1-below)`) into
+    /// `(path, below)` pairs, matching Go `Conn.readWays` (`internal/stream/tally.go:495-507`).
+    static func readWays(_ data: Data, largest: UInt64) -> [(path: UInt8, below: UInt64)] {
         guard !data.isEmpty else { return [] }
         return data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
             var r = StreamWireReader(base: base, count: raw.count)
             let count = r.readUv()
             guard !r.failed, count <= 64 else { return [] }
-            var out: [(UInt8, UInt64)] = []
+            var out: [(path: UInt8, below: UInt64)] = []
             out.reserveCapacity(Int(count))
             for _ in 0..<count {
                 let path = r.readByte()
-                let below = r.readUv()
-                if r.failed { return [] }
-                out.append((path, below))
+                let short = r.readUv()
+                if r.failed || (short > 0 && short &- 1 > largest) {
+                    return out
+                }
+                let below = (largest &- short) &+ 1
+                out.append((path: path, below: below))
             }
             return out
         }
@@ -203,6 +207,11 @@ struct StreamOrder {
             past += 1
         }
     }
+
+    func passDue(waitSeconds: Double) -> ContinuousClock.Instant? {
+        guard past < tops.count else { return nil }
+        return tops[past].at + streamDurationFromSeconds(waitSeconds)
+    }
 }
 
 /// Receiver arrival tracker with v312.25 spell-loss (`lostAgain`) and multi-path `by` tracking.
@@ -213,6 +222,7 @@ struct StreamArrivals {
     var next: UInt64 = 0
 
     private var by: [UInt8: StreamOrder] = [:]
+    private var waitSec: Double = 0
     private var here: [Bool] = []
     private var hereHead: Int = 0
     private(set) var open: Int = 0
@@ -252,13 +262,18 @@ struct StreamArrivals {
         by[path] = o
     }
 
-    /// Per-path `(path, below)` entries for `fWays` (0x13) when more than one path has delivered packets.
-    func waysEntries() -> [(path: UInt8, below: UInt64)] {
-        guard by.count > 1 else { return [] }
-        return by.keys.sorted().compactMap { path in
-            guard let o = by[path], o.below > 0 else { return nil }
-            return (path, o.below)
+    /// Per-path `(path, short)` entries (`short = top + 1 - below`) for `fWays` (0x13),
+    /// emitted strictly for paths with `o.below > settled` (matching Go `tally.go:386-403`).
+    func waysEntries() -> [(path: UInt8, short: UInt64)] {
+        by.keys.sorted().compactMap { path in
+            guard let o = by[path], o.below > settled, o.below &- 1 <= top else { return nil }
+            return (path: path, short: top &- (o.below &- 1))
         }
+    }
+
+    /// Recorded per-path arrival tops (for unit tests).
+    func pathTopsSnapshot() -> [UInt8: UInt64] {
+        by.mapValues(\.top)
     }
 
     mutating func add(pn: UInt64, now: ContinuousClock.Instant, fresh: Bool) {
@@ -342,8 +357,9 @@ struct StreamArrivals {
                 by[key] = o
             }
         }
-        let waitSec = (activeCount > 1 && tripSeconds > 0) ? max(latenessSeconds(), tripSeconds) : latenessSeconds()
-        let before = now - streamDurationFromSeconds(waitSec)
+        let wSec = (activeCount > 1 && tripSeconds > 0) ? max(latenessSeconds(), tripSeconds) : latenessSeconds()
+        waitSec = wSec
+        let before = now - streamDurationFromSeconds(wSec)
         var i = past
         while i < tops.count && tops[i].at <= before {
             i += 1
@@ -415,10 +431,16 @@ struct StreamArrivals {
     }
 
     func settleDue() -> ContinuousClock.Instant? {
-        if open == 0 || past >= tops.count {
-            return nil
+        var at: ContinuousClock.Instant? = nil
+        if open > 0 && past < tops.count {
+            at = tops[past].at + streamDurationFromSeconds(max(waitSec, latenessSeconds()))
         }
-        return tops[past].at + streamDurationFromSeconds(latenessSeconds())
+        for o in by.values where o.gap > 0 {
+            if let t = o.passDue(waitSeconds: o.latenessSeconds()), at == nil || t < at! {
+                at = t
+            }
+        }
+        return at
     }
 }
 
