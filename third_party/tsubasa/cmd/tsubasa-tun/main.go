@@ -623,15 +623,20 @@ type tunServerOptions struct {
 	begins                       func(*relay.Server) // told of it before it runs
 }
 
-func listenTCPStream(addr, certFile, keyFile string) (net.Listener, error) {
+func listenTCPStream(addr, certFile, keyFile string) (net.Listener, *tls.Config, error) {
+	var tlsConf *tls.Config
 	if certFile != "" {
-		tlsConf, err := streamconn.ServerTLSConfigFiles(certFile, keyFile)
+		var err error
+		tlsConf, err = streamconn.ServerTLSConfigFiles(certFile, keyFile)
 		if err != nil {
-			return nil, fmt.Errorf("TCP TLS: %w", err)
+			return nil, nil, fmt.Errorf("TCP TLS: %w", err)
 		}
-		return tls.Listen("tcp", addr, tlsConf)
 	}
-	return net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ln, tlsConf, nil
 }
 
 func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {
@@ -651,14 +656,17 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 		log.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")
 	}
 	if opts.tcpListen != "" {
-		tcpLn, err := listenTCPStream(opts.tcpListen, opts.tcpCert, opts.tcpKey)
+		tcpLn, tlsConf, err := listenTCPStream(opts.tcpListen, opts.tcpCert, opts.tcpKey)
 		if err != nil {
 			return fmt.Errorf("TCP listen: %w", err)
 		}
 		defer tcpLn.Close()
 		strCfg := cfg
-		if opts.tcpCert != "" {
-			// Outer TLS already terminates on tcpLn; do not run inner Chrome mimic TLS.
+		if tlsConf != nil {
+			// Raw TCP listener with StreamTLS: StreamServer auto-detects Chrome 159
+			// look=tls first, then upgrades non-look connections via tls.Server ->
+			// standard TCP/TLS + TCPMasquerade on the same port.
+			strCfg.StreamTLS = tlsConf
 			strCfg.Look = ""
 		}
 		if opts.faketcpListen != "" {

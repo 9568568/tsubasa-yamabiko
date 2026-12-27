@@ -705,7 +705,9 @@ func Main() {
 		panic(err)
 	}
 
-	// 6. Real tsubasa TCP/TLS StreamServer with local HTTP masquerade backend.
+	// 6. Real tsubasa TCP/TLS StreamServer on a raw TCP listener with StreamTLS:
+	// simultaneously auto-detects Chrome 159 look=tls, standard TCP/TLS (CapPQ),
+	// and active HTTPS probes (TCPMasquerade) on the exact same port.
 	masqBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Yamabiko-Masquerade", "1")
 		_, _ = io.WriteString(w, MasqueradeBody)
@@ -720,13 +722,13 @@ func Main() {
 	if err != nil {
 		panic(err)
 	}
+	defer tcpRawLn.Close()
 	tcpAddr := tcpRawLn.Addr().(*net.TCPAddr)
-	tlsLn := tls.NewListener(tcpRawLn, tlsConf)
-	defer tlsLn.Close()
 
 	tlsCfg := cfg
+	tlsCfg.StreamTLS = tlsConf
 	tlsCfg.TCPMasquerade = masqBackend.URL
-	streamSrv := relay.NewStreamServer(tlsLn, echoAddr, tlsCfg)
+	streamSrv := relay.NewStreamServer(tcpRawLn, echoAddr, tlsCfg)
 	go func() { _ = streamSrv.Run(ctx) }()
 
 	// 7. Non-PQ fallback UDP server (Without: crypto.CapPQ / DisablePQ: true).

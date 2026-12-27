@@ -223,8 +223,9 @@ func (p *streamPulse) tell() {
 
 func (p *streamPulse) wait() { p.wg.Wait() }
 
-// StreamServer terminates stream-carried tsubasa sessions (TCP/TLS or raw-TCP
-// Chrome 158 TLS 1.3 mimicry) for mobile/non-root fallback.
+// StreamServer terminates stream-carried tsubasa sessions (TCP/TLS, raw-TCP
+// Chrome 159 TLS 1.3 mimicry, or simultaneous auto-detection of both when
+// Config.StreamTLS is set on a raw TCP listener) for mobile/non-root fallback.
 type StreamServer struct {
 	ln          net.Listener
 	keys        *keyring
@@ -273,7 +274,7 @@ func (s *StreamServer) Run(ctx context.Context) error {
 	}()
 	stopCancel := context.AfterFunc(runCtx, func() { _ = s.ln.Close() })
 	defer stopCancel()
-	if s.cfg.lookTLS() && s.cfg.LookTarget != "" {
+	if (s.cfg.lookTLS() || s.cfg.StreamTLS != nil) && s.cfg.LookTarget != "" {
 		handlers.Add(1)
 		go func() {
 			defer handlers.Done()
@@ -299,10 +300,10 @@ func (s *StreamServer) Run(ctx context.Context) error {
 func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 	cc := &countConn{Conn: raw}
 	var conn net.Conn = cc
-	defer conn.Close()
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() { _ = cc.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stopCancel()
-	if err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
+	if err := cc.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
 		return
 	}
 	var (
@@ -311,8 +312,27 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 		key  *serverKey
 	)
 	buf := make([]byte, maxDatagram)
-	if s.cfg.lookTLS() {
-		tc, se, k, ok := s.acceptLook(conn)
+	switch {
+	case s.cfg.StreamTLS != nil:
+		tc, se, k, seen, action := s.acceptLookAuto(cc)
+		switch action {
+		case lookAutoAccepted:
+			sc, sess, key = streamconn.New(tc, maxDatagram), se, k
+		case lookAutoDrop:
+			return
+		case lookAutoFallbackTLS:
+			if len(seen) == 0 {
+				return
+			}
+			pconn := &prefixConn{Conn: cc, pre: seen}
+			tlsConn := tls.Server(pconn, s.cfg.StreamTLS)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				return
+			}
+			conn = tlsConn
+		}
+	case s.cfg.lookTLS():
+		tc, se, k, ok := s.acceptLook(cc)
 		if !ok {
 			return
 		}
@@ -404,7 +424,11 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return
 	}
-	defer s.heldBy(cc, key)()
+	doneHeld, ok := s.heldBy(cc, key)
+	if !ok {
+		return
+	}
+	defer doneHeld()
 
 	l, err := newStreamLink(sess)
 	if err != nil {
@@ -1036,11 +1060,47 @@ const (
 	lookSpliceMax  = 256
 )
 
-func (s *StreamServer) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, ok bool) {
-	tc, sess, k, seen, err := s.keys.look.AcceptTLS(conn, func(key int) bool { return s.keys.list()[key].refuse != "" }, streamJunk)
+type lookAutoOutcome uint8
+
+const (
+	lookAutoAccepted lookAutoOutcome = iota
+	lookAutoFallbackTLS
+	lookAutoDrop
+)
+
+func (s *StreamServer) acceptLookAuto(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, seen []byte, outcome lookAutoOutcome) {
+	refuse := func(k int) bool { return s.keys.list()[k].refuse != "" }
+	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, s.keys.gate.open, s.keys.gate.spent)
 	switch {
 	case err == nil:
-		return tc, sess, s.keys.list()[k], true
+		sk := s.keys.list()[k]
+		if sk.removed.Load() {
+			return nil, nil, nil, nil, lookAutoDrop
+		}
+		return tc, sess, sk, nil, lookAutoAccepted
+	case errors.Is(err, mimic.ErrRefusedKey):
+		s.keys.noteRefused(s.cfg, s.keys.list()[k], conn.RemoteAddr())
+		return nil, nil, nil, nil, lookAutoDrop
+	case errors.Is(err, mimic.ErrNotOurs):
+		return nil, nil, nil, seen, lookAutoFallbackTLS
+	default:
+		if n, due := s.keys.failed.count(time.Now()); due {
+			s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
+		}
+		return nil, nil, nil, nil, lookAutoDrop
+	}
+}
+
+func (s *StreamServer) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, ok bool) {
+	refuse := func(k int) bool { return s.keys.list()[k].refuse != "" }
+	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, s.keys.gate.open, s.keys.gate.spent)
+	switch {
+	case err == nil:
+		sk := s.keys.list()[k]
+		if sk.removed.Load() {
+			return nil, nil, nil, false
+		}
+		return tc, sess, sk, true
 	case errors.Is(err, mimic.ErrRefusedKey):
 		s.keys.noteRefused(s.cfg, s.keys.list()[k], conn.RemoteAddr())
 	case errors.Is(err, mimic.ErrNotOurs):
@@ -1185,14 +1245,26 @@ func (c *countConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func (s *StreamServer) heldBy(conn *countConn, key *serverKey) (done func()) {
+func (c *countConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (s *StreamServer) heldBy(conn *countConn, key *serverKey) (done func(), ok bool) {
 	s.connMu.Lock()
 	if s.conns == nil {
 		s.conns = make(map[*countConn]*serverKey)
 	}
+	if key.removed.Load() {
+		s.connMu.Unlock()
+		_ = conn.Close()
+		return nil, false
+	}
 	s.conns[conn] = key
 	s.connMu.Unlock()
-	return func() { s.ended(conn) }
+	return func() { s.ended(conn) }, true
 }
 
 func (s *StreamServer) ended(conn *countConn) {

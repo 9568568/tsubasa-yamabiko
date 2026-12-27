@@ -16,6 +16,7 @@ package relay
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -88,6 +89,7 @@ type Config struct {
 	Obfs          bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)
 	ObfsPrefix    string        // what a datagram begins with under Obfs: "", "none", "tls", "quic", or "dtls" (obfsMode)
 	TCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes
+	StreamTLS     *tls.Config   // Server (TCP stream): outer TLS config on a raw TCP listener; StreamServer auto-detects Chrome 159 look=tls first and upgrades non-look connections via tls.Server -> standard TCP/TLS + TCPMasquerade
 	// Look (Client) is how the wire looks to someone watching it. "": as Obfs
 	// says. "quic": a session opens as a browser's QUIC handshake and every
 	// packet after is a QUIC short-header packet, in the obfuscation's place.

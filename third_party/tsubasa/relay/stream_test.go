@@ -5,7 +5,18 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"io"
+	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"runtime"
@@ -14,6 +25,7 @@ import (
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/mesh"
 	"github.com/AFK-in-RL/tsubasa/sizing"
@@ -846,5 +858,505 @@ func TestStreamServerAcceptsV313InPiecesHandshake(t *testing.T) {
 	}
 	if sess == nil {
 		t.Fatal("expected completed session from InPieces stream handshake")
+	}
+}
+
+func testSelfSignedStreamTLS(t *testing.T, cn string) *tls.Config {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     []string{cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConf, err := streamconn.ServerTLSConfig(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tlsConf
+}
+
+func dialLookTLSEcho(t *testing.T, addr string, psk []byte, serverName string, oneKey bool, payload []byte) {
+	t.Helper()
+	raw, err := net.DialTimeout("tcp4", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	tmpl, err := mimic.ChromeTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, sess, err := mimic.TLSClientHandshakeWith(raw, tmpl, psk, serverName, oneKey)
+	if err != nil {
+		t.Fatalf("TLSClientHandshakeWith(oneKey=%v): %v", oneKey, err)
+	}
+	l, err := newStreamLink(sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := streamconn.New(tc, maxDatagram)
+	wires, err := l.Encode(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range wires {
+		if err := sc.WriteMsg(w); err != nil {
+			t.Fatalf("WriteMsg: %v", err)
+		}
+	}
+	if err := tc.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	buf := make([]byte, maxDatagram)
+	for {
+		n, err := sc.ReadMsg(buf)
+		if err != nil {
+			t.Fatalf("ReadMsg (oneKey=%v): %v", oneKey, err)
+		}
+		evs, err := l.Decode(buf[:n])
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		for _, ev := range evs {
+			if ev.Type == link.EventData {
+				if !bytes.Equal(ev.Data, payload) {
+					t.Fatalf("echo mismatch (oneKey=%v): got %q, want %q", oneKey, ev.Data, payload)
+				}
+				return
+			}
+		}
+	}
+}
+
+func TestStreamServerAutoDetectsLookTLSStandardTLSAndMasquerade(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	masqUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Auto-Masq", "ok")
+		_, _ = io.WriteString(w, "https-masquerade-200")
+	}))
+	defer masqUpstream.Close()
+
+	echo := startEcho(ctx, t)
+	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+
+	refusedPSK := crypto.DerivePSK("refused peer key for look=tls auto-detect test")
+	cfg := probeCfg()
+	cfg.Users = NewUsers()
+	cfg.Peers = []Peer{{Name: "revoked", PSK: refusedPSK, Refuse: "revoked test peer"}}
+	cfg.StreamTLS = testSelfSignedStreamTLS(t, "www.fastly.com")
+	cfg.TCPMasquerade = masqUpstream.URL
+	srv := NewStreamServer(rawLn, echo, cfg)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		_ = rawLn.Close()
+		<-srvDone
+	}()
+
+	addr := rawLn.Addr().String()
+
+	// (a) Chrome 159 look=tls with both oneKey=false (hello=browser) and oneKey=true.
+	t.Run("LookTLS_TwoKeys", func(t *testing.T) {
+		dialLookTLSEcho(t, addr, cfg.PSK, "www.fastly.com", false, []byte("look-tls-two-keys-ok"))
+	})
+	t.Run("LookTLS_OneKey", func(t *testing.T) {
+		dialLookTLSEcho(t, addr, cfg.PSK, "www.fastly.com", true, []byte("look-tls-one-key-ok"))
+	})
+
+	// (b) Standard TCP/TLS (CapPQ) on the exact same listener.
+	t.Run("StandardTCPTLS_CapPQ", func(t *testing.T) {
+		cliCfg := probeCfg()
+		cliCfg.PSK = cfg.PSK
+		app := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+		cli := NewStreamClient(app, StreamDialer(addr, streamconn.ClientTLSConfig("www.fastly.com", true)), cliCfg)
+		if err := cli.Start(ctx); err != nil {
+			t.Fatalf("standard TCP/TLS StreamClient start failed: %v", err)
+		}
+		want := []byte("standard-tcp-tls-cappq-ok")
+		app.in <- want
+		select {
+		case got := <-app.out:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for standard TCP/TLS echo")
+		}
+	})
+
+	// (c) Active HTTPS probe hits TCPMasquerade returning HTTP 200 on the exact same listener.
+	t.Run("ActiveHTTPSProbe_Masquerade200", func(t *testing.T) {
+		httpCli := &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "www.fastly.com"},
+			},
+		}
+		resp, err := httpCli.Get("https://" + addr + "/probe")
+		if err != nil {
+			t.Fatalf("HTTPS masquerade probe failed: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(body) != "https-masquerade-200" || resp.Header.Get("X-Auto-Masq") != "ok" {
+			t.Fatalf("unexpected HTTPS masquerade response: status=%d hdr=%q body=%q",
+				resp.StatusCode, resp.Header.Get("X-Auto-Masq"), string(body))
+		}
+	})
+
+	// (d) Refused peer key via look=tls is logged & dropped (must NOT upgrade to TLS/masquerade).
+	t.Run("RefusedKeyDropped", func(t *testing.T) {
+		raw, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		_ = raw.SetDeadline(time.Now().Add(2 * time.Second))
+		tmpl, err := mimic.ChromeTLS()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mimic.TLSClientHandshakeWith(raw, tmpl, refusedPSK, "www.fastly.com", false); err == nil {
+			t.Fatal("refused peer key unexpectedly completed look=tls handshake")
+		}
+	})
+
+	// (e) Hot-reloaded Users.Reload peer works immediately for look=tls, and removal tears down live sessions.
+	t.Run("UsersReloadLookTLS", func(t *testing.T) {
+		alicePSK := crypto.DerivePSK("alice hot-reloaded peer key for look=tls test")
+		if _, err := cfg.Users.Reload([]Peer{
+			{Name: "revoked", PSK: refusedPSK, Refuse: "revoked test peer"},
+			{Name: "alice", PSK: alicePSK},
+		}); err != nil {
+			t.Fatalf("Users.Reload add alice: %v", err)
+		}
+		raw, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		_ = raw.SetDeadline(time.Now().Add(4 * time.Second))
+		tmpl, err := mimic.ChromeTLS()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc, sess, err := mimic.TLSClientHandshakeWith(raw, tmpl, alicePSK, "www.fastly.com", false)
+		if err != nil {
+			t.Fatalf("hot-reloaded peer look=tls failed: %v", err)
+		}
+		l, err := newStreamLink(sess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc := streamconn.New(tc, maxDatagram)
+		wires, err := l.Encode([]byte("alice-hello"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range wires {
+			if err := sc.WriteMsg(w); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = tc.Flush()
+		buf := make([]byte, maxDatagram)
+		for {
+			n, err := sc.ReadMsg(buf)
+			if err != nil {
+				t.Fatalf("read alice echo: %v", err)
+			}
+			evs, err := l.Decode(buf[:n])
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := false
+			for _, ev := range evs {
+				if ev.Type == link.EventData && bytes.Equal(ev.Data, []byte("alice-hello")) {
+					got = true
+				}
+			}
+			if got {
+				break
+			}
+		}
+		// Remove alice; live look=tls connection must be closed promptly.
+		res, err := cfg.Users.Reload([]Peer{{Name: "revoked", PSK: refusedPSK, Refuse: "revoked test peer"}})
+		if err != nil {
+			t.Fatalf("Users.Reload remove alice: %v", err)
+		}
+		if res.SessionsClosed < 1 {
+			t.Fatalf("SessionsClosed = %d, want >= 1", res.SessionsClosed)
+		}
+		_ = raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := sc.ReadMsg(buf); err == nil {
+			t.Fatal("removed peer's look=tls connection stayed open after reload")
+		}
+	})
+
+	// (f) Exhausted trialGate skips look=tls key trials while keeping HTTPS masquerade alive.
+	t.Run("TrialGateExhaustedFallsBackCleanly", func(t *testing.T) {
+		srv.keys.gate.mu.Lock()
+		srv.keys.gate.credit, srv.keys.gate.at = -time.Hour, time.Now()
+		srv.keys.gate.mu.Unlock()
+		defer func() {
+			srv.keys.gate.mu.Lock()
+			srv.keys.gate.credit, srv.keys.gate.at = trialBudget, time.Now()
+			srv.keys.gate.mu.Unlock()
+		}()
+
+		httpCli := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "www.fastly.com"},
+			},
+		}
+		resp, err := httpCli.Get("https://" + addr + "/gated")
+		if err != nil {
+			t.Fatalf("HTTPS masquerade failed under exhausted gate: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "https-masquerade-200" {
+			t.Fatalf("got status=%d body=%q", resp.StatusCode, string(body))
+		}
+	})
+}
+
+func TestStreamServerPureLookQUICSpliceUnchanged(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Mock real site that echoes back what a stranger sends with a prefix.
+	siteLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer siteLn.Close()
+	go func() {
+		for {
+			c, err := siteLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, len("HELLO-PROBE"))
+				if _, err := io.ReadFull(conn, buf); err != nil {
+					return
+				}
+				_, _ = conn.Write(append([]byte("SITE:"), buf...))
+			}(c)
+		}
+	}()
+
+	echo := startEcho(ctx, t)
+	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+
+	cfg := probeCfg()
+	cfg.Look = "quic"
+	cfg.LookTarget = siteLn.Addr().String()
+	srv := NewStreamServer(rawLn, echo, cfg)
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		_ = rawLn.Close()
+		<-srvDone
+	}()
+
+	// 1. Valid look=tls client still connects.
+	dialLookTLSEcho(t, rawLn.Addr().String(), cfg.PSK, "www.fastly.com", false, []byte("pure-look-quic-ok"))
+
+	// 2. Non-tsubasa stranger is spliced verbatim to LookTarget.
+	stranger, err := net.DialTimeout("tcp4", rawLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stranger.Close()
+	_ = stranger.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := stranger.Write([]byte("HELLO-PROBE")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 64)
+	n, err := io.ReadFull(stranger, got[:len("SITE:HELLO-PROBE")])
+	if err != nil {
+		t.Fatalf("read spliced site reply: %v", err)
+	}
+	if string(got[:n]) != "SITE:HELLO-PROBE" {
+		t.Fatalf("spliced reply = %q, want SITE:HELLO-PROBE", string(got[:n]))
+	}
+}
+
+func TestRunDualTunServerStreamTLSHoldAndGoOn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dev := newDeadlineFakeDevice()
+	udpSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSock.Close()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	cfg := probeCfg()
+	cfg.Users = NewUsers()
+	strCfg := cfg
+	strCfg.StreamTLS = testSelfSignedStreamTLS(t, "www.fastly.com")
+	strCfg.Look = ""
+
+	srvCh := make(chan *Server, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunDualTunServerWith(ctx, udpSock, tcpLn, dev, cfg, func(s *Server) {
+			srvCh <- s
+		}, strCfg)
+	}()
+
+	var wireSrv *Server
+	select {
+	case wireSrv = <-srvCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("begins hook was not called")
+	}
+
+	// Active UDP client + standard TCP/TLS client + look=tls client all share the same TUN hub.
+	udpApp := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	udpCli := NewPacketClient(udpApp, []*net.UDPAddr{udpSock.LocalAddr().(*net.UDPAddr)}, cfg, 0)
+	if err := udpCli.Start(ctx); err != nil {
+		t.Fatalf("UDP client start: %v", err)
+	}
+	udpApp.in <- ipPacket("10.9.0.11", "1.1.1.1")
+
+	tlsApp := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	tlsCli := NewStreamClient(tlsApp, StreamDialer(tcpLn.Addr().String(), streamconn.ClientTLSConfig("www.fastly.com", true)), cfg)
+	if err := tlsCli.Start(ctx); err != nil {
+		t.Fatalf("TCP/TLS client start: %v", err)
+	}
+	tlsApp.in <- ipPacket("10.9.0.12", "1.1.1.1")
+
+	lookCfg := cfg
+	lookCfg.Look = "quic"
+	lookCfg.LookName = "www.fastly.com"
+	lookApp := &chanApp{in: make(chan []byte, 4), out: make(chan []byte, 4)}
+	lookCli := NewStreamClient(lookApp, StreamDialer(tcpLn.Addr().String(), nil), lookCfg)
+	if err := lookCli.Start(ctx); err != nil {
+		t.Fatalf("look=tls client start: %v", err)
+	}
+	lookApp.in <- ipPacket("10.9.0.13", "1.1.1.1")
+
+	for i := 0; i < 3; i++ {
+		select {
+		case <-dev.wrote:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d/3 packets reached shared TUN device", i)
+		}
+	}
+
+	// Hold() completes seamlessly on raw TCP StreamTLS dual server.
+	holdDone := make(chan struct{})
+	var held *Held
+	var socks []net.Conn
+	go func() {
+		held, socks = wireSrv.Hold()
+		close(holdDone)
+	}()
+	select {
+	case <-holdDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("wireSrv.Hold() timed out with StreamTLS raw TCP listener")
+	}
+	if held == nil || len(held.Peers) < 1 {
+		t.Fatalf("Hold() returned held=%+v, want >=1 held UDP peer", held)
+	}
+
+	cancel()
+	close(dev.done)
+	select {
+	case err := <-errCh:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("RunDualTunServerWith err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunDualTunServerWith did not exit after Hold()+cancel")
+	}
+
+	// GoOn() takes over cleanly on the replacement dual server with StreamTLS.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	dev2 := newDeadlineFakeDevice()
+	udpSock2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSock2.Close()
+	tcpLn2, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn2.Close()
+
+	taken := make(chan struct{})
+	errCh2 := make(chan error, 1)
+	go func() {
+		errCh2 <- RunDualTunServerWith(ctx2, udpSock2, tcpLn2, dev2, cfg, func(s *Server) {
+			s.GoOn(held, socks, func() { close(taken) })
+		}, strCfg)
+	}()
+	select {
+	case <-taken:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replacement StreamTLS dual server did not invoke GoOn callback")
+	}
+	cancel2()
+	close(dev2.done)
+	select {
+	case err := <-errCh2:
+		if err != nil && err != context.Canceled {
+			t.Fatalf("replacement RunDualTunServerWith err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("replacement RunDualTunServerWith did not exit on cancel")
 	}
 }

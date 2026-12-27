@@ -7,9 +7,9 @@
 #
 # 功能特性:
 #   - 严格基于上游 AFK-in-RL/tsubasa v313.05 主线（锁定上游 Commit SHA 14fe23b，Wire Protocol v2、1-RTT PQ 握手、CapAlong 流式交织 UDP FEC、CapWaits 24 小时休眠保活、CapTwoKeys Chrome 159 拟态、CapProbed 主动 PMTU、内核原生 TCP Fake-TCP + TCP_REPAIR 接管、-firewall nftables 泛洪防护 + OpenNAT + Flowtable、-mesh 私有组网、SIGHUP 0.2s 热升级），零改动协议栈核心，仅叠加移动/非 Root TCP/TLS 回落、限流 HTTP 伪装、QUIC/DTLS 兼容层与防上游 -update 覆盖保护
-#   - 服务端默认自动识别客户端伪装（同端口同时服务纯流、-obfs、-look quic 与 Fake-TCP TLS 客户端），开启 -streams、-multi、-fec、-control 与 -firewall
+#   - 服务端默认全栈自动识别客户端伪装（UDP/Fake-TCP 同端口服务纯流、-obfs、-look quic 与 Fake-TCP TLS；TCP :15300 同端口自动识别 Chrome 159 look=tls、标准 TCP/TLS 与 HTTPS 伪装），开启 -streams、-multi、-fec、-control 与 -firewall
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300，priority -92 位于 OpenNAT -95 与 nobodys -90 之间 + filter prerouting -150 陌生源限速)
-#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP/TLS 双栈回落 + 限流 HTTP 伪装；启用 --look quic 时免本地证书直接模拟 --look-site 的 Chrome 159 TLS 1.3 握手
+#   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，默认 CN=www.fastly.com，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP :15300 (look=tls / TCP-TLS / HTTPS 伪装三合一自动回落)；启用 --look quic 时免本地证书直接透传 --look-site 的 Chrome 159 TLS 1.3 握手
 #   - 可选 --faketcp-port 开启 UDP + TCP/TLS + Fake-TCP 三栈共存 (共享同一 TUN 网卡与 v313.05 协议引擎，Fake-TCP 独占内核 TCP 监听 + TCP_REPAIR 接管)
 #   - 可选 --mesh / --mesh-new / --mesh-join / --out 启用私有 Mesh 组网与多跳盲中继出口
 #   - 可选 --domain 自动申请 Let's Encrypt 证书并开启续签自动重启，或 --cert/--key 复用已有证书
@@ -19,10 +19,11 @@
 #   - 部署完毕自动验收并输出可直接导入全平台 Yamabiko 客户端的 tsubasa:// 链接
 #
 # 用法示例:
-#   bash install-node.sh                                              # 默认一键安装 (v313.05 自动拟态 + UDP/TCP-TLS 双栈 + 端口跳跃 + -firewall)
-#   bash install-node.sh --look quic                                  # 启用 Chrome 159 TLS 1.3 TCP 回落拟态 (默认伪装 www.cloudflare.com:443，免证书)
+#   bash install-node.sh                                              # 默认一键安装 (v313.05 全栈自动拟态 + TCP :15300 自动识别 look=tls/TCP-TLS/HTTPS 伪装 + 端口跳跃 + -firewall)
+#   bash install-node.sh --sni developer.mozilla.org                  # 自定义默认伪装 SNI / 自签证书 CN (默认: www.fastly.com)
+#   bash install-node.sh --look quic                                  # 启用纯 Chrome 159 TLS 1.3 TCP 透传拟态 (默认伪装 www.fastly.com:443，免证书)
 #   bash install-node.sh --look quic --faketcp-port 443               # Chrome 拟态 + UDP/TLS/Fake-TCP 三栈同服
-#   bash install-node.sh --look-site www.cloudflare.com:443 --faketcp-port 443  # 自动拟态 + 自定义伪装站 + 三栈同服
+#   bash install-node.sh --look-site www.fastly.com:443 --faketcp-port 443  # 自动拟态 + 自定义伪装站 + 三栈同服
 #   bash install-node.sh --mesh /etc/tsubasa/mesh --mesh-new          # 初始化并启用 Mesh 私有网络（打印一次 Owner 根密钥）
 #   TSUBASA_MESH_JOIN='tsubasa-join:...' bash install-node.sh --mesh /etc/tsubasa/mesh  # 加入已有 Mesh 网络
 #   bash install-node.sh --name 香港节点                               # 指定客户端显示备注名
@@ -48,6 +49,8 @@ TSUBASA_REF="${DEFAULT_TSUBASA_REF}"
 TSUBASA_COMMIT="14fe23b6c97e052e3ea99b532b4bebc17daf7b01"
 BUILD_VERSION="313.05-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
+DEFAULT_SNI="www.fastly.com"
+DEFAULT_LOOK_SITE="${DEFAULT_SNI}:443"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
 DOC_DIR="/usr/local/share/doc/tsubasa"
@@ -75,6 +78,7 @@ HOP_RANGE="15000-15999"
 ENABLE_HOP="1"
 LOOK="auto"
 LOOK_SITE=""
+CUSTOM_SNI=""
 TUN_ADDR="10.9.0.1/24"
 DOMAIN=""
 CERT_PATH=""
@@ -99,6 +103,7 @@ TCP_PORT_EXPLICIT="0"
 FAKETCP_PORT_EXPLICIT="0"
 LOOK_EXPLICIT="0"
 LOOK_SITE_EXPLICIT="0"
+CUSTOM_SNI_EXPLICIT="0"
 MASQUERADE_EXPLICIT="0"
 HOP_EXPLICIT="0"
 TUN_ADDR_EXPLICIT="0"
@@ -159,10 +164,11 @@ Yamabiko / Tsubasa 自建节点一键部署脚本 (v313.05-yamabiko)
 
 安装 / 配置选项:
   --port <端口>            主监听 UDP 端口 (默认: 15300)
-  --tcp-port <端口>        TCP/TLS 回落监听端口 (默认与 --port 相同，默认开启双栈)
+  --tcp-port <端口>        TCP 监听端口 (默认与 --port 相同；默认同端口自动识别 Chrome 159 look=tls、标准 TCP/TLS 与 HTTPS 伪装)
   --faketcp-port <端口|段> 可选 Fake-TCP 监听端口或范围 (如 443、15301 或 15400-15463，最多 64 端口，须与 --port/--tcp-port 不同，开启三栈共存；--upgrade 时传 none 可关闭)
-  --look <auto|none|quic>  拟态与 TCP 回落模式 (默认: auto；v313.05 UDP/Fake-TCP 始终自动识别全部客户端伪装；quic 使 TCP 回落免本地证书直接模拟 --look-site 的 Chrome 159 TLS 1.3 握手)
-  --look-site <host:port>  主动探测伪装目标站点 (auto/none 与 quic 模式均可设置；--look quic 默认 www.cloudflare.com:443)
+  --sni <域名>             自签 TLS 证书 CN / 默认拟态伪装域名 (默认: www.fastly.com；支持 TLS 1.3 + HTTP/3 + 0-RTT；--look quic 未传 --look-site 时默认使用 <域名>:443)
+  --look <auto|none|quic>  拟态与 TCP 回落模式 (默认: auto；v313.05 UDP/Fake-TCP 与 TCP :15300 均自动识别全部客户端伪装；quic 使 TCP 回落免本地证书直接透传 --look-site 的 Chrome 159 TLS 1.3 握手)
+  --look-site <host:port>  主动探测伪装目标站点 (auto/none 与 quic 模式均可设置；--look quic 默认 www.fastly.com:443)
   --hop <起始-结束>        UDP 端口跳跃范围 (默认: 15000-15999；nftables priority -92 + 陌生源限速)
   --no-hop                 禁用 UDP 端口跳跃
   --firewall               启用 tsubasa-tun 内置 nftables 泛洪防护/OpenNAT/Flowtable 加速 (默认开启)
@@ -203,6 +209,7 @@ parse_args() {
             --faketcp-port) [[ $# -ge 2 ]] || die "--faketcp-port 需要参数"; FAKETCP_PORT="$2"; [[ "${FAKETCP_PORT}" == "none" ]] && FAKETCP_PORT=""; FAKETCP_PORT_EXPLICIT="1"; shift 2 ;;
             --look)       [[ $# -ge 2 ]] || die "--look 需要参数"; LOOK="$2"; LOOK_EXPLICIT="1"; shift 2 ;;
             --look-site)  [[ $# -ge 2 ]] || die "--look-site 需要参数"; LOOK_SITE="$2"; LOOK_SITE_EXPLICIT="1"; shift 2 ;;
+            --sni)        [[ $# -ge 2 ]] || die "--sni 需要参数"; CUSTOM_SNI="$2"; CUSTOM_SNI_EXPLICIT="1"; shift 2 ;;
             --hop)        [[ $# -ge 2 ]] || die "--hop 需要参数"; HOP_RANGE="$2"; ENABLE_HOP="1"; HOP_EXPLICIT="1"; shift 2 ;;
             --no-hop)     ENABLE_HOP="0"; HOP_EXPLICIT="1"; shift ;;
             --firewall)   ENABLE_FIREWALL="1"; FIREWALL_EXPLICIT="1"; shift ;;
@@ -393,7 +400,7 @@ warn_blocked_look_site() {
     host="$(printf '%s' "${host}" | tr '[:upper:]' '[:lower:]')"
     case "${host}" in
         www.google.com|google.com|www.youtube.com|youtube.com|www.facebook.com|facebook.com)
-            warn "伪装站点 ${site} 的 SNI 在部分审查网络下会被直接丢弃并封禁客户端 IP:端口 3 分钟；建议改用 www.cloudflare.com:443、www.fastly.com:443 或 developer.mozilla.org:443"
+            warn "伪装站点 ${site} 的 SNI 在部分审查网络下会被直接丢弃并封禁客户端 IP:端口 3 分钟；建议改用 www.fastly.com:443、developer.mozilla.org:443 或 www.bing.com:443"
             ;;
     esac
 }
@@ -428,16 +435,25 @@ validate_inputs() {
     if [[ "${LOOK}" != "auto" && "${LOOK}" != "none" && "${LOOK}" != "quic" ]]; then
         die "无效拟态模式 (--look 仅支持 auto、none 或 quic): ${LOOK}"
     fi
+    if [[ -n "${CUSTOM_SNI}" ]]; then
+        validate_domain "${CUSTOM_SNI}" || die "无效伪装域名 (--sni 须为合法域名，如 ${DEFAULT_SNI}): ${CUSTOM_SNI}"
+        warn_blocked_look_site "${CUSTOM_SNI}:443"
+    fi
+    if [[ -n "${CUSTOM_SNI}" ]]; then
+        validate_domain "${CUSTOM_SNI}" || die "无效伪装域名 (--sni 须为合法域名，如 ${DEFAULT_SNI}): ${CUSTOM_SNI}"
+        warn_blocked_look_site "${CUSTOM_SNI}:443"
+    fi
     if [[ "${LOOK}" == "quic" && ( -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ) ]]; then
         die "--look quic 模式下不可同时指定 --domain/--cert/--key（TCP 回落直接模拟 --look-site 的 TLS 1.3 证书与握手）"
     fi
     if [[ "${LOOK}" == "quic" ]]; then
         if [[ -z "${LOOK_SITE}" ]]; then
-            LOOK_SITE="www.cloudflare.com:443"
+            LOOK_SITE="${CUSTOM_SNI:+${CUSTOM_SNI}:443}"
+            LOOK_SITE="${LOOK_SITE:-${DEFAULT_LOOK_SITE}}"
         fi
-        validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site 须为合法域名:端口，如 www.cloudflare.com:443): ${LOOK_SITE}"
+        validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site 须为合法域名:端口，如 ${DEFAULT_LOOK_SITE}): ${LOOK_SITE}"
     elif [[ -n "${LOOK_SITE}" ]]; then
-        validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site 须为合法域名:端口，如 www.cloudflare.com:443): ${LOOK_SITE}"
+        validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site 须为合法域名:端口，如 ${DEFAULT_LOOK_SITE}): ${LOOK_SITE}"
     fi
     if [[ -n "${FAKETCP_PORT}" ]]; then
         validate_faketcp_port "${FAKETCP_PORT}" || die "无效 Fake-TCP 端口 (--faketcp-port 须为 1-65535 单端口或不超过 64 个端口的 FIRST-LAST 区间): ${FAKETCP_PORT}"
@@ -507,6 +523,10 @@ validate_upgrade_inputs() {
     fi
     if [[ "${LOOK}" != "auto" && "${LOOK}" != "none" && "${LOOK}" != "quic" ]]; then
         die "无效拟态模式 (--look 仅支持 auto、none 或 quic): ${LOOK}"
+    fi
+    if [[ -n "${CUSTOM_SNI}" ]]; then
+        validate_domain "${CUSTOM_SNI}" || die "无效伪装域名 (--sni 须为合法域名，如 ${DEFAULT_SNI}): ${CUSTOM_SNI}"
+        warn_blocked_look_site "${CUSTOM_SNI}:443"
     fi
     if [[ "${LOOK}" == "quic" && ( -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ) ]]; then
         die "--look quic 模式下不可同时指定 --domain/--cert/--key（TCP 回落直接模拟 --look-site 的 TLS 1.3 证书与握手）"
@@ -1067,7 +1087,7 @@ build_or_install_binary() {
     fi
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko ${BUILD_VERSION} 兼容层（TCP/TLS 回落 + 限流 HTTP 伪装 + Chrome 159 TLS 1.3 流拟态 + QUIC/DTLS 非 Cap312 兼容 + DisablePQ/Without + 三栈 -faketcp-listen + 防上游 -update 覆盖保护，协议栈 100% 原版 v313.05）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容层（TCP 同端口自动识别 look=tls / TCP-TLS / 限流 HTTPS 伪装 + Chrome 159 TLS 1.3 流拟态 + QUIC/DTLS 非 Cap312 兼容 + DisablePQ/Without + 三栈 -faketcp-listen + 防上游 -update 覆盖保护，协议栈 100% 原版 v313.05）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -1367,7 +1387,11 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 }
 
 func (c *prefixConn) Close() error {
-	c.once.Do(func() { close(c.done) })
+	c.once.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
+	})
 	return c.Conn.Close()
 }
 
@@ -1716,8 +1740,9 @@ func (p *streamPulse) tell() {
 
 func (p *streamPulse) wait() { p.wg.Wait() }
 
-// StreamServer terminates stream-carried tsubasa sessions (TCP/TLS or raw-TCP
-// Chrome 158 TLS 1.3 mimicry) for mobile/non-root fallback.
+// StreamServer terminates stream-carried tsubasa sessions (TCP/TLS, raw-TCP
+// Chrome 159 TLS 1.3 mimicry, or simultaneous auto-detection of both when
+// Config.StreamTLS is set on a raw TCP listener) for mobile/non-root fallback.
 type StreamServer struct {
 	ln          net.Listener
 	keys        *keyring
@@ -1766,7 +1791,7 @@ func (s *StreamServer) Run(ctx context.Context) error {
 	}()
 	stopCancel := context.AfterFunc(runCtx, func() { _ = s.ln.Close() })
 	defer stopCancel()
-	if s.cfg.lookTLS() && s.cfg.LookTarget != "" {
+	if (s.cfg.lookTLS() || s.cfg.StreamTLS != nil) && s.cfg.LookTarget != "" {
 		handlers.Add(1)
 		go func() {
 			defer handlers.Done()
@@ -1792,10 +1817,10 @@ func (s *StreamServer) Run(ctx context.Context) error {
 func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 	cc := &countConn{Conn: raw}
 	var conn net.Conn = cc
-	defer conn.Close()
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() { _ = cc.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stopCancel()
-	if err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
+	if err := cc.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
 		return
 	}
 	var (
@@ -1804,8 +1829,27 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 		key  *serverKey
 	)
 	buf := make([]byte, maxDatagram)
-	if s.cfg.lookTLS() {
-		tc, se, k, ok := s.acceptLook(conn)
+	switch {
+	case s.cfg.StreamTLS != nil:
+		tc, se, k, seen, action := s.acceptLookAuto(cc)
+		switch action {
+		case lookAutoAccepted:
+			sc, sess, key = streamconn.New(tc, maxDatagram), se, k
+		case lookAutoDrop:
+			return
+		case lookAutoFallbackTLS:
+			if len(seen) == 0 {
+				return
+			}
+			pconn := &prefixConn{Conn: cc, pre: seen}
+			tlsConn := tls.Server(pconn, s.cfg.StreamTLS)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				return
+			}
+			conn = tlsConn
+		}
+	case s.cfg.lookTLS():
+		tc, se, k, ok := s.acceptLook(cc)
 		if !ok {
 			return
 		}
@@ -1897,7 +1941,11 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return
 	}
-	defer s.heldBy(cc, key)()
+	doneHeld, ok := s.heldBy(cc, key)
+	if !ok {
+		return
+	}
+	defer doneHeld()
 
 	l, err := newStreamLink(sess)
 	if err != nil {
@@ -2529,11 +2577,47 @@ const (
 	lookSpliceMax  = 256
 )
 
-func (s *StreamServer) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, ok bool) {
-	tc, sess, k, seen, err := s.keys.look.AcceptTLS(conn, func(key int) bool { return s.keys.list()[key].refuse != "" }, streamJunk)
+type lookAutoOutcome uint8
+
+const (
+	lookAutoAccepted lookAutoOutcome = iota
+	lookAutoFallbackTLS
+	lookAutoDrop
+)
+
+func (s *StreamServer) acceptLookAuto(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, seen []byte, outcome lookAutoOutcome) {
+	refuse := func(k int) bool { return s.keys.list()[k].refuse != "" }
+	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, s.keys.gate.open, s.keys.gate.spent)
 	switch {
 	case err == nil:
-		return tc, sess, s.keys.list()[k], true
+		sk := s.keys.list()[k]
+		if sk.removed.Load() {
+			return nil, nil, nil, nil, lookAutoDrop
+		}
+		return tc, sess, sk, nil, lookAutoAccepted
+	case errors.Is(err, mimic.ErrRefusedKey):
+		s.keys.noteRefused(s.cfg, s.keys.list()[k], conn.RemoteAddr())
+		return nil, nil, nil, nil, lookAutoDrop
+	case errors.Is(err, mimic.ErrNotOurs):
+		return nil, nil, nil, seen, lookAutoFallbackTLS
+	default:
+		if n, due := s.keys.failed.count(time.Now()); due {
+			s.cfg.logf("%d stream handshake(s) did not complete, the latest from %v: %v", n, conn.RemoteAddr(), err)
+		}
+		return nil, nil, nil, nil, lookAutoDrop
+	}
+}
+
+func (s *StreamServer) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, ok bool) {
+	refuse := func(k int) bool { return s.keys.list()[k].refuse != "" }
+	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, s.keys.gate.open, s.keys.gate.spent)
+	switch {
+	case err == nil:
+		sk := s.keys.list()[k]
+		if sk.removed.Load() {
+			return nil, nil, nil, false
+		}
+		return tc, sess, sk, true
 	case errors.Is(err, mimic.ErrRefusedKey):
 		s.keys.noteRefused(s.cfg, s.keys.list()[k], conn.RemoteAddr())
 	case errors.Is(err, mimic.ErrNotOurs):
@@ -2678,14 +2762,26 @@ func (c *countConn) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func (s *StreamServer) heldBy(conn *countConn, key *serverKey) (done func()) {
+func (c *countConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (s *StreamServer) heldBy(conn *countConn, key *serverKey) (done func(), ok bool) {
 	s.connMu.Lock()
 	if s.conns == nil {
 		s.conns = make(map[*countConn]*serverKey)
 	}
+	if key.removed.Load() {
+		s.connMu.Unlock()
+		_ = conn.Close()
+		return nil, false
+	}
 	s.conns[conn] = key
 	s.connMu.Unlock()
-	return func() { s.ended(conn) }
+	return func() { s.ended(conn) }, true
 }
 
 func (s *StreamServer) ended(conn *countConn) {
@@ -2925,8 +3021,16 @@ func (c *TLSConn) Flush() error {
 }
 
 // TLSClientHandshake opens a session over conn for psk, as a browser opens a
-// TLS 1.3 connection to serverName.
+// TLS 1.3 connection to serverName (with two distinct X25519 keys, matching
+// Chrome 159 / hello=browser).
 func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName string) (*TLSConn, *crypto.Session, error) {
+	return TLSClientHandshakeWith(conn, tmpl, psk, serverName, false)
+}
+
+// TLSClientHandshakeWith is TLSClientHandshake with explicit control over
+// oneKey (true reuses the hybrid X25519 key in the standalone X25519 share for
+// legacy compatibility; false generates a distinct key as Chrome 159 does).
+func TLSClientHandshakeWith(conn net.Conn, tmpl *Template, psk []byte, serverName string, oneKey bool) (*TLSConn, *crypto.Session, error) {
 	hi, err := crypto.NewHybridInitiator(psk)
 	if err != nil {
 		return nil, nil, err
@@ -2942,7 +3046,7 @@ func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName st
 			return nil, nil, err
 		}
 	}
-	alone, enc, err := shares(init.X25519, false)
+	alone, enc, err := shares(init.X25519, oneKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3025,6 +3129,22 @@ func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName st
 // carrying a valid hybrid init under one of the server's passwords, answers it
 // and returns the TLSConn, session, and key index.
 func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n int) []byte) (tc *TLSConn, sess *crypto.Session, key int, seen []byte, err error) {
+	return s.AcceptTLSGated(conn, refuse, junk, nil, nil)
+}
+
+// AcceptTLSGated is AcceptTLS bounded by an optional key-trial gate. Before
+// trying the server's passwords on a ClientHello carrying a hybrid init,
+// allow(now) is consulted; if it returns false, the key trial is skipped and
+// ErrNotOurs is returned with all consumed bytes in seen. When a key trial
+// fails to authenticate, spent(elapsed, now) is charged only the CPU time of
+// the key trial (never network read latency).
+func (s *Server) AcceptTLSGated(
+	conn net.Conn,
+	refuse func(key int) bool,
+	junk func(n int) []byte,
+	allow func(time.Time) bool,
+	spent func(time.Duration, time.Time),
+) (tc *TLSConn, sess *crypto.Session, key int, seen []byte, err error) {
 	notOurs := func(why any) (*TLSConn, *crypto.Session, int, []byte, error) {
 		return nil, nil, 0, seen, fmt.Errorf("%w: %v", ErrNotOurs, why)
 	}
@@ -3043,6 +3163,10 @@ func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n
 	if !ok || len(ch.SessionID) != 32 {
 		return notOurs("no hybrid init in the hello")
 	}
+	start := time.Now()
+	if allow != nil && !allow(start) {
+		return notOurs("over the time allowed for unauthenticated handshakes")
+	}
 	sizes, at := []int{tlsFlightMin + mrand.IntN(tlsFlightMax-tlsFlightMin+1)}, 0
 	if shape, ok := s.tlsFlight(ch.ServerName()); ok {
 		if isTLS13Suite(shape.Suite) && slices.Contains(ch.CipherSuites, shape.Suite) {
@@ -3054,6 +3178,9 @@ func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n
 	}
 	reply, sess, key, err := s.resp.AcceptHybrid(init, -1, sizes[at]-echNonceLen)
 	if reply == nil {
+		if spent != nil {
+			spent(time.Since(start), time.Now())
+		}
 		return notOurs(err)
 	}
 	if refuse != nil && refuse(key) {
@@ -3186,8 +3313,10 @@ patch('relay/pq.go', [
 ])
 
 patch('relay/relay.go', [
+    ('import (\n\t"cmp"\n\t"context"\n\t"encoding/binary"\n',
+     'import (\n\t"cmp"\n\t"context"\n\t"crypto/tls"\n\t"encoding/binary"\n'),
     ('\tServers    func(netip.Addr) bool\n\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs       bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)\n\tObfsPrefix string        // what a datagram begins with under Obfs: "none", nothing that is known; "tls", as a TLS record does; "", what suits the wire (obfsMode)\n\t// Look (Client) is how the wire looks to someone watching it. "": as Obfs\n\t// says. "quic": a session opens as a browser\'s QUIC handshake and every\n\t// packet after is a QUIC short-header packet, in the obfuscation\'s place.\n',
-     '\tServers    func(netip.Addr) bool\n\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs          bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)\n\tObfsPrefix    string        // what a datagram begins with under Obfs: "", "none", "tls", "quic", or "dtls" (obfsMode)\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\t// Look (Client) is how the wire looks to someone watching it. "": as Obfs\n\t// says. "quic": a session opens as a browser\'s QUIC handshake and every\n\t// packet after is a QUIC short-header packet, in the obfuscation\'s place.\n'),
+     '\tServers    func(netip.Addr) bool\n\tWorkers    int           // Server: parallel receive workers via SO_REUSEPORT (Linux; <=1 -> single)\n\tAutotune   time.Duration // Client: try the obfuscation\'s prefixes and keep the one that loses less, this often (0 = off)\n\tObfs          bool          // Client: wrap the wire in the PSK-keyed obfuscation layer (a server answers in what its client wears)\n\tObfsPrefix    string        // what a datagram begins with under Obfs: "", "none", "tls", "quic", or "dtls" (obfsMode)\n\tTCPMasquerade string        // Server (TCP/TLS): optional HTTP reverse-proxy target URL for non-tsubasa probes\n\tStreamTLS     *tls.Config   // Server (TCP stream): outer TLS config on a raw TCP listener; StreamServer auto-detects Chrome 159 look=tls first and upgrades non-look connections via tls.Server -> standard TCP/TLS + TCPMasquerade\n\t// Look (Client) is how the wire looks to someone watching it. "": as Obfs\n\t// says. "quic": a session opens as a browser\'s QUIC handshake and every\n\t// packet after is a QUIC short-header packet, in the obfuscation\'s place.\n'),
     ("\toneKey   bool                                           // the look's hello is one for a server that takes no browser's (Hellos)\n\tgone     func(*link.Link)                               // told that a server does not have the session any more\n\tback     func()                                         // told that a flow has come back\n\twithout  crypto.Caps                                    // tests: what this end does not announce, as an older one\n\tjudgeOn  int                                            // tests: packets a path is judged on (link.JudgeOn); 0 for the link's own\n\tmtu      int                                            // how long a packet may be on the way to the server; 0: nobody says (routeMTU)\n\twayOutOf func(server *net.UDPAddr) (net.IP, int, error) // tests: wayOut\n",
      "\toneKey   bool                                           // the look's hello is one for a server that takes no browser's (Hellos)\n\tgone     func(*link.Link)                               // told that a server does not have the session any more\n\tback     func()                                         // told that a flow has come back\n\tDisablePQ bool                                           // do not announce the post-quantum exchange (crypto.CapPQ)\n\tWithout   crypto.Caps                                    // do not announce these capabilities (for interop/compatibility tests)\n\twithout   crypto.Caps                                    // tests: what this end does not announce, as an older one\n\tjudgeOn  int                                            // tests: packets a path is judged on (link.JudgeOn); 0 for the link's own\n\tmtu      int                                            // how long a packet may be on the way to the server; 0: nobody says (routeMTU)\n\twayOutOf func(server *net.UDPAddr) (net.IP, int, error) // tests: wayOut\n"),
 ])
@@ -3253,9 +3382,9 @@ patch('cmd/tsubasa-tun/main.go', [
     ('\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway, firewall: *firewall,\n\t\t\ttunSubnet: tunSubnet, multi: *multi,\n\t\t\tbegins: func(srv *relay.Server) {\n\t\t\t\tif goesOn {\n\t\t\t\t\tlog.Printf("tsubasa-tun server: goes on with %d connection(s) that clients have open, and %d socket(s) of theirs", len(held.Conns), len(socks))\n',
      '\t\terr := runTunServer(ctx, dev, cfg, tunServerOptions{\n\t\t\tlisten: *listen, transport: *transport, idle: *idle, gateway: *gateway, firewall: *firewall,\n\t\t\ttunSubnet: tunSubnet, multi: *multi,\n\t\t\ttcpListen: *tcpListen, tcpCert: *tcpCert, tcpKey: *tcpKey, faketcpListen: *faketcpListen,\n\t\t\tbegins: func(srv *relay.Server) {\n\t\t\t\tif goesOn {\n\t\t\t\t\tlog.Printf("tsubasa-tun server: goes on with %d connection(s) that clients have open, and %d socket(s) of theirs", len(held.Conns), len(socks))\n'),
     ('\tlisten, transport, tunSubnet string\n\tidle                         time.Duration\n\tgateway, multi, firewall     bool\n\tbegins                       func(*relay.Server) // told of it before it runs\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n',
-     '\tlisten, transport, tunSubnet string\n\tidle                         time.Duration\n\tgateway, multi, firewall     bool\n\ttcpListen, tcpCert, tcpKey   string\n\tfaketcpListen                string\n\tbegins                       func(*relay.Server) // told of it before it runs\n}\n\nfunc listenTCPStream(addr, certFile, keyFile string) (net.Listener, error) {\n\tif certFile != "" {\n\t\ttlsConf, err := streamconn.ServerTLSConfigFiles(certFile, keyFile)\n\t\tif err != nil {\n\t\t\treturn nil, fmt.Errorf("TCP TLS: %w", err)\n\t\t}\n\t\treturn tls.Listen("tcp", addr, tlsConf)\n\t}\n\treturn net.Listen("tcp", addr)\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n'),
+     '\tlisten, transport, tunSubnet string\n\tidle                         time.Duration\n\tgateway, multi, firewall     bool\n\ttcpListen, tcpCert, tcpKey   string\n\tfaketcpListen                string\n\tbegins                       func(*relay.Server) // told of it before it runs\n}\n\nfunc listenTCPStream(addr, certFile, keyFile string) (net.Listener, *tls.Config, error) {\n\tvar tlsConf *tls.Config\n\tif certFile != "" {\n\t\tvar err error\n\t\ttlsConf, err = streamconn.ServerTLSConfigFiles(certFile, keyFile)\n\t\tif err != nil {\n\t\t\treturn nil, nil, fmt.Errorf("TCP TLS: %w", err)\n\t\t}\n\t}\n\tln, err := net.Listen("tcp", addr)\n\tif err != nil {\n\t\treturn nil, nil, err\n\t}\n\treturn ln, tlsConf, nil\n}\n\nfunc runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {\n'),
     ('\t\t\tdefer netcfg.ShortWay(dev.Name())()\n\t\t}\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tconn, err := relay.ListenWire(opts.listen, opts.transport, false)\n\tif err != nil {\n',
-     '\t\t\tdefer netcfg.ShortWay(dev.Name())()\n\t\t}\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.faketcpListen != "" || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tif opts.tcpListen != "" {\n\t\ttcpLn, err := listenTCPStream(opts.tcpListen, opts.tcpCert, opts.tcpKey)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("TCP listen: %w", err)\n\t\t}\n\t\tdefer tcpLn.Close()\n\t\tstrCfg := cfg\n\t\tif opts.tcpCert != "" {\n\t\t\t// Outer TLS already terminates on tcpLn; do not run inner Chrome mimic TLS.\n\t\t\tstrCfg.Look = ""\n\t\t}\n\t\tif opts.faketcpListen != "" {\n\t\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t\t}\n\t\t\tdefer udpConn.Close()\n\t\t\tif opts.firewall {\n\t\t\t\tdefer relay.SetupHost(udpConn, &cfg)()\n\t\t\t}\n\t\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t\t}\n\t\t\tdefer ftConn.Close()\n\t\t\tlog.Printf("tsubasa-tun triple server: UDP %s + TCP %s (tls=%v masquerade=%q) + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\t\treturn relay.RunTripleTunServerWith(ctx, udpConn, tcpLn, ftConn, dev, cfg, opts.begins, strCfg)\n\t\t}\n\t\twire, err := relay.ListenWire(opts.listen, opts.transport, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("listen (%s): %w", opts.transport, err)\n\t\t}\n\t\tdefer wire.Close()\n\t\tif opts.firewall {\n\t\t\tdefer relay.SetupHost(wire, &cfg)()\n\t\t}\n\t\tlog.Printf("tsubasa-tun dual server [%s]: %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n\t\t\topts.transport, wire.LocalAddr(), opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServerWith(ctx, wire, tcpLn, dev, cfg, opts.begins, strCfg)\n\t}\n\tif opts.faketcpListen != "" {\n\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t}\n\t\tdefer udpConn.Close()\n\t\tif opts.firewall {\n\t\t\tdefer relay.SetupHost(udpConn, &cfg)()\n\t\t}\n\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t}\n\t\tdefer ftConn.Close()\n\t\tlog.Printf("tsubasa-tun server [udp+faketcp]: UDP %s + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualUDPFakeTCPServerWith(ctx, udpConn, ftConn, dev, cfg, opts.begins)\n\t}\n\tconn, err := relay.ListenWire(opts.listen, opts.transport, false)\n\tif err != nil {\n'),
+     '\t\t\tdefer netcfg.ShortWay(dev.Name())()\n\t\t}\n\t}\n\tif !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.faketcpListen != "" || opts.transport == "auto") {\n\t\tlog.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")\n\t}\n\tif opts.tcpListen != "" {\n\t\ttcpLn, tlsConf, err := listenTCPStream(opts.tcpListen, opts.tcpCert, opts.tcpKey)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("TCP listen: %w", err)\n\t\t}\n\t\tdefer tcpLn.Close()\n\t\tstrCfg := cfg\n\t\tif tlsConf != nil {\n\t\t\t// Raw TCP listener with StreamTLS: StreamServer auto-detects Chrome 159\n\t\t\t// look=tls first, then upgrades non-look connections via tls.Server ->\n\t\t\t// standard TCP/TLS + TCPMasquerade on the same port.\n\t\t\tstrCfg.StreamTLS = tlsConf\n\t\t\tstrCfg.Look = ""\n\t\t}\n\t\tif opts.faketcpListen != "" {\n\t\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t\t}\n\t\t\tdefer udpConn.Close()\n\t\t\tif opts.firewall {\n\t\t\t\tdefer relay.SetupHost(udpConn, &cfg)()\n\t\t\t}\n\t\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\t\tif err != nil {\n\t\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t\t}\n\t\t\tdefer ftConn.Close()\n\t\t\tlog.Printf("tsubasa-tun triple server: UDP %s + TCP %s (tls=%v masquerade=%q) + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\t\topts.listen, opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\t\treturn relay.RunTripleTunServerWith(ctx, udpConn, tcpLn, ftConn, dev, cfg, opts.begins, strCfg)\n\t\t}\n\t\twire, err := relay.ListenWire(opts.listen, opts.transport, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("listen (%s): %w", opts.transport, err)\n\t\t}\n\t\tdefer wire.Close()\n\t\tif opts.firewall {\n\t\t\tdefer relay.SetupHost(wire, &cfg)()\n\t\t}\n\t\tlog.Printf("tsubasa-tun dual server [%s]: %s + TCP %s (tls=%v masquerade=%q) | %s -> kernel | gateway=%v",\n\t\t\topts.transport, wire.LocalAddr(), opts.tcpListen, opts.tcpCert != "", cfg.TCPMasquerade, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualTunServerWith(ctx, wire, tcpLn, dev, cfg, opts.begins, strCfg)\n\t}\n\tif opts.faketcpListen != "" {\n\t\tudpConn, err := relay.ListenPorts(opts.listen, false)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("UDP listen: %w", err)\n\t\t}\n\t\tdefer udpConn.Close()\n\t\tif opts.firewall {\n\t\t\tdefer relay.SetupHost(udpConn, &cfg)()\n\t\t}\n\t\tftConn, err := relay.ListenFakeTCP(opts.faketcpListen)\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf("fake-TCP listen: %w", err)\n\t\t}\n\t\tdefer ftConn.Close()\n\t\tlog.Printf("tsubasa-tun server [udp+faketcp]: UDP %s + fake-TCP %s | %s -> kernel | gateway=%v",\n\t\t\topts.listen, opts.faketcpListen, dev.Name(), opts.gateway)\n\t\treturn relay.RunDualUDPFakeTCPServerWith(ctx, udpConn, ftConn, dev, cfg, opts.begins)\n\t}\n\tconn, err := relay.ListenWire(opts.listen, opts.transport, false)\n\tif err != nil {\n'),
     ('\treturn srv.Run(ctx)\n}\n\nfunc validateTransportFlags(mode, transport string) error {\n\tif mode != "client" && mode != "server" {\n\t\treturn fmt.Errorf("-mode must be client or server")\n\t}\n',
      '\treturn srv.Run(ctx)\n}\n\nfunc validateTransportFlags(mode, transport, listen, tcpListen string) error {\n\tif mode != "client" && mode != "server" {\n\t\treturn fmt.Errorf("-mode must be client or server")\n\t}\n'),
     ('\tcase "udp", "faketcp", "auto":\n\tdefault:\n\t\treturn fmt.Errorf("invalid -transport %q (want udp, faketcp, or auto)", transport)\n\t}\n\treturn nil\n}\n',
@@ -3400,27 +3529,28 @@ EOF
     fi
 
     # 默认：0700 目录 + umask 077 无竞态创建自签 ECDSA P-256 证书
+    local cert_cn="${CUSTOM_SNI:-${DEFAULT_SNI}}"
     install -d -m 0700 "${CONF_DIR}" "${TLS_DIR}"
-    if [[ -s "${DEFAULT_TLS_CERT}" && -s "${DEFAULT_TLS_KEY}" ]]; then
+    if [[ -s "${DEFAULT_TLS_CERT}" && -s "${DEFAULT_TLS_KEY}" && "${CUSTOM_SNI_EXPLICIT}" != "1" ]]; then
         chmod 0600 "${DEFAULT_TLS_KEY}"
         ok "检测到已有自签 TLS 证书，直接复用: ${DEFAULT_TLS_CERT}"
     else
-        info "未指定 --domain/--cert，自动生成自签 ECDSA P-256 证书以启用 UDP + TCP/TLS 双栈回落..."
+        info "生成自签 ECDSA P-256 证书 (CN=${cert_cn}) 以启用 TCP :${TCP_PORT} 自动识别 (look=tls / TCP-TLS / HTTPS 伪装)..."
         (
             umask 077
             if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
                 -sha256 -nodes -days 3650 \
-                -subj "/CN=cdn.cloudflare.net" \
+                -subj "/CN=${cert_cn}" \
                 -keyout "${DEFAULT_TLS_KEY}" \
                 -out "${DEFAULT_TLS_CERT}" >/dev/null 2>&1; then
                 openssl ecparam -name prime256v1 -genkey -noout -out "${DEFAULT_TLS_KEY}"
                 openssl req -new -x509 -sha256 -key "${DEFAULT_TLS_KEY}" \
-                    -out "${DEFAULT_TLS_CERT}" -days 3650 -subj "/CN=cdn.cloudflare.net" >/dev/null 2>&1
+                    -out "${DEFAULT_TLS_CERT}" -days 3650 -subj "/CN=${cert_cn}" >/dev/null 2>&1
             fi
         )
         chmod 0644 "${DEFAULT_TLS_CERT}"
         chmod 0600 "${DEFAULT_TLS_KEY}"
-        ok "自签 ECDSA P-256 证书已生成: ${DEFAULT_TLS_CERT}"
+        ok "自签 ECDSA P-256 证书已生成 (CN=${cert_cn}): ${DEFAULT_TLS_CERT}"
     fi
     CERT_PATH="${DEFAULT_TLS_CERT}"
     KEY_PATH="${DEFAULT_TLS_KEY}"
@@ -3654,6 +3784,7 @@ YAMABIKO_LOOK=${LOOK}
 YAMABIKO_LOOK_SITE=${LOOK_SITE}
 YAMABIKO_TUN_ADDR=${TUN_ADDR}
 YAMABIKO_SNI=${sni_val}
+YAMABIKO_CERT_SNI=${CUSTOM_SNI:-${DEFAULT_SNI}}
 YAMABIKO_NODE_NAME=${final_name}
 YAMABIKO_WAN_IF=${WAN_IF}
 YAMABIKO_FIREWALL=${ENABLE_FIREWALL}
@@ -3904,7 +4035,7 @@ verify_deployment() {
 print_share_link() {
     [[ -f "${ENV_FILE}" ]] || die "未找到配置文件 ${ENV_FILE}，请先执行安装"
 
-    local psk port tcp_port faketcp_port hop sni name pub_ip query link flags="" has_tcp="0" masq="" look="" look_site="" look_host="" faketcp_link="" mesh_dir="" mesh_out="" fw_cfg=""
+    local psk port tcp_port faketcp_port hop sni cert_sni name pub_ip query link flags="" has_tcp="0" masq="" look="" look_site="" look_host="" faketcp_link="" mesh_dir="" mesh_out="" fw_cfg=""
     psk="$(read_env_var TSUBASA_PASSWORD)"
     port="$(read_env_var YAMABIKO_PORT)"
     tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
@@ -3913,6 +4044,7 @@ print_share_link() {
     look="$(read_env_var YAMABIKO_LOOK)"
     look_site="$(read_env_var YAMABIKO_LOOK_SITE)"
     sni="$(read_env_var YAMABIKO_SNI)"
+    cert_sni="$(read_env_var YAMABIKO_CERT_SNI)"
     name="${NODE_NAME:-$(read_env_var YAMABIKO_NODE_NAME)}"
     mesh_dir="$(read_env_var YAMABIKO_MESH_DIR)"
     mesh_out="$(read_env_var YAMABIKO_OUT)"
@@ -3968,12 +4100,13 @@ print_share_link() {
         link_host="[${link_host}]"
     fi
 
+    local hint_sni="${look_site%:*}"
+    hint_sni="${hint_sni:-${sni:-${cert_sni:-${DEFAULT_SNI}}}}"
     if [[ "${look}" == "quic" ]]; then
-        look_host="${look_site%:*}"
-        look_host="${look_host:-${sni:-www.cloudflare.com}}"
+        look_host="${hint_sni}"
         query="look=quic&sni=${look_host}&hello=browser&hop=${hop}"
     else
-        # 保留 obfs=tls 以兼容全代客户端开启混淆（服务端在 UDP 上已采用无固定前缀随机包头）
+        # 保留 obfs=tls 以兼容全代客户端开启混淆（服务端 UDP + TCP :${tcp_port} 均自动识别 look=quic / look=tls / obfs / TCP-TLS）
         query="obfs=tls&hop=${hop}"
         if [[ -n "${sni}" ]]; then
             query="${query}&sni=${sni}"
@@ -3998,20 +4131,20 @@ print_share_link() {
     printf "  公网地址   : %s:%s (网卡: %s)\n" "${pub_ip}" "${port}" "${WAN_IF:-auto}"
     printf "  端口跳跃   : %s\n" "${hop}"
     if [[ "${look}" == "quic" ]]; then
-        printf "  拟态模式   : v313.05 自动拟态 + Chrome 159 TLS 1.3 TCP 回落 (-look quic, 伪装站点: %s)\n" "${look_site:-${look_host}:443}"
+        printf "  拟态模式   : v313.05 全栈自动拟态 + Chrome 159 TLS 1.3 TCP 透传 (-look quic, 目标: %s)\n" "${look_site:-${look_host}:443}"
     else
-        printf "  拟态模式   : v313.05 自动拟态 (同端口自动识别纯流 / -obfs / -look quic / Fake-TCP TLS%s)\n" "${look_site:+, 伪装站点: ${look_site}}"
+        printf "  拟态模式   : v313.05 全栈自动拟态 (UDP/Fake-TCP + TCP :%s 自动识别 look=tls / look=quic / obfs / TCP-TLS%s)\n" "${tcp_port}" "${look_site:+, 目标: ${look_site}}"
     fi
     if [[ "${has_tcp}" == "1" ]]; then
         if [[ "${look}" == "quic" ]]; then
-            printf "  TCP/TLS    : 已开启 (TCP :%s, Chrome 159 TLS 1.3 拟态 -> %s，免本地证书)\n" "${tcp_port}" "${look_site:-${look_host}:443}"
+            printf "  TCP 回落   : 已开启 (TCP :%s, Chrome 159 TLS 1.3 拟态透传 -> %s，免本地证书)\n" "${tcp_port}" "${look_site:-${look_host}:443}"
         elif [[ -n "${sni}" ]]; then
-            printf "  TCP/TLS    : 已开启 (TCP :%s, SNI: %s%s)\n" "${tcp_port}" "${sni}" "${masq:+, 伪装: ${masq}}"
+            printf "  TCP 回落   : 已开启 (TCP :%s, 开箱自动识别 Chrome 159 look=tls + 标准 TCP/TLS [SNI: %s] + HTTPS 伪装%s)\n" "${tcp_port}" "${sni}" "${masq:+: ${masq}}"
         else
-            printf "  TCP/TLS    : 已开启 (TCP :%s, 自签 ECDSA P-256 证书，UDP/TLS 双栈自动回落%s)\n" "${tcp_port}" "${masq:+, 伪装: ${masq}}"
+            printf "  TCP 回落   : 已开启 (TCP :%s, 开箱自动识别 Chrome 159 look=tls + 标准 TCP/TLS [自签 CN=%s] + HTTPS 伪装%s)\n" "${tcp_port}" "${cert_sni:-${DEFAULT_SNI}}" "${masq:+: ${masq}}"
         fi
     else
-        printf "  TCP/TLS    : 未开启 (纯 UDP 模式)\n"
+        printf "  TCP 回落   : 未开启 (纯 UDP 模式)\n"
     fi
     if [[ -n "${faketcp_port}" ]]; then
         if [[ "${look}" == "quic" || -n "${look_site}" ]]; then
@@ -4035,6 +4168,9 @@ print_share_link() {
     printf '\n'
     printf "${C_CYAN}  一键导入链接 (iOS / macOS / Android / Windows 通用):${C_RESET}\n"
     printf "  %s\n" "${link}"
+    if [[ "${has_tcp}" == "1" && "${look}" != "quic" ]]; then
+        printf "  提示: 客户端可在界面自由切换 QUIC/TLS 浏览器拟态 (推荐 SNI: %s)，TCP :%s 开箱自动识别 look=tls、标准 TCP/TLS 与 HTTPS 伪装，无需改动服务端。\n" "${hint_sni}" "${tcp_port}"
+    fi
     if [[ -n "${faketcp_link}" ]]; then
         printf '\n'
         printf "${C_CYAN}  Fake-TCP 专用直连链接 (Windows 管理员/WinDivert、macOS Root 守护进程、Linux Root):${C_RESET}\n"
@@ -4147,7 +4283,8 @@ do_upgrade() {
     fi
     if [[ "${LOOK}" == "quic" ]]; then
         if [[ -z "${LOOK_SITE}" ]]; then
-            LOOK_SITE="www.cloudflare.com:443"
+            LOOK_SITE="${CUSTOM_SNI:+${CUSTOM_SNI}:443}"
+            LOOK_SITE="${LOOK_SITE:-${DEFAULT_LOOK_SITE}}"
         fi
         validate_look_site "${LOOK_SITE}" || die "无效伪装站点 (--look-site): ${LOOK_SITE}"
         if [[ -n "${DOMAIN}" || -n "${CERT_PATH}" || -n "${KEY_PATH}" ]]; then
@@ -4252,16 +4389,24 @@ do_upgrade() {
         [[ -n "${WAN_IF}" ]] || die "启用端口跳跃时需要已知出口网卡名 (请通过 --wan-if 指定)"
     fi
 
-    # 若当前处于非 --look quic 模式且需要 TLS 证书（首次开启 TCP/TLS、从 --look quic 切回 auto，或显式传入 --domain/--cert）
+    # 若当前处于非 --look quic 模式且需要 TLS 证书（首次开启 TCP/TLS、从 --look quic 切回 auto，或显式传入 --domain/--cert/--sni）
     local need_tls_cert="0"
     if [[ "${LOOK}" != "quic" ]]; then
-        if [[ -n "${DOMAIN}" || -n "${CERT_PATH}" ]] \
+        if [[ -n "${DOMAIN}" || -n "${CERT_PATH}" || "${CUSTOM_SNI_EXPLICIT}" == "1" ]] \
            || ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-tcp-cert([[:space:]]|$)'; then
             need_tls_cert="1"
         fi
     fi
     if [[ "${need_tls_cert}" == "1" ]]; then
         setup_tls_cert
+    fi
+
+    local existing_cert_sni final_cert_sni
+    existing_cert_sni="$(read_env_var YAMABIKO_CERT_SNI)"
+    if [[ "${CUSTOM_SNI_EXPLICIT}" == "1" ]]; then
+        final_cert_sni="${CUSTOM_SNI}"
+    else
+        final_cert_sni="${existing_cert_sni:-${DEFAULT_SNI}}"
     fi
 
     existing_sni="$(read_env_var YAMABIKO_SNI)"
@@ -4466,7 +4611,7 @@ PY
             hop_meta="${HOP_RANGE}"
         fi
 
-        python3 - "${ENV_FILE}" "${cur_flags}" "${PORT}" "${TCP_PORT}" "${TUN_ADDR}" "${low_ram_flag}" "${WAN_IF}" "${LOOK}" "${LOOK_SITE}" "${FAKETCP_PORT}" "${final_sni}" "${hop_meta}" "${mid_ram_flag}" "${ENABLE_FIREWALL}" "${MESH_DIR}" "${MESH_OUT}" <<'PY'
+        python3 - "${ENV_FILE}" "${cur_flags}" "${PORT}" "${TCP_PORT}" "${TUN_ADDR}" "${low_ram_flag}" "${WAN_IF}" "${LOOK}" "${LOOK_SITE}" "${FAKETCP_PORT}" "${final_sni}" "${hop_meta}" "${mid_ram_flag}" "${ENABLE_FIREWALL}" "${MESH_DIR}" "${MESH_OUT}" "${final_cert_sni}" <<'PY'
 import os, sys, tempfile
 from pathlib import Path
 
@@ -4484,6 +4629,7 @@ updates = {
     "YAMABIKO_FIREWALL": sys.argv[14],
     "YAMABIKO_MESH_DIR": sys.argv[15],
     "YAMABIKO_OUT": sys.argv[16],
+    "YAMABIKO_CERT_SNI": sys.argv[17],
 }
 low_ram = sys.argv[6] == "1"
 mid_ram = sys.argv[13] == "1"
@@ -4597,7 +4743,12 @@ do_status() {
         st_port="${st_port:-15300}"
     fi
     if [[ "${st_look}" == "quic" ]]; then
-        printf "拟态模式  : -look quic (%s)\n" "${st_look_site:-default}"
+        printf "拟态模式  : -look quic (%s，Chrome 159 TLS 1.3 TCP 透传)\n" "${st_look_site:-${DEFAULT_LOOK_SITE}}"
+    else
+        local st_tcp_port
+        st_tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
+        st_tcp_port="${st_tcp_port:-${st_port}}"
+        printf "拟态模式  : v313.05 全栈自动拟态 (UDP/Fake-TCP + TCP :%s 自动识别 look=tls / TCP-TLS / HTTPS 伪装%s)\n" "${st_tcp_port}" "${st_look_site:+, 目标: ${st_look_site}}"
     fi
     if [[ -n "${st_faketcp}" ]]; then
         printf "Fake-TCP  : TCP :%s (内核原生 TCP 监听 + TCP_REPAIR 接管)\n" "${st_faketcp}"

@@ -194,8 +194,16 @@ func (c *TLSConn) Flush() error {
 }
 
 // TLSClientHandshake opens a session over conn for psk, as a browser opens a
-// TLS 1.3 connection to serverName.
+// TLS 1.3 connection to serverName (with two distinct X25519 keys, matching
+// Chrome 159 / hello=browser).
 func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName string) (*TLSConn, *crypto.Session, error) {
+	return TLSClientHandshakeWith(conn, tmpl, psk, serverName, false)
+}
+
+// TLSClientHandshakeWith is TLSClientHandshake with explicit control over
+// oneKey (true reuses the hybrid X25519 key in the standalone X25519 share for
+// legacy compatibility; false generates a distinct key as Chrome 159 does).
+func TLSClientHandshakeWith(conn net.Conn, tmpl *Template, psk []byte, serverName string, oneKey bool) (*TLSConn, *crypto.Session, error) {
 	hi, err := crypto.NewHybridInitiator(psk)
 	if err != nil {
 		return nil, nil, err
@@ -211,7 +219,7 @@ func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName st
 			return nil, nil, err
 		}
 	}
-	alone, enc, err := shares(init.X25519, false)
+	alone, enc, err := shares(init.X25519, oneKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -294,6 +302,22 @@ func TLSClientHandshake(conn net.Conn, tmpl *Template, psk []byte, serverName st
 // carrying a valid hybrid init under one of the server's passwords, answers it
 // and returns the TLSConn, session, and key index.
 func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n int) []byte) (tc *TLSConn, sess *crypto.Session, key int, seen []byte, err error) {
+	return s.AcceptTLSGated(conn, refuse, junk, nil, nil)
+}
+
+// AcceptTLSGated is AcceptTLS bounded by an optional key-trial gate. Before
+// trying the server's passwords on a ClientHello carrying a hybrid init,
+// allow(now) is consulted; if it returns false, the key trial is skipped and
+// ErrNotOurs is returned with all consumed bytes in seen. When a key trial
+// fails to authenticate, spent(elapsed, now) is charged only the CPU time of
+// the key trial (never network read latency).
+func (s *Server) AcceptTLSGated(
+	conn net.Conn,
+	refuse func(key int) bool,
+	junk func(n int) []byte,
+	allow func(time.Time) bool,
+	spent func(time.Duration, time.Time),
+) (tc *TLSConn, sess *crypto.Session, key int, seen []byte, err error) {
 	notOurs := func(why any) (*TLSConn, *crypto.Session, int, []byte, error) {
 		return nil, nil, 0, seen, fmt.Errorf("%w: %v", ErrNotOurs, why)
 	}
@@ -312,6 +336,10 @@ func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n
 	if !ok || len(ch.SessionID) != 32 {
 		return notOurs("no hybrid init in the hello")
 	}
+	start := time.Now()
+	if allow != nil && !allow(start) {
+		return notOurs("over the time allowed for unauthenticated handshakes")
+	}
 	sizes, at := []int{tlsFlightMin + mrand.IntN(tlsFlightMax-tlsFlightMin+1)}, 0
 	if shape, ok := s.tlsFlight(ch.ServerName()); ok {
 		if isTLS13Suite(shape.Suite) && slices.Contains(ch.CipherSuites, shape.Suite) {
@@ -323,6 +351,9 @@ func (s *Server) AcceptTLS(conn net.Conn, refuse func(key int) bool, junk func(n
 	}
 	reply, sess, key, err := s.resp.AcceptHybrid(init, -1, sizes[at]-echNonceLen)
 	if reply == nil {
+		if spent != nil {
+			spent(time.Since(start), time.Now())
+		}
 		return notOurs(err)
 	}
 	if refuse != nil && refuse(key) {

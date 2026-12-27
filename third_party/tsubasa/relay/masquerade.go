@@ -77,7 +77,11 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 }
 
 func (c *prefixConn) Close() error {
-	c.once.Do(func() { close(c.done) })
+	c.once.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
+	})
 	return c.Conn.Close()
 }
 
