@@ -4115,8 +4115,13 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
                 var coefs: [UInt8] = []
                 for j in 0..<k {
                     let slen = len > 0 ? max(1, len - (j % 5)) : 0
-                    srcs.append(Data((0..<slen).map { UInt8((j &* 41 &+ $0 &* 17 &+ 3) & 0xFF) }))
-                    coefs.append(UInt8(((j &* 53 &+ 11) % 255) + 1))
+                    var srcBytes = [UInt8](repeating: 0, count: slen)
+                    for b in 0..<slen {
+                        srcBytes[b] = UInt8((j &* 41 &+ b &* 17 &+ 3) & 0xFF)
+                    }
+                    srcs.append(Data(srcBytes))
+                    let coefVal = ((j &* 53 &+ 11) % 255) + 1
+                    coefs.append(UInt8(coefVal))
                 }
                 var dstFast = [UInt8](repeating: 0x55, count: len)
                 var dstRef = dstFast
