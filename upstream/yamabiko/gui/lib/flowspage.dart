@@ -118,6 +118,9 @@ class FlowsView extends StatefulWidget {
   final Future<(String verdict, String by)> Function(String name) tryName;
   final Future<Map<String, dynamic>> Function() getFields;
   final Future<String> Function(Map<String, dynamic>) saveFields;
+
+  /// What whose connections these are is called, where it is no program.
+  final String? whose;
   const FlowsView(
       {super.key,
       required this.read,
@@ -125,7 +128,23 @@ class FlowsView extends StatefulWidget {
       required this.sorted,
       required this.tryName,
       required this.getFields,
-      required this.saveFields});
+      required this.saveFields})
+      : whose = null;
+
+  /// The connections of others, which are looked at and not changed.
+  const FlowsView.of(
+      {super.key, required String this.whose, required this.read})
+      : cut = _none1,
+        sorted = _never,
+        tryName = _none2,
+        getFields = _none3,
+        saveFields = _none4;
+
+  static Future<bool> _never() async => false;
+  static Future<void> _none1(String _) async {}
+  static Future<(String, String)> _none2(String _) async => ('', '');
+  static Future<Map<String, dynamic>> _none3() async => const {};
+  static Future<String> _none4(Map<String, dynamic> _) async => '';
 
   @override
   State<FlowsView> createState() => _FlowsViewState();
@@ -414,31 +433,35 @@ class _FlowsViewState extends State<FlowsView> with Follow {
                         prefixIcon: const Icon(Icons.search, size: 16),
                         prefixIconConstraints:
                             const BoxConstraints(minWidth: 32, minHeight: 0),
-                        hintText: tr('Program or address'),
+                        hintText: widget.whose == null
+                            ? tr('Program or address')
+                            : tr('Find'),
                         contentPadding: const EdgeInsets.symmetric(
                             horizontal: 8, vertical: 8)),
                   ),
                 ),
               ])),
-          Wrap(spacing: 8, children: [
-            for (final w in _Which.values)
-              if (w != _Which.failed || count(w) > 0)
-                ChoiceChip(
-                    key: ValueKey('which:${w.name}'),
-                    label: Text(
-                        '${switch (w) {
-                          _Which.all => tr('All'),
-                          _Which.tunnel => tr('Tunnel'),
-                          _Which.direct => tr('Direct'),
-                          _Which.failed => tr('Not reached')
-                        }} ${count(w)}',
-                        style: w == _Which.failed
-                            ? TextStyle(color: context.stopped)
-                            : null),
-                    selected: which == w,
-                    onSelected: (_) => setState(() => _which = w)),
-          ]),
-          const SizedBox(height: 12),
+          if (widget.whose == null) ...[
+            Wrap(spacing: 8, children: [
+              for (final w in _Which.values)
+                if (w != _Which.failed || count(w) > 0)
+                  ChoiceChip(
+                      key: ValueKey('which:${w.name}'),
+                      label: Text(
+                          '${switch (w) {
+                            _Which.all => tr('All'),
+                            _Which.tunnel => tr('Tunnel'),
+                            _Which.direct => tr('Direct'),
+                            _Which.failed => tr('Not reached')
+                          }} ${count(w)}',
+                          style: w == _Which.failed
+                              ? TextStyle(color: context.stopped)
+                              : null),
+                      selected: which == w,
+                      onSelected: (_) => setState(() => _which = w)),
+            ]),
+            const SizedBox(height: 12),
+          ],
           Expanded(
             child: MouseRegion(
               onEnter: (_) => _pointed = true,
@@ -449,7 +472,7 @@ class _FlowsViewState extends State<FlowsView> with Follow {
                     color: context.board,
                     border: Border.all(color: context.rule)),
                 child: Column(children: [
-                  const _Heads(),
+                  _Heads(widget.whose ?? tr('Program')),
                   Expanded(
                     child: rows.isEmpty
                         ? Center(
@@ -651,7 +674,8 @@ class _More extends StatelessWidget {
 
 /// What each column is, once at the top.
 class _Heads extends StatelessWidget {
-  const _Heads();
+  final String whose;
+  const _Heads(this.whose);
 
   @override
   Widget build(BuildContext context) {
@@ -670,7 +694,7 @@ class _Heads extends StatelessWidget {
       child: LayoutBuilder(
         builder: (context, box) => Row(children: [
           const SizedBox(width: 20),
-          Expanded(child: head(tr('Program'))),
+          Expanded(child: head(whose)),
           const SizedBox(width: 10),
           SizedBox(width: _Row.ways, child: head(tr('Goes by'))),
           right(tr('Down'), _Row.rate),

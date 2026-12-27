@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 
 import 'editing.dart';
 import 'l10n.dart';
+import 'machines.dart';
 import 'main.dart';
 import 'namespage.dart' show wayWord;
 import 'rail.dart';
@@ -301,8 +302,11 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       out.remove('password');
     }
     // A name that is none of what yamabiko can start on is let go, and the
-    // first is started on.
-    if (!_startable.contains('${out['active'] ?? ''}')) out['active'] = '';
+    // first is started on. A machine of the network is not for the form to know.
+    final active = '${out['active'] ?? ''}';
+    if (!_startable.contains(active) && insideExit(active) == null) {
+      out['active'] = '';
+    }
     final lanes = <String, String>{};
     for (final l in _lanes) {
       if (l.a.trim().isEmpty && l.b.trim().isEmpty) continue;
@@ -422,7 +426,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             ..remove('defaults')),
           read: _parted(_given),
           edited: _parted(out)));
-      final note = await widget.api.saveFields(sent);
+      final note = await widget.api.saveFields(sent, anew: true);
       // What the next save is compared with, should it not be read again.
       _given = sent;
       _asRead = _said;
@@ -450,7 +454,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     setState(() => _saving = true);
     try {
       final note = await send();
-      widget.onSaved?.call();
+      if (!widget.api.afar) widget.onSaved?.call();
       if (!mounted) return;
       _tell(note.isEmpty ? tr('saved') : note, ok: true);
       if (reload) await _load(keepNote: true);
@@ -613,28 +617,31 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         padding: const EdgeInsets.fromLTRB(28, 18, 28, 16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
-            SegmentedButton<bool>(
-              segments: [
-                ButtonSegment(
-                    value: false,
-                    label: Text(tr('Form')),
-                    icon: const Icon(Icons.tune)),
-                ButtonSegment(
-                    value: true,
-                    label: Text(tr('Raw TOML')),
-                    icon: const Icon(Icons.code)),
-              ],
-              selected: {_rawMode},
-              onSelectionChanged: (_saving || _rawLoading)
-                  ? null
-                  : (s) {
-                      // Each side is read again, but for one with changes
-                      // of its own.
-                      setState(() => _rawMode = s.first);
-                      if (_rawMode && !_rawEdited) _enterRaw();
-                      if (!_rawMode && !_formEdited) _load();
-                    },
-            ),
+            // The file as it is written is not for another machine: one that
+            // does not come up with it would be out of reach.
+            if (!widget.api.afar)
+              SegmentedButton<bool>(
+                segments: [
+                  ButtonSegment(
+                      value: false,
+                      label: Text(tr('Form')),
+                      icon: const Icon(Icons.tune)),
+                  ButtonSegment(
+                      value: true,
+                      label: Text(tr('Raw TOML')),
+                      icon: const Icon(Icons.code)),
+                ],
+                selected: {_rawMode},
+                onSelectionChanged: (_saving || _rawLoading)
+                    ? null
+                    : (s) {
+                        // Each side is read again, but for one with changes
+                        // of its own.
+                        setState(() => _rawMode = s.first);
+                        if (_rawMode && !_rawEdited) _enterRaw();
+                        if (!_rawMode && !_formEdited) _load();
+                      },
+              ),
             const Spacer(),
             MediaQuery.sizeOf(context).width < 700
                 ? IconButton(
@@ -715,23 +722,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
     if (_loading && _loads == 0) {
       return const Center(child: CircularProgressIndicator());
     }
-    // The form's fields are of a size with the words beside them, and a
-    // field's hint is faint enough not to be taken for what it holds.
-    final theme = Theme.of(context);
-    final field = theme.textTheme.bodyLarge?.copyWith(fontSize: 14);
-    return Theme(
-      data: theme.copyWith(
-        textTheme:
-            theme.textTheme.copyWith(bodyLarge: field, titleMedium: field),
-        inputDecorationTheme: theme.inputDecorationTheme.copyWith(
-          isDense: true,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-          hintStyle: TextStyle(fontSize: 14, color: context.inkFaint),
-        ),
-      ),
-      child: _sections(),
-    );
+    return FormTheme(child: _sections());
   }
 
   Widget _sections() {
@@ -979,7 +970,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
   String get _startsOn {
     final active = '${_f['active'] ?? ''}'.trim();
     final names = _startable;
-    if (names.contains(active)) return active;
+    if (names.contains(active) || insideExit(active) != null) return active;
     return names.isEmpty ? '' : names.first;
   }
 
@@ -1337,7 +1328,8 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                           })
                             DropdownMenuItem(
                                 value: n,
-                                child: Text(n, overflow: TextOverflow.ellipsis))
+                                child: Text(const Exits().words(n),
+                                    overflow: TextOverflow.ellipsis))
                         ],
                         onChanged: (v) => setState(() => l.b = v ?? l.b),
                       ),
@@ -1494,6 +1486,15 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 hint: '192.168.1.50'),
           ]),
         ] else ...[
+          Group(title: tr('My machines'), children: [
+            _switch(
+                'mesh_find',
+                tr('Find each other without a server'),
+                tr('Where no machine can be reached directly, their addresses '
+                    'are exchanged, encrypted, through the public table of '
+                    'BitTorrent (DHT).'),
+                whenAbsent: true),
+          ]),
           Group(title: tr('The adapter'), children: [
             _text(
                 'tun_addr',
@@ -1603,18 +1604,16 @@ class _SettingsViewState extends State<SettingsView> with Editing {
               control: _dropdown(
                   disguise, disguises(), (v) => dress(v, transport),
                   key: ValueKey('set:disguise#$_loads'))),
-          if (disguise == 'obfs')
-            _choice(
-                'obfs_prefix',
-                tr('Each datagram begins'),
-                null,
-                {
-                  'none': tr('With nothing fixed'),
-                  'tls': tr('As a TLS record')
-                },
-                whenAbsent: 'none'),
+          // Only where a file says it: as it is, the connection decides.
+          if (disguise == 'obfs' && '${_f['obfs_prefix'] ?? ''}'.isNotEmpty)
+            _choice('obfs_prefix', tr('Each datagram begins'), null, {
+              '': tr('As suits the connection'),
+              'none': tr('With nothing fixed'),
+              'tls': tr('As a TLS record')
+            }),
           if (disguise == 'look')
-            _text('look_name', tr('Site'), tr('A real one with HTTP/3.'),
+            _text('look_name', tr('Site'),
+                tr('A real one with HTTP/3 that opens without the tunnel.'),
                 hint: 'www.example.org'),
         ]),
       Group(title: tr('Paths and sessions'), children: [
@@ -1771,6 +1770,32 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   'never.')),
         ]),
       ];
+}
+
+/// What a form is drawn in: its fields are of a size with the words beside
+/// them, and a field's hint is faint enough not to be taken for what it holds.
+class FormTheme extends StatelessWidget {
+  final Widget child;
+  const FormTheme({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final field = theme.textTheme.bodyLarge?.copyWith(fontSize: 14);
+    return Theme(
+      data: theme.copyWith(
+        textTheme:
+            theme.textTheme.copyWith(bodyLarge: field, titleMedium: field),
+        inputDecorationTheme: theme.inputDecorationTheme.copyWith(
+          isDense: true,
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+          hintStyle: TextStyle(fontSize: 14, color: context.inkFaint),
+        ),
+      ),
+      child: child,
+    );
+  }
 }
 
 /// A group of settings under a heading: what they have in common said once,
@@ -1965,12 +1990,14 @@ class ListEditor extends StatefulWidget {
   final List<String> items;
   final String hint;
   final String? whenEmpty;
+  final double width; // of the field
   final ValueChanged<List<String>> onChanged;
   const ListEditor(
       {super.key,
       required this.items,
       this.hint = '',
       this.whenEmpty,
+      this.width = 240,
       required this.onChanged});
 
   @override
@@ -2023,7 +2050,7 @@ class _ListEditorState extends State<ListEditor> {
               ),
             Row(mainAxisSize: MainAxisSize.min, children: [
               SizedBox(
-                width: 240,
+                width: widget.width,
                 child: TextField(
                   controller: _new,
                   decoration:
@@ -2225,7 +2252,8 @@ class _NodeDialogState extends State<NodeDialog> {
                 if (_disguise == 'look')
                   _field('sni', tr('Site'),
                       hint: 'www.example.org',
-                      helper: tr('A real one with HTTP/3.')),
+                      helper: tr(
+                          'A real one with HTTP/3 that opens without the tunnel.')),
                 if (_problem != null)
                   Text(_problem!,
                       key: const ValueKey('node-problem'),

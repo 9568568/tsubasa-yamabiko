@@ -44,9 +44,10 @@ class FakeLauncher extends CoreLauncher {
   FakeLauncher() : super('core', 'config');
 
   @override
-  Future<void> start() async {
+  Future<CoreLauncher> start() async {
     started++;
     onStart?.call();
+    return this;
   }
 }
 
@@ -242,6 +243,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byType(RestartNotice), findsNothing);
 
+    await tester.ensureVisible(find.widgetWithText(TopTab, 'Settings'));
     await tester.tap(find.widgetWithText(TopTab, 'Settings'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));

@@ -130,6 +130,9 @@ jobs:
           go build -o "$RUNNER_TEMP/mac/yamabiko" ./cmd/yamabiko
           go build -o "$RUNNER_TEMP/mac/trialexit" ./mobile/trial/tool/trialexit
           sudo sh tools/macos/e2e-yamabiko.sh "$RUNNER_TEMP/mac"
+      - name: yamabiko as a service of the Mac
+        if: ${{ !cancelled() }}
+        run: sudo sh tools/macos/e2e-service.sh "$RUNNER_TEMP/mac"
       # yamabiko as a VPN (mobile/vpn): the application and its packet tunnel
       # extension, compiled for a phone and not signed. This is all a build
       # machine can do with them: a simulator has no VPN services, and a

@@ -794,6 +794,11 @@ void main() {
     await tester.tap(find.text('Reload'));
     await tester.pumpAndSettle();
     expect((await f.save(tester))!['active'], '');
+    // A machine of the network is none of them, and stays all the same.
+    f.given = fields()..['active'] = 'rome>oslo.internal';
+    await tester.tap(find.text('Reload'));
+    await tester.pumpAndSettle();
+    expect((await f.save(tester))!['active'], 'rome>oslo.internal');
     f.given = fields();
     await tester.tap(find.text('Reload'));
     await tester.pumpAndSettle();

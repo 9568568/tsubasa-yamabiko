@@ -8,6 +8,7 @@
 
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import 'theme.dart';
@@ -47,6 +48,11 @@ String tr(String english, [Map<String, Object?> args = const {}]) {
     return args.containsKey(k) ? '${args[k]}' : m.group(0)!;
   });
 }
+
+/// Whether the panel is on a Mac, and what it calls the system that yamabiko can
+/// be a service of.
+bool get onMac => defaultTargetPlatform == TargetPlatform.macOS;
+String get system => onMac ? 'macOS' : 'Windows';
 
 /// parseLang reads what saveLang wrote: a language's code. Anything else is
 /// null, and the panel is in English.
@@ -172,14 +178,12 @@ const Map<String, String> ja = {
   'Try again': '再試行',
   'Start yamabiko with control = "unix:yamabiko.sock" in its configuration, or put it beside this panel to start it from here.':
       '設定に control = "unix:yamabiko.sock" を指定して yamabiko を起動するか、このパネルと同じフォルダーに置いてここから起動してください。',
-  "A server's link, or the address of a subscription":
-      'サーバーのリンク、またはサブスクリプションの URL',
   'Paste': '貼り付け',
   'Its networks stay off the tunnel.': 'この国のネットワークはトンネルを通しません。',
-  'Start with Windows': 'Windows と同時に開始',
-  'Start with Windows, and ask for rights only this once':
-      'Windows と同時に開始（権限の確認は今回だけ）',
-  'Remove from the services of Windows': 'Windows のサービスから削除',
+  'Start with {system}': '{system} と同時に開始',
+  'Start with {system}, and ask for rights only this once':
+      '{system} と同時に開始（権限の確認は今回だけ）',
+  'Remove from the services of {system}': '{system} のサービスから削除',
   'Connecting': '接続中',
   'Connecting to {name}': '{name} に接続しています',
   'Version {beside} is beside this panel, and {runs} runs.':
@@ -594,12 +598,14 @@ const Map<String, String> ja = {
   'UDP, or fake-TCP where it is faster': 'UDP、速ければ fake-TCP',
   'A server from 312.25 on follows it.': 'サーバーが合わせます（312.25 以降）。',
   'Each datagram begins': '各データグラムの先頭',
+  'As suits the connection': '接続に合わせる',
   'With nothing fixed': '固定の内容なし',
   'As a TLS record': 'TLS レコード風',
   'As a visit to a site': 'サイトの閲覧に見せる',
   'None': 'なし',
   'Site': 'サイト',
-  'A real one with HTTP/3.': 'HTTP/3 に対応した実在のサイト。',
+  'A real one with HTTP/3 that opens without the tunnel.':
+      'HTTP/3 に対応し、トンネルなしでも開ける実在のサイト。',
   'Paths and sessions': '経路とセッション',
   'Each has its own source port, which routers may send another way. Traffic takes all that add speed.':
       '経路ごとに送信元ポートが異なり、別のルートを通ることがあります。速くなる経路はすべて使います。',
@@ -676,6 +682,204 @@ const Map<String, String> ja = {
       'プロキシとして使う場合、yamabiko はまだサーバーを使えません。下の出口を使います。サーバーはアダプター用です。',
   'As a proxy yamabiko does not go by servers yet: it needs an exit that shares the password, and the servers have to be taken out before this is saved.':
       'プロキシとして使う場合、yamabiko はまだサーバーを使えません。パスワードを共有する出口が必要で、保存する前にサーバーを取り除く必要があります。',
+  'Machines': '端末',
+  'My machines': '自分の端末',
+  '{n} of {all} online': 'オンライン {n} / {all}',
+  'Needs yamabiko to run as a network adapter (Settings).':
+      'yamabiko をネットワークアダプターとして動かす必要があります（設定）。',
+  'Machine': '端末',
+  'Networks behind it': '配下のネットワーク',
+  'Exit': '出口',
+  'This machine': 'この端末',
+  'Offline': 'オフライン',
+  'via another machine': '別の端末を経由',
+  'via {name}': '{name} 経由',
+  '{name} via {by}': '{name}（{by} 経由）',
+  'Relay': '中継',
+  'over its own connection': '自身の回線を使用',
+  'Direct, over its own connection.': '直結（自身の回線を使用）。',
+  'Exit for {name}': '{name} の出口',
+  'Exit for this machine': 'この端末の出口',
+  'Exit for the clients of {name}': '{name} のクライアントの出口',
+  'Non-stop': '直通',
+  'Automatic': '自動',
+  'Fastest': '最速',
+  'Choose a route': '経路を選択',
+  'Exit for its clients': 'クライアントの出口',
+  'Change': '変更',
+  'unreachable': '接続できません',
+  'Clients': 'クライアント',
+  'Client': 'クライアント',
+  'None yet.': 'まだありません。',
+  'with the shared password': '共通パスワードを使用',
+  'Restart': '再起動',
+  'up {n} d': '稼働 {n} 日',
+  'up {n} h': '稼働 {n} 時間',
+  'up {n} min': '稼働 {n} 分',
+  'Commands': 'コマンド',
+  'What the server accepts; each client chooses.':
+      '受け付ける方式です。各クライアントがこの中から選びます。',
+  'UDP and fake-TCP': 'UDP と fake-TCP',
+  'One port or a range, such as :15300-15310.': 'ポート番号または範囲（例：:15300-15310）。',
+  'Speed limit': '速度の上限',
+  'For everything it sends: the speed of its line, such as 200M.':
+      '送信全体の上限です。回線の速度を指定します（例：200M）。',
+  'Site shown to probes': '外部に見せるサイト',
+  'A probe is answered with this site. Empty: the site each client names.':
+      '探査に対してこのサイトで応答します。空欄：各クライアントが指定したサイト。',
+  'Off, downloads are slow on a path that loses packets.':
+      'オフにすると、損失のある経路でダウンロードが大幅に遅くなります。',
+  'Internet exit': 'インターネットへの出口',
+  'For traffic that goes as packets: DNS, games, ping.':
+      'パケットのまま運ぶ通信（DNS、ゲーム、ping）が対象です。',
+  'For traffic that goes as packets.': 'パケットのまま運ぶ通信が対象です。',
+  'Other settings': 'その他の設定',
+  'Find': '検索',
+  'Applying restarts the server. If it cannot be reached afterwards, it returns to the old settings within a minute.':
+      '適用するとサーバーが再起動します。接続できない場合は、1 分以内に自動で元の設定に戻ります。',
+  'Restarting with the new settings … {n} s': '新しい設定で再起動中… {n} 秒',
+  'The new settings are in effect.': '新しい設定が有効になりました。',
+  'The new settings are in effect, but it can now be reached only via another machine: check that the new port is open.':
+      '新しい設定が有効になりましたが、現在は別の端末を経由しないと接続できません。新しいポートが開いているか確認してください。',
+  'Saved and in effect.': '保存して反映しました。',
+  'Undo': '元に戻す',
+  'Apply 1 change': '1 件の変更を適用',
+  'Apply {n} changes': '{n} 件の変更を適用',
+  'Run': '実行',
+  'Stop': '停止',
+  'stopped': '停止しました',
+  'Client links': 'クライアント用リンク',
+  'Version': 'バージョン',
+  'Options': 'オプション一覧',
+  'Copy': 'コピー',
+  'Cannot be managed from this machine.': 'この端末からは管理できません。',
+  'It could not be reached with the new settings and has returned to the old ones. Its log gives the reason.':
+      '新しい設定では接続できず、元の設定に戻りました。理由はログにあります。',
+  'It cannot start with these settings: {why}': 'この設定では起動できません：{why}',
+  'Another machine has this name.': '同じ名前の端末があります。',
+  'It joined before this machine: changing it takes the network key.':
+      'この端末より先に参加した端末です。変更にはネットワークキーが必要です。',
+  'Not the key of this network.': 'このネットワークのキーではありません。',
+  'The text is incomplete. Copy all of it.': '内容が途中で切れています。全体をコピーしてください。',
+  'a–z, digits and - only': '使用できるのは英小文字、数字、- です',
+  'Copied': 'コピーしました',
+  'Join': '参加',
+  'New network': 'ネットワークを新規作成',
+  'This machine is the first in it; add others afterwards.':
+      'この端末が 1 台目になります。ほかの端末は後から追加します。',
+  'Create': '作成',
+  'Save the network key': 'ネットワークキーを保存してください',
+  'It is shown only once. Whoever holds it controls the network. It recovers the network if all its machines are lost.':
+      '表示されるのは一度だけです。このキーを持つ人はネットワーク全体を管理できます。すべての端末を失ったときの復旧に使用します。',
+  'Saved in a safe place other than this machine': 'この端末以外の安全な場所に保存しました',
+  'Personal computer': '個人用パソコン',
+  'Add a machine': '端末を追加',
+  'Reaches and manages the other machines, and can add more.':
+      'ほかの端末への接続と管理、端末の追加ができます。',
+  'Relays traffic for the other machines and serves as their exit. It cannot reach them itself.':
+      'ほかの端末の通信を中継し、出口になります。ほかの端末には接続できません。',
+  'Run this on the server as root, then start the server with -mesh {dir}.':
+      'サーバーで root として実行し、その後 -mesh {dir} を付けてサーバーを起動します。',
+  'for one machine': '1 台限り',
+  'valid until {when}': '{when} まで有効',
+  'Permissions': '権限',
+  'Reach other machines': 'ほかの端末に接続',
+  'Relay for other machines': 'ほかの端末の通信を中継',
+  'Use other machines as exits': 'ほかの端末を出口として使用',
+  'Be an exit for other machines': 'ほかの端末の出口になる',
+  'Manage other machines': 'ほかの端末を管理',
+  'Add and remove machines': '端末の追加と除外',
+  'Other machines reach them via this one.': 'ほかの端末はこの端末を経由して接続します。',
+  'Public address': '外部アドレス',
+  'Needed where a router forwards a port to it. A server with a public address of its own needs none.':
+      'ルーターがポートを転送している場合に指定します。グローバルアドレスを持つサーバーでは不要です。',
+  'Network key': 'ネットワークキー',
+  'Needed because it joined before this machine.': 'この端末より先に参加した端末の変更に必要です。',
+  'Remove from network': 'ネットワークから除外',
+  'Remove {name} from the network?': '{name} をネットワークから除外しますか？',
+  'It will no longer reach the other machines. To return, it has to be added again.':
+      '除外すると、ほかの端末に接続できなくなります。元に戻すには、もう一度追加してください。',
+  'It will no longer reach the other machines. It added the machines below; those ticked stay.':
+      '除外すると、ほかの端末に接続できなくなります。次の端末はこの端末が追加したものです。チェックした端末は残ります。',
+  'Leave the network?': 'ネットワークから退出しますか？',
+  'This machine will need a new invitation to return.': '再び参加するには、新しい招待が必要です。',
+  'Leave network': 'ネットワークから退出',
+  'Invitation': '招待',
+  'Withdraw': '取り消し',
+  'Joining …': '参加処理中…',
+  'An invitation is for one machine and valid for a day. If this one fails, request another.':
+      '招待は 1 台限り、有効期間は 1 日です。参加できない場合は、新しい招待を発行してください。',
+  'This machine was removed from the network': 'この端末はネットワークから除外されました',
+  'A new invitation lets it join again.': '新しい招待で再び参加できます。',
+  'Join again': '再参加',
+  'Edit or remove': '変更・除外',
+  'No machine in this network can be reached from the internet yet, so a new one could not connect. Add a server first.':
+      'インターネットから接続できる端末がまだないため、新しい端末は参加できません。先にサーバーを追加してください。',
+  'Next': '次へ',
+  'IP address': 'IP アドレス',
+  'Needed only to change its permissions or the networks behind it.':
+      '権限または配下のネットワークを変更する場合にのみ必要です。',
+  'Choose an exit': '出口を選択',
+  'Shared folders': '共有フォルダー',
+  'Remote desktop': 'リモートデスクトップ',
+  'Other ports': 'その他のポート',
+  'Copied: {what}': 'コピーしました：{what}',
+  'Share': '共有',
+  'Share from {name}': '{name} のサービスを共有',
+  'Share what is on it': 'サービスを共有',
+  'Only what is ticked can be reached.': 'チェックした項目にのみ接続できます。',
+  'internet access through it': 'この端末を経由したインターネット接続',
+  'Other ports ({n})': 'その他のポート（{n}）',
+  'Another port or address': 'その他のポートまたはアドレス',
+  'Not a port or an address: {what}': 'ポートまたはアドレスとして無効です：{what}',
+  'Shared with': '共有先',
+  'Someone new': '新しい相手',
+  'Send it to them. They paste it on the Machines page of yamabiko, or scan the code with a phone.':
+      '相手に送ってください。相手は yamabiko の「端末」ページに貼り付けるか、スマートフォンでコードを読み取ります。',
+  'Paste it on the Machines page of the other machine, or scan the code with a phone.':
+      '追加する端末の yamabiko で「端末」ページに貼り付けるか、スマートフォンでコードを読み取ります。',
+  'Receive a share': '共有を受け取る',
+  'Receive': '受け取る',
+  'Paste what you were sent': '受け取った内容を貼り付け',
+  'Stop sharing with {name}?': '{name} との共有を停止しますか？',
+  'It loses access at once.': '相手はすぐに接続できなくなります。',
+  'Stop sharing': '共有を停止',
+  'Not used yet': '未使用',
+  'Shared by others': '共有された端末',
+  'Shared with others': 'ほかの人との共有',
+  'No longer shared': '共有は終了しました',
+  'Connecting …': '接続中…',
+  'Remove this share': 'この共有を削除',
+  'Neither an invitation nor a share.': '招待または共有として無効です。',
+  'Paste an invitation from another machine, or a share.':
+      '別の端末の招待、またはほかの人からの共有を貼り付けます。',
+  'This share was used, has expired or was withdrawn.':
+      'この共有は使用済み、期限切れ、または取り消されています。',
+  'This invitation is no longer valid': '招待は無効です',
+  'It was used, has expired or was withdrawn. Request another.':
+      '使用済み、期限切れ、または取り消されています。新しい招待を発行してください。',
+  'Optional. This machine then connects to it there. Default port: 15300.':
+      '任意。指定するとこの端末から接続します。既定のポートは 15300 です。',
+  'Find each other without a server': 'サーバーなしで互いを検索',
+  'Where no machine can be reached directly, their addresses are exchanged, encrypted, through the public table of BitTorrent (DHT).':
+      '直接接続できる端末がない場合、BitTorrent の公開ネットワーク（DHT）で暗号化したアドレスを交換します。',
+  'A server\'s link, the address of a subscription, or an invitation':
+      'サーバーのリンク、サブスクリプションのアドレス、または招待・共有',
+  'No server: only my own machines': 'サーバーなしで、自分の端末だけに接続',
+  'Version {release} is out.': '{release} が公開されました。',
+  'Version {release} is out, for {names}.':
+      '{release} が公開されました。更新できる端末: {names}',
+  'this machine': 'この端末',
+  'Updating this machine …': 'この端末を更新しています…',
+  'Updating {name} …': '{name} を更新しています…',
+  'This machine could not be updated: {error}': 'この端末を更新できませんでした: {error}',
+  '{name} could not be updated: {error}': '{name} を更新できませんでした: {error}',
+  'it did not run as it should and is {version} again. Its log says why.':
+      '正常に動作しなかったため {version} に戻しました。原因はログにあります。',
+  'Version {release} is installed. Reopen the panel to finish.':
+      '{release} をインストールしました。パネルを開き直すと更新が完了します。',
+  'Reopen': '開き直す',
+  'Continue': '続ける',
 };
 
 /// The Chinese table (Simplified), key for key what the Japanese one has.
@@ -723,13 +927,12 @@ const Map<String, String> zh = {
   'Try again': '重试',
   'Start yamabiko with control = "unix:yamabiko.sock" in its configuration, or put it beside this panel to start it from here.':
       '请在配置中加入 control = "unix:yamabiko.sock" 后启动 yamabiko，或将其放入本面板所在的文件夹，再从这里启动。',
-  "A server's link, or the address of a subscription": '服务器链接或订阅地址',
   'Paste': '粘贴',
   'Its networks stay off the tunnel.': '该国的网段直连。',
-  'Start with Windows': '随 Windows 启动',
-  'Start with Windows, and ask for rights only this once':
-      '随 Windows 启动，仅需授权一次',
-  'Remove from the services of Windows': '从 Windows 服务中移除',
+  'Start with {system}': '随 {system} 启动',
+  'Start with {system}, and ask for rights only this once':
+      '随 {system} 启动，仅需授权一次',
+  'Remove from the services of {system}': '从 {system} 服务中移除',
   'Connecting': '正在连接',
   'Connecting to {name}': '正在连接 {name}',
   'Version {beside} is beside this panel, and {runs} runs.':
@@ -1133,12 +1336,14 @@ const Map<String, String> zh = {
   'UDP, or fake-TCP where it is faster': 'UDP 或 fake-TCP，取较快者',
   'A server from 312.25 on follows it.': '服务器自动适应（需 312.25 或更新版本）。',
   'Each datagram begins': '每个数据报的开头',
+  'As suits the connection': '随连接而定',
   'With nothing fixed': '无固定内容',
   'As a TLS record': '伪装为 TLS 记录',
   'As a visit to a site': '伪装为访问网站',
   'None': '无',
   'Site': '网站',
-  'A real one with HTTP/3.': '应为真实存在且支持 HTTP/3 的网站。',
+  'A real one with HTTP/3 that opens without the tunnel.':
+      '应为真实存在、支持 HTTP/3，并且不经隧道也能打开的网站。',
   'Paths and sessions': '路径与会话',
   'Each has its own source port, which routers may send another way. Traffic takes all that add speed.':
       '每条路径使用各自的源端口，路由可能不同。能提高速度的路径同时使用。',
@@ -1214,4 +1419,199 @@ const Map<String, String> zh = {
       '代理模式暂不支持服务器，使用下面的出口。服务器用于网卡模式。',
   'As a proxy yamabiko does not go by servers yet: it needs an exit that shares the password, and the servers have to be taken out before this is saved.':
       '代理模式暂不支持服务器：需要一个共用密码的出口，且保存前须移除服务器。',
+  'Machines': '机器',
+  'My machines': '我的机器',
+  '{n} of {all} online': '{n} / {all} 在线',
+  'Needs yamabiko to run as a network adapter (Settings).':
+      '需要以网卡模式运行 yamabiko（在“设置”中更改）。',
+  'Machine': '机器',
+  'Networks behind it': '内网网段',
+  'Exit': '出口',
+  'This machine': '本机',
+  'Offline': '离线',
+  'via another machine': '经由其他机器',
+  'via {name}': '经由 {name}',
+  '{name} via {by}': '{name}（经由 {by}）',
+  'Relay': '中转',
+  'over its own connection': '使用自身线路',
+  'Direct, over its own connection.': '直连，使用自身线路。',
+  'Exit for {name}': '{name} 的出口',
+  'Exit for this machine': '本机的出口',
+  'Exit for the clients of {name}': '{name} 客户端的出口',
+  'Non-stop': '直达',
+  'Automatic': '自动',
+  'Fastest': '最快',
+  'Choose a route': '选择路线',
+  'Exit for its clients': '客户端的出口',
+  'Change': '更改',
+  'unreachable': '无法连接',
+  'Clients': '客户端',
+  'Client': '客户端',
+  'None yet.': '暂无。',
+  'with the shared password': '使用共用密码',
+  'Restart': '重启',
+  'up {n} d': '已运行 {n} 天',
+  'up {n} h': '已运行 {n} 小时',
+  'up {n} min': '已运行 {n} 分钟',
+  'Commands': '命令',
+  'What the server accepts; each client chooses.': '服务器接受的传输方式，由客户端选用。',
+  'UDP and fake-TCP': 'UDP 和 fake-TCP',
+  'One port or a range, such as :15300-15310.': '单个端口或端口范围，例如 :15300-15310。',
+  'Speed limit': '限速',
+  'For everything it sends: the speed of its line, such as 200M.':
+      '发送总速率的上限，按线路带宽填写，例如 200M。',
+  'Site shown to probes': '对外呈现的网站',
+  'A probe is answered with this site. Empty: the site each client names.':
+      '收到探测时以该网站应答。留空：使用各客户端指定的网站。',
+  'Off, downloads are slow on a path that loses packets.':
+      '关闭后，丢包线路上的下载速度会明显下降。',
+  'Internet exit': '互联网出口',
+  'For traffic that goes as packets: DNS, games, ping.':
+      '适用于按包传输的流量：DNS、游戏、ping。',
+  'For traffic that goes as packets.': '仅适用于按包传输的流量。',
+  'Other settings': '其他设置',
+  'Find': '查找',
+  'Applying restarts the server. If it cannot be reached afterwards, it returns to the old settings within a minute.':
+      '应用后服务器将重启。若重启后无法连接，一分钟内自动恢复原设置。',
+  'Restarting with the new settings … {n} s': '正在以新设置重启… {n} 秒',
+  'The new settings are in effect.': '新设置已生效。',
+  'The new settings are in effect, but it can now be reached only via another machine: check that the new port is open.':
+      '新设置已生效，但目前仅能经由其他机器连接，请检查新端口是否已放行。',
+  'Saved and in effect.': '已保存并生效。',
+  'Undo': '撤销',
+  'Apply 1 change': '应用 1 项更改',
+  'Apply {n} changes': '应用 {n} 项更改',
+  'Run': '运行',
+  'Stop': '停止',
+  'stopped': '已停止',
+  'Client links': '客户端链接',
+  'Version': '版本',
+  'Options': '参数列表',
+  'Copy': '复制',
+  'Cannot be managed from this machine.': '本机无权管理。',
+  'It could not be reached with the new settings and has returned to the old ones. Its log gives the reason.':
+      '使用新设置后无法连接，已恢复原设置。原因见其日志。',
+  'It cannot start with these settings: {why}': '无法以这些设置启动：{why}',
+  'Another machine has this name.': '已有同名的机器。',
+  'It joined before this machine: changing it takes the network key.':
+      '该机器先于本机加入，更改需要网络密钥。',
+  'Not the key of this network.': '不是本网络的密钥。',
+  'The text is incomplete. Copy all of it.': '内容不完整，请完整复制后重试。',
+  'a–z, digits and - only': '仅限小写字母、数字和 -',
+  'Copied': '已复制',
+  'Join': '加入',
+  'New network': '新建网络',
+  'This machine is the first in it; add others afterwards.':
+      '以本机为第一台机器，随后添加其他机器。',
+  'Create': '新建',
+  'Save the network key': '请保存网络密钥',
+  'It is shown only once. Whoever holds it controls the network. It recovers the network if all its machines are lost.':
+      '仅显示一次。持有者可以控制整个网络；所有机器丢失时，可凭它恢复。',
+  'Saved in a safe place other than this machine': '已保存到本机以外的安全位置',
+  'Personal computer': '个人电脑',
+  'Add a machine': '添加机器',
+  'Reaches and manages the other machines, and can add more.':
+      '可访问和管理其他机器，并可添加机器。',
+  'Relays traffic for the other machines and serves as their exit. It cannot reach them itself.':
+      '为其他机器中转流量，并作为其出口；自身无法访问其他机器。',
+  'Run this on the server as root, then start the server with -mesh {dir}.':
+      '在服务器上以 root 身份执行，然后以参数 -mesh {dir} 启动服务端。',
+  'for one machine': '限一台使用',
+  'valid until {when}': '有效期至 {when}',
+  'Permissions': '权限',
+  'Reach other machines': '访问其他机器',
+  'Relay for other machines': '为其他机器中转',
+  'Use other machines as exits': '使用其他机器作为出口',
+  'Be an exit for other machines': '作为其他机器的出口',
+  'Manage other machines': '管理其他机器',
+  'Add and remove machines': '添加和移出机器',
+  'Other machines reach them via this one.': '其他机器经由该机器访问这些网段。',
+  'Public address': '公网地址',
+  'Needed where a router forwards a port to it. A server with a public address of its own needs none.':
+      '由路由器转发端口时填写。服务器自有公网地址时无需填写。',
+  'Network key': '网络密钥',
+  'Needed because it joined before this machine.': '该机器先于本机加入，更改时需要。',
+  'Remove from network': '移出网络',
+  'Remove {name} from the network?': '将 {name} 移出网络？',
+  'It will no longer reach the other machines. To return, it has to be added again.':
+      '移出后无法访问其他机器，需重新添加才能恢复。',
+  'It will no longer reach the other machines. It added the machines below; those ticked stay.':
+      '移出后无法访问其他机器。以下机器由它添加，勾选的将保留。',
+  'Leave the network?': '退出网络？',
+  'This machine will need a new invitation to return.': '退出后，本机需要新的邀请才能重新加入。',
+  'Leave network': '退出网络',
+  'Invitation': '邀请',
+  'Withdraw': '撤销',
+  'Joining …': '正在加入…',
+  'An invitation is for one machine and valid for a day. If this one fails, request another.':
+      '每份邀请限一台机器使用，一天内有效。若长时间未能加入，请重新获取邀请。',
+  'This machine was removed from the network': '本机已被移出网络',
+  'A new invitation lets it join again.': '可凭新的邀请重新加入。',
+  'Join again': '重新加入',
+  'Edit or remove': '修改或移出',
+  'No machine in this network can be reached from the internet yet, so a new one could not connect. Add a server first.':
+      '本网络中尚无可从公网连接的机器，新机器无法加入。请先添加服务器。',
+  'Next': '下一步',
+  'IP address': 'IP 地址',
+  'Needed only to change its permissions or the networks behind it.':
+      '仅在更改权限或内网网段时需要。',
+  'Choose an exit': '选择出口',
+  'Shared folders': '共享文件夹',
+  'Remote desktop': '远程桌面',
+  'Other ports': '其他端口',
+  'Copied: {what}': '已复制：{what}',
+  'Share': '分享',
+  'Share from {name}': '分享 {name} 上的服务',
+  'Share what is on it': '分享其服务',
+  'Only what is ticked can be reached.': '对方只能访问勾选的内容。',
+  'internet access through it': '经由它访问互联网',
+  'Other ports ({n})': '其他端口（{n}）',
+  'Another port or address': '其他端口或地址',
+  'Not a port or an address: {what}': '不是有效的端口或地址：{what}',
+  'Shared with': '接收者',
+  'Someone new': '新接收者',
+  'Send it to them. They paste it on the Machines page of yamabiko, or scan the code with a phone.':
+      '发送给对方。对方粘贴到 yamabiko 的“机器”页，或用手机扫描二维码。',
+  'Paste it on the Machines page of the other machine, or scan the code with a phone.':
+      '粘贴到目标机器上 yamabiko 的“机器”页，或用手机扫描二维码。',
+  'Receive a share': '接收分享',
+  'Receive': '接收',
+  'Paste what you were sent': '粘贴收到的内容',
+  'Stop sharing with {name}?': '停止向 {name} 分享？',
+  'It loses access at once.': '对方将立即失去访问权限。',
+  'Stop sharing': '停止分享',
+  'Not used yet': '尚未使用',
+  'Shared by others': '他人分享的机器',
+  'Shared with others': '分享给他人',
+  'No longer shared': '分享已停止',
+  'Connecting …': '正在连接…',
+  'Remove this share': '移除此分享',
+  'Neither an invitation nor a share.': '不是有效的邀请或分享。',
+  'Paste an invitation from another machine, or a share.':
+      '粘贴其他机器生成的邀请，或他人的分享。',
+  'This share was used, has expired or was withdrawn.': '该分享已被使用、已过期或已撤销。',
+  'This invitation is no longer valid': '邀请已失效',
+  'It was used, has expired or was withdrawn. Request another.':
+      '已被使用、已过期或已撤销，请重新获取。',
+  'Optional. This machine then connects to it there. Default port: 15300.':
+      '可选。填写后由本机主动连接，默认端口 15300。',
+  'Find each other without a server': '无服务器时互相查找',
+  'Where no machine can be reached directly, their addresses are exchanged, encrypted, through the public table of BitTorrent (DHT).':
+      '没有可直接连接的机器时，经 BitTorrent 公共网络（DHT）交换加密的地址信息。',
+  'A server\'s link, the address of a subscription, or an invitation':
+      '服务器链接、订阅地址，或邀请、分享',
+  'No server: only my own machines': '没有服务器，仅连接自己的机器',
+  'Version {release} is out.': '{release} 已发布。',
+  'Version {release} is out, for {names}.': '{release} 已发布，可更新 {names}。',
+  'this machine': '本机',
+  'Updating this machine …': '正在更新本机…',
+  'Updating {name} …': '正在更新 {name}…',
+  'This machine could not be updated: {error}': '本机更新失败：{error}',
+  '{name} could not be updated: {error}': '{name} 更新失败：{error}',
+  'it did not run as it should and is {version} again. Its log says why.':
+      '未能正常运行，已恢复为 {version}，原因见日志。',
+  'Version {release} is installed. Reopen the panel to finish.':
+      '{release} 已安装，重新打开面板后完成更新。',
+  'Reopen': '重新打开',
+  'Continue': '继续',
 };

@@ -37,6 +37,34 @@ has to be beside it. The release archive has it, so there steps 1 and 2 are done
    the tunnel. Existing on-link routes (your LAN, the adapter subnet) are left
    alone. On exit it removes the adapter and its routes.
 
+## Start with Windows
+
+yamabiko can be a service of Windows: it starts with the system, before anyone
+signs in, it is started again when it crashes, and starting or stopping it
+asks for no administrator's rights after the first time. The panel makes it one
+where **Start with Windows** is chosen. Without the panel, as Administrator:
+
+```bat
+yamabiko.exe -install -config yamabiko.toml
+```
+
+A service has the system's rights, so what it runs and reads is out of the
+reach of ordinary programs: yamabiko, `wintun.dll` and WinDivert are copied to
+`C:\Program Files\yamabiko`, and the configuration, with the lists beside it, to
+`C:\ProgramData\yamabiko`. The user it was installed for (`-for USER`; whoever ran
+the command, if not given) can read those files, start and stop the service
+(`sc.exe start yamabiko`), and drive it through its control socket,
+`C:\ProgramData\yamabiko\yamabiko.sock`; the panel's settings are saved through
+that. The configuration it was installed from is not read again. The log is
+beside the new one, in `yamabiko.log`.
+
+The service becomes a newer release by itself where the panel says that there is
+one and is told to, without an administrator's rights. `yamabiko.exe -install`
+without `-config` puts any other yamabiko in the old one's place and leaves its
+configuration; `-uninstall` takes the service and the
+programs away and leaves `C:\ProgramData\yamabiko`, which has the servers'
+passwords in it.
+
 ## Notes
 
 - **Routing.** Besides the split by address, yamabiko routes by application
