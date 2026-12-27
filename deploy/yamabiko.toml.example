@@ -42,6 +42,7 @@ keepalive = "15s"
 
 [fec]
 enabled = true              # recover loss without retransmits (enable on the server too)
+# The rest is for a server of 312 or before; a newer one sees for itself what is wanted.
 gen = 16
 min = 0                     # repairs to a group, however little the path loses
 target = 0.001              # residual-loss budget for what this end receives
@@ -52,7 +53,6 @@ enabled = false             # EXPERIMENTAL: pace at the path's measured rate (se
 
 [obfs]
 enabled = true              # leave no fixed bytes on the wire (a server older than 312.25 needs -obfs too)
-prefix  = "tls"             # none | tls — need NOT match the server; autotune can adapt it
 
 [route]
 domestic = "cn"             # the country that is home, by its code: its networks stay on the direct path; "none" for no country
@@ -60,3 +60,8 @@ direct = []                 # extra CIDRs to keep direct, e.g. ["192.0.2.0/24"]
 ipv6 = "block"              # block: refuse IPv6 while the tunnel is up | direct: let it bypass | tunnel: carry it (tun-addr then has an IPv6 address after a comma, in the exit's IPv6 network)
 # Everything not kept direct goes through the tunnel. Existing on-link routes
 # (your LAN, the tun subnet) stay direct automatically.
+
+# One of a network of your own machines (yamabiko.example.toml says more): the
+# directory that has this machine's part of it, beside this file.
+# [mesh]
+# dir = "net"

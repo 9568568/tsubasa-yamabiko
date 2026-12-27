@@ -13,10 +13,10 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/conf"
 	"github.com/AFK-in-RL/tsubasa/metrics"
+	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/news"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/AFK-in-RL/yamabiko/internal/flows"
-	"github.com/AFK-in-RL/yamabiko/internal/netstack"
 	"github.com/AFK-in-RL/yamabiko/internal/socks"
 )
 

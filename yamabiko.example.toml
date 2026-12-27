@@ -43,7 +43,8 @@ transport    = "udp"        # udp | faketcp | faketcp-auto
 
 # The QUIC look (UDP transport), in the obfuscation's place: set [obfs] enabled
 # to false with it. A session opens as a browser's HTTP/3 handshake to
-# look-name, a real site that serves HTTP/3, and whoever probes the server
+# look-name, a real site that serves HTTP/3 and opens from here without the
+# tunnel (a network that stops the name stops the tunnel), and whoever probes the server
 # finds that site there. Nothing is set at the server (one older than 312.25
 # needs -look quic and -look-site). In a share link: look=quic&sni=www.example.org
 # Under transport = "faketcp" it is look = "tls": a browser's TLS handshake.
@@ -110,13 +111,15 @@ paths     = 1               # sockets to the server, each a path of the one sess
 # verbose  = true           # a fuller log, as with -v
 
 # Local control / metrics (top-level — must come before any [section]).
-control = "unix:yamabiko.sock"  # GUI/CLI API: /status /switch /config /names /flows /connections /nodes /subscription /logs /quit.
+control = "unix:yamabiko.sock"  # GUI/CLI API: /status /switch /config /names /flows /connections /nodes /subscription /logs
+                                # /mesh /at/NAME/... (another machine's) /v1/update /quit.
                                 # A socket file beside this one: no port, and only this file's owner may use it
                                 # (on Windows, whoever may write in this folder). Or "127.0.0.1:9301", a port.
 # metrics = "127.0.0.1:9302" # Prometheus at /metrics
 
 [fec]                       # forward error correction (set on both ends)
 enabled = true
+# The rest is for a server of 312 or before; a newer one and this end see for themselves what is wanted.
 gen     = 16                # packets to a group
 min     = 0                 # repairs to a group, however little the path loses
 target  = 0.001             # residual-loss budget for what this end receives
@@ -129,7 +132,8 @@ enabled = false
                             # say what they are to whoever watches. Nothing is set at the server (one
                             # older than 312.25 needs -obfs)
 enabled = true
-prefix  = "tls"             # none | tls   (tls begins each datagram like a TLS record)
+# prefix = "tls"            # none | tls: leave it out. How a datagram begins goes by the wire then; told
+                            # tls, those over UDP begin as a TLS record does, and nothing else there does
 
 # ── Routing ──────────────────────────────────────────────────────────────────
 [route]
@@ -217,18 +221,31 @@ serve-stale = "1h"                         # answers through the tunnel are kept
 # this machine or to any server, goes to the first of `dns` through the tunnel,
 # where the names desk sorts it. Set the device's gateway (and DNS server) to
 # this machine's address on the LAN, by hand or in the router's DHCP.
+# IPv6 that the router gives out is kept from these devices, and from no others:
+# they would go out by it beside this machine. route.ipv6 = "direct" leaves it.
 # [gateway]
 # enabled = true
 # lan = ["192.168.1.0/24"]   # by default the private networks this machine is on
+
+# ── A network of your own machines (adapter mode) ────────────────────────────
+# The panel's Machines page writes this when a machine starts a network or comes
+# into one. dir has this machine's key and what it knows of the others. find has
+# it look for one that has moved in BitTorrent's distributed hash table, where
+# those two alone can read what they leave each other.
+# A machine that takes the others' traffic out is an exit by its name, for `active`
+# and for a lane: "attic.internal", or "home>attic.internal", by way of another. One
+# with no exit at all, for its own machines alone, has nodes = [].
+# [mesh]
+# dir  = "net"    # beside this file
+# find = true
 
 # ── Streams ──────────────────────────────────────────────────────────────────
 # When the exit takes streams (tsubasa-tun -streams), TCP connections end here
 # and the exit opens its own, the long way carried by the stream layer. false
 # keeps them as packets through the tunnel, as before.
-# udp = true sends UDP flows as datagrams on streams instead of packets (DNS
-# stays in the tunnel). With an exit newer than 310.34 more of them arrive, and
-# sooner, on a path that loses; with an older one leave it off: a datagram lost
-# there is not asked for again.
+# udp = true has the exit open the way to a site for UDP too, as for TCP (DNS
+# stays in the tunnel). It is as fast as packets are, and as well protected, with
+# an exit newer than 312.25; with an older one leave it off: HTTP/3 crawls there.
 [streams]
 tcp = true
 udp = false

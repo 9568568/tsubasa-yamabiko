@@ -5,13 +5,132 @@ is built against. The first is the generation of the wire formats: releases
 of one generation work together, and it moves, by ten, when both ends have to
 be upgraded. The second counts the builds of that generation that went to the
 release tests; the ones that passed are the releases, so their numbers rise
-with gaps. (312 is of the generation of 310.) As a Go module the same release is
-`v1.300.1`. Releases before 300.01 were numbered as
+with gaps. (312 and 313 are of the generation of 310.) As a Go module the same
+release is `v1.300.1`. Releases before 300.01 were numbered as
 [semantic versions](https://semver.org), the last of them 1.0.0-rc.3.
 
 What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
+
+## 313.05 — 2026-12-27
+
+Your machines become one network, yamabiko starts with the system and updates itself, and what
+is open stays open through a night's sleep. It works with a server of any 310 or 312; for what
+is new, update the server too.
+
+### When you update
+
+- **Change the site of your look (`look-name`) if it is www.google.com, www.youtube.com or
+  www.facebook.com**, which the documentation of 312.25 named as good. Some networks stop those
+  names: everything stands still for three minutes then. The site has to open from your line
+  without the tunnel, as www.fastly.com or developer.mozilla.org may.
+- **Take `prefix` out of `[obfs]` if your configuration has it**; yamabiko says so when it
+  starts. With `"tls"` each UDP packet began with `17 03 03`, by which one rule finds them all,
+  and so did those of every link with `obfs=tls`. Links need no change.
+- **On a Mac the first start makes yamabiko a service** and asks for an administrator's
+  password, and no later start does. Its configuration is `/Library/Application
+  Support/yamabiko/yamabiko.toml` from then on, and the one in your own Library becomes a link
+  to it. macOS may say that an item was added that can run in the background. (Suggested by
+  Arcueid0221, issue 12.)
+
+### Added
+
+- **Your machines can be one network**, on the panel's new **Machines** page: one of them starts
+  it, and each other one, a server or a computer with yamabiko, comes in by a line that is
+  pasted there once. What one has you open from any other by its name, `nas.internal`: a page, a
+  shared folder, a remote desktop, `ssh`; the page lists what there is. They connect straight
+  where the routers allow it, and by way of one another where not, or where that is quicker. No
+  machine is the centre, and none has to be a server. (With the adapter. A server needs tsubasa
+  of this version, with `-mesh`.)
+- **Any of them can be the exit**, of this machine or another one, straight or by way of a
+  third, which can read none of it. The page shows the ways there and how long each takes.
+- **One machine is seen to from another**: its exit, settings, connections and log, and a
+  server's own commands. One that is not reached again with new settings goes back to the old
+  ones in a minute.
+- **One thing can be shared with somebody else**, a page on one machine, a folder, the internet
+  by its line, by a line or a QR code that is good for one machine and a day. They have that and
+  nothing more, and you take it back when you like.
+- **A computer that sleeps finds everything as it was**, for up to a day: an `ssh` is there, a
+  download goes on, and the first page takes 110 ms where it took 1.3 to 5.6 s, over a round
+  trip of 80 ms. It was cut after two minutes, at any gap in the network too. For what is open
+  the server has to be new as well.
+- **yamabiko becomes its newest release by itself**, and so does every machine of your network:
+  the panel says when there is one, and does it at a click, or `yamabiko -update` does. A
+  release that does not work gives its place back within a minute. Only what the author has
+  signed is taken. (From this version on; this one is still put in by hand.)
+- **On Windows and on a Mac yamabiko can start with the system**, before anyone signs in, from
+  the panel or by `yamabiko -install`. It is started and stopped without an administrator's
+  rights then, and started again when it crashes. `deploy/yamabiko-windows.md` and
+  `deploy/yamabiko-macos.md` say what goes where.
+
+### Faster
+
+- **A connection to the server is there after one round trip instead of two**, with a server as
+  new, and no packet of it that is lost is waited for: over three real paths 69, 57 and 59 ms in
+  the mean, where it was 382, 121 and 122.
+- **A call or a game no longer holds back the pages and downloads beside it.** Over 200 Mbit/s
+  and 60 ms a first page of 300 kB took 0.9 s and takes 0.28. The server has to be new.
+- **On a network that takes shorter packets yamabiko is as fast as on any other**: a mobile one,
+  often, or a tunnel under this one. Downloads had as few as 4 Mbit/s there, whatever the line.
+- **What a bad line loses of games, calls and HTTP/3 is back sooner**, mostly for fewer bytes:
+  with one packet in ten lost a download over HTTP/3 had 62 Mbit/s of 200, and has 154. With a
+  server as new.
+- **Games and calls that go from one player to another connect straight**, with a server as new
+  (`-gateway`, on Linux), and so does a console that has yamabiko's `[gateway]` for its own.
+- **A port of the server's that is blocked costs a second or two**, not all the time that it is,
+  with a server as new and nothing to set.
+- **`streams.udp = true` is as fast as UDP in packets**, with a server as new: a download over
+  HTTP/3 had 13 Mbit/s by it, and has 160. With an older one leave it off, as it is unless you
+  set it.
+- **With `transport = "faketcp"` yamabiko is back within a second** of a server that was started
+  again, where it took up to 6, and a connection is there sooner where the line loses packets.
+- **Devices that have yamabiko for their gateway download 22 % faster** by a machine with one
+  core (Linux with nftables), and error correction on a Mac takes a tenth to two thirds less
+  time.
+
+### The disguise
+
+- **What told yamabiko from a browser, there for anyone to read, is gone**: four things in the
+  hello and the packets that follow (found by kumuweifengchun-sudo, tsubasa's pull request 45),
+  how the first packets are laid out, and on Windows, macOS and FreeBSD a mark in the header of
+  every packet. tsubasa's changelog has them one by one. No connection takes longer for it. One
+  thing in the hello stays with a server up to 312.25, which answers no other; `hello=browser`
+  in a link, as `tsubasa-tun -link` writes it, says that a server is newer.
+- **Who probes your server by TCP finds the site you named there**, whatever they send, with
+  nothing to set. The server has to be new.
+- **Over TCP (`transport = "faketcp"`) a connection under a look opens as any other does**,
+  packet by packet, and also over a link that takes no packet of 1440 bytes, where there was
+  none at all.
+
+### Fixed
+
+- **yamabiko goes on when the computer changes networks.** On Linux nothing got through any more
+  once the interface that it had started on was gone, a cable pulled with Wi-Fi on, a laptop
+  taken elsewhere, and two or three cores were busy until it was started again. A download goes
+  on now after half a second. What goes direct leaves by the new network too. (macOS, FreeBSD
+  and Windows have the same code, tried on Linux alone.)
+- **On a Mac yamabiko no longer ends by itself** some minutes after the panel has started it
+  (reported by Arcueid0221, issue 12).
+- **The panel opens on a Windows without the Microsoft C++ runtime.** It stopped for want of
+  MSVCP140.dll.
+- **Started before the machine has a network, yamabiko waits for it** on every system.
+- **Devices that have yamabiko for their gateway no longer go out beside it by IPv6** (Linux).
+  The router's IPv6 is kept from those devices, and from no others, until yamabiko stops;
+  `route.ipv6 = "direct"` leaves it to them. DNS servers handed out by DHCPv6 it cannot keep:
+  set the router to SLAAC.
+- **UDP that goes out directly has room for a burst**, as a browser asks for HTTP/3: of 873
+  packets 55 were there, and now all are.
+- **As a proxy without root on Linux, as in a container, it downloads faster on one core**: 513
+  Mbit/s for 309, over 166 ms. The log says how to have the rest.
+- **A link that yamabiko cannot read is no longer quoted in its log**, password and all, nor the
+  address of a subscription (found by ObjectiveCharm, tsubasa's pull request 56).
+
+### The panel
+
+- On a Mac the red button puts it away and does not end it, and it is its own title bar, as
+  elsewhere. Its icon is the mark on a white plate with a green rim, as stations have for their
+  numbers.
 
 ## 312.25 — 2026-12-25
 

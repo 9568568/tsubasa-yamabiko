@@ -106,11 +106,13 @@ enabled = true
 administrator rights, which creating the network adapter needs:
 
 - **Windows:** in a terminal opened as Administrator,
-  `yamabiko.exe -config yamabiko.toml`. One you built yourself needs
+  `yamabiko.exe -config yamabiko.toml`, or with `-install` as well, once, to
+  have it as a service that starts with Windows. One you built yourself needs
   `wintun.dll` from <https://www.wintun.net> beside it; the archive has it.
 - **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`
-- **macOS:** `sudo yamabiko -config yamabiko.toml`. The adapter there is
-  new: see *Limits*.
+- **macOS:** `sudo yamabiko -config yamabiko.toml`, or with `-install` as
+  well, once, to have it as a service that starts with the Mac. The adapter
+  there is new: see *Limits*.
 
 **4. Check that TCP goes as streams.** In what yamabiko prints when it starts,
 or on the panel's log page, there has to be a line with
@@ -130,8 +132,9 @@ makes it the adapter again with that line left where it is.
 
 [Routing](docs/routing.md) says how to write what goes where.
 [`yamabiko.example.toml`](yamabiko.example.toml) lists every setting with
-comments; [deploy/yamabiko-windows.md](deploy/yamabiko-windows.md) has
-more on Windows, and `deploy/systemd/` a unit for Linux. The panel is built
+comments; [deploy/yamabiko-windows.md](deploy/yamabiko-windows.md) and
+[deploy/yamabiko-macos.md](deploy/yamabiko-macos.md) have more on Windows
+and on a Mac, and `deploy/systemd/` a unit for Linux. The panel is built
 from `gui/`; see [gui/README.md](gui/README.md), which also has what a
 Mac needs to be told before it opens `Yamabiko.app`.
 
@@ -225,8 +228,11 @@ Mac needs to be told before it opens `Yamabiko.app`.
   packet the form of a QUIC packet; `look = "tls"` over fake-TCP opens
   the flow with Chrome's TLS ClientHello. To anyone who probes the server it
   is that site; nothing is set there (one older than 312.25 needs `-look quic
-  -look-site a.site.example:443`). In a `tsubasa://` link:
-  `look=quic&sni=a.site.example`.
+  -look-site a.site.example:443`). Keep both ends up to date: up to 312.25 a server
+  answers only a hello that no browser would send, so yamabiko sends it that one, and
+  to a newer server the first time it meets it. In a `tsubasa://` link:
+  `look=quic&sni=a.site.example`, and `hello=browser` for a newer server, which then
+  never gets that one; `tsubasa-tun -link` writes both.
   tsubasa's *How it works* says what the look does and does not imitate.
 - **TCP as streams.** Where the server runs with `-streams`, a TCP connection
   ends in yamabiko and the server opens it again, so that one layer retransmits
@@ -236,8 +242,9 @@ Mac needs to be told before it opens `Yamabiko.app`.
   adapter, browsers are told that a site has no HTTP/3 and use TCP, by which a
   page is there about a fifth sooner; `streams.http3 = true` lets it through.
   Other UDP stays in packets, where error correction protects it, unless
-  `streams.udp = true` sends it as datagrams on streams, which is for a server
-  newer than 310.34.
+  `streams.udp = true` has the server open the way to the site for it too. It is
+  as fast and as well protected so, with a server newer than 312.25; with an
+  older one HTTP/3 crawls.
   `max-rate = "30M"` gives the line's upload speed, which streams then never go
   above; the server's `-max-rate` does the same for downloads. `conn-window`
   (32M) is how far downloads may run ahead of what applications have read, all
@@ -245,7 +252,8 @@ Mac needs to be told before it opens `Yamabiko.app`.
   yamabiko takes a quarter of the limit instead.
 - **A local control address.** `control` serves `/status`, `/switch`,
   `/config`, `/names`, `/flows`, `/connections`, `/nodes`, `/subscription`,
-  `/logs` and `/quit` over HTTP, to programs on this machine only.
+  `/logs`, `/mesh`, `/at/NAME/...` (another machine's), `/v1/update` and `/quit` over
+  HTTP, to programs on this machine only.
   `control = "unix:yamabiko.sock"` is a socket file beside the config, which
   takes no port and which only the config file's owner may use (on Windows:
   whoever may write in its folder); ask it as `curl --unix-socket yamabiko.sock
@@ -259,6 +267,17 @@ Mac needs to be told before it opens `Yamabiko.app`.
   which way, the log, the settings and the subscription, and starts, stops and
   restarts yamabiko when the two are installed side by side. The elevated yamabiko process owns the adapter and
   the routes; the panel only talks to it.
+- **Your own machines as one network** (with the adapter). On the panel's *Machines*
+  page one machine starts a network, and each other one, servers among them, comes in by
+  a line that is pasted once. What one has another opens by its name (`nas.internal`): a
+  page, a shared folder, a remote desktop, `ssh`. Any of them can be the exit, or be seen
+  to from another one, and one thing of one machine can be shared with somebody else.
+  They connect straight where the routers allow it, or by way of one another.
+  ([How it works](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/how-it-works.md#a-network-of-ones-own-machines).)
+- **Updates.** The panel says when there is a newer release, and yamabiko becomes it
+  at a click, with every machine of your network before it. One that does not work
+  gives its place back to the one before within a minute. Only what the author has
+  signed is taken. Without the panel: `yamabiko -update`, and start it again.
 
 ## How names are sorted
 
@@ -499,7 +518,19 @@ on that lane left by the new one.
   that takes the machine as its gateway -- a TV or a console that cannot be
   given a proxy -- is carried as the machine's own traffic is, into the
   tunnel or out directly, and its DNS, sent to whatever server, is sorted
-  name by name as the machine's own is (see *How names are sorted*).
+  name by name as the machine's own is (see *How names are sorted*). It is
+  carried by IPv4. By a server that is new enough, whoever sends to a port that
+  a console has gone out by reaches it, which games between players need.
+  Where the router at home gives out IPv6 as well, a device
+  would go out by that, beside this machine, and ask the router's DNS
+  servers; so those that use this machine as their gateway, and no others,
+  are told that the router is gone for IPv6. They have it back when yamabiko
+  stops, an Android phone when it next joins the network. `route.ipv6 =
+  "direct"` leaves it to them. Out of its hands are DNS servers that the
+  router hands out by DHCPv6 (set it to SLAAC), and an access point or a
+  switch that lets none but the router advertise (RA guard): there, turn IPv6
+  off in the router. Tried between network namespaces, with Linux as the
+  device; not yet on a phone or a console.
 - **SOCKS mode resolves names through the tunnel**, by way of
   `apps.smart-dns` (default `1.1.1.1`). On a network where the server cannot
   reach that resolver, names fail while connections to addresses still work;
@@ -530,6 +561,9 @@ on that lane left by the new one.
   taken out by the next. Not run there: TCP through the adapter (with both
   ends on one machine it would loop), and anything by hand. There is no
   gateway and no routing by application.
+- **A network of one's own machines has run on Linux and on Windows.** On a Mac and
+  on FreeBSD it is the same code, and nobody has run it there yet; no phone has either.
+  It needs the adapter.
 - **iOS is a preview; Android is not there.** `mobile/vpn` is yamabiko as
   the system's VPN service on iOS: the adapter mode over an adapter the
   system owns. Its core is tested on a desktop; the application is in use on
@@ -549,8 +583,8 @@ go build ./cmd/yamabiko
 
 A release is an archive per system and processor, holding the command built
 without cgo, this README, the changelog and the example config, with a
-`SHA256SUMS` file over the archives; `deploy/build-release.sh VERSION` makes
-them.
+`SHA256SUMS` file over the archives, and the author's signature under that;
+`deploy/build-release.sh VERSION` makes all but the signature.
 
 `cmd/` also holds three tools that are not part of an installation: `approbe`
 and `procdump` show how per-application routing sees the processes on a
@@ -591,6 +625,11 @@ institutions. Any commercial use, including use inside a company or a paid
 service built on it, needs a separate licence from the author: ask through
 this repository's issues. Copies passed on carry the licence and the
 `Required Notice:` line in [NOTICE](NOTICE).
+
+The author has published it under no other licence. A copy or a port of this
+code that says it is under the MIT licence, the GPL or the AGPL, even in the
+author's name, does not give those rights. A commercial licence comes from the
+author only.
 
 The libraries it is built from keep their own licences (BSD-style for the Go
 standard library and golang.org/x, Apache 2.0 for gVisor and google/btree);

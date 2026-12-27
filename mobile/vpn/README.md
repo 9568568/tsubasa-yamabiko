@@ -21,16 +21,19 @@ tunnel and goes on when the application is not in front.
 - **The core** is yamabiko's own, the code the command runs with an adapter:
   `yamabiko.RunTunnel` (`internal/yamabiko/tunnel.go`) behind package
   `mobile`'s `StartTunnel`, `InputPacket`, `StopTunnel`, `TunnelControl`,
-  `DeriveKeys`, `PrimeKeys` and `SetMemoryLimit`, bound with gomobile.
+  `FirstConfig`, `DeriveKeys`, `PrimeKeys` and `SetMemoryLimit`, bound with
+  gomobile.
   On a phone the adapter is the system's: the core is handed each packet,
-  hands back the packets for the adapter, and says once what address, routes
-  and resolvers the adapter is to have. It changes nothing of the system.
+  hands back the packets for the adapter, and says what address, routes and
+  resolvers the adapter is to have. It changes nothing of the system.
 - **`Tunnel/`** is the packet tunnel extension, a `NEPacketTunnelProvider`:
   it gives the adapter what the core asks for, reads the adapter into the
   core and writes the core's packets to it.
-- **`App/`** is the application, one screen in SwiftUI (English and
-  Chinese): the configuration, the switch, the exit in use and the lanes with
-  a choice for each, the log.
+- **`App/`** is the application, in SwiftUI (English and Chinese), of two
+  screens. *Service* has the switch, the exit in use and the lanes with a choice
+  for each, the configuration, made there from servers' links or a subscription
+  if that is what is pasted, and the log. *Machines* has one's own machines and
+  what others have shared: how far each is, and what there is on it, a tap away.
 - **`project.yml`** describes the Xcode project for XcodeGen. No project file
   is kept, and no team or signing identity is named anywhere.
 
@@ -64,6 +67,15 @@ of the system and moves single addresses with routes too. Here:
   there. With several nodes and no `active`, they are tried a second apart and
   the first to answer is it.
 
+- The phone can be one of its owner's machines (*A network of one's own machines* in
+  `docs/how-it-works.md`): the code on another machine is scanned with the camera, which
+  opens the application (`tsubasa-join:`, `tsubasa-share:`), or its line is pasted. What
+  the phone has of the network is kept in the extension's directory. A configuration then
+  needs no exit (`exits = []`), and one is made where there is none: the adapter
+  is given the other machines' addresses and the questions for their names, everything
+  else stays with the system, and the extension gives it the rest when an exit is chosen,
+  and takes that back when none is. No phone has run this yet.
+
 Lanes, streams, the names desk with its rules and probes, nodes and exits,
 moves without a restart: as with the command. Not here: rules by application
 (`[apps]`), the gateway, the proxy for other devices, the transports under
@@ -73,7 +85,7 @@ TCP headers, and what `control` and `metrics` listen on.
 
 On a desktop, with no phone and no Mac:
 
-    go test ./internal/yamabiko -run 'RunTunnel|SingleAddresses|ProbesAreAsked|PrimedKeys'
+    go test ./internal/yamabiko -run 'RunTunnel|SingleAddresses|ProbesAreAsked|PrimedKeys|APhoneIs'
     go test ./mobile -run TunnelStartUseStop
 
 The first runs the core over an adapter a test plays, against an exit in the
