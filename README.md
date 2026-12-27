@@ -60,7 +60,7 @@ tsubasa / yamabiko 上游为 PolyForm Noncommercial 1.0.0（源码可见、非�
 
 ## 上游源码（upstream/）
 
-`upstream/tsubasa/` 与 `upstream/yamabiko/` 为上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) 的 v312.25 源码，用 git subtree --squash 并入，保留上游 LICENSE（PolyForm Noncommercial 1.0.0）与 NOTICE。非商业使用免费，商用需向上游作者单独授权。
+`upstream/tsubasa/` 与 `upstream/yamabiko/` 为上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) 的 v313.05 源码，用 git subtree --squash 并入，保留上游 LICENSE（PolyForm Noncommercial 1.0.0）与 NOTICE。非商业使用免费，商用需向上游作者单独授权。
 
 以后同步上游新版：
 

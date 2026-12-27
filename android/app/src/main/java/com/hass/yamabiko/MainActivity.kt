@@ -1486,7 +1486,7 @@ logView.text = logBuf.toString()
         n.fec = fec.isChecked; n.chinaDirect = chinaDirect.isChecked
         n.streams = streams.isChecked
         n.look = if (look.isChecked) "quic" else "none"
-        n.lookName = lookName.text.toString().trim().ifEmpty { "www.intel.com" }
+        n.lookName = lookName.text.toString().trim().ifEmpty { "www.fastly.com" }
         n.also = also.text.toString().trim()
         // look 与 obfs 互斥：look=quic 时 obfs 存值恒关。
         n.obfs = if (look.isChecked) false else obfs.isChecked
@@ -2289,7 +2289,7 @@ if (isTv()) applyTvFocus(nodeListView)
                 n.chinaDirect = fChina.isChecked
                 n.streams = fStreams.isChecked
                 n.look = if (fLook.isChecked) "quic" else "none"
-                n.lookName = fLookName.text.toString().trim().ifEmpty { "www.intel.com" }
+                n.lookName = fLookName.text.toString().trim().ifEmpty { "www.fastly.com" }
                 n.also = fAlso.text.toString().trim()
                 n.obfs = if (fLook.isChecked) false else fObfs.isChecked
                 val newConn = listOf(n.server, n.port, n.password, n.tunAddr, n.paths,
@@ -2489,7 +2489,7 @@ if (isTv()) applyTvFocus(nodeListView)
             .putBoolean("chinaDirect", chinaDirect.isChecked)
             .putBoolean("streams", streams.isChecked)
             .putString("look", if (look.isChecked) "quic" else "none")
-            .putString("lookName", lookName.text.toString().trim().ifEmpty { "www.intel.com" })
+            .putString("lookName", lookName.text.toString().trim().ifEmpty { "www.fastly.com" })
             .apply()
         val prep = VpnService.prepare(this)
         if (prep != null) {

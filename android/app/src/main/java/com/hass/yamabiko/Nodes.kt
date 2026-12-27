@@ -5,9 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v26"
-const val APP_VERSION_NAME = "312.25-android26"
-const val CORE_VERSION = "312.25"
+const val APP_VERSION = "v27"
+const val APP_VERSION_NAME = "313.05-android27"
+const val CORE_VERSION = "313.05"
 
 data class Node(
     var name: String,
@@ -25,21 +25,24 @@ data class Node(
      *  v25 起默认 plain：导入/迁移无 look 字段按关处理，obfs 不被顺带关掉；
      *  已保存节点写明的 look 值原样保留。 */
     var look: String = "none",
-    /** look 借用的站点域名（连接配置 look-name / 链接 sni），默认 www.intel.com。 */
-    var lookName: String = "www.intel.com",
+    /** look 借用的站点域名（连接配置 look-name / 链接 sni），默认 www.fastly.com。 */
+    var lookName: String = "www.fastly.com",
     /** 上次延迟测试结果：毫秒，-1=未测，-2=超时；latencyKind=ICMP/TCP/超时。 */
     /** also 双地址（312 起）：逗号分隔的备用 IP[:端口]，如 IPv6 地址；
      *  主地址不通时核心走备用路。空=单地址。 */
     var also: String = "",
     var latencyMs: Long = -1,
-    var latencyKind: String = ""
+    var latencyKind: String = "",
+    /** hello 标记（313 上游链接参数）："browser"=服务端是 313+ 新版，
+     *  look 握手直接用浏览器式 hello；空=未知（旧链接/旧配置）。 */
+    var hello: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("name", name).put("server", server).put("port", port)
         .put("password", password).put("tunAddr", tunAddr).put("paths", paths)
         .put("fec", fec).put("obfs", obfs).put("chinaDirect", chinaDirect).put("streams", streams)
         .put("look", look).put("lookName", lookName).put("also", also)
-        .put("latencyMs", latencyMs).put("latencyKind", latencyKind)
+        .put("latencyMs", latencyMs).put("latencyKind", latencyKind).put("hello", hello)
 
     companion object {
         fun fromJson(o: JSONObject): Node {
@@ -49,7 +52,7 @@ data class Node(
             val look = if (o.optString("look", "").trim().lowercase() == "quic") "quic" else "none"
             val lookName = o.optString("lookName", "").trim()
                 .ifEmpty { o.optString("sni", "").trim() }
-                .ifEmpty { "www.intel.com" }
+                .ifEmpty { "www.fastly.com" }
             val obfs = if (look == "quic") false else o.optBoolean("obfs", false)
             return Node(
                 o.optString("name", "节点"), o.optString("server", ""),
@@ -60,7 +63,8 @@ data class Node(
                 o.optBoolean("streams", true),
                 look, lookName,
                 o.optString("also", ""),
-                o.optLong("latencyMs", -1), o.optString("latencyKind", ""))
+                o.optLong("latencyMs", -1), o.optString("latencyKind", ""),
+                o.optString("hello", "").trim().lowercase())
         }
     }
 }
@@ -109,5 +113,5 @@ fun saveNodes(prefs: SharedPreferences, nodes: List<Node>, current: Int) {
 }
 
 /** Node <-> tsubasa:// 分享链接的中间模型转换（延迟结果不进链接）。 */
-fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName, also)
-fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName, also)
+fun Node.toShare() = ShareNode(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName, also, hello)
+fun ShareNode.toNode() = Node(name, server, port, password, tunAddr, paths, fec, obfs, chinaDirect, streams, look, lookName, also, hello = hello)

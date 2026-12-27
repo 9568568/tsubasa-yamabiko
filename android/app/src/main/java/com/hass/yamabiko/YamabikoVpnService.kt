@@ -127,6 +127,11 @@ class YamabikoVpnService : VpnService() {
                 Log.w("yamabiko", "writePacket: $e")
             }
         }
+        // 313.05 新增：核心要求网卡改设置（mesh 选出口等）。本 App 单节点
+        // 配置不启用 mesh，记录日志即可，不重建网卡。
+        override fun changeSettings(settings: String) {
+            DiagLog.log("核心 changeSettings（未启用 mesh，忽略）: ${settings.take(200)}")
+        }
     }
 
     override fun onCreate() {

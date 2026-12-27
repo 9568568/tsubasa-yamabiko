@@ -6,7 +6,7 @@ import java.util.Base64
  * tsubasa:// 分享链接 / 订阅文本编解码，与上游 yamabiko 的
  * internal/subscribe.ParseURI / Node.URI 格式一致：
  *
- *   tsubasa://PASSWORD@host:port?look=quic&sni=www.intel.com#节点名
+ *   tsubasa://PASSWORD@host:port?look=quic&sni=www.fastly.com#节点名
  *
  * 上游参数：transport(udp/tcp/faketcp/faketcp-auto，缺省 udp)、
  * obfs(tls/none，缺省关)、sni、look(quic/tls，须配 sni，与 obfs 互斥)、
@@ -14,6 +14,8 @@ import java.util.Base64
  * look=tls/未知值、look 缺 sni、sni 单独出现、look 与 obfs=tls 同现、
  * 带 via 的链接导入时判失败跳过，不静默降级连错（与上游口径一致）。
  * 无 look 的旧链接按 v25 口径默认 plain（look 关），obfs 按写明的值保留。
+ * hello=browser（313 上游参数）表示服务端是新版、look 握手用浏览器式
+ * hello：look=quic 导出恒带 hello=browser，解析识别并保存往返。
  *
  * 安卓端特有字段用扩展参数携带（上游解析器忽略未知参数，链接仍可被
  * 桌面端导入）：paths、fec(1/0)、chinaDirect(1/0)、tun(tun-addr)、streams(1/0，缺省开)、
@@ -40,10 +42,12 @@ data class ShareNode(
     var streams: Boolean = true,
     /** look 伪装："none"（默认，plain）/ "quic"，与 obfs 互斥。 */
     var look: String = "none",
-    /** look 域名（链接 sni），默认 www.intel.com。 */
-    var lookName: String = "www.intel.com",
+    /** look 域名（链接 sni），默认 www.fastly.com。 */
+    var lookName: String = "www.fastly.com",
     /** also 双地址（312 上游参数）：逗号分隔 IP[:端口]，空=无。 */
-    var also: String = ""
+    var also: String = "",
+    /** hello 标记（313 上游参数）："browser"=服务端新版，空=未知。 */
+    var hello: String = ""
 )
 
 object ShareLink {
@@ -98,10 +102,14 @@ object ShareLink {
         if (n.look != "quic" && n.obfs) q.add("obfs=tls")
         if (n.look == "quic") {
             q.add("look=quic")
-            q.add("sni=" + pctEncode(n.lookName.trim().ifEmpty { "www.intel.com" }))
+            q.add("sni=" + pctEncode(n.lookName.trim().ifEmpty { "www.fastly.com" }))
+            // 313：look 导出恒带 hello=browser（服务端新版标记）；
+            // 已保存的其它 hello 值原样保留。
+            q.add("hello=" + pctEncode(n.hello.trim().lowercase().ifEmpty { "browser" }))
         } else {
+            if (n.hello.isNotBlank()) q.add("hello=" + pctEncode(n.hello.trim().lowercase()))
             q.add("nolook=1")
-            q.add("lookName=" + pctEncode(n.lookName.trim().ifEmpty { "www.intel.com" }))
+            q.add("lookName=" + pctEncode(n.lookName.trim().ifEmpty { "www.fastly.com" }))
         }
         q.add("paths=" + pctEncode(n.paths))
         q.add("fec=" + if (n.fec) "1" else "0")
@@ -185,10 +193,10 @@ object ShareLink {
             sni.isNotEmpty() -> return null
             params["nolook"]?.trim()?.lowercase() in setOf("1", "true", "yes", "on") -> {
                 look = "none"
-                lookName = params["lookname"]?.trim()?.ifEmpty { "www.intel.com" } ?: "www.intel.com"
+                lookName = params["lookname"]?.trim()?.ifEmpty { "www.fastly.com" } ?: "www.fastly.com"
                 obfs = obfsParam
             }
-            else -> { look = "none"; lookName = "www.intel.com"; obfs = obfsParam }
+            else -> { look = "none"; lookName = "www.fastly.com"; obfs = obfsParam }
         }
         fun boolParam(vararg keys: String, default: Boolean): Boolean {
             for (k in keys) params[k]?.let {
@@ -214,7 +222,8 @@ object ShareLink {
             streams = boolParam("streams", default = true),
             look = look,
             lookName = lookName,
-            also = params["also"]?.trim().orEmpty()
+            also = params["also"]?.trim().orEmpty(),
+            hello = params["hello"]?.trim()?.lowercase().orEmpty()
         )
     }
 

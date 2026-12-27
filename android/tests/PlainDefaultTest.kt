@@ -33,5 +33,23 @@ fun main() {
         ShareNode("n", "192.0.2.7", "55355", "pw", "10.9.0.2/24", "4", true, false, true).look == "none")
     checkP("Node default plain",
         Node("n", "192.0.2.7", "55355", "pw", "10.9.0.2/24", "4", true, false, true).look == "none")
+    // v27/313.05：look 默认域名换 www.fastly.com（新默认；已存 intel 节点原样保留）
+    checkP("defaultNode lookName fastly", defaultNode("n").lookName == "www.fastly.com")
+    checkP("ShareNode default lookName fastly",
+        ShareNode("n", "192.0.2.7", "55355", "pw", "10.9.0.2/24", "4", true, false, true).lookName == "www.fastly.com")
+    checkP("Node default lookName fastly",
+        Node("n", "192.0.2.7", "55355", "pw", "10.9.0.2/24", "4", true, false, true).lookName == "www.fastly.com")
+    checkP("no-look link default lookName fastly", plain.lookName == "www.fastly.com")
+    val savedIntel = ShareLink.parse("tsubasa://pw@192.0.2.7:55355?look=quic&sni=www.intel.com#x")
+    checkP("saved intel sni kept as-is", savedIntel?.lookName == "www.intel.com")
+    // hello=browser：look 导出恒带，解析识别保存、往返不丢；plain 不带
+    val quicLink = ShareLink.encode(quic)
+    checkP("quic export has hello=browser", quicLink.contains("hello=browser"))
+    checkP("hello roundtrip", ShareLink.parse(quicLink)?.hello == "browser")
+    val helloIn = ShareLink.parse("tsubasa://pw@192.0.2.7:55355?look=quic&sni=www.fastly.com&hello=browser#x")
+    checkP("hello parse", helloIn?.hello == "browser" && helloIn.look == "quic")
+    checkP("hello re-export kept", ShareLink.encode(helloIn!!).contains("hello=browser"))
+    checkP("plain export no hello", !ShareLink.encode(plain).contains("hello="))
+    checkP("no hello param -> empty", plain.hello == "")
     println("ALL PASS")
 }

@@ -16,4 +16,4 @@ fun defaultNode(name: String) = Node(
     name = name, server = "", port = "55355", password = "",
     tunAddr = "10.9.0.2/24", paths = "4",
     fec = true, obfs = false, chinaDirect = true,
-    streams = true, look = "none", lookName = "www.intel.com", also = "")
+    streams = true, look = "none", lookName = "www.fastly.com", also = "")

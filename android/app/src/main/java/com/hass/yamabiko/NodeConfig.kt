@@ -15,7 +15,8 @@ fun buildNodeConfig(n: Node, tv: Boolean): String {
         val q = mutableListOf("also=" + ShareLink.pctEncode(alsoVal))
         if (n.look == "quic") {
             q.add("look=quic")
-            q.add("sni=" + ShareLink.pctEncode(n.lookName.trim().ifEmpty { "www.intel.com" }))
+            q.add("sni=" + ShareLink.pctEncode(n.lookName.trim().ifEmpty { "www.fastly.com" }))
+            q.add("hello=" + ShareLink.pctEncode(n.hello.trim().lowercase().ifEmpty { "browser" }))
         }
         val link = "tsubasa://" + ShareLink.pctEncode(n.password) + "@" +
             hostPart + ":" + n.port.trim() + "?" + q.joinToString("&") +
@@ -36,7 +37,7 @@ fun buildNodeConfig(n: Node, tv: Boolean): String {
     if (tv) sb.append("tun-mtu = 1280\n")
     // look/look-name 是顶层键，必须在任何 [section] 之前。
     // look=quic 写两行且 [obfs] 恒关（互斥）；look 关时不写 look、保留 look-name。
-    val lookDomain = esc(n.lookName.trim().ifEmpty { "www.intel.com" })
+    val lookDomain = esc(n.lookName.trim().ifEmpty { "www.fastly.com" })
     if (n.look == "quic") sb.append("look = \"quic\"\n")
     sb.append("look-name = \"").append(lookDomain).append("\"\n")
     // 电视 FEC 强制普通 enabled（自适应冗余，见 tv-v8 说明）。
