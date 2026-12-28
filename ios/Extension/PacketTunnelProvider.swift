@@ -543,7 +543,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         return (picked?.isEmpty == false) ? picked : nil
     }
 
-    private static func primaryPhysicalInterfaceName(from path: NWPath) -> String? {
+    private static func primaryPhysicalInterfaceName(from path: Network.NWPath) -> String? {
         let candidates = path.availableInterfaces.filter { $0.type != .other && $0.type != .loopback }
         // Prefer wiredEthernet / wifi / cellular in NWPath's system-ranked order.
         if let first = candidates.first(where: { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }) {
