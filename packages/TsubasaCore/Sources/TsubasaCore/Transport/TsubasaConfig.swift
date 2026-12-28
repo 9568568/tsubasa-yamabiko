@@ -341,7 +341,13 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
     }
 
     public static func parse(_ raw: String) throws -> ParsedTsubasaURI {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var peerLabel = ""
+        if !s.lowercased().hasPrefix("tsubasa://"),
+           let range = s.range(of: "tsubasa://", options: .caseInsensitive) {
+            peerLabel = String(s[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            s = String(s[range.lowerBound...])
+        }
         guard s.lowercased().hasPrefix("tsubasa://"),
               let comps = URLComponents(string: s),
               let rawHost = comps.host, !rawHost.isEmpty,
@@ -362,10 +368,13 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
         if let user = comps.user {
             password = comps.password.map { "\(user):\($0)" } ?? user
         }
+        let fragName = (comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
         var out = ParsedTsubasaURI(
-            name: (comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? bareHost,
+            name: fragName ?? (peerLabel.isEmpty ? bareHost : peerLabel),
             server: server,
-            password: password
+            password: password,
+            obfsEnabled: false,
+            obfsPrefix: ""
         )
         var sawLook = false
         var sawTransport = false
@@ -424,12 +433,23 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
             case "hop":
                 out.portHop = (v.lowercased() == "none" || v.lowercased() == "off") ? "" : v
             case "tun", "ip":
-                if !v.isEmpty { out.tunAddr = v }
+                if !v.isEmpty {
+                    let parts = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    if let v4 = parts.first(where: { !$0.contains(":") }) {
+                        out.tunAddr = v4
+                    } else if let first = parts.first {
+                        out.tunAddr = first
+                    }
+                }
             case "also":
                 let extras = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 if !extras.isEmpty { out.also = extras }
             case "paths":
                 if let p = Int(v), p >= 1, p <= TsubasaCrypto.maxPaths { out.paths = p }
+            case "via":
+                if !v.isEmpty {
+                    throw TsubasaEngineError.invalidConfig("relay chain via= is not supported")
+                }
             default:
                 break
             }

@@ -74,6 +74,7 @@ fun NodesScreen(
     onProbeNodes: () -> Unit = {},
     onSelectNode: (String) -> Unit,
     onUpsertNode: (NodeConfig) -> Unit,
+    onImportNodes: (List<NodeConfig>) -> Unit = { list -> list.forEach(onUpsertNode) },
     onDeleteNode: (String) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -168,8 +169,8 @@ fun NodesScreen(
     if (showImportDialog) {
         ImportUriDialog(
             onDismiss = { showImportDialog = false },
-            onImported = { node ->
-                onUpsertNode(node)
+            onImported = { nodes ->
+                onImportNodes(nodes)
                 showImportDialog = false
             }
         )
@@ -270,8 +271,8 @@ private fun NodeCard(
                 MiniTag("${node.paths}路")
                 if (node.also.isNotEmpty()) MiniTag("+${node.also.size}备用")
                 if (node.portHop.isNotBlank()) MiniTag("跳港 ${node.portHop}")
-                if (node.isMimicMode && node.effectiveCoverDomain.isNotBlank()) {
-                    MiniTag(node.effectiveCoverDomain)
+                if (node.isMimicMode) {
+                    MiniTag(node.effectiveCoverDomain.ifEmpty { "自动选站" })
                 } else if (node.tcpSNI.isNotBlank()) {
                     MiniTag("TLS")
                 }
@@ -334,7 +335,7 @@ private fun MiniTag(text: String) {
 @Composable
 private fun ImportUriDialog(
     onDismiss: () -> Unit,
-    onImported: (NodeConfig) -> Unit
+    onImported: (List<NodeConfig>) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     var raw by remember { mutableStateOf("") }
@@ -343,21 +344,21 @@ private fun ImportUriDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("导入 tsubasa:// 节点") },
+        title = { Text("导入 tsubasa:// 节点 / 订阅") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = raw,
                     onValueChange = { raw = it; err = null },
-                    label = { Text("tsubasa:// 链接或 主机:端口") },
+                    label = { Text("tsubasa:// 链接、多行列表、Base64 订阅或 主机:端口") },
                     singleLine = false,
-                    maxLines = 3,
+                    maxLines = 6,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = customName,
                     onValueChange = { customName = it },
-                    label = { Text("自定义名称（可选）") },
+                    label = { Text("自定义名称（单节点时生效，可选）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -374,7 +375,7 @@ private fun ImportUriDialog(
         confirmButton = {
             Button(onClick = {
                 try {
-                    onImported(NodeConfig.parseImport(raw, customName))
+                    onImported(NodeConfig.parseImportBatch(raw, customName))
                 } catch (e: Exception) {
                     err = e.message ?: "链接格式无效"
                 }
@@ -513,11 +514,11 @@ private fun NodeEditorDialog(
                     onValueChange = { coverOrSni = it; err = null },
                     label = {
                         Text(
-                            if (isMimic) "伪装域名 / Cover Domain (SNI，必填)"
+                            if (isMimic) "伪装域名 / Cover Domain (SNI，留空自动从 16 站池选择)"
                             else "TCP/TLS 回落 SNI（可选）"
                         )
                     },
-                    placeholder = { Text("www.cloudflare.com") },
+                    placeholder = { Text(if (isMimic) "留空自动选站（推荐）" else "www.cloudflare.com") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -577,10 +578,6 @@ private fun NodeEditorDialog(
                     return@Button
                 }
                 val trimmedCover = coverOrSni.trim()
-                if (isMimic && trimmedCover.isEmpty()) {
-                    err = "启用浏览器拟态必须填写伪装域名（如 www.cloudflare.com）"
-                    return@Button
-                }
                 val p = (paths.toIntOrNull() ?: 4).coerceIn(1, 8)
                 val parsedAlso = alsoRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                 onSave(

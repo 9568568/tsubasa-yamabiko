@@ -2,10 +2,10 @@
 
 use crate::crypto::{
     TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_ANY_CUT,
-    CAP_DATAGRAM_PACKET, CAP_PQ, CAP_PROBED, CAP_TWO_KEYS, CAP_WAITS,
+    CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_TWO_KEYS, CAP_WAITS,
 };
 use crate::link::{jittered_duration, LinkEvent, TsubasaLink};
-use crate::mimic::{MimicError, MimicTlsStream};
+use crate::mimic::{ordered_site_names, MimicError, MimicTlsStream};
 use crate::transport::{ServerEndpoint, TsubasaEngineError};
 use crate::wire::{DropWindow, SizingParams, SizingPolicy};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -132,19 +132,24 @@ impl TCPTLSStream {
     ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
         if !look.trim().is_empty() {
             let eff_name = if !look_name.trim().is_empty() {
-                look_name.trim()
+                look_name.trim().to_string()
+            } else if !sni.trim().is_empty() {
+                sni.trim().to_string()
             } else {
-                sni.trim()
+                let server_key = if endpoint.host.contains(':') {
+                    format!("[{}]:{}", endpoint.host, endpoint.port)
+                } else {
+                    format!("{}:{}", endpoint.host, endpoint.port)
+                };
+                ordered_site_names("", psk, &server_key)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "www.mozilla.org".to_string())
             };
-            if eff_name.is_empty() {
-                return Err(TsubasaEngineError::InvalidConfig(
-                    "TLS 拟态模式需要配置伪装域名 (sni / look_name)".into(),
-                ));
-            }
             return Self::dial_look_tls(
                 endpoint,
                 psk,
-                eff_name,
+                &eff_name,
                 one_key,
                 rt,
                 on_message,
@@ -228,7 +233,8 @@ impl TCPTLSStream {
             | CAP_WAITS
             | CAP_DATAGRAM_PACKET
             | CAP_ANY_CUT
-            | CAP_PROBED;
+            | CAP_PROBED
+            | CAP_ELSEWHERE;
         let hs_start = Instant::now();
         let (mimic_io, session) = tokio::time::timeout(
             Self::HS_TIMEOUT,
@@ -330,7 +336,8 @@ impl TCPTLSStream {
             | CAP_WAITS
             | CAP_DATAGRAM_PACKET
             | CAP_ANY_CUT
-            | CAP_PROBED;
+            | CAP_PROBED
+            | CAP_ELSEWHERE;
         let initiator = TsubasaInitiator::new(psk, caps)
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
         let hello = initiator

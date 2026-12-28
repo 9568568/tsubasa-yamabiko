@@ -98,7 +98,10 @@ data class ServerEndpoint(val host: String, val port: Int) {
             if (s.contains('[') || s.contains(']')) return null
             // Bare IPv6 address (contains multiple colons) or bare IPv4/hostname (no colon)
             val colonCount = s.count { it == ':' }
-            if (colonCount == 0 || colonCount >= 2) {
+            if (colonCount == 0) {
+                return ServerEndpoint(s, defaultPort)
+            }
+            if (colonCount >= 2 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
                 return ServerEndpoint(s, defaultPort)
             }
             return null

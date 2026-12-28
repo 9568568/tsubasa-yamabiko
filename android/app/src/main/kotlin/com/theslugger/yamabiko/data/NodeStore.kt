@@ -150,6 +150,19 @@ class NodeStore(context: Context) {
         }
     }
 
+    fun upsertNodes(nodes: List<NodeConfig>, selectFirstAsActive: Boolean = true) {
+        if (nodes.isEmpty()) return
+        update { cfg ->
+            val list = cfg.nodes.toMutableList()
+            for (node in nodes) {
+                val idx = list.indexOfFirst { it.id == node.id }
+                if (idx >= 0) list[idx] = node else list.add(node)
+            }
+            val newActive = if (selectFirstAsActive || cfg.activeID.isEmpty()) nodes.first().id else cfg.activeID
+            cfg.copy(nodes = list, activeID = newActive)
+        }
+    }
+
     fun deleteNode(id: String) {
         update { cfg ->
             val list = cfg.nodes.filterNot { it.id == id }

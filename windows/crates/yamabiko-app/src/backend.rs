@@ -709,16 +709,24 @@ impl Backend {
         }
     }
 
-    pub fn import_node(&self, raw: &str, custom_name: &str) -> Result<NodeConfig, String> {
-        let node = NodeConfig::parse_import(raw, custom_name)?;
+    pub fn import_nodes(&self, raw: &str, custom_name: &str) -> Result<Vec<NodeConfig>, String> {
+        let nodes = NodeConfig::parse_import_batch(raw, custom_name)?;
+        let count = nodes.len();
+        let first_name = nodes.first().map(|n| n.name.clone()).unwrap_or_default();
         {
             let mut st = self.state.lock();
-            st.config.active_id = node.id.clone();
-            st.config.nodes.push(node.clone());
+            if let Some(first) = nodes.first() {
+                st.config.active_id = first.id.clone();
+            }
+            st.config.nodes.extend(nodes.iter().cloned());
         }
         self.save_config();
-        self.show_toast(format!("已导入「{}」", node.name));
-        Ok(node)
+        if count == 1 {
+            self.show_toast(format!("已导入「{first_name}」"));
+        } else {
+            self.show_toast(format!("已批量导入 {count} 个节点"));
+        }
+        Ok(nodes)
     }
 
     pub fn save_node(&self, mut node: NodeConfig) -> Result<(), String> {
@@ -750,15 +758,14 @@ impl Backend {
             if node.look != "quic" && node.look != "tls" {
                 return Err(format!("不支持的浏览器拟态类型：{}", node.look));
             }
-            if node.look_name.is_empty() {
+            if node.look_name.is_empty() && !node.tcp_sni.is_empty() {
                 node.look_name = node.tcp_sni.clone();
-            } else if node.tcp_sni.is_empty() {
+            } else if node.tcp_sni.is_empty() && !node.look_name.is_empty() {
                 node.tcp_sni = node.look_name.clone();
             }
-            if node.look_name.is_empty() {
-                return Err("浏览器拟态模式需要填写伪装覆盖域名（如 www.cloudflare.com）".into());
-            }
+            // v313.33: empty look_name/tcp_sni is allowed (auto-selects from 16-site SNI pool).
             node.obfs_enabled = false;
+            node.obfs_prefix.clear();
         }
         parse_port_range(&node.port_hop).map_err(|e| e.to_string())?;
         if node.name.is_empty() {

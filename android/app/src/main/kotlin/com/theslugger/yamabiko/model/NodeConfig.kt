@@ -6,7 +6,9 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
+import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -115,10 +117,8 @@ data class NodeConfig(
                 }
             } else {
                 if (obfsEnabled) {
-                    val p = obfsPrefix.trim().lowercase()
-                    if (p.isNotEmpty()) params.add("obfs=$p")
-                } else {
-                    params.add("obfs=off")
+                    val p = obfsPrefix.trim().lowercase().ifEmpty { "tls" }
+                    params.add("obfs=$p")
                 }
                 val sni = tcpSNI.trim()
                 if (sni.isNotEmpty()) params.add("sni=${URLEncoder.encode(sni, "UTF-8")}")
@@ -130,8 +130,6 @@ data class NodeConfig(
             val hop = portHop.trim()
             if (hop.isNotEmpty()) {
                 params.add("hop=${URLEncoder.encode(hop, "UTF-8")}")
-            } else {
-                params.add("hop=off")
             }
             val ft = fakeTCPPort.trim()
             if (ft.isNotEmpty()) params.add("faketcp=${URLEncoder.encode(ft, "UTF-8")}")
@@ -156,7 +154,9 @@ data class NodeConfig(
         val effTun = if (rawTun.isEmpty()) {
             deviceTunAddr.ifEmpty { "10.9.0.42/24" }
         } else {
-            resolveSubnetTunAddr(rawTun, fallbackDeviceTun = deviceTunAddr)
+            extractIPv4TunAddr(rawTun, fallbackDeviceTun = deviceTunAddr).ifEmpty {
+                deviceTunAddr.ifEmpty { "10.9.0.42/24" }
+            }
         }
         val effLook = look.trim().lowercase()
         val effLookName = effectiveCoverDomain
@@ -202,7 +202,29 @@ data class NodeConfig(
     }
 
     companion object {
-        fun emptyTemplate(): NodeConfig = NodeConfig(id = "node-${System.currentTimeMillis()}-${Random.nextInt(1000, 9999)}")
+        const val MAX_SUBSCRIPTION_NODES = 4096
+        private val idSeq = AtomicLong(0L)
+
+        fun emptyTemplate(): NodeConfig = NodeConfig(
+            id = "node-${System.currentTimeMillis()}-${idSeq.incrementAndGet()}-${Random.nextInt(1000, 9999)}"
+        )
+
+        /**
+         * Extracts the IPv4 CIDR from a single or comma-separated dual-stack `ip=`/`tun=` parameter
+         * (e.g. `10.9.0.2/24,fd09::2/64` -> `10.9.0.2/24`), resolving masked network prefixes like
+         * `10.9.0.0/24` via [resolveSubnetTunAddr]. Returns `""` for IPv6-only values.
+         */
+        fun extractIPv4TunAddr(raw: String, fallbackDeviceTun: String = ""): String {
+            for (part in raw.split(',')) {
+                val token = part.trim()
+                if (token.isEmpty() || token.contains(':')) continue
+                val ipPart = token.substringBefore('/').trim()
+                if (parseIPv4HostOrder(ipPart) != null) {
+                    return resolveSubnetTunAddr(token, fallbackDeviceTun)
+                }
+            }
+            return ""
+        }
 
         /**
          * Matches upstream `yamabiko/internal/yamabiko/init.go:firstTunAddr`:
@@ -278,10 +300,24 @@ data class NodeConfig(
             return String(out.toByteArray(), Charsets.UTF_8)
         }
 
+        /**
+         * Parses a single `tsubasa://` URI (including `tsubasa-tun -link -peers` `<peerName>  tsubasa://...` lines)
+         * or a `host:port` / `name=host:port` shorthand.
+         */
         fun parseImport(raw: String, customName: String = ""): NodeConfig {
-            val s = raw.trim()
-            if (s.isEmpty()) throw IllegalArgumentException("请输入 tsubasa:// 节点链接或 主机:端口")
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) throw IllegalArgumentException("请输入 tsubasa:// 节点链接或 主机:端口")
             val n = emptyTemplate()
+
+            var peerPrefixName = ""
+            var s = trimmed
+            if (!s.lowercase().startsWith("tsubasa://")) {
+                val idx = s.indexOf("tsubasa://", ignoreCase = true)
+                if (idx > 0 && s[idx - 1].isWhitespace()) {
+                    peerPrefixName = s.substring(0, idx).trim()
+                    s = s.substring(idx).trim()
+                }
+            }
 
             if (s.lowercase().startsWith("tsubasa://")) {
                 val afterScheme = s.substring("tsubasa://".length)
@@ -303,7 +339,8 @@ data class NodeConfig(
                     ?: throw IllegalArgumentException("无效的 tsubasa:// 链接，请检查主机与端口")
                 val serverStr = if (ep.host.contains(":")) "[${ep.host}]:${ep.port}" else "${ep.host}:${ep.port}"
 
-                var obfsEnabled = true
+                // Official upstream subscribe.go semantics: omitted obfs= without look= means bare (obfsEnabled=false).
+                var obfsEnabled = false
                 var obfsPrefix = ""
                 var look = ""
                 var lookName = ""
@@ -313,7 +350,6 @@ data class NodeConfig(
                 var sni = ""
                 var hop: String? = null
                 var tunAddr = ""
-                var sawIpParam = false
                 var fakeTCPPort = ""
                 var paths = 4
                 val alsoList = ArrayList<String>()
@@ -332,7 +368,7 @@ data class NodeConfig(
                                     obfsEnabled = false
                                     obfsPrefix = ""
                                 } else if (ov.isNotEmpty()) {
-                                    // Note: obfs=none / obfs=plain selects ObfsMode.PLAIN (random stream without prefix).
+                                    // Keep existing obfs=tls|quic|dtls|none|plain behavior intact.
                                     obfsEnabled = true
                                     obfsPrefix = ov
                                 }
@@ -341,12 +377,16 @@ data class NodeConfig(
                                 "quic", "tls" -> {
                                     look = lv
                                     obfsEnabled = false
+                                    obfsPrefix = ""
                                 }
                                 "", "none", "off" -> look = ""
                                 else -> throw IllegalArgumentException("不支持的 look 模式: $v（仅支持 quic 或 tls）")
                             }
                             "look_name", "lookname" -> if (v.isNotEmpty()) lookName = v
                             "hello" -> if (v.equals("browser", ignoreCase = true)) hello = "browser"
+                            "via" -> if (v.isNotEmpty()) {
+                                throw IllegalArgumentException("暂不支持多跳中继链参数 via=")
+                            }
                             "pq" -> when (v.lowercase()) {
                                 "0", "false", "off", "no" -> pqEnabled = false
                                 "1", "true", "on", "yes" -> pqEnabled = true
@@ -354,16 +394,18 @@ data class NodeConfig(
                             "transport" -> if (v.isNotEmpty()) transport = v.lowercase()
                             "sni" -> if (v.isNotEmpty()) sni = v
                             "hop" -> hop = if (v.equals("none", true) || v.equals("off", true)) "" else v
-                            "tun" -> if (v.isNotEmpty()) tunAddr = resolveSubnetTunAddr(v)
-                            "ip" -> if (v.isNotEmpty()) {
-                                tunAddr = resolveSubnetTunAddr(v)
-                                sawIpParam = true
+                            "tun", "ip" -> if (v.isNotEmpty()) {
+                                tunAddr = extractIPv4TunAddr(v)
                             }
                             "also" -> if (v.isNotEmpty()) {
                                 for (part in v.split(',')) {
-                                    val trimmed = part.trim()
-                                    if (trimmed.isNotEmpty() && !alsoList.contains(trimmed)) {
-                                        alsoList.add(trimmed)
+                                    val item = part.trim()
+                                    if (item.isEmpty()) continue
+                                    if (ServerEndpoint.parseWithDefaultPort(item, ep.port) == null) {
+                                        throw IllegalArgumentException("无效的备用地址参数 also=")
+                                    }
+                                    if (!alsoList.contains(item)) {
+                                        alsoList.add(item)
                                     }
                                 }
                             }
@@ -373,20 +415,21 @@ data class NodeConfig(
                     }
                 }
 
+                // v313.33: look=quic and look=tls do NOT require sni=; empty lookName activates the 16-site SNI pool.
                 val resolvedLookName = lookName.ifEmpty { sni }
-                if (look.isNotEmpty() && resolvedLookName.isEmpty()) {
-                    throw IllegalArgumentException("启用 look=$look 必须指定伪装域名 sni=")
-                }
                 if (look.isNotEmpty()) {
                     obfsEnabled = false
+                    obfsPrefix = ""
                     pqEnabled = true
                 }
-                val finalHop = hop ?: if (look.isNotEmpty() || sawIpParam) "" else "15000-15999"
+                // Never inject a default hop range when hop= is omitted in any tsubasa:// URI.
+                val finalHop = hop ?: ""
 
                 val prefName = customName.trim()
                 val finalName = when {
                     prefName.isNotEmpty() -> prefName
                     fragName.isNotEmpty() -> fragName
+                    peerPrefixName.isNotEmpty() -> peerPrefixName
                     else -> ep.host
                 }
                 return n.copy(
@@ -395,7 +438,7 @@ data class NodeConfig(
                     password = pw,
                     tunAddr = tunAddr,
                     transport = transport,
-                    tcpSNI = sni.ifEmpty { if (look.isNotEmpty()) resolvedLookName else "" },
+                    tcpSNI = if (look.isNotEmpty()) resolvedLookName else sni,
                     tcpInsecure = false,
                     portHop = finalHop,
                     paths = paths,
@@ -425,6 +468,70 @@ data class NodeConfig(
                 throw IllegalArgumentException("格式错误：需要包含 主机:端口")
             }
             return n.copy(name = nameStr, server = serverStr)
+        }
+
+        /**
+         * Parses a single URI, multi-line `tsubasa://` list (including `tsubasa-tun -link -peers`
+         * lines and skipping blank/comment/non-tsubasa lines), OR a Base64-encoded subscription
+         * (Std / RawStd / URL / RawURL, matching upstream `subscribe.ParseSubscription`).
+         */
+        fun parseImportBatch(raw: String, customName: String = ""): List<NodeConfig> {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) throw IllegalArgumentException("请输入 tsubasa:// 节点链接或 主机:端口")
+
+            val text = tryDecodeBase64Subscription(trimmed) ?: trimmed
+            val lines = text.split('\n', '\r')
+            val tsubasaLines = ArrayList<String>()
+            for (line in lines) {
+                val l = line.trim()
+                if (l.isEmpty() || l.startsWith("#") || l.startsWith("//")) continue
+                val idx = l.indexOf("tsubasa://", ignoreCase = true)
+                if (idx == 0 || (idx > 0 && l[idx - 1].isWhitespace())) {
+                    tsubasaLines.add(l)
+                }
+            }
+
+            if (tsubasaLines.isEmpty()) {
+                // Single-line host:port or name=host:port shorthand fallback
+                val nonEmpty = lines.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+                if (nonEmpty.size == 1) {
+                    return listOf(parseImport(nonEmpty[0], customName))
+                }
+                throw IllegalArgumentException("未找到有效的 tsubasa:// 节点链接")
+            }
+            if (tsubasaLines.size > MAX_SUBSCRIPTION_NODES) {
+                throw IllegalArgumentException("订阅节点数量超过上限 ($MAX_SUBSCRIPTION_NODES)")
+            }
+
+            val singleCustom = if (tsubasaLines.size == 1) customName else ""
+            return tsubasaLines.map { line -> parseImport(line, singleCustom) }
+        }
+
+        private fun tryDecodeBase64Subscription(text: String): String? {
+            if (text.contains("tsubasa://", ignoreCase = true)) return null
+            val compact = buildString(text.length) {
+                for (ch in text) {
+                    if (!ch.isWhitespace()) append(ch)
+                }
+            }
+            if (compact.length < 12) return null
+            val padded = when (compact.length % 4) {
+                2 -> "$compact=="
+                3 -> "$compact="
+                else -> compact
+            }
+            val decoders = listOf(Base64.getDecoder(), Base64.getUrlDecoder())
+            for (dec in decoders) {
+                for (candidate in listOf(compact, padded)) {
+                    try {
+                        val decoded = String(dec.decode(candidate), Charsets.UTF_8)
+                        if (decoded.contains("tsubasa://", ignoreCase = true)) {
+                            return decoded
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+            return null
         }
     }
 }

@@ -942,9 +942,11 @@ public final class PathEstimator: @unchecked Sendable {
             v.knee = r.knee
             v.resume = r.cr.outcome
             v.keepNs = r.keepNs()
-            v.outKnown = st.owd.minVal().1
+            let (minOwd, owdKnown) = st.owd.minVal()
+            v.outKnown = owdKnown
             v.atNs = st.lastAtNs
             v.outNs = st.lastOutNs
+            v.outLeastNs = minOwd
             v.passes = st.lengths.passes
             v.drops = st.lengths.drops
             return v
@@ -986,7 +988,7 @@ public final class PathEstimator: @unchecked Sendable {
             }
             r.crCheck(now: now, waiting: waiting)
             let curBw = r.bandwidth
-            if (curBw > 0 && inflight &+ UInt64(waiting) < UInt64(max(0, r.bdp())))
+            if (curBw > 0 && inflight &+ UInt64(waiting) < UInt64(max(0, r.bdp() + r.unheard())))
                 || (curBw == 0 && waiting < r.mss && Int(inflight) < r.cwnd())
             {
                 st.limitedUntil = max(st.limitedUntil, st.last.bytes &+ inflight &+ UInt64(waiting) &+ 1)

@@ -36,7 +36,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.4.1-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.0-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -2221,8 +2221,9 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(TsubasaCrypto.capDatagramPacket, 1 << 19)
         XCTAssertEqual(TsubasaCrypto.capAnyCut, 1 << 20)
         XCTAssertEqual(TsubasaCrypto.capProbed, 1 << 21)
-        XCTAssertEqual(TsubasaCrypto.allCapabilities, 0x003D_9199)
-        XCTAssertEqual(TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong, 0x003F_9199)
+        XCTAssertEqual(TsubasaCrypto.capElsewhere, 1 << 22)
+        XCTAssertEqual(TsubasaCrypto.allCapabilities, 0x007D_9199)
+        XCTAssertEqual(TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong, 0x007F_9199)
 
         // Go vector #1: pieces.go RepairSeed & fillCoeffsMixed
         XCTAssertEqual(FECEncoder.repairSeed(gen: 0, r: 0), 0x0000_0000)

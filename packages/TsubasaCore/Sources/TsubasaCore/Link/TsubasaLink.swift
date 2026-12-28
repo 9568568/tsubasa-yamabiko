@@ -307,6 +307,7 @@ public final class TsubasaLink: @unchecked Sendable {
         var dataAt: ContinuousClock.Instant?
         var toldAt: ContinuousClock.Instant?
         var toldPkts: UInt64 = 0
+        var toldBytes: UInt64 = 0
         var pkts: UInt64 = 0
         var bytes: UInt64 = 0
         var came0: UInt64 = 0
@@ -1790,10 +1791,14 @@ public final class TsubasaLink: @unchecked Sendable {
                 st.paths[idx].bytes &+= UInt64(wire.count)
 
                 // TypeNone (0x00) NEVER triggers periodic FieldReports (avoids idle ping-pong!).
+                // v313.33 (PROTOCOL.md §5.3): where < 3200 bytes arrived since last report, defer
+                // until at least 250ms have passed even if peer requested a shorter interval.
                 let periodicDue: Bool
                 if everyNs > 0 && hasParsed && !isTypeNone {
                     if let lastTold = st.paths[idx].toldAt {
-                        periodicDue = durationNanos(now - lastTold) >= everyNs
+                        let sinceBytes = st.paths[idx].bytes &- st.paths[idx].toldBytes
+                        let minIntervalNs = sinceBytes < 3200 ? max(everyNs, 250_000_000) : everyNs
+                        periodicDue = durationNanos(now - lastTold) >= minIntervalNs
                     } else {
                         periodicDue = true
                     }

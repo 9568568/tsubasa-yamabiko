@@ -13,8 +13,8 @@ android {
         applicationId = "com.theslugger.yamabiko"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 39)
-        versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "3.4.1"
+        versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 40)
+        versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "3.5.0"
 
         vectorDrawables {
             useSupportLibrary = true

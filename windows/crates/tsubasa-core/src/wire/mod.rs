@@ -237,7 +237,7 @@ pub struct ParsedFrame {
 }
 
 impl ParsedFrame {
-    fn new(frame_type: FrameType) -> Self {
+    pub fn new(frame_type: FrameType) -> Self {
         Self {
             frame_type,
             short: false,

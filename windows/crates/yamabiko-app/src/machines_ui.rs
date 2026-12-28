@@ -188,7 +188,7 @@ impl YamabikoRoot {
                             .text_size(px(16.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text_primary)
-                            .child("Tsubasa Mesh 私有组网 (v313.05)"),
+                            .child("Tsubasa Mesh 私有组网 (v313.33)"),
                     )
                     .child(
                         div()

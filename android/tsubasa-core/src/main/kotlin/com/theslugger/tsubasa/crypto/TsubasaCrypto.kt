@@ -63,10 +63,12 @@ object TsubasaCrypto {
     const val CAP_DATAGRAM_PACKET: Long = 1L shl 19
     const val CAP_ANY_CUT: Long = 1L shl 20
     const val CAP_PROBED: Long = 1L shl 21
+    const val CAP_ELSEWHERE: Long = 1L shl 22
 
     const val CAPABILITIES: Long =
         CAP_PQ or CAP_STREAM or CAP_DATAGRAM or CAP_310 or CAP_BACK or CAP_312 or
-            CAP_TWO_KEYS or CAP_WAITS or CAP_DATAGRAM_PACKET or CAP_ANY_CUT or CAP_PROBED
+            CAP_TWO_KEYS or CAP_WAITS or CAP_DATAGRAM_PACKET or CAP_ANY_CUT or
+            CAP_PROBED or CAP_ELSEWHERE
 
     internal const val PUB_SIZE = 32
     internal const val NONCE_SIZE = 12
@@ -95,6 +97,7 @@ object TsubasaCrypto {
     internal const val FIELD_PATH: Byte = 3
     internal const val FIELD_HERE: Byte = 4
     internal const val FIELD_PIECE: Byte = 5
+    internal const val FIELD_SPARE: Byte = 6
 
     /**
      * Reconstructs the 56-bit packet number closest to `next` whose low 24 bits are `low`
@@ -264,6 +267,7 @@ object TsubasaCrypto {
         val pathJoin: PathJoin?,
         val here: Int?,
         val piece: ByteArray?,
+        val sparePorts: IntArray,
         val ok: Boolean
     )
 
@@ -273,11 +277,12 @@ object TsubasaCrypto {
         var pathJoin: PathJoin? = null
         var here: Int? = null
         var piece: ByteArray? = null
+        var sparePorts = IntArray(0)
         var idx = start
         while (end - idx >= 2 && buf[idx] != FIELD_END) {
             val t = buf[idx]
             val l = buf[idx + 1].toInt() and 0xFF
-            if (idx + 2 + l > end) return ParsedFields(ByteArray(0), 0L, null, null, null, false)
+            if (idx + 2 + l > end) return ParsedFields(ByteArray(0), 0L, null, null, null, IntArray(0), false)
             val vStart = idx + 2
             when (t) {
                 FIELD_VERSIONS -> {
@@ -312,10 +317,19 @@ object TsubasaCrypto {
                         piece = buf.copyOfRange(vStart, vStart + l)
                     }
                 }
+                FIELD_SPARE -> {
+                    val count = l / 2
+                    if (count > 0) {
+                        sparePorts = IntArray(count) { i ->
+                            ((buf[vStart + 2 * i].toInt() and 0xFF) shl 8) or
+                                (buf[vStart + 2 * i + 1].toInt() and 0xFF)
+                        }
+                    }
+                }
             }
             idx = vStart + l
         }
-        return ParsedFields(versions, caps, pathJoin, here, piece, true)
+        return ParsedFields(versions, caps, pathJoin, here, piece, sparePorts, true)
     }
 
     fun isInit(pkt: ByteArray): Boolean =
@@ -423,8 +437,11 @@ class TsubasaSession internal constructor(
     val isInitiator: Boolean,
     val version: Int,
     val caps: Long,
-    val peerCaps: Long = caps
+    val peerCaps: Long = caps,
+    sparePortsInit: IntArray = IntArray(0)
 ) {
+    /** Spare UDP ports announced by the responder in `FIELD_SPARE` (`CapElsewhere`, v313.33). */
+    val sparePorts: IntArray = sparePortsInit.copyOf()
     private class PhaseKeys(val sendKey: SecretKeySpec, val recvKey: SecretKeySpec)
 
     private val lock = ReentrantLock()
@@ -474,7 +491,8 @@ class TsubasaSession internal constructor(
             peer: Long,
             shared: ByteArray,
             kemKey: ByteArray,
-            kemCipher: ByteArray
+            kemCipher: ByteArray,
+            sparePorts: IntArray = IntArray(0)
         ): TsubasaSession {
             val effMine = mine or TsubasaCrypto.CAP_PQ
             val effPeer = peer or TsubasaCrypto.CAP_PQ
@@ -487,7 +505,8 @@ class TsubasaSession internal constructor(
                 isInitiator = initiator,
                 version = version,
                 caps = effMine and effPeer,
-                peerCaps = effPeer
+                peerCaps = effPeer,
+                sparePortsInit = sparePorts
             )
             val transcript = TsubasaCrypto.concat(
                 TsubasaCrypto.HYBRID_LABEL.toByteArray(Charsets.UTF_8),
@@ -1029,7 +1048,8 @@ class HybridInitiator(
                 peer = parsed.caps,
                 shared = shared,
                 kemKey = ekBytes,
-                kemCipher = reply.kemCipher
+                kemCipher = reply.kemCipher,
+                sparePorts = parsed.sparePorts
             )
         } finally {
             dh.fill(0)
@@ -1049,7 +1069,8 @@ class TsubasaResponder(
     private val caps: Long = TsubasaCrypto.CAPABILITIES,
     private val minVer: Int = TsubasaCrypto.MIN_PROTOCOL_VERSION.toInt() and 0xFF,
     private val maxVer: Int = TsubasaCrypto.PROTOCOL_VERSION.toInt() and 0xFF,
-    var hereCheck: ((Long) -> Boolean)? = null
+    var hereCheck: ((Long) -> Boolean)? = null,
+    var sparePortsProvider: (() -> IntArray)? = null
 ) {
     private class BeganPieceState(
         val from: String,
@@ -1328,6 +1349,14 @@ class TsubasaResponder(
         val dh = X25519.sharedSecret(privS, init.x25519)
         val (shared, ct) = ek.encapsulate()
         val sid = TsubasaCrypto.randSessionID()
+        val spareForClient: IntArray = if (parsed.pathJoin == null &&
+            sparePortsProvider != null &&
+            (parsed.caps and TsubasaCrypto.CAP_ELSEWHERE) != 0L
+        ) {
+            sparePortsProvider!!.invoke()
+        } else {
+            IntArray(0)
+        }
         val sess = TsubasaSession.hybridSession(
             psk = psk,
             dh = dh,
@@ -1340,7 +1369,8 @@ class TsubasaResponder(
             peer = parsed.caps,
             shared = shared,
             kemKey = init.kemKey,
-            kemCipher = ct
+            kemCipher = ct,
+            sparePorts = spareForClient
         )
         dh.fill(0)
         shared.fill(0)
@@ -1349,7 +1379,11 @@ class TsubasaResponder(
                 if (hereCheck!!.invoke(pj.sid)) 1 else 0
             } else null
         }
-        val reply = buildHybridReply(init.x25519, ephS, ct, nowUnix, sid, byteArrayOf(version.toByte()), replyLen, hereVal)
+        val reply = buildHybridReply(
+            init.x25519, ephS, ct, nowUnix, sid, byteArrayOf(version.toByte()), replyLen,
+            hereVal = hereVal,
+            sparePorts = if (hereVal == null) spareForClient else IntArray(0)
+        )
         return AcceptHybridResult(reply, sess, parsed.pathJoin)
     }
 
@@ -1452,7 +1486,8 @@ class TsubasaResponder(
         sid: Long,
         versions: ByteArray,
         replyLen: Int,
-        hereVal: Int? = null
+        hereVal: Int? = null,
+        sparePorts: IntArray = IntArray(0)
     ): HybridReply {
         val nonce = TsubasaCrypto.randomBytes(TsubasaCrypto.NONCE_SIZE)
         val pt = ByteArray(replyLen - TsubasaCrypto.TAG_SIZE)
@@ -1464,12 +1499,23 @@ class TsubasaResponder(
         pt[10] = (sid ushr 8).toByte()
         pt[11] = sid.toByte()
         TsubasaCrypto.putFields(pt, 12, versions, caps)
+        val at = 12 + 2 + versions.size + 2 + 8
         if (hereVal != null) {
-            val at = 12 + 2 + versions.size + 2 + 8
             if (at + 3 <= pt.size) {
                 pt[at] = TsubasaCrypto.FIELD_HERE
                 pt[at + 1] = 1
                 pt[at + 2] = hereVal.toByte()
+            }
+        } else if (sparePorts.isNotEmpty() && sparePorts.size <= 127) {
+            val need = 2 + 2 * sparePorts.size
+            if (at + need <= pt.size) {
+                pt[at] = TsubasaCrypto.FIELD_SPARE
+                pt[at + 1] = (2 * sparePorts.size).toByte()
+                for (i in sparePorts.indices) {
+                    val p = sparePorts[i] and 0xFFFF
+                    pt[at + 2 + 2 * i] = (p ushr 8).toByte()
+                    pt[at + 3 + 2 * i] = p.toByte()
+                }
             }
         }
 

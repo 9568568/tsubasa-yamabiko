@@ -10,6 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.0] - 2026-12-28
+
+### Full Upstream `v313.33` Parity Across Server & All 4 Native Clients (Swift, Kotlin, Rust)
+- **Server (`313.33-yamabiko`)**: Upgraded vendored `third_party/tsubasa` and `scripts/install-node.sh` to upstream `AFK-in-RL/tsubasa v313.33` (`58b7241`), bringing `CapElsewhere` (bit 22) spare-port escape + per-flow look site mirroring, 8 MB stranger memory cap (down from 1.1 GB), upload/download ACK queue separation, PR #60/#61 stream CPU optimizations, and security fixes for `CVE-2021-3773`, `CVE-2024-3661` (TunnelVision), `CVE-2019-14899`, and TCP `-control` privilege reduction, while preserving simultaneous TCP `:15300` `StreamTLS` (`look=tls` + `TCP/TLS` + HTTPS masquerade) and triple-stack `-faketcp-listen`.
+- **`CapElsewhere` + 16-Site Automatic Blocked-SNI Rotation**: Added `CapElsewhere` (`1 << 22`, `allCapabilities = 0x007D_9199`, `+CapAlong = 0x007F_9199`), hybrid reply `fieldSpare` (`tag = 6`) spare-port parsing, and upstream's exact 16-site HMAC-SHA256 deterministic site chooser (`SiteChooser` / `relay/sites.go`) across Swift, Kotlin, and Rust — allowing `look=quic` and `look=tls` with empty `sni=` and rotating away from cut-off cover domains automatically.
+- **Simultaneous Upload/Download ACK Separation & Stream CPU Optimizations**: Ported `PROTOCOL.md` §5.3 `<3200 B / 250 ms` link report pacing, BBR `back`/`unheard` return-path queue separation (`cwnd() = out() + unheard()`), stream `reportsQueue()` + pure-ACK `spoken` pacing, and PR #60/#61 O(1) FIFO `forgotten` stream expiry across Swift, Kotlin, and Rust.
+
+### Full Official Upstream `AFK-in-RL/tsubasa` Link & Subscription Import Compatibility
+- **SNI-less `v313.33` Links & Exact `subscribe.go` Defaults**: All 4 clients now accept official `look=quic` / `look=tls` links without `sni=`, never inject legacy `15000-15999` port-hopping when `hop=` is omitted, respect omitted `obfs=` as disabled obfuscation, persist `hello=browser` across all 4 stacks, split dual-stack `ip=v4,v6` cleanly, support bare IPv6 in `also=`, strip `-link -peers` `<name>  tsubasa://...` prefixes, clearly reject unsupported `via=` relay chains, and support **multi-line and Base64 subscription batch import** directly in the import dialog.
+
+### Consolidated 3-Mode Server Deployment Script (`scripts/install-node.sh` / `yamabiko-node`)
+- **One Script, Three Seamless Modes**: Unified server management into `scripts/install-node.sh` (auto-installing `yamabiko-node` to `/usr/local/bin/yamabiko-node`):
+  1. **Default Full-Featured One-Click (`curl ... | sudo bash` or `--yes`)**: Enables UDP `:15300` + port-hop `15000-15999` + TCP `:15300` auto-detect + **Fake-TCP auto** (`:443` if free, else `:15301`) + `-look-site www.fastly.com:443` + `-firewall` out of the box.
+  2. **Interactive Chinese Management Menu (`sudo yamabiko-node` / `--menu`)**: 9-item TUI menu for full install, 2-second Fake-TCP toggle (`--apply`), SNI/look switching, port/cert management, Mesh setup, status, 3-format links (universal / Fake-TCP / official upstream `v313.33`), 0.2s live reload upgrade, and full uninstall.
+  3. **AI Agent / Automation Headless CLI (`--yes`, `--apply`, `--json`, `--no-faketcp`)**: Zero prompts, ~2s config-only `--apply` without Go recompilation, and pure structured JSON on `stdout` (`--json`, redirecting build/setup logs to `stderr`).
+
+---
+
 ## [3.4.1] - 2026-12-27
 
 ### Fixed

@@ -45,6 +45,10 @@ internal class PathSet {
 
         const val REPORT_EVERY_NANOS = 250_000_000L
         const val DEAD_CHANCE = 1e-6
+        const val DOUBT_CHANCE = 1e-2
+        const val DOUBT_LEAST = 2
+        const val DOUBT_AFTER_NANOS = 300_000_000L
+        const val HELLO_SAMPLES = 2.0
         const val LOSS_IN_MOST = 0.75
 
         const val PROBE_BUSY_NANOS = 100_000_000L
@@ -69,10 +73,12 @@ internal class PathSet {
             return maxOf(ceil(ln(DEAD_CHANCE) / ln(minOf(miss, LOSS_IN_MOST))).toInt(), 1)
         }
 
-        internal fun questionsToDeath(out: Way, back: Way): Int {
+        internal fun questions(out: Way, back: Way, chance: Double): Int {
             val miss = 1.0 - (1.0 - out.loss()) * (1.0 - back.loss())
-            return maxOf(ceil(ln(DEAD_CHANCE) / ln(minOf(miss, LOSS_IN_MOST))).toInt(), 1)
+            return maxOf(ceil(ln(chance) / ln(minOf(miss, LOSS_IN_MOST))).toInt(), 1)
         }
+
+        internal fun questionsToDeath(out: Way, back: Way): Int = questions(out, back, DEAD_CHANCE)
 
         internal fun lessLoss(la: Double, na: Double, lb: Double, nb: Double): Boolean =
             lb - la > LOSS_MARGIN_ABS / 2.0 + 2.0 * sqrt(la * (1.0 - la) / na + lb * (1.0 - lb) / nb)
@@ -157,6 +163,7 @@ internal class PathSet {
         var asks = 0L
         var askedAtNanos = 0L
         var need = 0
+        var doubt = 0
         var waitNanos = 0L
         var dead = false
         var relayed = false
@@ -181,6 +188,8 @@ internal class PathSet {
     internal val carry = AtomicInteger(0)
     private val judgeOn = AtomicInteger(0)
     private val heard = Array(TsubasaCrypto.MAX_PATHS) { AtomicBoolean(false) }
+    internal val arrivedAtNanos = AtomicLong(0L)
+    internal val asOne = AtomicBoolean(false)
     internal val timedPaths = AtomicInteger(0)
     internal val everyNanos = AtomicLong(0L)
     private var lastEvalNanos: Long = 0L
@@ -423,10 +432,17 @@ internal class PathSet {
         deadLocked(path, nowNanos)
     }
 
-    fun recordAsked(path: Int, need: Int, waitNanos: Long, nowNanos: Long) = lock.withLock {
+    fun recordAsked(
+        path: Int,
+        need: Int,
+        doubt: Int = need,
+        waitNanos: Long,
+        nowNanos: Long
+    ) = lock.withLock {
         val s = send[path]
         if (s.asked == 0) {
             s.need = need
+            s.doubt = doubt
             s.waitNanos = waitNanos
         } else if (lossless) {
             s.waitNanos = minOf(2L * s.waitNanos, waitMostNanos)
@@ -434,6 +450,45 @@ internal class PathSet {
         s.asked += 1
         s.asks += 1L
         s.askedAtNanos = nowNanos
+    }
+
+    fun noteArrivedAt(sentNanos: Long) {
+        if (sentNanos <= 0L) return
+        while (true) {
+            val cur = arrivedAtNanos.get()
+            if (cur != 0L && sentNanos <= cur) return
+            if (arrivedAtNanos.compareAndSet(cur, sentNanos)) return
+        }
+    }
+
+    fun setAsOne() {
+        asOne.set(true)
+    }
+
+    fun unheard(nowNanos: Long = System.nanoTime()): Long? = lock.withLock {
+        unheardLocked(nowNanos) { s -> minOf(if (s.doubt > 0) s.doubt else s.need, s.need) }
+    }
+
+    private fun unheardLocked(nowNanos: Long, enough: (PathSend) -> Int): Long? {
+        val arrived = arrivedAtNanos.get()
+        var since: Long? = null
+        for (i in send.indices) {
+            val s = send[i]
+            val at = s.unackedSinceNanos.get()
+            var asked = s.asked
+            if (asked > 0 && (nowNanos - s.askedAtNanos) < s.waitNanos) {
+                asked -= 1
+            }
+            if (!s.open || at == 0L || (arrived != 0L && at <= arrived) ||
+                asked < maxOf(enough(s), DOUBT_LEAST) || (nowNanos - at) < DOUBT_AFTER_NANOS
+            ) {
+                continue
+            }
+            if (since == null || at < since) {
+                since = at
+            }
+        }
+        return since
     }
 
     fun clearAskedOnUntimedReport(path: Int) = lock.withLock {
@@ -461,6 +516,9 @@ internal class PathSet {
     }
 
     fun isSilent(nowNanos: Long = System.nanoTime()): Boolean = lock.withLock {
+        if (asOne.get()) {
+            return@withLock unheardLocked(nowNanos) { s -> s.need } != null
+        }
         var anyOpen = false
         for (i in send.indices) {
             if (!send[i].open) continue

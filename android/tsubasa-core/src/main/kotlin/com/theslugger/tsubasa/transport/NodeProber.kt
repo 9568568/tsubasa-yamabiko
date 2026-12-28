@@ -114,11 +114,10 @@ object NodeProber {
             val serverKey = "${ep.host}:${ep.port}"
 
             if (look == "quic") {
-                if (lookName.isEmpty()) {
-                    return NodeProbeResult(NodeProbeStatus.UNREACHABLE, detail = "缺少 SNI")
-                }
+                val canonicalServer = Sites.formatAddrPort(addr, ep.port)
+                val effectiveSite = lookName.ifEmpty { Sites.default.names("", psk, canonicalServer, 0).first() }
                 val oneKey = HelloCache.shouldUseOneKey(serverKey, hello)
-                val (hs, flight) = MimicClientHandshake.start(psk, lookName, oneKey = oneKey)
+                val (hs, flight) = MimicClientHandshake.start(psk, effectiveSite, oneKey = oneKey)
                 try {
                     val startNanos = System.nanoTime()
                     for (d in flight) sock.send(DatagramPacket(d, d.size))

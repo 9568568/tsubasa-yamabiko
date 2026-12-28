@@ -42,7 +42,10 @@ enum class FrameType(val code: Byte) {
     }
 }
 
-class FrameException(message: String) : Exception(message)
+open class FrameException(message: String) : Exception(message)
+
+class UnknownFrameTypeException(val typeCode: Int) :
+    FrameException("frame: unknown type 0x%02x".format(typeCode and 0xFF))
 
 data class ProbeSpec(val size: Int, val count: Int)
 data class NackEntry(val gen: Long, val have: Int, val tryNum: Int)
@@ -529,7 +532,7 @@ object FrameCodec {
         val count = plain.size
         if (count < 1) throw FrameException("frame: truncated")
         val ft = FrameType.fromCode(plain[0])
-            ?: throw FrameException("frame: unknown type 0x%02x".format(plain[0].toInt() and 0xFF))
+            ?: throw UnknownFrameTypeException(plain[0].toInt() and 0xFF)
 
         return when (ft) {
             FrameType.NONE -> ParsedFrame(FrameType.NONE)

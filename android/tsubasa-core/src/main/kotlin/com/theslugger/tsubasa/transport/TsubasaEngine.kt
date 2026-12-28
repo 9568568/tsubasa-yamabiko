@@ -59,10 +59,11 @@ import kotlin.random.Random
 class TsubasaEngine(
     logSink: ((String) -> Unit)? = null,
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
-    private val tcpProtector: ((Socket) -> Boolean)? = null
+    private val tcpProtector: ((Socket) -> Boolean)? = null,
+    private val sites: Sites = Sites.default
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.4.1-kotlin"
+        const val ENGINE_VERSION = "3.5.0-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
         private const val STREAM_IDLE_SECONDS = 120.0
         private const val STREAM_IDLE_WAITS_SECONDS = 24.0 * 3600.0 // 24h under CapWaits (bit 18)
@@ -151,6 +152,16 @@ class TsubasaEngine(
     private var pathGeneration = 0L
     private var announcedHARQLinkID = -1L
 
+    // v313.33 CapElsewhere 16-site rotation & spare-port failover state
+    private var canonicalServer: String = ""
+    private var activePort: Int = 0
+    private var activeTargetAddrPort: String = ""
+    private var activeSite: String = ""
+    private var sparePorts: List<Int> = emptyList()
+    private var spareTurn: Int = 0
+    private var dialNth: Int = 0
+    private var failedLookHellos: Int = 0
+
     private var bytesUp = 0L
     private var bytesDown = 0L
 
@@ -183,9 +194,6 @@ class TsubasaEngine(
         val effectiveLookName = cfg.lookName.trim().ifEmpty { cfg.tcpSNI.trim() }
         if (lookMode.isNotEmpty() && lookMode != "quic" && lookMode != "tls") {
             throw TsubasaEngineException("不支持的拟态模式: $lookMode")
-        }
-        if (lookMode.isNotEmpty() && effectiveLookName.isEmpty()) {
-            throw TsubasaEngineException("启用浏览器拟态 (-look $lookMode) 需要配置伪装域名 (SNI / look_name)")
         }
         val hr = ConfigParsers.parsePortRange(cfg.portHop)
         val rawHopInterval = cfg.portHopInterval.trim()
@@ -274,12 +282,24 @@ class TsubasaEngine(
             lastPathsDesc = ""
             streamLate = 0L
             streamAnswers = 0L
+            canonicalServer = ""
+            activePort = ep.port
+            activeTargetAddrPort = ""
+            activeSite = ""
+            sparePorts = emptyList()
+            spareTurn = 0
+            dialNth = 0
+            failedLookHellos = 0
         }
 
         if (lookMode == "tls" && mode == "udp") {
             throw TsubasaEngineException("look=tls 仅适用于 TCP 流传输；UDP 请使用 look=quic")
         }
-        val disguiseDesc = if (lookMode.isNotEmpty()) "look=$lookMode($effectiveLookName)" else "obfs=${if (cfg.obfsEnabled) cfg.obfsPrefix.ifEmpty { "auto" } else "off"}"
+        val disguiseDesc = if (lookMode.isNotEmpty()) {
+            "look=$lookMode(${effectiveLookName.ifEmpty { "auto-16" }})"
+        } else {
+            "obfs=${if (cfg.obfsEnabled) cfg.obfsPrefix.ifEmpty { "auto" } else "off"}"
+        }
         logger.log("--- connecting ${cfg.server} (transport=$mode $disguiseDesc pq=${cfg.pqEnabled} hop=${cfg.portHop} paths=${cfg.paths} mtu=${cfg.tunMTU} engine=$ENGINE_VERSION wire=v2) ---")
 
         try {
@@ -408,6 +428,21 @@ class TsubasaEngine(
             if (!running || stopping) return@withLock false
             link?.hasCapability(TsubasaCrypto.CAP_PROBED) == true
         }
+
+    /** Reports whether the active session negotiated `CapElsewhere` SNI/spare-port rotation (bit 22). */
+    val capElsewhereNegotiated: Boolean
+        get() = stateLock.withLock {
+            if (!running || stopping) return@withLock false
+            link?.hasCapability(TsubasaCrypto.CAP_ELSEWHERE) == true
+        }
+
+    /** Returns the active cover SNI selected for `-look quic` / `-look tls`, or `""` when not looking. */
+    val activeCoverSite: String
+        get() = stateLock.withLock { activeSite }
+
+    /** Returns learned spare UDP ports (`FIELD_SPARE` / `FieldPorts`) for the active server. */
+    val learnedSparePorts: List<Int>
+        get() = stateLock.withLock { sparePorts.toList() }
 
     /** Forces all `CapBack` flows into retired/resting state immediately (for testing 0-RTT resume). */
     internal fun endFlowsForTest(): Boolean {
@@ -932,7 +967,9 @@ class TsubasaEngine(
         hi: Double,
         timeoutSec: Double,
         sched: ScheduledExecutorService,
-        cancelCheck: (() -> Boolean)? = null
+        cancelCheck: (() -> Boolean)? = null,
+        besidePort: Int? = null,
+        onRaceResolved: ((Boolean) -> Unit)? = null
     ) {
         val effectiveCancel: () -> Boolean = cancelCheck ?: { isStopped() }
         val (savedWin, savedMaxWire, prevLink, extras) = stateLock.withLock {
@@ -940,39 +977,98 @@ class TsubasaEngine(
             val mw = if (haveCalib) calibMaxWire else cfg.maxWire
             Quad(win, mw, link, extraEndpoints)
         }
+        val (curNth, curFailed, curPreferredPort) = stateLock.withLock {
+            val pref = if (cfg.look.equals("quic", ignoreCase = true) && activePort in 1..65535 && activePort != ep.port) {
+                activePort
+            } else {
+                null
+            }
+            Triple(dialNth, failedLookHellos, pref)
+        }
         val effectiveLookName = cfg.lookName.trim().ifEmpty { cfg.tcpSNI.trim() }
 
-        val res = UDPMultiPath.dialAndHandshake(
-            endpoint = ep,
-            psk = key,
-            paths = cfg.paths,
-            shaper = wireShaper,
-            look = cfg.look,
-            lookName = effectiveLookName,
-            hello = cfg.hello,
-            pqEnabled = cfg.pqEnabled,
-            fecEnabled = cfg.fecEnabled,
-            allowCapBack = true,
-            flowOverMs = flowOverMsOverride,
-            extraEndpoints = extras,
-            hopRange = hr,
-            hopIntervalSeconds = hi,
-            timeoutSeconds = timeoutSec,
-            isCancelled = effectiveCancel,
-            protector = udpProtector,
-            scheduler = sched,
-            logger = logger,
-            makeLink = { sess, rttNanos, activeShaper ->
-                TsubasaLink(sess, savedWin, savedMaxWire, SizingPolicy.AUTO).apply {
-                    setHandshakeRTT(rttNanos)
-                    if (activeShaper != null) enableObfs(activeShaper.overhead)
+        val res = try {
+            UDPMultiPath.dialAndHandshake(
+                endpoint = ep,
+                psk = key,
+                paths = cfg.paths,
+                shaper = wireShaper,
+                look = cfg.look,
+                lookName = effectiveLookName,
+                hello = cfg.hello,
+                pqEnabled = cfg.pqEnabled,
+                fecEnabled = cfg.fecEnabled,
+                allowCapBack = true,
+                flowOverMs = flowOverMsOverride,
+                extraEndpoints = extras,
+                hopRange = hr,
+                hopIntervalSeconds = hi,
+                timeoutSeconds = timeoutSec,
+                isCancelled = effectiveCancel,
+                protector = udpProtector,
+                scheduler = sched,
+                logger = logger,
+                makeLink = { sess, rttNanos, activeShaper ->
+                    TsubasaLink(sess, savedWin, savedMaxWire, SizingPolicy.AUTO).apply {
+                        setHandshakeRTT(rttNanos)
+                        if (activeShaper != null) enableObfs(activeShaper.overhead)
+                    }
+                },
+                onDatagram = { wire -> handleInboundDatagram(wire, isStream = false) },
+                onSessionGone = { goneLink -> handleSessionGone(goneLink) },
+                sites = sites,
+                dialNth = curNth,
+                unansweredLookHellos = curFailed,
+                preferredPort = curPreferredPort,
+                besidePort = besidePort,
+                onRaceResolved = onRaceResolved
+            )
+        } catch (e: Exception) {
+            if (cfg.look.equals("quic", ignoreCase = true) && findUnsupportedVersion(e) == null) {
+                stateLock.withLock {
+                    failedLookHellos += 1
+                    dialNth += 1
+                    if (sparePorts.isNotEmpty()) {
+                        val all = listOf(ep.port) + sparePorts
+                        activePort = all[Math.floorMod(dialNth, all.size)]
+                    }
                 }
-            },
-            onDatagram = { wire -> handleInboundDatagram(wire, isStream = false) },
-            onSessionGone = { goneLink -> handleSessionGone(goneLink) }
-        )
+            }
+            throw e
+        }
+
+        if (cfg.look.equals("quic", ignoreCase = true)) {
+            if (effectiveLookName.isNotEmpty() && res.activeSite != effectiveLookName && curFailed >= Sites.SITE_TRIES) {
+                sites.refuse(effectiveLookName)
+                logger.log("look: nothing arrived behind $effectiveLookName -> refused for 24h, now using ${res.activeSite}")
+            }
+            val learnedSpare = res.session.sparePorts.filter { it in 1..65535 && it != ep.port }.distinct()
+            val cachedPorts = if (learnedSpare.isEmpty() && res.canonicalServer.isNotEmpty()) {
+                sites.ports(res.canonicalServer).filter { it in 1..65535 && it != ep.port }
+            } else {
+                learnedSpare
+            }
+            stateLock.withLock {
+                failedLookHellos = 0
+                canonicalServer = res.canonicalServer
+                activePort = res.activePort
+                activeTargetAddrPort = res.activeTargetAddrPort
+                activeSite = res.activeSite
+                if (cachedPorts.isNotEmpty()) {
+                    sparePorts = cachedPorts
+                    val keep = (listOf(res.activePort, ep.port) + cachedPorts).distinct().toIntArray()
+                    sites.keepPorts(res.canonicalServer, keep)
+                }
+            }
+            if (res.usedSparePort) {
+                logger.log("look: switched to spare port :${res.activePort} (site=${res.activeSite})")
+            }
+        }
 
         val lk = res.link
+        if (cfg.look.equals("quic", ignoreCase = true)) {
+            lk.asOne()
+        }
         val activeShaper = res.activeShaper
         if (cfg.fecEnabled) {
             lk.enableFEC(cfg.fecGen, cfg.fecMin)
@@ -1084,12 +1180,14 @@ class TsubasaEngine(
         val cAlong = if (lk.usesAlong) "on" else "off"
         val cWaits = if (lk.hasCapability(TsubasaCrypto.CAP_WAITS)) "on" else "off"
         val cProbed = if (lk.hasCapability(TsubasaCrypto.CAP_PROBED)) "on" else "off"
+        val cElsewhere = if (lk.hasCapability(TsubasaCrypto.CAP_ELSEWHERE)) "on" else "off"
         val disguiseLabel = if (cfg.look.isNotBlank()) {
-            "look=${cfg.look}(ov=${activeShaper?.overhead ?: 0}B)"
+            val siteTag = if (res.activeSite.isNotEmpty()) ",site=${res.activeSite}" else ""
+            "look=${cfg.look}(ov=${activeShaper?.overhead ?: 0}B$siteTag)"
         } else {
             "obfs=${if (wireShaper != null) "${cfg.obfsPrefix.ifEmpty { "auto" }}(ov=${activeShaper?.overhead ?: 0}B)" else "off"}"
         }
-        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack capAlong=$cAlong capWaits=$cWaits capProbed=$cProbed maxWire=$savedMaxWire streams=$streamDesc")
+        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack capAlong=$cAlong capWaits=$cWaits capProbed=$cProbed capElsewhere=$cElsewhere maxWire=$savedMaxWire streams=$streamDesc")
         lk.encodeShapeCfg(savedWin, savedMaxWire)?.let { res.wire.send(it) }
         if (cfg.fecEnabled && cfg.fecHARQ && !lk.usesAlong) {
             val initFecCfg = if (prevLink != null) {
@@ -1154,7 +1252,8 @@ class TsubasaEngine(
                 val immediate = ageNanos >= TCPTLSStream.RECONNECT_IMMEDIATE_THRESHOLD_NANOS
                 logger.log("TCP/TLS disconnected ($reason, age=${ageNanos / 1_000_000L}ms, immediate=$immediate)")
                 triggerReconnect(reason, preferStream = false, settleMs = if (immediate) 0L else 200L)
-            }
+            },
+            sites = sites
         )
         streamHolder.set(res.stream)
 
@@ -1196,7 +1295,7 @@ class TsubasaEngine(
         res.stream.startPulse(lk, TCPTLSStream.STREAM_BEAT_MS)
         res.stream.signalPulse()
         val pqDesc = if (lk.secured) "mlkem768" else "off"
-        val modeLabel = if (cfg.look.isNotBlank()) "look=${cfg.look}($effectiveLookName)" else "sni=${cfg.tcpSNI.ifEmpty { "none" }}"
+        val modeLabel = if (cfg.look.isNotBlank()) "look=${cfg.look}(${effectiveLookName.ifEmpty { "auto-16" }})" else "sni=${cfg.tcpSNI.ifEmpty { "none" }}"
         logger.log("TCP/TLS connected v${res.session.version} session=${lk.id} $modeLabel pq=$pqDesc")
     }
 
@@ -1344,7 +1443,23 @@ class TsubasaEngine(
                 is LinkEvent.Reply -> {
                     for (w in ev.wires) sendWire(w, tr)
                 }
-                is LinkEvent.Ports, is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place,
+                is LinkEvent.Ports -> {
+                    sawProgress = true
+                    val (_, newSpare) = Sites.splitPorts(ev.ports)
+                    if (newSpare.isNotEmpty()) {
+                        stateLock.withLock {
+                            val epPort = endpoint?.port ?: 0
+                            val merged = (sparePorts + newSpare.toList()).filter { it in 1..65535 && it != epPort }.distinct()
+                            if (merged.isNotEmpty()) {
+                                sparePorts = merged
+                                if (canonicalServer.isNotEmpty()) {
+                                    sites.keepPorts(canonicalServer, (listOf(activePort, epPort) + merged).distinct().toIntArray())
+                                }
+                            }
+                        }
+                    }
+                }
+                is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place,
                 is LinkEvent.MapData, is LinkEvent.Via, is LinkEvent.Have, is LinkEvent.From -> {
                     sawProgress = true
                 }
@@ -1756,15 +1871,52 @@ class TsubasaEngine(
         }
     }
 
+    private data class FailoverAction(
+        val reason: String,
+        val escalate: Boolean,
+        val besidePort: Int? = null,
+        val doubtSite: String = "",
+        val doubtAnswered: Boolean = false
+    )
+
     private fun onFailoverTick() {
         val now = System.nanoTime()
-        val action: Pair<String, Boolean>? = stateLock.withLock {
+        val action: FailoverAction? = stateLock.withLock {
             if (!running || reconnecting) return@withLock null
             val tr = transport as? ActiveTransport.Udp ?: return@withLock null
             val lk = link ?: return@withLock null
             val cfg = config ?: return@withLock null
+            val ep = endpoint ?: return@withLock null
             // Intentionally resting CapBack flows are not dead: next outbound traffic resumes 0-RTT!
             if (tr.wire.isResting()) return@withLock null
+
+            // v313.33 CapElsewhere fast blocked-SNI detection (`relay/relay.go:silent`):
+            // when unheard on a look=quic session that has spare ports, probe another port + SNI immediately.
+            val isLookQuic = cfg.look.equals("quic", ignoreCase = true)
+            val altPorts = if (isLookQuic) {
+                (listOf(ep.port) + sparePorts).filter { it in 1..65535 && it != activePort }.distinct()
+            } else {
+                emptyList()
+            }
+            val unheardSince = if (isLookQuic && altPorts.isNotEmpty()) lk.unheard(now) else null
+            if (unheardSince != null) {
+                val wallNow = System.currentTimeMillis()
+                val sinceWallMs = wallNow - maxOf(0L, (now - unheardSince) / 1_000_000L)
+                val arrivedNanos = lk.arrivedAtNanos()
+                val arrivedWallMs = if (arrivedNanos > 0L) {
+                    wallNow - maxOf(0L, (now - arrivedNanos) / 1_000_000L)
+                } else 0L
+                val (suspectedSite, wasAnswered) = sites.behind(activeTargetAddrPort, arrivedWallMs, sinceWallMs)
+                val nextSpare = altPorts[Math.floorMod(spareTurn, altPorts.size)]
+                spareTurn += 1
+                return@withLock FailoverAction(
+                    reason = "QUIC look unheard on :$activePort (probing :$nextSpare)",
+                    escalate = false,
+                    besidePort = nextSpare,
+                    doubtSite = suspectedSite,
+                    doubtAnswered = wasAnswered
+                )
+            }
 
             var reason: String? = null
             if (lk.isSilent(now)) {
@@ -1792,21 +1944,34 @@ class TsubasaEngine(
             consecutiveDeadUDPs = if ((now - lastHSNanos) * 1e-9 > 30.0) 1 else consecutiveDeadUDPs + 1
             allDeadSinceNanos = null
             val escalate = cfg.transport.equals("auto", ignoreCase = true) && consecutiveDeadUDPs >= 2
-            reason to escalate
+            FailoverAction(reason, escalate)
         }
 
         if (action != null) {
-            if (action.second) {
-                logger.log("${action.first} (repeat in auto mode) -> escalating to TCP/TLS")
-                triggerReconnect(action.first, preferStream = true)
+            if (action.escalate) {
+                logger.log("${action.reason} (repeat in auto mode) -> escalating to TCP/TLS")
+                triggerReconnect(action.reason, preferStream = true)
             } else {
-                logger.log("${action.first} -> make-before-break UDP reconnect")
-                triggerReconnect(action.first, preferStream = false)
+                logger.log("${action.reason} -> make-before-break UDP reconnect")
+                triggerReconnect(
+                    reason = action.reason,
+                    preferStream = false,
+                    besidePort = action.besidePort,
+                    doubtSite = action.doubtSite,
+                    doubtAnswered = action.doubtAnswered
+                )
             }
         }
     }
 
-    private fun triggerReconnect(reason: String, preferStream: Boolean, settleMs: Long = 0L) {
+    private fun triggerReconnect(
+        reason: String,
+        preferStream: Boolean,
+        settleMs: Long = 0L,
+        besidePort: Int? = null,
+        doubtSite: String = "",
+        doubtAnswered: Boolean = false
+    ) {
         val snap = stateLock.withLock {
             if (!running || stopping || reconnecting) return@withLock null
             val cfg = config ?: return@withLock null
@@ -1819,6 +1984,10 @@ class TsubasaEngine(
         } ?: return
 
         reconnectExec.execute {
+            if (doubtSite.isNotEmpty()) {
+                sites.doubts(doubtSite)
+            }
+            var doubtClearedAsync = false
             try {
                 if (settleMs > 0L) {
                     try { Thread.sleep(settleMs) } catch (_: InterruptedException) { return@execute }
@@ -1834,6 +2003,15 @@ class TsubasaEngine(
                 }
                 var tryStreamFirst = preferStream && mode == "auto"
                 var udpFails = 0
+                val onRaceDone: ((Boolean) -> Unit)? = if (doubtSite.isNotEmpty()) {
+                    { primaryFailedAfterSpareWin ->
+                        if (primaryFailedAfterSpareWin && (doubtAnswered || sites.again(doubtSite))) {
+                            sites.refuse(doubtSite)
+                            logger.log("look: nothing arrives behind hello for $doubtSite -> refused for 24h")
+                        }
+                        sites.doubts("")
+                    }
+                } else null
 
                 while (!isStopped()) {
                     val latestGen = stateLock.withLock {
@@ -1856,7 +2034,14 @@ class TsubasaEngine(
                     try {
                         when {
                             mode == "tcp" || lookMode == "tls" -> establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
-                            mode == "udp" -> establishUDP(snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
+                            mode == "udp" -> {
+                                establishUDP(
+                                    snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled,
+                                    besidePort = besidePort,
+                                    onRaceResolved = onRaceDone
+                                )
+                                if (besidePort != null && onRaceDone != null) doubtClearedAsync = true
+                            }
                             else -> {
                                 if (tryStreamFirst) {
                                     try {
@@ -1866,11 +2051,21 @@ class TsubasaEngine(
                                         if (findUnsupportedVersion(e) != null) throw e
                                         logger.log("reconnect: TCP/TLS escalation failed (${e.message}), retrying UDP")
                                         tryStreamFirst = false
-                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
+                                        establishUDP(
+                                            snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled,
+                                            besidePort = besidePort,
+                                            onRaceResolved = onRaceDone
+                                        )
+                                        if (besidePort != null && onRaceDone != null) doubtClearedAsync = true
                                     }
                                 } else {
                                     try {
-                                        establishUDP(snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled)
+                                        establishUDP(
+                                            snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled,
+                                            besidePort = besidePort,
+                                            onRaceResolved = onRaceDone
+                                        )
+                                        if (besidePort != null && onRaceDone != null) doubtClearedAsync = true
                                     } catch (e: Exception) {
                                         if (isStopped()) return@execute
                                         if (findUnsupportedVersion(e) != null) throw e
@@ -1914,6 +2109,9 @@ class TsubasaEngine(
                     }
                 }
             } finally {
+                if (doubtSite.isNotEmpty() && !doubtClearedAsync) {
+                    sites.doubts("")
+                }
                 stateLock.withLock {
                     reconnecting = false
                     pendingPathChange = false

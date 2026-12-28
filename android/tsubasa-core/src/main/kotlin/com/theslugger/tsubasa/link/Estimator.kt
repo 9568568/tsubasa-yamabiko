@@ -854,7 +854,7 @@ class PathEstimator(
         }
         r.crCheck(nowNanos, waiting)
         val bw = r.bandwidth
-        if ((bw > 0.0 && inflight + waiting.toLong() < r.bdp().toLong()) ||
+        if ((bw > 0.0 && inflight + waiting.toLong() < (r.bdp() + r.unheard()).toLong()) ||
             (bw == 0.0 && waiting < r.mss && inflight.toInt() < r.cwnd())
         ) {
             limitedUntil = maxOf(limitedUntil, lastBytes + inflight + waiting.toLong() + 1L)

@@ -183,7 +183,7 @@ final class MacAppState {
         loadConfigWithLegacyMigration()
         loadPrefs()
         loadCachedRules()
-        let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.05")
+        let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.33")
         fallbackMesh.loadAndStart()
         self.localMeshManager = fallbackMesh
         self.meshStatus = fallbackMesh.statusSnapshot()
@@ -1015,11 +1015,17 @@ final class MacAppState {
     // MARK: - Nodes & Preferences
 
     func importNode(input: String, customName: String = "") throws {
-        let node = try NodeConfig.parseImport(input, customName: customName)
-        config.nodes.append(node)
-        config.activeID = node.id
+        let imported = try NodeConfig.parseImportBatch(input, customName: customName)
+        config.nodes.append(contentsOf: imported)
+        if let last = imported.last {
+            config.activeID = last.id
+        }
         saveConfig()
-        showToast("已导入「\(node.name)」")
+        if imported.count == 1, let only = imported.first {
+            showToast("已导入「\(only.name)」")
+        } else {
+            showToast("已批量导入 \(imported.count) 个节点")
+        }
     }
 
     func saveNode(_ rawNode: NodeConfig) throws {
@@ -1044,9 +1050,6 @@ final class MacAppState {
         }
         if !node.look.isEmpty {
             let cover = node.lookName.isEmpty ? node.tcpSNI : node.lookName
-            guard !cover.isEmpty else {
-                throw NSError(domain: "Yamabiko", code: 12, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态必须填写伪装域名 (SNI)"])
-            }
             node.lookName = cover
             node.tcpSNI = cover
             node.obfsEnabled = false

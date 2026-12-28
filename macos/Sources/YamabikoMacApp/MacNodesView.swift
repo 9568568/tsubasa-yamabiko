@@ -397,7 +397,7 @@ private struct MacNodeEditorSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if isMimicSelected {
-                        TextField("伪装域名 (SNI，必填，如 www.fastly.com)", text: coverDomainBinding)
+                        TextField("伪装域名 (SNI，留空自动 16 站点轮换，如 www.fastly.com)", text: coverDomainBinding)
                     }
                     Toggle("抗量子加密 (ML-KEM-768)", isOn: $draft.pqEnabled)
                     Picker("传输策略", selection: $draft.transport) {

@@ -13,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.4.1-swift (v313.05) + Live Go v313.05-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.5.0-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
 
 private var failures = 0
 
@@ -55,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.4.1-swift",
-        "TsubasaEngine.engineVersion == 3.4.1-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.5.0-swift",
+        "TsubasaEngine.engineVersion == 3.5.0-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1680,7 +1680,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.4.1-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + Chrome 159) <-> Real Go v313.05-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.5.0-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -3599,7 +3599,7 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
 
     let psk = ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039")!
 
-    // 6A. Capability bits 16–21 (`CapTwoKeys..CapProbed`) & `allCapabilities`
+    // 6A. Capability bits 16–22 (`CapTwoKeys..CapElsewhere`) & `allCapabilities`
     do {
         check(
             TsubasaCrypto.capTwoKeys == (1 << 16)
@@ -3608,9 +3608,10 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
                 && TsubasaCrypto.capDatagramPacket == (1 << 19)
                 && TsubasaCrypto.capAnyCut == (1 << 20)
                 && TsubasaCrypto.capProbed == (1 << 21)
-                && TsubasaCrypto.allCapabilities == 0x003D_9199
-                && (TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong) == 0x003F_9199,
-            "v313.05 Cap bits 16–21 exact (allCapabilities=0x003D9199, +CapAlong=0x003F9199)"
+                && TsubasaCrypto.capElsewhere == (1 << 22)
+                && TsubasaCrypto.allCapabilities == 0x007D_9199
+                && (TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong) == 0x007F_9199,
+            "v313.33 Cap bits 16–22 exact (allCapabilities=0x007D9199, +CapAlong=0x007F9199)"
         )
     }
 
@@ -3941,9 +3942,25 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
             && sfRet.count == 1 && sfRet[0].count == 1250
         _ = hsLegacy
 
-        // ParsedTsubasaURI: ?obfs=tls wire-adaptive, hello=browser on look URI, secret redaction & HelloCapabilityCache
+        // ParsedTsubasaURI: ?obfs=tls wire-adaptive, hello=browser on look URI, v313.33 no-sni/no-obfs/dual-ip/-peers/via, secret redaction & SiteChooser
         let uriObfs = try ParsedTsubasaURI.parse("tsubasa://my-top-secret-pass@198.51.100.1:15300?obfs=tls#Tokyo")
         let uriLook = try ParsedTsubasaURI.parse("tsubasa://my-top-secret-pass@198.51.100.1:15300?look=quic&sni=cdn.example.com&hello=browser#Tokyo")
+        let uriNoSNI = try ParsedTsubasaURI.parse("alice  tsubasa://pw@198.51.100.2:443?look=quic&hello=browser&ip=10.9.0.2/24,fd09::2/64")
+        let uriPlain = try ParsedTsubasaURI.parse("tsubasa://pw@198.51.100.3:443#Plain")
+        var viaRejected = false
+        do { _ = try ParsedTsubasaURI.parse("tsubasa://pw@198.51.100.4:443?via=hopsecret") } catch { viaRejected = true }
+        let sc = SiteChooser()
+        let pool1 = sc.names(given: "", psk: psk, server: "198.51.100.1:443")
+        let pool2 = sc.names(given: "", psk: psk, server: "198.51.100.1:443")
+        let path0Site = sc.siteForPath(given: "", psk: psk, server: "198.51.100.1:443", path: 0, peerAnnouncedElsewhere: true)
+        let path1Site = sc.siteForPath(given: "", psk: psk, server: "198.51.100.1:443", path: 1, peerAnnouncedElsewhere: true)
+        sc.refuse(path0Site)
+        let afterCutSite = sc.primarySite(given: "", psk: psk, server: "198.51.100.1:443")
+        sc.keepSparePorts(server: "198.51.100.1:443", ports: [24443, 34443])
+        let siteChooserOK = pool1.count == 16 && pool1 == pool2 && path0Site != path1Site
+            && afterCutSite != path0Site && sc.sparePorts(server: "198.51.100.1:443") == [24443, 34443]
+            && uriNoSNI.look == "quic" && uriNoSNI.lookName.isEmpty && uriNoSNI.name == "alice" && uriNoSNI.tunAddr == "10.9.0.2/24" && uriNoSNI.portHop.isEmpty
+            && !uriPlain.obfsEnabled && uriPlain.portHop.isEmpty && viaRejected
         let udpMode = ObfsMode.resolve(prefix: uriObfs.obfsPrefix, isFakeTCP: false)
         let ftcpMode = ObfsMode.resolve(prefix: uriObfs.obfsPrefix, isFakeTCP: true)
         var secretRedacted = false
@@ -3970,9 +3987,10 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
                 && resendB.count == flightBrowser.count && resendB.count >= 2 && sfSizesOK
                 && uriObfs.obfsEnabled && uriObfs.obfsPrefix.isEmpty && udpMode == .plain && ftcpMode == .tls
                 && uriLook.look == "quic" && !uriLook.obfsEnabled && uriLook.hello == "browser"
+                && siteChooserOK
                 && secretRedacted && beforeKnown && explicitBrowser && afterKnown && after20Misses
                 && segsBrowser.count == 1 && segsLegacy.count == 2,
-            "PR #45 Chrome 159: spin=0, independent 0x001d X25519 (CapTwoKeys), 3-dgram SecondFlight (1 returning), ?obfs=tls wire-adaptive, HelloCache(20 misses), TLSSegClient(1 vs 2)"
+            "PR #45 Chrome 159 + v313.33 SiteChooser/URI: spin=0, CapTwoKeys, 16-site HMAC rotation, no-sni/no-obfs/dual-ip/-peers/via, HelloCache, TLSSegClient"
         )
     }
 

@@ -46,6 +46,7 @@ internal class StreamLane(val id: Int) {
     var limited: Boolean = false
     var heldAtNanos: Long? = null
     var nextSendNanos: Long = 0L
+    var spoken: Int = 0 // pure-ACK report bytes sent since last paced data packet (v313.33)
 
     var wentAtNanos: Long = 0L
     var runAtNanos: Long = 0L

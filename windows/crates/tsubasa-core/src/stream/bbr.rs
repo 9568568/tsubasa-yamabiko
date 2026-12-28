@@ -764,6 +764,8 @@ pub struct Rate {
     least: WindowedMinDuration,
     trip: Duration,
     trip_now: Duration,
+    back: Duration,
+    back_now: Duration,
     last_rtt: Duration,
     last_sent: Option<Instant>,
 
@@ -859,6 +861,8 @@ impl Rate {
             least: WindowedMinDuration::new(MIN_RTT_WINDOW),
             trip: Duration::ZERO,
             trip_now: Duration::ZERO,
+            back: Duration::ZERO,
+            back_now: Duration::ZERO,
             last_rtt: Duration::ZERO,
             last_sent: None,
             round: 0,
@@ -941,11 +945,19 @@ impl Rate {
         &mut self,
         now: Instant,
         delivered: u64,
-        rs: RateSample,
+        mut rs: RateSample,
         inflight: usize,
         beside_active: bool,
         beside_full: bool,
     ) {
+        let inflight = inflight.saturating_sub(self.unheard());
+        let mut back = Duration::ZERO;
+        if rs.out > Duration::ZERO {
+            // What the way back takes beyond its shortest is no queue of this sender's, and the
+            // path is no longer for it: an upload goes there beside the download.
+            back = rs.rtt.saturating_sub(rs.out);
+            rs.rtt = rs.rtt.saturating_sub(back);
+        }
         if rs.out > Duration::ZERO
             && (self.round_min_rtt.is_zero() || rs.out < self.round_min_rtt)
         {
@@ -962,8 +974,14 @@ impl Rate {
         {
             self.q_probe = rs.queue;
         }
-        if !rs.rtt.is_zero() && (self.trip_now.is_zero() || rs.rtt < self.trip_now) {
-            self.trip_now = rs.rtt;
+        if !rs.rtt.is_zero() {
+            if self.trip_now.is_zero() {
+                self.trip_now = rs.rtt;
+                self.back_now = back;
+            } else {
+                self.trip_now = self.trip_now.min(rs.rtt);
+                self.back_now = self.back_now.min(back);
+            }
         }
         if rs.out > Duration::ZERO && !self.sent_for.is_zero() {
             if !rs.cruised {
@@ -992,6 +1010,7 @@ impl Rate {
             if !self.trip_now.is_zero() {
                 self.trip = self.trip_now;
                 self.trip_now = Duration::ZERO;
+                self.back = self.back_now;
             }
             self.prev_round = self.last_round;
             self.last_round = 0.0;
@@ -1056,7 +1075,7 @@ impl Rate {
                 .min_at
                 .is_some_and(|t| now.saturating_duration_since(t) > MIN_RTT_WINDOW);
         if !rs.rtt.is_zero() {
-            self.least.add(rs.rtt, now);
+            self.least.add(rs.rtt + back, now);
             if !self.last_rtt.is_zero() && rs.rtt > self.last_rtt {
                 let leapt = rs.rtt - self.last_rtt;
                 let gap_sent = rs
@@ -1163,7 +1182,7 @@ impl Rate {
             }
             BbrMode::ProbeRtt => {
                 if self.probe_rtt_from == 0 {
-                    if inflight <= self.cwnd() {
+                    if inflight <= self.out() {
                         self.probe_rtt_from = self.round.wrapping_add(1);
                         self.next_round_at = delivered;
                     }
@@ -1681,7 +1700,22 @@ impl Rate {
         (g * bw * self.min_rtt.as_secs_f64()).max(0.0) as usize
     }
 
+    /// `cwnd` is how many bytes may be in flight: on the way out (`out`), plus arrived with
+    /// word of it still waiting on the way back (`unheard`).
+    #[inline]
     fn cwnd(&self) -> usize {
+        self.out().saturating_add(self.unheard())
+    }
+
+    /// Bytes that have arrived at the peer by the time word of them would return, waiting on
+    /// the return path behind a concurrent upload (`internal/cc/rate.go:unheard`).
+    #[inline]
+    fn unheard(&self) -> usize {
+        (self.bw.get() * self.back.as_secs_f64() * self.loss_factor()).max(0.0) as usize
+    }
+
+    /// Bytes that may be on the way out (`internal/cc/rate.go:out`).
+    fn out(&self) -> usize {
         if self.mode == BbrMode::ProbeRtt {
             let least = self.least.min().unwrap_or(self.min_rtt);
             let w = (self.bw.get()
@@ -2856,10 +2890,10 @@ impl PathEstimator {
         let w = waiting as usize;
         st.rate.cr_check(now, w);
         let bw = st.rate.bw.get();
-        let bdp = st.rate.bdp() as u64;
+        let bdp_plus_unheard = st.rate.bdp().saturating_add(st.rate.unheard()) as u64;
         let mss = st.rate.mss;
         let cwnd = st.rate.cwnd();
-        if (bw > 0.0 && inflight + (w as u64) < bdp)
+        if (bw > 0.0 && inflight + (w as u64) < bdp_plus_unheard)
             || (bw == 0.0 && w < mss && (inflight as usize) < cwnd)
         {
             st.limited_until = st
@@ -3100,6 +3134,14 @@ impl PathEstimator {
 
     pub fn btl_bw_bps(&self) -> f64 {
         self.state.lock().rate.bw.get()
+    }
+
+    pub fn unheard(&self) -> usize {
+        self.state.lock().rate.unheard()
+    }
+
+    pub fn back_delay(&self) -> Duration {
+        self.state.lock().rate.back
     }
 
     #[cfg(test)]

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve **Yamabiko (`v3.4.0+` / `tsubasa v313.05`)**!
+        Thanks for helping improve **Yamabiko (`v3.5.0+` / `tsubasa v313.33`)**!
         - **Security vulnerabilities**: Do **not** report security issues publicly — use [GitHub Security Advisories](https://github.com/theslugger/yamabiko-slugger/security/advisories/new) per [`SECURITY.md`](https://github.com/theslugger/yamabiko-slugger/blob/main/SECURITY.md).
         - **Upstream protocol bugs**: Core `tsubasa` wire protocol issues should be verified against [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
         - **Privacy reminder**: Redact all PSKs, `tsubasa-owner:` / `tsubasa-join:` keys, Bearer tokens, private hostnames, and real VPS IP addresses before submitting.
@@ -30,8 +30,8 @@ body:
     id: app_version
     attributes:
       label: Client Version & OS Version
-      description: Example — `Yamabiko v3.4.0 on macOS 15.3 (arm64)` or `iOS 18.2 (TrollStore)` or `Windows 11 24H2 (x64)`
-      placeholder: "v3.4.0 / OS ..."
+      description: Example — `Yamabiko v3.5.0 on macOS 15.3 (arm64)` or `iOS 18.2 (TrollStore)` or `Windows 11 24H2 (x64)`
+      placeholder: "v3.5.0 / OS ..."
     validations:
       required: true
 
@@ -40,7 +40,7 @@ body:
     attributes:
       label: Server Version
       description: Output of `/usr/local/bin/tsubasa-tun -version` (write `N/A` for Mesh-only issues)
-      placeholder: "tsubasa-tun 313.05-yamabiko (wire protocol 2)"
+      placeholder: "tsubasa-tun 313.33-yamabiko (wire protocol 2)"
     validations:
       required: true
 

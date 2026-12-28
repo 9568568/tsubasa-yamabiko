@@ -1224,6 +1224,7 @@ struct Lane {
     fated: u64,
     lost_seen: u64,
     next_send: Instant,
+    spoken: usize,
     outs: [(u64, i64); Self::OUTS_KEPT],
     out_n: usize,
     seen: bool,
@@ -1248,6 +1249,7 @@ impl Lane {
             path,
             pv,
             next_send: now,
+            spoken: 0,
             outs: [(0u64, 0i64); Self::OUTS_KEPT],
             out_n: 0,
             seen: false,
@@ -1617,6 +1619,7 @@ struct StreamConnLoop {
     last_eliciting: Option<Instant>,
     probes_due: usize,
     next_send: Instant,
+    spoken: usize,
 
     elicited_no_ack: usize,
     ack_thresh: usize,
@@ -1712,6 +1715,7 @@ struct StreamConnLoop {
     repairs_over: u64,
 
     forgotten: HashMap<u64, GoneStream>,
+    gone_order: VecDeque<u64>,
 }
 
 impl StreamConnLoop {
@@ -1769,6 +1773,7 @@ impl StreamConnLoop {
             last_eliciting: None,
             probes_due: 0,
             next_send: now,
+            spoken: 0,
             elicited_no_ack: 0,
             ack_thresh: Self::ACK_EVERY,
             ack_delay: max_ack_delay,
@@ -1855,6 +1860,7 @@ impl StreamConnLoop {
             repairs_late: 0,
             repairs_over: 0,
             forgotten: HashMap::new(),
+            gone_order: VecDeque::new(),
         }
     }
 }
@@ -1968,7 +1974,6 @@ impl StreamConnLoop {
                 return;
             }
             self.send_all(turn_now);
-            self.reap(turn_now);
             self.rest(turn_now);
             self.publish();
 
@@ -2158,6 +2163,7 @@ impl StreamConnLoop {
                             fated: 0,
                             lost_seen: 0,
                             next_send: now,
+                            spoken: 0,
                             outs: main_snap_outs,
                             out_n: main_snap_out_n,
                             seen: false,
@@ -2576,7 +2582,7 @@ impl StreamConnLoop {
                 self.repeating = false;
             }
             self.elicited_no_ack += 1;
-            if self.elicited_no_ack >= self.ack_thresh {
+            if self.elicited_no_ack >= self.ack_thresh && !self.reports_queue() {
                 self.ack_now = true;
             } else if self.ack_due.is_none() {
                 self.ack_due = Some(now + self.ack_delay);
@@ -2871,6 +2877,15 @@ impl StreamConnLoop {
             .filter(|&&sid| (sid % 2 == 1) == peer_odd)
             .count();
         if peer_count >= self.cfg.max_streams {
+            drop(st);
+            self.forget(id, 0, Instant::now());
+            self.ctrl.push_back(CtrlFrame {
+                frame_type: StreamFrameType::Reset,
+                id,
+                max: 0,
+                off: 0,
+                code: 1,
+            });
             return None;
         }
         let peer_win = st.peer_window;
@@ -3019,6 +3034,9 @@ impl StreamConnLoop {
                             st.write_off_locked();
                         }
                         s.fail(StreamError::Reset(f.code));
+                    } else if f.id > 0 && ((f.id % 2 == 1) != self.cfg.client) {
+                        // Peer reset an unopened stream: remember so late OPEN frames don't open it.
+                        self.forget(f.id, 0, now);
                     }
                 }
                 StreamFrameType::Ping
@@ -4229,6 +4247,7 @@ impl StreamConnLoop {
         let mut must = false;
         let mut last_stream: Option<(usize, u64, u64, bool, usize)> = None;
 
+        let mut owed_charged = 0usize;
         if let Some((r_first, r_span, r_k, r_brief, r_uncut, r_idx, _, seed, ref sym)) = rep_info {
             let back = pn.saturating_sub(r_first);
             if self.reads_312()
@@ -4261,6 +4280,7 @@ impl StreamConnLoop {
             let fill_cap = cut_mp.saturating_sub(MEMBER_ROOM);
             self.fill(&mut b, fill_cap, &mut frames, &mut last_stream);
             if !frames.is_empty() && need == 0 && self.owed_left > 0 {
+                owed_charged = self.owed_left;
                 self.owed_left = 0;
             }
             if frames.is_empty() && (self.ping_due || self.probes_due > 0) {
@@ -4307,9 +4327,16 @@ impl StreamConnLoop {
             self.reports_sent(now);
         }
         if frames.is_empty() {
-            // Report-only packet: unnumbered, filler=true.
+            // Report-only packet: unnumbered, filler=true. Charge its wire bytes into `spoken`
+            // so the next paced packet accounts for pure-ACK bandwidth (`internal/stream/conn.go`).
             self.pn -= 1;
             b.truncate(own);
+            let owed = self.cfg.owed.as_ref().map_or(0, |f| f());
+            let ack_wire = own + self.cfg.overhead + owed;
+            self.spoken = self.spoken.saturating_add(ack_wire);
+            if let Some(l) = self.lanes.iter_mut().find(|l| l.id == send_path) {
+                l.spoken = l.spoken.saturating_add(ack_wire);
+            }
             self.emit(now, send_path, b, true);
             return (true, false);
         }
@@ -4356,7 +4383,7 @@ impl StreamConnLoop {
 
         self.unacked.push_back(sp);
         self.listed += pkt_len;
-        let wire = pkt_len + self.cfg.overhead;
+        let wire = pkt_len + owed_charged + self.cfg.overhead;
         self.pv.in_flight += wire;
         self.haste.sent(wire, rep_info.is_none() && carries, now);
         self.last_eliciting = Some(now);
@@ -4371,8 +4398,12 @@ impl StreamConnLoop {
         } else if rep_burst_rate > 0.0 {
             rate = rate.max(rep_burst_rate);
         }
+        // v313.33 upload/download ACK separation: charge pure-ACK bytes (`spoken`, capped at `wire`)
+        // into the pacing window and clear `spoken`.
+        let paced_wire = wire + self.spoken.min(wire);
+        self.spoken = 0;
         if rate > 0.0 {
-            let gap = Duration::from_secs_f64((wire as f64) / rate);
+            let gap = Duration::from_secs_f64((paced_wire as f64) / rate);
             if let Some(floor) = now.checked_sub(Duration::from_millis(2)) {
                 if self.next_send < floor {
                     self.next_send = floor;
@@ -4380,16 +4411,33 @@ impl StreamConnLoop {
             }
             self.next_send += gap;
             if let Some(l) = self.lanes.iter_mut().find(|l| l.id == send_path) {
+                let lane_paced_wire = wire + l.spoken.min(wire);
+                l.spoken = 0;
+                let lane_gap = Duration::from_secs_f64((lane_paced_wire as f64) / rate);
                 l.pv.in_flight += wire;
                 if let Some(floor) = now.checked_sub(Duration::from_millis(2)) {
                     if l.next_send < floor {
                         l.next_send = floor;
                     }
                 }
-                l.next_send += gap;
+                l.next_send += lane_gap;
             }
+        } else if let Some(l) = self.lanes.iter_mut().find(|l| l.id == send_path) {
+            l.spoken = 0;
         }
         (true, true)
+    }
+
+    /// `internal/stream/conn.go:reportsQueue`:
+    /// Returns `true` when our outgoing queue (`out - out_least`) exceeds `srtt / 4`, deferring
+    /// immediate pure-ACK bursts so upload and download traffic stay out of each other's way.
+    #[inline]
+    fn reports_queue(&self) -> bool {
+        if !self.pv.out_known || self.pv.srtt.is_zero() {
+            return false;
+        }
+        let q_us = self.pv.out_us.saturating_sub(self.pv.out_least_us);
+        q_us > 0 && Duration::from_micros(q_us as u64) > self.pv.srtt / 4
     }
 
     fn emit(&mut self, now: Instant, path: u8, pkt: Vec<u8>, filler: bool) {
@@ -4491,8 +4539,12 @@ impl StreamConnLoop {
         };
         let mut consumed = 0u64;
         let mut resets = Vec::new();
+        let mut finished = Vec::new();
         for s in streams {
             let mut st = s.inner.state.lock();
+            if st.finished() {
+                finished.push(s.clone());
+            }
             if st.want_reset && !st.reset_sent {
                 resets.push((s.clone(), st.reset_code));
             }
@@ -4532,6 +4584,7 @@ impl StreamConnLoop {
             }
         }
         self.conn_consumed = self.conn_consumed_base.wrapping_add(consumed);
+        self.reap(finished, now);
         let conn_step = (self.free() / CREDIT_STEP).max(1);
         let next = self.conn_consumed.saturating_add(self.cfg.conn_window);
         if next >= self.conn_recv_max.saturating_add(conn_step) {
@@ -4821,24 +4874,51 @@ impl StreamConnLoop {
         }
     }
 
-    fn reap(&mut self, now: Instant) {
-        let mut sh = self.shared.lock();
-        let mut to_remove = Vec::new();
-        for (&id, s) in &sh.streams {
-            let st = s.inner.state.lock();
-            if st.finished() {
-                to_remove.push((id, st.consumed_total(), st.recv_high));
+    /// Records a closed/refused stream ID in `forgotten` with FIFO expiry order (PR #61).
+    fn forget(&mut self, id: u64, high: u64, now: Instant) {
+        if self.forgotten.contains_key(&id) {
+            return;
+        }
+        self.forgotten.insert(id, GoneStream { at: now, high });
+        self.gone_order.push_back(id);
+    }
+
+    /// Reaps streams collected during the single-pass `queue_window_updates` scan (PR #60)
+    /// and evicts expired entries past the 1024-entry retention floor in O(1) amortized FIFO order (PR #61).
+    fn reap(&mut self, finished: Vec<TsubasaStream>, now: Instant) {
+        if !finished.is_empty() {
+            let mut to_forget = Vec::with_capacity(finished.len());
+            {
+                let mut sh = self.shared.lock();
+                for s in finished {
+                    let id = s.inner.id;
+                    let (consumed, high) = {
+                        let st = s.inner.state.lock();
+                        (st.consumed_total(), st.recv_high)
+                    };
+                    self.conn_consumed_base = self.conn_consumed_base.wrapping_add(consumed);
+                    sh.streams.remove(&id);
+                    to_forget.push((id, high));
+                }
+            }
+            for (id, high) in to_forget {
+                self.forget(id, high, now);
             }
         }
-        for (id, consumed, high) in to_remove {
-            self.conn_consumed_base = self.conn_consumed_base.wrapping_add(consumed);
-            sh.streams.remove(&id);
-            self.forgotten.insert(id, GoneStream { at: now, high });
-        }
-        if self.forgotten.len() > 1024 {
-            let max_age = Duration::from_secs(60);
-            self.forgotten
-                .retain(|_, g| now.saturating_duration_since(g.at) <= max_age);
+        let max_age = Duration::from_secs(60);
+        while self.gone_order.len() > 1024 {
+            let Some(&oldest_id) = self.gone_order.front() else {
+                break;
+            };
+            let expired = self
+                .forgotten
+                .get(&oldest_id)
+                .is_none_or(|g| now.saturating_duration_since(g.at) > max_age);
+            if !expired {
+                break;
+            }
+            self.gone_order.pop_front();
+            self.forgotten.remove(&oldest_id);
         }
     }
 
@@ -5272,6 +5352,166 @@ mod tests {
         }
         driver.late_data(6, 5000);
         assert_eq!(driver.conn_consumed_base, 600);
+    }
+
+    #[test]
+    fn v31333_reports_queue_spoken_pacing_and_fifo_forgotten_reap() {
+        let now = Instant::now();
+        let owed_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owed_c = Arc::clone(&owed_bytes);
+        let mut cfg = StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1200));
+        cfg.client = false;
+        cfg.max_streams = 3;
+        cfg.overhead = 40;
+        cfg.owed = Some(Arc::new(move || owed_c.load(Ordering::Relaxed)));
+        let cfg = Arc::new(cfg);
+
+        let shared = Arc::new(Mutex::new(SharedState {
+            streams: HashMap::new(),
+            next_id: 2,
+            peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+            closed: false,
+            stats: StreamStats::default(),
+            inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
+            ping_pending: false,
+            astray_pending: false,
+        }));
+        let mut drv = StreamConnLoop::new(
+            cfg,
+            Arc::clone(&shared),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
+        );
+
+        // 1. reports_queue() defers immediate ACK when outgoing queue > srtt/4.
+        drv.pv.srtt = Duration::from_millis(40);
+        drv.pv.out_known = true;
+        drv.pv.out_least_us = 10_000;
+        drv.pv.out_us = 15_000; // 5ms <= 10ms (srtt/4) -> does NOT queue
+        assert!(!drv.reports_queue());
+
+        drv.pv.out_us = 25_000; // 15ms > 10ms (srtt/4) -> queues!
+        assert!(drv.reports_queue());
+
+        // Sending 8 elicited packets while reports_queue() == true must set ack_due, NOT ack_now.
+        drv.ack_thresh = 8;
+        for pn in 1..=8u64 {
+            let mut pkt = Vec::new();
+            StreamWireCodec::report_part(&mut pkt, &[]);
+            StreamWireCodec::append_uvarint(&mut pkt, pn);
+            StreamWireCodec::append_uvarint(&mut pkt, 0);
+            StreamWireCodec::append_ping(&mut pkt);
+            drv.on_packet(0, &pkt, now);
+        }
+        assert!(!drv.ack_now, "reports_queue() must defer immediate ACK");
+        assert!(drv.ack_due.is_some());
+
+        // When outgoing queue drops back below srtt/4, next elicited packet triggers ack_now.
+        drv.pv.out_us = 12_000;
+        assert!(!drv.reports_queue());
+        let mut pkt9 = Vec::new();
+        StreamWireCodec::report_part(&mut pkt9, &[]);
+        StreamWireCodec::append_uvarint(&mut pkt9, 9);
+        StreamWireCodec::append_uvarint(&mut pkt9, 0);
+        StreamWireCodec::append_ping(&mut pkt9);
+        drv.on_packet(0, &pkt9, now);
+        assert!(drv.ack_now, "once outgoing queue clears, immediate ACK fires");
+
+        // 2. Pure-ACK report charges wire + overhead + owed into `spoken`,
+        // and the next data packet charges `wire + min(spoken, wire)` into `next_send`.
+        owed_bytes.store(55, Ordering::Relaxed);
+        drv.spoken = 0;
+        let (sent_ack, eliciting) = drv.send_packet(now, 1200, false);
+        assert!(sent_ack && !eliciting);
+        assert!(
+            drv.spoken > 40 + 55,
+            "pure-ACK report must charge own + overhead + owed into spoken: {}",
+            drv.spoken
+        );
+        let spoken_large = 5000usize;
+        drv.spoken = spoken_large;
+        drv.pv.pacing = 1_000_000.0; // 1 MB/s -> 1 us/byte
+        drv.next_send = now;
+        drv.ping_due = true;
+        let (sent_data, eliciting2) = drv.send_packet(now, 1200, true);
+        assert!(sent_data && eliciting2);
+        assert_eq!(drv.spoken, 0, "spoken must reset to 0 after charging paced data packet");
+        let gap = drv.next_send.saturating_duration_since(now);
+        // Because spoken (5000) is capped at `wire`, gap must equal `2 * wire / 1_000_000`.
+        let expected_wire = drv.unacked.back().unwrap().size + drv.cfg.overhead;
+        let expected_gap = Duration::from_secs_f64((2 * expected_wire) as f64 / 1_000_000.0);
+        assert!(
+            gap.abs_diff(expected_gap) <= Duration::from_micros(5),
+            "paced gap {gap:?} should match capped 2*wire {expected_gap:?}"
+        );
+
+        // 3. PR #60 + PR #61: single-pass queue_window_updates + FIFO `gone_order` reaping.
+        let s1 = drv.peer_stream(1).expect("stream 1");
+        let s3 = drv.peer_stream(3).expect("stream 3");
+        let _s5 = drv.peer_stream(5).expect("stream 5");
+        assert!(drv.peer_stream(7).is_none(), "beyond max_streams must be refused and forgotten");
+        assert!(drv.forgotten.contains_key(&7));
+        assert_eq!(drv.gone_order.len(), 1);
+        assert_eq!(drv.gone_order.front(), Some(&7));
+
+        // Finish stream 1 at t1 (both read & write closed) and reap it in single pass.
+        {
+            let mut st1 = s1.inner.state.lock();
+            st1.fin_recv = true;
+            st1.read_closed = true;
+            st1.write_closed = true;
+            st1.fin_sent = true;
+            st1.fin_acked = true;
+            st1.recv_high = 100;
+            st1.consumed = 100;
+        }
+        let t1 = now + Duration::from_secs(1);
+        drv.queue_window_updates(t1);
+        assert_eq!(shared.lock().streams.len(), 2, "s1 reaped in single pass");
+        assert_eq!(drv.forgotten.len(), 2);
+        assert_eq!(drv.gone_order.len(), 2);
+        assert_eq!(drv.conn_consumed, 100);
+
+        // Reset stream 3 at t2 and reap it in single pass (deterministic FIFO order: 7 -> 1 -> 3).
+        {
+            let mut st3 = s3.inner.state.lock();
+            st3.reset_recv = true;
+            st3.read_closed = true;
+            st3.write_closed = true;
+        }
+        let t2 = now + Duration::from_secs(2);
+        drv.queue_window_updates(t2);
+        assert_eq!(shared.lock().streams.len(), 1, "s3 reaped in single pass");
+        assert_eq!(drv.forgotten.len(), 3);
+        assert_eq!(drv.gone_order.len(), 3);
+
+        // Push 1023 more forgotten peer-reset streams at t2 so total = 1026 (> 1024).
+        for i in 0..1023u64 {
+            drv.forget(1001 + 2 * i, 0, t2);
+        }
+        assert_eq!(drv.forgotten.len(), 1026);
+        assert_eq!(drv.gone_order.len(), 1026);
+
+        // At t = now + 60s + 1ms: only stream 7 (inserted at ~now) is > 60s old -> evicted first in FIFO order!
+        drv.queue_window_updates(now + Duration::from_secs(60) + Duration::from_millis(1));
+        assert!(!drv.forgotten.contains_key(&7), "oldest stream 7 must be evicted first");
+        assert_eq!(drv.forgotten.len(), 1025);
+        assert_eq!(drv.gone_order.len(), 1025);
+
+        // At t = t1 + 60s + 1ms: evicts stream 1 down to the 1024-entry retention floor while keeping stream 3!
+        drv.queue_window_updates(t1 + Duration::from_secs(60) + Duration::from_millis(1));
+        assert_eq!(drv.forgotten.len(), 1024, "most recent 1024 streams stay retained");
+        assert_eq!(drv.gone_order.len(), 1024);
+        assert!(!drv.forgotten.contains_key(&1), "second oldest stream 1 evicted");
+        assert!(drv.forgotten.contains_key(&3), "stream 3 within last 1024 stays known");
     }
 
     #[test]
@@ -6019,8 +6259,12 @@ mod tests {
 
             let sv_end_s = Arc::clone(&sv_end);
             let tx_sc_s = tx_sc.clone();
+            let saw_v312_again_sv = Arc::clone(&saw_v312_again);
             let mut sv_cfg = StreamConfig::new(
                 Arc::new(move |pkt, filler| {
+                    if pkt.first() == Some(&0) && pkt.contains(&0x12) {
+                        saw_v312_again_sv.store(true, Ordering::Relaxed);
+                    }
                     let ctr = sv_end_s.record_send(pkt.len(), filler);
                     tx_sc_s.send((ctr, pkt.to_vec())).is_ok()
                 }),

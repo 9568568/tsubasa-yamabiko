@@ -56,7 +56,8 @@ pub const CAP_WAITS: u64 = 1 << 18;
 pub const CAP_DATAGRAM_PACKET: u64 = 1 << 19;
 pub const CAP_ANY_CUT: u64 = 1 << 20;
 pub const CAP_PROBED: u64 = 1 << 21;
-/// Default capabilities (`0x003D_9199`); `CAP_ALONG` is added explicitly when FEC is enabled.
+pub const CAP_ELSEWHERE: u64 = 1 << 22;
+/// Default capabilities (`0x007D_9199`); `CAP_ALONG` is added explicitly when FEC is enabled.
 pub const CAPABILITIES: u64 = CAP_PQ
     | CAP_STREAM
     | CAP_DATAGRAM
@@ -67,7 +68,8 @@ pub const CAPABILITIES: u64 = CAP_PQ
     | CAP_WAITS
     | CAP_DATAGRAM_PACKET
     | CAP_ANY_CUT
-    | CAP_PROBED;
+    | CAP_PROBED
+    | CAP_ELSEWHERE;
 
 const SHORT_NUMBERS: u64 = 1 << 24;
 
@@ -90,6 +92,7 @@ const FIELD_VERSIONS: u8 = 1;
 const FIELD_CAPS: u8 = 2;
 const FIELD_PATH: u8 = 3;
 const FIELD_HERE: u8 = 4;
+pub const FIELD_SPARE: u8 = 6;
 
 pub const HYBRID_KEM_KEY_SIZE: usize = ENCAPSULATION_KEY_SIZE_768;
 pub const HYBRID_KEM_CIPHER_SIZE: usize = CIPHERTEXT_SIZE_768;
@@ -443,6 +446,7 @@ pub struct TsubasaSession {
     pub version: u8,
     pub caps: u64,
     pub peer_caps: u64,
+    pub spare_ports: Vec<u16>,
     state: Mutex<SessionState>,
 }
 
@@ -517,6 +521,7 @@ impl TsubasaSession {
             version,
             caps,
             peer_caps,
+            spare_ports: Vec::new(),
             state: Mutex::new(SessionState {
                 phase: [Some(p0), None],
                 send_num: [[0u64; MAX_PATHS]; 2],
@@ -552,6 +557,11 @@ impl TsubasaSession {
     #[inline]
     pub fn peer_announced(&self, cap: u64) -> bool {
         (self.peer_caps & cap) != 0
+    }
+
+    #[inline]
+    pub fn spare_ports(&self) -> &[u16] {
+        &self.spare_ports
     }
 
     #[inline]
@@ -1012,6 +1022,7 @@ pub struct TsubasaResponder {
     min_ver: u8,
     max_ver: u8,
     caps: u64,
+    spare_ports: Mutex<Vec<u16>>,
     seen: Mutex<HashMap<[u8; PUB_SIZE], ResponderTaken>>,
 }
 
@@ -1027,8 +1038,15 @@ impl TsubasaResponder {
             min_ver: MIN_PROTOCOL_VERSION,
             max_ver: PROTOCOL_VERSION,
             caps,
+            spare_ports: Mutex::new(Vec::new()),
             seen: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Configures spare ports announced via `FIELD_SPARE` in hybrid handshake replies
+    /// to initiators announcing `CAP_ELSEWHERE` (`crypto.Responder.Spare`).
+    pub fn set_spare_ports(&self, ports: Vec<u16>) {
+        *self.spare_ports.lock() = ports;
     }
 
     /// Overrides the protocol version range spoken by this responder (for tests).
@@ -1538,7 +1556,7 @@ impl TsubasaResponder {
         }
         let (mut shared, ct) = ek.encapsulate();
         let sid: u32 = rand::thread_rng().gen_range(1..=u32::MAX);
-        let sess = hybrid_session(
+        let mut sess = hybrid_session(
             &self.psk,
             dh.as_bytes(),
             &init.x25519,
@@ -1553,14 +1571,25 @@ impl TsubasaResponder {
             &ct,
         )?;
         volatile_zeroize(&mut shared);
-        let here = path_join.and_then(|pj| {
+        let mut more: Option<Vec<u8>> = None;
+        if let Some(pj) = path_join {
             if pj.back {
                 let present = here_check.map(|f| f(pj.sid)).unwrap_or(true);
-                Some(if present { 1u8 } else { 0u8 })
-            } else {
-                None
+                more = Some(vec![FIELD_HERE, 1, if present { 1u8 } else { 0u8 }]);
             }
-        });
+        } else if (peer_caps & CAP_ELSEWHERE) != 0 {
+            let spare: Vec<u16> = self.spare_ports.lock().iter().copied().take(127).collect();
+            if !spare.is_empty() {
+                sess.spare_ports = spare.clone();
+                let mut buf = Vec::with_capacity(2 + 2 * spare.len());
+                buf.push(FIELD_SPARE);
+                buf.push((2 * spare.len()) as u8);
+                for p in &spare {
+                    buf.extend_from_slice(&p.to_be_bytes());
+                }
+                more = Some(buf);
+            }
+        }
         let reply = self.build_hybrid_reply(
             &init.x25519,
             &eph_s,
@@ -1568,7 +1597,7 @@ impl TsubasaResponder {
             now_unix,
             sid,
             &[version],
-            here,
+            more.as_deref(),
             reply_len,
         )?;
         Ok((reply, Some(sess), path_join))
@@ -1583,7 +1612,7 @@ impl TsubasaResponder {
         now_unix: i64,
         sid: u32,
         versions: &[u8],
-        here: Option<u8>,
+        more: Option<&[u8]>,
         reply_len: usize,
     ) -> Result<HybridReply, TsubasaCryptoError> {
         let mut nonce = [0u8; NONCE_SIZE];
@@ -1592,12 +1621,10 @@ impl TsubasaResponder {
         pt[0..8].copy_from_slice(&(now_unix as u64).to_be_bytes());
         pt[8..12].copy_from_slice(&sid.to_be_bytes());
         put_fields(&mut pt, 12, versions, self.caps);
-        if let Some(h) = here {
+        if let Some(extra) = more {
             let at = 12 + 2 + versions.len() + 2 + 8;
-            if pt.len() >= at + 3 {
-                pt[at] = FIELD_HERE;
-                pt[at + 1] = 1;
-                pt[at + 2] = h;
+            if pt.len() >= at + extra.len() {
+                pt[at..at + extra.len()].copy_from_slice(extra);
             }
         }
 
@@ -1674,6 +1701,16 @@ fn find_field(slice: &[u8], want: u8) -> Option<&[u8]> {
         idx += 2 + l;
     }
     None
+}
+
+fn parse_ports_be(v: &[u8]) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(v.len() / 2);
+    let mut i = 0;
+    while i + 2 <= v.len() {
+        ports.push(u16::from_be_bytes([v[i], v[i + 1]]));
+        i += 2;
+    }
+    ports
 }
 
 fn parse_path_join(slice: &[u8]) -> Option<PathJoin> {
@@ -1897,6 +1934,9 @@ impl HybridInitiator {
         let is_gone = find_field(&pt[12..], FIELD_HERE) == Some(&[0]);
         self.gone
             .store(is_gone, std::sync::atomic::Ordering::Release);
+        let spare_ports = find_field(&pt[12..], FIELD_SPARE)
+            .map(parse_ports_be)
+            .unwrap_or_default();
 
         let mut eph_s_arr = [0u8; 32];
         eph_s_arr.copy_from_slice(&reply.x25519);
@@ -1908,7 +1948,7 @@ impl HybridInitiator {
             .dk
             .decapsulate(&reply.kem_cipher)
             .map_err(|_| TsubasaCryptoError::AuthFailed)?;
-        let res = hybrid_session(
+        let mut res = hybrid_session(
             &self.psk,
             dh.as_bytes(),
             &eph_c,
@@ -1923,6 +1963,9 @@ impl HybridInitiator {
             &reply.kem_cipher,
         );
         volatile_zeroize(&mut shared);
+        if let Ok(ref mut sess) = res {
+            sess.spare_ports = spare_ports;
+        }
         res
     }
 }

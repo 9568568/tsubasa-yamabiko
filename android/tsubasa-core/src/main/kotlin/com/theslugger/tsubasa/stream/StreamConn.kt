@@ -937,6 +937,7 @@ class StreamConn(val cfg: StreamConfig) {
     internal var connConsumedBase: Long = 0L
     private val ctrl = ArrayDeque<CtrlFrame>()
     internal val forgotten = HashMap<Long, GoneStream>()
+    internal val goneOrder = ArrayDeque<Long>()
 
     private var lastRecvNanos: Long = initNow
     private var lastSendAtNanos: Long = initNow
@@ -1356,7 +1357,6 @@ class StreamConn(val cfg: StreamConfig) {
         if (isClosed) return
         sendAll(turnNow)
         if (isClosed) return
-        reap(turnNow)
         rest(turnNow)
         publish(turnNow)
         rescheduleTimer(System.nanoTime())
@@ -1993,7 +1993,7 @@ class StreamConn(val cfg: StreamConfig) {
                     repeating = false
                 }
                 elicitedNoAck += 1
-                if (elicitedNoAck >= ackThresh) {
+                if (elicitedNoAck >= ackThresh && !reportsQueue()) {
                     ackNow = true
                 } else if (ackDueNanos == null) {
                     ackDueNanos = nowNanos + ackDelayNanos
@@ -2206,13 +2206,20 @@ class StreamConn(val cfg: StreamConfig) {
         }
     }
 
-    private fun givenUp(id: Long, nowNanos: Long) {
+    internal fun givenUp(id: Long, nowNanos: Long = System.nanoTime()) {
         sharedLock.withLock {
             val isPeer = ((id and 1L) == 1L) != cfg.isClient
             if (isPeer && !forgotten.containsKey(id)) {
-                forgotten[id] = GoneStream(nowNanos, 0L)
+                forgetLocked(id, 0L, nowNanos)
             }
         }
+    }
+
+    private fun forgetLocked(id: Long, high: Long, nowNanos: Long = System.nanoTime()) {
+        if (!forgotten.containsKey(id)) {
+            goneOrder.addLast(id)
+        }
+        forgotten[id] = GoneStream(nowNanos, high)
     }
 
     private fun TsubasaStream.withLock(block: TsubasaStream.() -> Unit) {
@@ -2235,7 +2242,7 @@ class StreamConn(val cfg: StreamConfig) {
                 if (((sid and 1L) == 1L) == peerOdd) peerCount += 1
             }
             if (peerCount >= cfg.maxStreams) {
-                forgotten[id] = GoneStream(System.nanoTime(), 0L)
+                forgetLocked(id, 0L, System.nanoTime())
                 ctrl.addLast(CtrlFrame(StreamFrameType.RESET, id = id, code = 1))
                 return@withLock null to emptyList<ByteArray>()
             }
@@ -3542,7 +3549,14 @@ class StreamConn(val cfg: StreamConfig) {
         ctrl.addLast(CtrlFrame(StreamFrameType.ACK_FREQ, id = afSeq, max = every.toLong(), off = delayNanos / 1000L))
     }
 
-    private fun queueWindowUpdates(nowNanos: Long) {
+    /**
+     * Returns true when this sender's outgoing queue exceeds `srtt / 4`: defers immediate
+     * ACK emission until `ackDelay` so download ACKs don't crowd a saturated uplink (`v313.33`).
+     */
+    internal fun reportsQueue(): Boolean =
+        (lane.pv.outNanos - lane.pv.outLeastNanos) > (lane.pv.srttNanos / 4L)
+
+    internal fun queueWindowUpdates(nowNanos: Long) {
         backlog = 0L
         busiest = 0L
         longFlow = false
@@ -3556,10 +3570,14 @@ class StreamConn(val cfg: StreamConfig) {
         val ss = allStreamsSnapshot()
         var consumedSum = 0L
         val resets = ArrayList<Pair<TsubasaStream, Int>>()
+        val finished = ArrayList<TsubasaStream>()
         val left = creditLeft()
         for (i in ss.indices) {
             val s = ss[i]
             s.withLock {
+                if (finishedLocked()) {
+                    finished.add(this)
+                }
                 if ((cut || (stopped && finAcked)) && unacked == 0L && uGE(sendNext, uMin(finOffLocked(), peerMax))) {
                     wantReset = true
                 }
@@ -3602,6 +3620,7 @@ class StreamConn(val cfg: StreamConfig) {
             }
         }
         connConsumed = connConsumedBase + consumedSum
+        reap(finished, nowNanos)
         val next = connConsumed + cfg.connWindow
         if (uGE(next, connRecvMax + maxOf(freeConnWindow() / CREDIT_STEP, 1L))) {
             connRecvMax = next
@@ -3772,9 +3791,10 @@ class StreamConn(val cfg: StreamConfig) {
 
         val need = if (allowData && rep == null && !behind) datagramHead() else 0
         var room = maxPacket - StreamWireConstants.MEMBER_ROOM
+        var packetLeft = 0
         if (allowData && turnOwed > 0 && rep == null && need == 0) {
-            val reserved = minOf(turnOwed, maxOf(0, room - 64))
-            room -= reserved
+            packetLeft = minOf(turnOwed, maxOf(0, room - 64))
+            room -= packetLeft
             turnOwed = 0
         }
         if (whole(lane)) {
@@ -3868,6 +3888,7 @@ class StreamConn(val cfg: StreamConfig) {
         }
         if (frames.isEmpty()) {
             pn -= 1L
+            lane.spoken += ownOffset + cfg.overhead + maxOf(0, cfg.owedBytes?.invoke() ?: 0)
             emit(lane.id, b.sliceUntil(ownOffset), filler = true)
             return true to false
         }
@@ -3955,7 +3976,7 @@ class StreamConn(val cfg: StreamConfig) {
                 rate = minOf(rate, HastePacer.HASTE_MORE * maxOf(h.rate, lane.pv.bandwidth))
             }
         }
-        charge(pktData.size, rate, nowNanos)
+        charge(pktData.size + packetLeft, rate, nowNanos)
         if (twice && isMember && must) {
             sendTwice(curPN, reports, ownBytes, rate, nowNanos)
         }
@@ -3973,7 +3994,9 @@ class StreamConn(val cfg: StreamConfig) {
         if (lane.pvSinceNanos == 0L) {
             lane.pvSinceNanos = nowNanos
         }
-        lane.paced(wire, rate, nowNanos)
+        // Charge pure-ACK report bytes (capped at `wire`) into pacing (`stream/conn.go:2146`, v313.33).
+        lane.paced(wire + minOf(lane.spoken, wire), rate, nowNanos)
+        lane.spoken = 0
         val m = mainLane
         if (m != null && m !== lane && !lane.helps && m.pv.filled) {
             if (lane === trial.of && trial.top) {
@@ -4319,41 +4342,31 @@ class StreamConn(val cfg: StreamConfig) {
         s.fail(StreamException.Reset(code and 0xFF))
     }
 
-    private fun reap(nowNanos: Long) {
-        val snap = sharedLock.withLock {
-            if (streams.isEmpty()) emptyList()
-            else streams.entries.map { it.key to it.value }
-        }
-        if (snap.isNotEmpty()) {
-            val toRemove = ArrayList<Triple<Long, Long, Long>>()
-            for ((id, s) in snap) {
-                val (done, consumed, high) = s.withLock<Triple<Boolean, Long, Long>> {
-                    Triple(s.finishedLocked(), s.consumedTotalLocked(), s.recvHigh)
-                }
-                if (done) {
-                    toRemove.add(Triple(id, consumed, high))
-                }
-            }
-            if (toRemove.isNotEmpty()) {
-                sharedLock.withLock {
-                    for ((id, consumed, high) in toRemove) {
-                        if (streams.remove(id) != null) {
-                            connConsumedBase += consumed
-                            forgotten[id] = GoneStream(nowNanos, high)
+    private fun reap(finished: List<TsubasaStream>, nowNanos: Long) {
+        if (finished.isNotEmpty()) {
+            sharedLock.withLock {
+                for (i in finished.indices) {
+                    val s = finished[i]
+                    if (streams.remove(s.id) != null) {
+                        val (consumed, high) = s.withLock<Pair<Long, Long>> {
+                            s.consumedTotalLocked() to s.recvHigh
                         }
+                        connConsumedBase += consumed
+                        forgetLocked(s.id, high, nowNanos)
                     }
                 }
             }
         }
+        // PR #61: FIFO oldest-first O(1) amortized expiry once forgotten > 1024 entries (`conn.go:2558`).
         sharedLock.withLock {
-            if (forgotten.size > 1024) {
-                val cutoff = nowNanos - 60_000_000_000L
-                val it = forgotten.entries.iterator()
-                while (it.hasNext()) {
-                    if ((it.next().value.atNanos - cutoff) < 0L) {
-                        it.remove()
-                    }
+            while (goneOrder.size > 1024) {
+                val oldestId = goneOrder.first()
+                val g = forgotten[oldestId]
+                if (g != null && (nowNanos - g.atNanos) <= 60_000_000_000L) {
+                    break
                 }
+                goneOrder.removeFirst()
+                forgotten.remove(oldestId)
             }
         }
     }

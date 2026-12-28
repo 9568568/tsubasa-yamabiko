@@ -6,19 +6,24 @@
 
 use crate::crypto::{
     dht_sha1_target, mesh_derive_node_keys, mesh_ed25519_sign, mesh_ed25519_verify, mesh_node_id,
-    mesh_pairwise_psk, TsubasaCryptoError, TsubasaInitiator, TsubasaResponder, CAPABILITIES,
-    CAP_310, CAP_312, CAP_ALONG, CAP_ANY_CUT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_PQ,
-    CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS, PSK_SIZE,
+    mesh_pairwise_psk, HybridInitiator, PathJoin, TsubasaCryptoError, TsubasaInitiator,
+    TsubasaResponder, CAPABILITIES, CAP_310, CAP_312, CAP_ALONG, CAP_ANY_CUT, CAP_DATAGRAM,
+    CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS,
+    FIELD_SPARE, HYBRID_REPLY_MIN, PSK_SIZE,
 };
 use crate::faketcp::{
     answer_tls_segments, parse_packet, FakeTcpEndpoint, SegClient, AGAIN_MOST, FLAG_ACK, FLAG_PSH,
     FLAG_RST, FLAG_SYN,
 };
 use crate::fec::{along_pick, how_reach, AlongCame, AlongSent};
-use crate::link::{LinkEvent, TsubasaLink, LONG_SILENCE, REACH_RUN};
+use crate::link::{
+    worth_telling, LinkEvent, TsubasaLink, LONG_SILENCE, REACH_RUN, REPORT_EVERY,
+    REPORT_WORTH_BYTES,
+};
 use crate::mimic::{
-    ack_frame, fresh_x25519_public, number_len, HellosCache, MimicClientHandshake, MimicDataShaper,
-    MimicServer, WireShaper, DEFAULT_SHAPE, HELLOS_UNANSWERED,
+    ack_frame, fresh_x25519_public, number_len, ordered_site_names, split_ports_with_spare,
+    HellosCache, MimicClientHandshake, MimicDataShaper, MimicServer, SitePool, WireShaper,
+    DEFAULT_SHAPE, HELLOS_UNANSWERED, SITE_CUT_FOR, SITE_NAMES, SITE_TRIES,
 };
 use crate::node::{NodeConfig, RoutingPolicy, Scorecard};
 use crate::obfs::{ObfsMode, Obfuscator};
@@ -47,11 +52,13 @@ fn v313_cap_bits_and_defaults() {
     assert_eq!(CAP_DATAGRAM_PACKET, 1 << 19);
     assert_eq!(CAP_ANY_CUT, 1 << 20);
     assert_eq!(CAP_PROBED, 1 << 21);
+    assert_eq!(CAP_ELSEWHERE, 1 << 22);
+    assert_eq!(FIELD_SPARE, 6);
 
     // Default capabilities exclude CAP_ALONG (added only when FEC is enabled).
-    assert_eq!(CAPABILITIES, 0x003D_9199);
+    assert_eq!(CAPABILITIES, 0x007D_9199);
     assert_eq!(CAPABILITIES & CAP_ALONG, 0);
-    assert_eq!(CAPABILITIES | CAP_ALONG, 0x003F_9199);
+    assert_eq!(CAPABILITIES | CAP_ALONG, 0x007F_9199);
 }
 
 #[test]
@@ -1125,4 +1132,449 @@ fn hex_bytes(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
+}
+
+#[test]
+fn v31333_cap_elsewhere_field_spare_hybrid_handshake() {
+    let psk = [0x5Au8; PSK_SIZE];
+    let spare = vec![20000u16, 31000, 10001];
+
+    struct Case {
+        name: &'static str,
+        caps: u64,
+        reply_len: usize,
+        path: Option<PathJoin>,
+        want: Vec<u16>,
+    }
+
+    let cases = [
+        Case {
+            name: "told",
+            caps: CAPABILITIES,
+            reply_len: 200,
+            path: None,
+            want: spare.clone(),
+        },
+        Case {
+            name: "older client without CapElsewhere",
+            caps: CAPABILITIES & !CAP_ELSEWHERE,
+            reply_len: 200,
+            path: None,
+            want: Vec::new(),
+        },
+        Case {
+            name: "no room in reply",
+            caps: CAPABILITIES,
+            reply_len: HYBRID_REPLY_MIN,
+            path: None,
+            want: Vec::new(),
+        },
+        Case {
+            name: "further path omits spare",
+            caps: CAPABILITIES,
+            reply_len: 200,
+            path: Some(PathJoin {
+                sid: 7,
+                path: 1,
+                back: false,
+            }),
+            want: Vec::new(),
+        },
+    ];
+
+    for tc in cases {
+        let mut init = HybridInitiator::new(&psk, tc.caps).unwrap();
+        if let Some(pj) = tc.path {
+            init.for_path(pj);
+        }
+        let h_init = init.init(176).unwrap();
+        let resp = TsubasaResponder::new(&psk, CAPABILITIES).unwrap();
+        resp.set_spare_ports(spare.clone());
+        let (h_reply, srv_opt, _) = resp.accept_hybrid_path(&h_init, tc.reply_len).unwrap();
+        let srv = srv_opt.expect("server session");
+        let cli = init.finish(&h_reply).unwrap();
+        assert_eq!(cli.spare_ports(), tc.want.as_slice(), "case {}", tc.name);
+        assert!(cli.peer_announced(CAP_ELSEWHERE));
+        if (tc.caps & CAP_ELSEWHERE) == 0 {
+            assert!(srv.spare_ports().is_empty());
+        }
+    }
+
+    // FIELD_PORTS 0-sentinel splitting (`PROTOCOL.md §8.8`).
+    assert_eq!(
+        split_ports_with_spare(&[443, 8443, 0, 20000, 31000]),
+        (vec![443, 8443], vec![20000, 31000])
+    );
+    assert_eq!(
+        split_ports_with_spare(&[443, 8443]),
+        (vec![443, 8443], Vec::new())
+    );
+}
+
+#[test]
+fn v31333_16_site_pool_exact_go_hmac_vectors_rotation_and_24h_cutoff() {
+    assert_eq!(SITE_NAMES.len(), 16);
+    assert_eq!(SITE_TRIES, 3);
+    assert_eq!(SITE_CUT_FOR, Duration::from_secs(24 * 3600));
+
+    // Exact Go `relay/sites.go` HMAC-SHA256 deterministic ordering vectors (`psk = [0x42; 32]`).
+    let psk = [0x42u8; PSK_SIZE];
+    let want_v4 = vec![
+        "www.wireshark.org",
+        "www.evernote.com",
+        "www.kayak.com",
+        "www.w3.org",
+        "www.dell.com",
+        "www.mozilla.org",
+        "www.decathlon.com",
+        "getbootstrap.com",
+        "www.canva.com",
+        "www.shopify.com",
+        "www.jsdelivr.com",
+        "www.wix.com",
+        "www.fastly.com",
+        "developer.mozilla.org",
+        "www.hubspot.com",
+        "www.deepl.com",
+    ];
+    let got_v4 = ordered_site_names("", &psk, "198.51.100.4:443");
+    assert_eq!(got_v4, want_v4, "IPv4 16-site HMAC ordering must match Go byte-for-byte");
+
+    let want_v6 = vec![
+        "www.shopify.com",
+        "www.kayak.com",
+        "www.deepl.com",
+        "getbootstrap.com",
+        "www.fastly.com",
+        "www.decathlon.com",
+        "www.wix.com",
+        "www.wireshark.org",
+        "www.canva.com",
+        "www.hubspot.com",
+        "www.mozilla.org",
+        "www.dell.com",
+        "www.evernote.com",
+        "developer.mozilla.org",
+        "www.w3.org",
+        "www.jsdelivr.com",
+    ];
+    let got_v6 = ordered_site_names("", &psk, "[2001:db8::1]:443");
+    assert_eq!(got_v6, want_v6, "IPv6 16-site HMAC ordering must match Go byte-for-byte");
+
+    // Prepending user-given look_name + siteTries = 3 threshold + 24h cut-off expiry.
+    let pool = SitePool::new();
+    let t0 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    assert_eq!(
+        pool.names_at("custom.example.org", &psk, "198.51.100.4:443", 0, t0),
+        vec!["custom.example.org"]
+    );
+    assert_eq!(
+        pool.names_at("custom.example.org", &psk, "198.51.100.4:443", 2, t0),
+        vec!["custom.example.org"]
+    );
+    let after_tries = pool.names_at("custom.example.org", &psk, "198.51.100.4:443", 3, t0);
+    assert_eq!(after_tries.len(), 17);
+    assert_eq!(after_tries[0], "custom.example.org");
+    assert_eq!(after_tries[1], "www.wireshark.org");
+
+    // Cut off first automatic site for 24h -> skipped until 24h + 1s passes.
+    pool.refuse_at("www.wireshark.org", t0);
+    assert!(pool.is_cut_at("www.wireshark.org", t0 + Duration::from_secs(3600)));
+    let during_cut = pool.names_at("", &psk, "198.51.100.4:443", 0, t0 + Duration::from_secs(3600));
+    assert_eq!(during_cut.len(), 15);
+    assert_eq!(during_cut[0], "www.evernote.com");
+    assert!(!during_cut.contains(&"www.wireshark.org".to_string()));
+
+    let after_24h = pool.names_at(
+        "",
+        &psk,
+        "198.51.100.4:443",
+        0,
+        t0 + SITE_CUT_FOR + Duration::from_secs(1),
+    );
+    assert_eq!(after_24h.len(), 16);
+    assert_eq!(after_24h[0], "www.wireshark.org");
+
+    // Per-path distinct SNI selection when peer announced CAP_ELSEWHERE vs shared when not.
+    let p0_else = pool.site_for_path("", &psk, "198.51.100.4:443", "", 0, 0, true);
+    let p1_else = pool.site_for_path("", &psk, "198.51.100.4:443", "", 0, 1, true);
+    let p2_else = pool.site_for_path("", &psk, "198.51.100.4:443", "", 0, 2, true);
+    assert_ne!(p0_else, p1_else);
+    assert_ne!(p1_else, p2_else);
+
+    let p0_old = pool.site_for_path("", &psk, "198.51.100.4:443", "", 0, 0, false);
+    let p1_old = pool.site_for_path("", &psk, "198.51.100.4:443", "", 0, 1, false);
+    assert_eq!(p0_old, p1_old);
+
+    // Spare port learning & rotation.
+    pool.learn_ports("198.51.100.4:443", &[443], &[20001, 20002]);
+    assert_eq!(pool.spare_ports_for("198.51.100.4:443"), vec![20001, 20002]);
+    assert_eq!(pool.next_alt_port("198.51.100.4:443", 443), Some(20001));
+    assert_eq!(pool.next_alt_port("198.51.100.4:443", 443), Some(20002));
+    assert_eq!(pool.next_alt_port("198.51.100.4:443", 443), Some(20001));
+}
+
+#[test]
+fn v31333_look_quic_empty_sni_end_to_end_with_spare_ports() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let psk = [0x42u8; PSK_SIZE];
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let server_key = format!("127.0.0.1:{port}");
+        let expected_sni = ordered_site_names("", &psk, &server_key)[0].clone();
+        let observed_sni = Arc::new(parking_lot::Mutex::new(String::new()));
+        let observed_c = Arc::clone(&observed_sni);
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stop_c = Arc::clone(&stop);
+
+        let srv = tokio::spawn(async move {
+            let mimic_srv = MimicServer::new(&psk, CAPABILITIES, DEFAULT_SHAPE).unwrap();
+            mimic_srv.responder.set_spare_ports(vec![20111, 20222]);
+            let mut held: Vec<Vec<u8>> = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = stop_c.notified() => break,
+                    res = sock.recv_from(&mut buf) => {
+                        let Ok((n, from)) = res else { break };
+                        held.push(buf[..n].to_vec());
+                        let refs: Vec<&[u8]> = held.iter().map(Vec::as_slice).collect();
+                        if let Ok(opened) = crate::mimic::open_initial(&refs, None, false) {
+                            if opened.stream.len() >= 4 {
+                                let need = 4
+                                    + (((opened.stream[1] as usize) << 16)
+                                        | ((opened.stream[2] as usize) << 8)
+                                        | (opened.stream[3] as usize));
+                                if opened.stream.len() >= need {
+                                    if let Ok((ch, _)) = crate::mimic::parse_client_hello(&opened.stream[..need]) {
+                                        if let Some(sni) = ch.server_name() {
+                                            *observed_c.lock() = sni;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok((reply, Some(_), _)) = mimic_srv.answer(&refs, 0) {
+                            for d in reply {
+                                let _ = sock.send_to(&d, from).await;
+                            }
+                            held.clear();
+                        }
+                    }
+                }
+            }
+        });
+
+        let sites = Arc::new(SitePool::new());
+        let ep = ServerEndpoint::parse(&server_key).unwrap();
+        let (sess, p0) = UDPMultiPath::dial_path0_v313_with_sites(
+            &ep,
+            &psk,
+            None,
+            None,
+            true,
+            true,
+            true,
+            false,
+            false,
+            2,
+            &[],
+            false,
+            true,
+            "", // EMPTY look_name -> auto-selects from 16-site pool!
+            Arc::clone(&sites),
+            false,
+            5.0,
+            Arc::new(|| false),
+        )
+        .await
+        .expect("look=quic with empty look_name must succeed via 16-site pool");
+
+        assert_eq!(p0.used_site, expected_sni);
+        assert_eq!(*observed_sni.lock(), expected_sni);
+        assert!(sess.has_capability(CAP_ELSEWHERE));
+        assert_eq!(sess.spare_ports(), &[20111, 20222]);
+        assert_eq!(sites.spare_ports_for(&server_key), vec![20111, 20222]);
+
+        stop.notify_one();
+        let _ = srv.await;
+    });
+}
+
+#[test]
+fn v31333_link_ack_pacing_3200_bytes_and_unknown_frame_trailing_fields() {
+    // 1. Unit check of `worth_telling` boundaries (`PROTOCOL.md §5.3`).
+    assert!(!worth_telling(Duration::from_millis(19), Duration::from_millis(20), 4000));
+    assert!(!worth_telling(Duration::from_millis(25), Duration::from_millis(20), 3199));
+    assert!(worth_telling(Duration::from_millis(25), Duration::from_millis(20), 3200));
+    assert!(worth_telling(REPORT_EVERY, Duration::from_millis(20), 100));
+    assert!(!worth_telling(REPORT_EVERY, Duration::ZERO, 10_000));
+    assert_eq!(REPORT_WORTH_BYTES, 3200);
+
+    // 2. Link integration check: with peer requesting reports every 1ms, small packets (<3200B)
+    // do NOT trigger a second report before 250ms, while >=3200B DOES trigger immediately.
+    let psk = [0x99u8; PSK_SIZE];
+    let no_pq_caps = CAPABILITIES & !CAP_PQ;
+    let init = TsubasaInitiator::new(&psk, no_pq_caps).unwrap();
+    let resp = TsubasaResponder::new(&psk, no_pq_caps).unwrap();
+    let hello = init.make_hello().unwrap();
+    let (reply, sv_sess) = resp.accept(&hello).unwrap();
+    let cl_sess = init.finish(&reply).unwrap();
+
+    let cl = TsubasaLink::new(cl_sess, DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+    let sv = TsubasaLink::new(sv_sess, DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+
+    // Client declares it wants reports every 1ms (<< 250ms).
+    cl.want_reports(Duration::from_millis(1));
+    let decl_pkts = cl.tell();
+    for p in decl_pkts {
+        let _ = sv.decode(&p).unwrap();
+    }
+    assert_eq!(sv.reports_every(), Duration::from_millis(1));
+
+    // Send first small data packet -> establishes initial report (`told_at` was None -> owed).
+    let d1 = cl.encode(b"tiny").unwrap();
+    for p in d1 {
+        let _ = sv.decode(&p).unwrap();
+    }
+    assert!(sv.owed() > 0, "first packet with no prior report must owe report");
+    let _ = sv.tell(); // consumes owed, sets told_at & told_bytes
+    assert_eq!(sv.owed(), 0);
+
+    // Wait 5ms (> 1ms `every`, < 250ms `REPORT_EVERY`) and send 1 small packet (< 3200B):
+    // must NOT owe a report yet!
+    std::thread::sleep(Duration::from_millis(5));
+    let d2 = cl.encode(&[0xAB; 100]).unwrap();
+    for p in d2 {
+        let _ = sv.decode(&p).unwrap();
+    }
+    assert_eq!(
+        sv.owed(),
+        0,
+        "small traffic (<3200B) under 250ms must defer periodic FIELD_REPORT"
+    );
+
+    // Send 4 x 1000B packets (> 3200B cumulative wire bytes) -> MUST owe a report now!
+    for _ in 0..4 {
+        for p in cl.encode(&[0xCD; 1000]).unwrap() {
+            let _ = sv.decode(&p).unwrap();
+        }
+    }
+    assert!(
+        sv.owed() > 0,
+        "receiving >= 3200 wire bytes after `every` must trigger FIELD_REPORT"
+    );
+
+    // 3. Unknown future frame type (0x3e) still reads trailing fields and answers FLAG_WANT!
+    let mut fields = Vec::new();
+    // FIELD_FEC (0x10): ver(2) + red(2) + loss_q16(2) + flags(1) = 7 bytes
+    let fec_decl = [0u8, 1, 0, 3, 0, 0, 0];
+    FrameCodec::append_field(&mut fields, crate::wire::FIELD_FEC, &fec_decl).unwrap();
+    let mut future_plain = vec![0x3Eu8 | crate::wire::FLAG_WANT; 1];
+    future_plain.extend_from_slice(&[0u8; 32]);
+    let joined = FrameCodec::join_fields(future_plain, &fields).unwrap();
+    let sealed = cl.session.seal(0, &joined);
+    let evs = sv.decode(&sealed).expect("unknown future frame type must not fail decode");
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, LinkEvent::FecCfg { redundancy: 3, .. })),
+        "trailing FIELD_FEC behind unknown frame must be processed: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| matches!(e, LinkEvent::Answer { path: 0 })),
+        "FLAG_WANT on unknown frame must emit Answer event: {evs:?}"
+    );
+}
+
+#[test]
+fn v31333_bbr_unheard_back_path_delay_separation() {
+    let base = Instant::now();
+    let est = PathEstimator::new_at(base);
+    est.sizes(1200);
+
+    // Establish baseline RTT = 30ms (15ms forward OWD, 15ms return), ~10 MB/s bandwidth.
+    let mut now = base;
+    let mut delivered = 0u64;
+    let mut ctr = 1u64;
+    for round in 0..4u64 {
+        let send_t = now;
+        for _ in 0..20 {
+            est.on_send(ctr, 1200, send_t, false);
+            ctr += 1;
+        }
+        now += Duration::from_millis(30);
+        delivered += 20 * 1200;
+        let last_ctr = ctr - 1;
+        est.on_ack(
+            AckReport {
+                ctr: last_ctr,
+                number: last_ctr,
+                packets: last_ctr,
+                bytes: delivered,
+                // Forward OWD = 15ms from send_t
+                recv_at_micros: (send_t.duration_since(base) + Duration::from_millis(15))
+                    .as_micros() as u64,
+                hold_micros: 0,
+            },
+            now,
+        );
+        let _ = round;
+    }
+    let view_clean = est.view();
+    assert!(view_clean.bandwidth > 0.0, "bandwidth must be measured");
+    assert_eq!(est.unheard(), 0, "clean return path must have 0 unheard bytes");
+
+    // Now simulate a concurrent upload queueing +40ms on the return path ONLY:
+    // forward OWD stays 15ms (queue = 0, rs.out = 30ms), while total RTT rises to 70ms!
+    // Run 2 rounds so `back_now` promotes into `back` at round boundary.
+    for _ in 0..3 {
+        let send_t = now;
+        for _ in 0..20 {
+            est.on_send(ctr, 1200, send_t, false);
+            ctr += 1;
+        }
+        now += Duration::from_millis(70); // 30ms baseline + 40ms return-path queue
+        delivered += 20 * 1200;
+        let last_ctr = ctr - 1;
+        est.on_ack(
+            AckReport {
+                ctr: last_ctr,
+                number: last_ctr,
+                packets: last_ctr,
+                bytes: delivered,
+                // Forward OWD is STILL 15ms (zero forward queue)!
+                recv_at_micros: (send_t.duration_since(base) + Duration::from_millis(15))
+                    .as_micros() as u64,
+                hold_micros: 0,
+            },
+            now,
+        );
+    }
+
+    let back = est.back_delay();
+    let unheard = est.unheard();
+    let view_back = est.view();
+    assert!(
+        back >= Duration::from_millis(35) && back <= Duration::from_millis(45),
+        "back delay should isolate the ~40ms return-path queue, got {back:?}"
+    );
+    assert!(
+        unheard > 0,
+        "unheard bytes (bw * back * loss_factor) must be > 0 under return-path delay"
+    );
+    assert!(
+        view_back.window > view_back.bdp + unheard / 2,
+        "cwnd ({}) must include unheard ({}) on top of outgoing window (bdp={})",
+        view_back.window,
+        unheard,
+        view_back.bdp
+    );
+    // Offer with waiting < bdp + unheard marks app-limited cleanly.
+    assert!(est.offer(0, now));
 }

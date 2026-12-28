@@ -86,13 +86,22 @@ class SecurityHardeningTest {
         assertEquals("quic", upstream.look)
         assertEquals("www.google.com", upstream.lookName)
 
-        // 4. Reject `look=quic` or `look=tls` without `sni=`
-        assertFailsWith<IllegalArgumentException> {
-            NodeConfig.parseImport("tsubasa://pw@198.51.100.3:15300?look=quic")
-        }
-        assertFailsWith<IllegalArgumentException> {
-            NodeConfig.parseImport("tsubasa://pw@198.51.100.3:15300?look=tls&transport=tcp")
-        }
+        // 4. v313.33: Allow `look=quic` and `look=tls` WITHOUT `sni=` (activates 16-site SNI pool)
+        val autoQuic = NodeConfig.parseImport("tsubasa://pw@198.51.100.3:15300?look=quic")
+        assertEquals("quic", autoQuic.look)
+        assertEquals("", autoQuic.lookName)
+        assertEquals("", autoQuic.tcpSNI)
+        assertFalse(autoQuic.obfsEnabled)
+        assertEquals("", autoQuic.portHop)
+        assertFalse(autoQuic.shareURI.contains("sni="), "Auto-pool look=quic shareURI must omit empty sni=")
+
+        val autoTls = NodeConfig.parseImport("tsubasa://pw@198.51.100.3:15300?look=tls&transport=tcp")
+        assertEquals("tls", autoTls.look)
+        assertEquals("", autoTls.lookName)
+        assertEquals("", autoTls.tcpSNI)
+        assertFalse(autoTls.obfsEnabled)
+        assertEquals("", autoTls.portHop)
+        assertFalse(autoTls.shareURI.contains("sni="), "Auto-pool look=tls shareURI must omit empty sni=")
 
         // 5. `faketcp=` & `transport=faketcp` graceful fallback on non-root Android
         val ftNode = NodeConfig.parseImport("tsubasa://pw@198.51.100.5:15300?look=tls&sni=www.cloudflare.com&transport=faketcp&faketcp=15301")
@@ -165,19 +174,20 @@ class SecurityHardeningTest {
         val reParsed = NodeConfig.parseImport(reExported)
         assertEquals(parsedAlso.also, reParsed.also)
 
-        // 5. hop=off & obfs=off preservation across shareURI round-trip; obfs=none keeps random-stream obfs
+        // 5. hop=off & obfs=off preservation across upstream-compatible shareURI round-trip; obfs=none keeps random-stream obfs
         val noHopNode = NodeConfig.parseImport("tsubasa://pw@203.0.113.10:15300?obfs=off&hop=off#Direct")
         assertFalse(noHopNode.obfsEnabled, "obfs=off must disable obfs")
         assertEquals("", noHopNode.portHop, "hop=off must clear portHop")
         val noHopExport = noHopNode.shareURI
-        assertTrue(noHopExport.contains("hop=off"), "shareURI must emit hop=off when portHop is empty: $noHopExport")
-        assertTrue(noHopExport.contains("obfs=off"), "shareURI must emit obfs=off when bare UDP: $noHopExport")
+        assertFalse(noHopExport.contains("hop="), "Clean upstream shareURI omits empty hop=: $noHopExport")
+        assertFalse(noHopExport.contains("obfs="), "Clean upstream shareURI omits bare obfs=: $noHopExport")
         val noHopReimported = NodeConfig.parseImport(noHopExport)
-        assertEquals("", noHopReimported.portHop, "Re-importing hop=off shareURI must not restore default 15000-15999")
-        assertFalse(noHopReimported.obfsEnabled, "Re-importing obfs=off shareURI must keep obfs disabled")
+        assertEquals("", noHopReimported.portHop, "Re-importing bare shareURI must not restore default 15000-15999")
+        assertFalse(noHopReimported.obfsEnabled, "Re-importing bare shareURI must keep obfs disabled")
         val plainObfsNode = NodeConfig.parseImport("tsubasa://pw@203.0.113.10:15300?obfs=none")
         assertTrue(plainObfsNode.obfsEnabled, "obfs=none selects ObfsMode.PLAIN random stream, not disabled")
         assertEquals("none", plainObfsNode.obfsPrefix)
+        assertEquals("", plainObfsNode.portHop, "Omitted hop= must stay empty, never inject 15000-15999")
         assertEquals("随机流", plainObfsNode.obfsDisplayName)
         assertEquals("无混淆 (直连)", noHopNode.obfsDisplayName)
         assertEquals("无混淆", noHopNode.obfsShortName)
@@ -186,7 +196,7 @@ class SecurityHardeningTest {
         val ipv6Node = NodeConfig.parseImport("tsubasa://pw@[2001:db8::2]:15300?obfs=off&hop=off#V6")
         assertEquals("[2001:db8::2]:15300", ipv6Node.server)
         val ipv6Export = ipv6Node.shareURI
-        assertTrue(ipv6Export.contains("@[2001:db8::2]:15300?"), "IPv6 shareURI must bracket host: $ipv6Export")
+        assertTrue(ipv6Export.contains("@[2001:db8::2]:15300#V6"), "IPv6 shareURI must bracket host cleanly: $ipv6Export")
         val ipv6Round = NodeConfig.parseImport(ipv6Export)
         assertEquals("[2001:db8::2]:15300", ipv6Round.server)
         assertEquals("pw", ipv6Round.password)
@@ -208,14 +218,20 @@ class SecurityHardeningTest {
         val tunCfg = parsed.toTunnelConfig("00".repeat(32), "10.9.0.42/24")
         assertEquals("browser", tunCfg.hello)
 
-        // 2. Wire-adaptive obfs default: omitted obfs= stays empty ("") and maps to PLAIN on UDP, TLS on faketcp
-        val adaptiveUri = "tsubasa://pw@198.51.100.9:15300#Adaptive"
-        val adaptive = NodeConfig.parseImport(adaptiveUri)
-        assertTrue(adaptive.obfsEnabled)
-        assertEquals("", adaptive.obfsPrefix, "Omitted obfs= must stay wire-adaptive empty string")
-        assertFalse(adaptive.shareURI.contains("obfs=quic"), "Wire-adaptive shareURI must not inject legacy obfs=quic")
-        val adaptiveTun = adaptive.toTunnelConfig("00".repeat(32), "10.9.0.42/24")
-        assertEquals("", adaptiveTun.obfsPrefix)
+        // 2. Official upstream subscribe.go semantics: omitted obfs= without look= means bare (obfsEnabled=false),
+        // while explicit obfs=tls or default obfsEnabled=true exports clean obfs=tls.
+        val bareUri = "tsubasa://pw@198.51.100.9:15300#Bare"
+        val bare = NodeConfig.parseImport(bareUri)
+        assertFalse(bare.obfsEnabled, "Omitted obfs= without look= must set obfsEnabled=false")
+        assertEquals("", bare.obfsPrefix)
+        assertEquals("", bare.portHop, "Omitted hop= must leave portHop empty")
+        assertFalse(bare.shareURI.contains("obfs="), "Bare node shareURI must omit obfs=")
+        val bareTun = bare.toTunnelConfig("00".repeat(32), "10.9.0.42/24")
+        assertFalse(bareTun.obfsEnabled)
+        assertEquals("", bareTun.obfsPrefix)
+
+        val defaultObfsNode = NodeConfig(name = "ObfsDefault", server = "198.51.100.9:15300", password = "pw", portHop = "", obfsEnabled = true, obfsPrefix = "")
+        assertTrue(defaultObfsNode.shareURI.contains("obfs=tls"), "Default enabled obfs shareURI must emit obfs=tls: ${defaultObfsNode.shareURI}")
 
         // 3. PR #56: parseImport errors must never echo the password from a malformed tsubasa:// URI
         val badSecret = "UltraSecretPasswordNeverLogMe999"

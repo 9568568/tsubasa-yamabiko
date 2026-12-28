@@ -75,6 +75,7 @@ fun YamabikoRoot(
     onToggleConnection: () -> Unit,
     onSelectNode: (String) -> Unit,
     onUpsertNode: (NodeConfig) -> Unit,
+    onImportNodes: (List<NodeConfig>) -> Unit = { list -> list.forEach(onUpsertNode) },
     onDeleteNode: (String) -> Unit,
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSetBypassCommonApps: (Boolean) -> Unit,
@@ -203,6 +204,7 @@ fun YamabikoRoot(
                     onProbeNodes = onProbeNodes,
                     onSelectNode = onSelectNode,
                     onUpsertNode = onUpsertNode,
+                    onImportNodes = onImportNodes,
                     onDeleteNode = onDeleteNode
                 )
                 2 -> MachinesScreen(
@@ -284,7 +286,7 @@ private fun DeepLinkImportConfirmDialog(
                         ImportDetailRow("端口", endpoint?.port?.toString() ?: "未知", monospace = true)
                         ImportDetailRow(
                             if (node.isMimicMode) "伪装域名" else "TLS SNI",
-                            sni.ifEmpty { "未设置" },
+                            sni.ifEmpty { if (node.isMimicMode) "自动选站 (16站池)" else "未设置" },
                             monospace = sni.isNotEmpty()
                         )
                         ImportDetailRow("传输 / 伪装", "${node.transport} · ${node.obfsShortName}")

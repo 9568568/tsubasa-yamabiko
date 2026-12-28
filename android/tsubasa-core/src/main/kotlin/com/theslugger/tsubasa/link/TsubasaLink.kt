@@ -26,6 +26,7 @@ import com.theslugger.tsubasa.wire.ProbeSpec
 import com.theslugger.tsubasa.wire.Reassembler
 import com.theslugger.tsubasa.wire.SizingParams
 import com.theslugger.tsubasa.wire.SizingPolicy
+import com.theslugger.tsubasa.wire.UnknownFrameTypeException
 import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -101,7 +102,17 @@ class TsubasaLink(
         private const val BUSY_AT = 16.0
         private const val BUSY_FOR_NANOS = 2_000_000_000L
         const val REPORT_EVERY_NANOS = PathSet.REPORT_EVERY_NANOS // 250ms
+        const val WORTH_TELLING_BYTES = 3200L // PROTOCOL.md §5.3: defer <250ms reports under 3200 wire bytes
         const val WAY_ROOM = 80
+
+        /**
+         * Matches upstream `link/fields.go:worthTelling` (`PROTOCOL.md` §5.3):
+         * when path report interval < 250ms and < 3200 wire bytes arrived since last report on
+         * that path, defer report until either 3200 bytes arrive or 250ms has elapsed.
+         */
+        fun worthTelling(sinceNanos: Long, everyNanos: Long, cameBytes: Long): Boolean =
+            everyNanos > 0L && sinceNanos >= everyNanos &&
+                (cameBytes >= WORTH_TELLING_BYTES || sinceNanos >= REPORT_EVERY_NANOS)
 
         // CapAlong streaming UDP FEC constants (`v313_proto_spec.md` §2.3-2.4)
         const val ALONG_REPORTS_NANOS = 20_000_000L     // 20ms report cadence
@@ -198,6 +209,7 @@ class TsubasaLink(
         var bytes = 0L
         var toldAtNanos = 0L
         var toldPkts = 0L
+        var toldBytes = 0L
         var dataAtNanos = 0L
         var came0 = 0L
         var came1 = 0L
@@ -634,6 +646,10 @@ class TsubasaLink(
 
     fun hasCapability(cap: Long): Boolean = session.hasCapability(cap)
     fun peerAnnounced(cap: Long): Boolean = session.peerAnnounced(cap)
+    fun sparePorts(): IntArray = session.sparePorts.copyOf()
+    fun asOne() = pathSet.setAsOne()
+    fun unheard(nowNanos: Long = System.nanoTime()): Long? = pathSet.unheard(nowNanos)
+    fun arrivedAtNanos(): Long = pathSet.arrivedAtNanos.get()
 
     fun arrived(): Pair<Long, Long> {
         if (pathSet.isWatched) {
@@ -1112,6 +1128,7 @@ class TsubasaLink(
         val now = System.nanoTime()
         rp.toldAtNanos = now
         rp.toldPkts = rp.pkts
+        rp.toldBytes = rp.bytes
         val recvAt = maxOf(0L, (rp.highAtNanos - epochNanos) / 1000L)
         val hold = ((now - rp.highAtNanos) / 1000L).coerceIn(0L, 0xFFFF_FFFFL)
         val includeCame = rp.coded && availRoom >= FrameCodec.ACK_CAME_LEN
@@ -1910,7 +1927,10 @@ class TsubasaLink(
         val split = FrameCodec.splitFields(opened.plaintext)
         var parsed = try {
             FrameCodec.parse(split.body)
-        } catch (e: FrameException) {
+        } catch (_: UnknownFrameTypeException) {
+            // v313.33: unknown frame type from a newer release -> ignore body, still read trailing fields!
+            ParsedFrame(FrameType.NONE)
+        } catch (_: FrameException) {
             null
         }
         if (parsed != null) {
@@ -1984,9 +2004,12 @@ class TsubasaLink(
                 rp.pkts += 1L
                 rp.bytes += wire.size.toLong()
                 val every = ctl.reportsEveryNanos
+                val sinceLastReport = if (rp.toldAtNanos == 0L) Long.MAX_VALUE else (now - rp.toldAtNanos)
+                val cameSinceReport = rp.bytes - rp.toldBytes
                 // TypeNone NEVER sets owed on periodic interval (prevents idle ping-pong!).
-                if (split.want || (every > 0L && parsed != null && parsed.type != FrameType.NONE &&
-                        (rp.toldAtNanos == 0L || (now - rp.toldAtNanos) >= every))
+                // PROTOCOL.md §5.3: defer <250ms periodic report until >=3200 wire bytes or >=250ms.
+                if (split.want || (parsed != null && parsed.type != FrameType.NONE &&
+                        worthTelling(sinceLastReport, every, cameSinceReport))
                 ) {
                     ctl.markOwed(1 shl path)
                 }
@@ -2174,6 +2197,9 @@ class TsubasaLink(
             PathEstimator.AckReport(a.ctr, num, a.packets, a.bytes, a.recvAtMicros, a.holdMicros),
             nowNanos
         )
+        if (sample.rttNanos > 0L) {
+            pathSet.noteArrivedAt(nowNanos - sample.rttNanos - a.holdMicros * 1_000L)
+        }
         if (a.hasCame) {
             if (usesAlong) {
                 fates.onReport(a.path, num, a.came0, a.came1, sample.queueNanos, nowNanos)
@@ -2228,10 +2254,14 @@ class TsubasaLink(
 
     private fun asked(path: Int, nowNanos: Long) {
         val (need, waitNanos) = questionTerms(path)
-        pathSet.recordAsked(path, need, waitNanos, nowNanos)
+        val (outWay, backWay) = ways(path)
+        outWay.n += PathSet.HELLO_SAMPLES
+        backWay.n += PathSet.HELLO_SAMPLES
+        val doubt = if (pathSet.lossless) need else PathSet.questions(outWay, backWay, PathSet.DOUBT_CHANCE)
+        pathSet.recordAsked(path, need, doubt, waitNanos, nowNanos)
     }
 
-    internal fun questionTerms(i: Int): Pair<Int, Long> {
+    private fun ways(i: Int): Pair<PathSet.Way, PathSet.Way> {
         val open = BooleanArray(TsubasaCrypto.MAX_PATHS)
         pathSet.lock.withLock {
             for (j in open.indices) open[j] = pathSet.send[j].open
@@ -2249,6 +2279,14 @@ class TsubasaLink(
                 backWay.add(j == i, open[j], res.loss * res.n, res.n)
             }
         }
+        if (!timed.get()) {
+            return backWay to backWay
+        }
+        return outWay to backWay
+    }
+
+    internal fun questionTerms(i: Int): Pair<Int, Long> {
+        val (outWay, backWay) = ways(i)
         var need = when {
             pathSet.lossless -> {
                 val (late, answers) = pathSet.lock.withLock {
@@ -2256,7 +2294,6 @@ class TsubasaLink(
                 }
                 PathSet.lateToDeath(late, answers)
             }
-            !timed.get() -> PathSet.questionsToDeath(backWay, backWay)
             else -> PathSet.questionsToDeath(outWay, backWay)
         }
         // CapWaits / post-sleep fast reconnect (`link/paths.go:1015-1028`):

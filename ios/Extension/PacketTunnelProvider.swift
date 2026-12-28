@@ -99,7 +99,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let root = appSupport.appendingPathComponent("YamabikoMesh", isDirectory: true)
         let mgr = MeshManager(
             rootURL: root,
-            runsName: "yamabiko-ios 313.05",
+            runsName: "yamabiko-ios 313.33",
             onChanged: { [weak self] in
                 self?.tunnelQueue.async {
                     self?.scheduleNetworkSettingsRefresh()

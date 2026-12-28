@@ -394,6 +394,8 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     internal val least = MinWindow(MIN_RTT_WINDOW_NANOS)
     private var tripNanos: Long = 0L
     private var tripNowNanos: Long = 0L
+    private var backNanos: Long = 0L
+    private var backNowNanos: Long = 0L
     private var lastSampleRTTNanos: Long = 0L
     private var lastSampleSentNanos: Long = 0L
 
@@ -521,6 +523,15 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     }
 
     fun onAck(nowNanos: Long, delivered: Long, rs: RateSample, inflight: Int) {
+        val adjInflight = inflight - unheard()
+        var back = 0L
+        var effRtt = rs.rttNanos
+        if (rs.outNanos > 0L) {
+            // Return-path queue belongs to the other direction's traffic (upload beside download),
+            // not to this sender's outgoing bottleneck (`internal/cc/rate.go:onAck`, v313.33).
+            back = maxOf(effRtt - rs.outNanos, 0L)
+            effRtt -= back
+        }
         if (rs.outNanos > 0L && (roundMinRTTNanos == 0L || rs.outNanos < roundMinRTTNanos)) {
             roundMinRTTNanos = rs.outNanos
         }
@@ -531,8 +542,13 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         if (rs.outNanos > 0L && mode == Mode.PROBE_BW && cycleIdx < 2 && rs.queueNanos > qProbeNanos) {
             qProbeNanos = rs.queueNanos
         }
-        if (rs.rttNanos > 0L && (tripNowNanos == 0L || rs.rttNanos < tripNowNanos)) {
-            tripNowNanos = rs.rttNanos
+        if (effRtt > 0L) {
+            if (tripNowNanos == 0L) {
+                tripNowNanos = effRtt
+                backNowNanos = back
+            }
+            tripNowNanos = minOf(tripNowNanos, effRtt)
+            backNowNanos = minOf(backNowNanos, back)
         }
         if (rs.outNanos > 0L && sentForNanos > 0L) {
             if (!rs.cruised) {
@@ -558,6 +574,7 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
             if (tripNowNanos > 0L) {
                 tripNanos = tripNowNanos
                 tripNowNanos = 0L
+                backNanos = backNowNanos
             }
             prevRound = lastRound
             lastRound = 0.0
@@ -614,31 +631,31 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         }
 
         val stale = minRTTNanos > 0L && (nowNanos - minAtNanos) > MIN_RTT_WINDOW_NANOS
-        if (rs.rttNanos > 0L) {
-            least.add(rs.rttNanos, nowNanos)
-            val leapt = rs.rttNanos - lastSampleRTTNanos
-            if (lastSampleRTTNanos > 0L && held(rs.rttNanos) &&
-                leapt > (rs.rttNanos - minRTTNanos) / 2L &&
+        if (effRtt > 0L) {
+            least.add(effRtt + back, nowNanos)
+            val leapt = effRtt - lastSampleRTTNanos
+            if (lastSampleRTTNanos > 0L && held(effRtt) &&
+                leapt > (effRtt - minRTTNanos) / 2L &&
                 leapt > 2L * (rs.sentNanos - lastSampleSentNanos)
             ) {
-                minRTTNanos = rs.rttNanos
+                minRTTNanos = effRtt
                 minAtNanos = nowNanos
             }
-            lastSampleRTTNanos = rs.rttNanos
+            lastSampleRTTNanos = effRtt
             lastSampleSentNanos = rs.sentNanos
-            if (minRTTNanos == 0L || rs.rttNanos <= minRTTNanos || (stale && rs.appLimited && mode != Mode.PROBE_RTT)) {
-                if (minRTTNanos == 0L || rs.rttNanos > minRTTNanos || ownNanos > rs.rttNanos) {
-                    ownNanos = rs.rttNanos
+            if (minRTTNanos == 0L || effRtt <= minRTTNanos || (stale && rs.appLimited && mode != Mode.PROBE_RTT)) {
+                if (minRTTNanos == 0L || effRtt > minRTTNanos || ownNanos > effRtt) {
+                    ownNanos = effRtt
                 }
-                minRTTNanos = rs.rttNanos
+                minRTTNanos = effRtt
                 minAtNanos = nowNanos
-            } else if (rs.rttNanos <= minRTTNanos + keepNanos() && mode != Mode.PROBE_RTT) {
+            } else if (effRtt <= minRTTNanos + keepNanos() && mode != Mode.PROBE_RTT) {
                 minAtNanos = nowNanos
             }
             if (mode == Mode.PROBE_RTT && probeRTTFrom > 0L &&
-                (probeRTTMinNanos == 0L || rs.rttNanos < probeRTTMinNanos)
+                (probeRTTMinNanos == 0L || effRtt < probeRTTMinNanos)
             ) {
-                probeRTTMinNanos = rs.rttNanos
+                probeRTTMinNanos = effRtt
             }
         }
 
@@ -655,7 +672,7 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
                 }
             }
             Mode.DRAIN -> {
-                if (inflight.toDouble() <= bdp().toDouble() * lossFactor()) {
+                if (adjInflight.toDouble() <= bdp().toDouble() * lossFactor()) {
                     drained = true
                     if (topOpen) {
                         pacingGain = PROBE_BW_GAINS[1]
@@ -685,15 +702,15 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
                         beginProbe(nowNanos)
                     } else {
                         over = PROBE_OVER
-                        advanceCycle(nowNanos, inflight)
+                        advanceCycle(nowNanos, adjInflight)
                     }
                 } else {
-                    advanceCycle(nowNanos, inflight)
+                    advanceCycle(nowNanos, adjInflight)
                 }
             }
             Mode.PROBE_RTT -> {
                 if (probeRTTFrom == 0L) {
-                    if (inflight <= cwnd()) {
+                    if (adjInflight <= outCwnd()) {
                         probeRTTFrom = round + 1L
                         nextRoundAt = delivered
                     }
@@ -1257,7 +1274,13 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         return (gain * curBw * (minRTTNanos * 1e-9)).toInt()
     }
 
-    fun cwnd(): Int {
+    fun cwnd(): Int = outCwnd() + unheard()
+
+    /** Bytes arrived at peer whose ACKs are still queued on the return path (`internal/cc/rate.go:unheard`). */
+    fun unheard(): Int = (bw.maxValue * (backNanos * 1e-9) * lossFactor()).toInt()
+
+    /** Outgoing congestion window excluding return-path ACK delay (`internal/cc/rate.go:out`). */
+    fun outCwnd(): Int {
         if (mode == Mode.PROBE_RTT) {
             val l = least.min() ?: minRTTNanos
             return maxOf(MIN_CWND_PACKETS * mss, (bw.maxValue * (l * 1e-9) * cwndGain * lossFactor()).toInt())

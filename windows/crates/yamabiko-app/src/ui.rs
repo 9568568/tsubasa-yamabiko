@@ -129,7 +129,7 @@ pub struct YamabikoRoot {
 impl YamabikoRoot {
     pub fn new(backend: Arc<Backend>, cx: &mut Context<Self>) -> Self {
         let snap = backend.snapshot();
-        let import_field = cx.new(|cx| TextField::new("粘贴 tsubasa:// 节点链接或 主机:端口", false, cx));
+        let import_field = cx.new(|cx| TextField::new("粘贴 tsubasa:// 链接、多行订阅或 Base64 订阅", false, cx));
         let edit_name = cx.new(|cx| TextField::new("例如：东京节点", false, cx));
         let edit_server = cx.new(|cx| TextField::new("例如：example.com:15300", false, cx));
         let edit_password = cx.new(|cx| TextField::new("输入连接密钥", true, cx));
@@ -137,7 +137,7 @@ impl YamabikoRoot {
         let edit_also = cx.new(|cx| {
             TextField::new("可选多路附加地址（逗号分隔，如 [2001:db8::1]:15300）", false, cx)
         });
-        let edit_sni = cx.new(|cx| TextField::new("例如：www.cloudflare.com（拟态必填 / TLS 回落可选）", false, cx));
+        let edit_sni = cx.new(|cx| TextField::new("可选：留空则自动从 16 站点池轮换（如 www.cloudflare.com）", false, cx));
         let default_host = tsubasa_core::mesh::sanitize_hostname();
         let mesh_name_field = cx.new(|cx| {
             let mut tf = TextField::new("本机名称（a-z0-9-）", false, cx);
@@ -318,7 +318,7 @@ impl YamabikoRoot {
     }
 
     fn submit_import_text(&mut self, raw: String, cx: &mut Context<Self>) {
-        match self.backend.import_node(&raw, "") {
+        match self.backend.import_nodes(&raw, "") {
             Ok(_) => {
                 self.import_field.update(cx, |f, cx| f.set_text("", cx));
                 self.refresh_snapshot(cx);
@@ -1399,7 +1399,7 @@ impl YamabikoRoot {
                         div()
                             .text_size(px(11.5))
                             .text_color(pal.text_tertiary)
-                            .child("支持 tsubasa:// 分享链接或 主机:端口"),
+                            .child("支持 tsubasa:// 单条/多行链接、-peers 输出、Base64 订阅或 主机:端口"),
                     ),
             )
             .child(
@@ -1610,7 +1610,7 @@ impl YamabikoRoot {
                                 if self.edit_look.is_empty() {
                                     "TLS 回落 SNI（可选）"
                                 } else {
-                                    "伪装覆盖域名 SNI（必填，如 www.cloudflare.com）"
+                                    "伪装覆盖域名 SNI（可选，留空自动从 16 站点池轮换）"
                                 },
                                 self.edit_sni.clone(),
                             ))

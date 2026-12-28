@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.4.1-swift"
+    public static let engineVersion = "3.5.0-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -413,7 +413,8 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.fastTickCount = 0
         }
 
-        let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? (cfg.obfsPrefix.isEmpty ? "plain" : cfg.obfsPrefix) : "off") : "look=\(lookLower)(\(cfg.lookName.isEmpty ? cfg.tcpSNI : cfg.lookName))"
+        let effectiveLookLog = cfg.lookName.isEmpty ? (cfg.tcpSNI.isEmpty ? "auto" : cfg.tcpSNI) : cfg.lookName
+        let obfsDesc = lookLower.isEmpty ? (cfg.obfsEnabled ? (cfg.obfsPrefix.isEmpty ? "plain" : cfg.obfsPrefix) : "off") : "look=\(lookLower)(\(effectiveLookLog))"
         logger.log("--- connecting \(cfg.server) (transport=\(mode) \(obfsDesc) pq=\(cfg.pqEnabled ? "on" : "off") hop=\(cfg.portHop) paths=\(cfg.paths) mtu=\(cfg.tunMTU) engine=swift) ---")
         if let pWarn = Self.prefixWarning(
             transport: mode,
@@ -1427,9 +1428,12 @@ public final class TsubasaEngine: @unchecked Sendable {
             : endpoint.port
         let fakeEndpoint = ServerEndpoint(host: endpoint.host, port: targetPort)
         let lookLower = cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let effectiveLookName = cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let rawLookName = cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? cfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
             : cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLookName = !lookLower.isEmpty
+            ? SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: "\(fakeEndpoint.host):\(fakeEndpoint.port)")
+            : rawLookName
 
         // Fake-TCP adds 40B IP+TCP vs 28B IP+UDP (+12B).
         let baseMaxWire = max(576, cfg.maxWire - 12)

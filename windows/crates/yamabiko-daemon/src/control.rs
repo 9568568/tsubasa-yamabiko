@@ -20,7 +20,7 @@ use tsubasa_core::{
     TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
 };
 
-pub const DAEMON_VERSION: &str = "3.4.1-rust";
+pub const DAEMON_VERSION: &str = "3.5.0-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -253,9 +253,7 @@ pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String
     {
         return Err(format!("伪装域名 (look_name) 包含非法字符: {look_name}"));
     }
-    if !look.is_empty() && req.tunnel.effective_look_name().is_empty() {
-        return Err(format!("浏览器拟态模式 look={look} 需要配置伪装域名 (look_name / sni)"));
-    }
+    // v313.33: empty look_name is valid for look=quic and look=tls (uses 16-site SNI pool).
     if !req.tunnel.also.trim().is_empty() {
         let extra_eps = parse_also_endpoints(&req.tunnel.also, ep.port)?;
         if extra_eps.len() > 16 {
@@ -1916,9 +1914,6 @@ async fn probe_single_node(spec: NodeCheckSpec, deadline: std::time::Instant) ->
     } else {
         spec.tcp_sni.trim().to_string()
     };
-    if look_quic && look_name.is_empty() {
-        return base("unchecked", None, Some("缺少伪装域名".into()));
-    }
 
     let mode = ObfsMode::from_wire_name(&spec.obfs_prefix);
     let allow_cap312 = look_quic || !spec.obfs_enabled || mode.supports_cap312();
@@ -2076,10 +2071,6 @@ mod tests {
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "quic" },
-                "mode": "proxy", "socks_port": 1080, "http_port": 1081
-            }),
-            serde_json::json!({
                 "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "quic", "look_name": "bad;host.com" },
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
@@ -2121,6 +2112,23 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_connect_request(&good_look).is_ok());
+        // v313.33: look=quic without look_name is valid (auto-selects from 16-site SNI pool).
+        let good_look_auto: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "1.2.3.4:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "udp",
+                "look": "quic",
+                "enable_pq": true
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&good_look_auto).is_ok());
 
         // 11. POST /nodes/check leaves tcp & faketcp+look nodes "unchecked" (never loads WinDivert)
         let check_body = serde_json::json!({

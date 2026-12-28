@@ -497,6 +497,7 @@ final class UDPMultiPath: @unchecked Sendable {
     private let cap312: Bool
     private let capBack: Bool
     private let peerTwoKeys: Bool
+    private let peerElsewhere: Bool
     private let flowOverSeconds: Double
     private let look: String
     private let lookName: String
@@ -583,9 +584,10 @@ final class UDPMultiPath: @unchecked Sendable {
         }
         let serverKey = "\(endpoint.host):\(endpoint.port)"
         let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? endpoint.host
-            : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLookName = lookLower == "quic"
+            ? SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: serverKey)
+            : (rawLookName.isEmpty ? endpoint.host : rawLookName)
 
         let session: TsubasaSession
         let firstFD: Int32
@@ -638,6 +640,10 @@ final class UDPMultiPath: @unchecked Sendable {
         let hasCap312 = session.hasCapability(TsubasaCrypto.cap312)
         let hasCapBack = (lookLower == "quic") && allowCapBack && session.hasCapability(TsubasaCrypto.capBack)
         let peerTwoKeys = session.peerAnnounced(TsubasaCrypto.capTwoKeys)
+        let peerElsewhere = session.peerAnnounced(TsubasaCrypto.capElsewhere)
+        if !session.sparePorts.isEmpty {
+            SiteChooser.shared.keepSparePorts(server: serverKey, ports: session.sparePorts)
+        }
 
         let link: TsubasaLink
         do {
@@ -725,7 +731,15 @@ final class UDPMultiPath: @unchecked Sendable {
                     sockets: extraFDs.map { ($0.fd, $0.port, $0.pathIdx) },
                     psk: psk,
                     sid: session.id,
-                    serverName: effectiveLookName,
+                    serverNameForPath: { pathIdx in
+                        SiteChooser.shared.siteForPath(
+                            given: rawLookName,
+                            psk: psk,
+                            server: serverKey,
+                            path: pathIdx,
+                            peerAnnouncedElsewhere: peerElsewhere
+                        )
+                    },
                     fecEnabled: fecEnabled,
                     oneKey: useOneKey,
                     allowCapBack: allowCapBack,
@@ -763,9 +777,10 @@ final class UDPMultiPath: @unchecked Sendable {
             cap312: hasCap312,
             capBack: hasCapBack,
             peerTwoKeys: peerTwoKeys,
+            peerElsewhere: peerElsewhere,
             flowOverSeconds: flowOverSeconds,
             look: lookLower,
-            lookName: effectiveLookName,
+            lookName: rawLookName,
             slots: slots,
             hopRange: hopRange,
             hopIntervalSeconds: hopIntervalSeconds,
@@ -874,14 +889,15 @@ final class UDPMultiPath: @unchecked Sendable {
             return false
         }
         let hsTimeout = min(2.0, max(0.8, timeoutSeconds * 0.55))
+        let serverKey = "\(endpoint.host):\(endpoint.port)"
         let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? endpoint.host
-            : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLookName = lookLower == "quic"
+            ? SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: serverKey)
+            : (rawLookName.isEmpty ? endpoint.host : rawLookName)
 
         let session: TsubasaSession
         let fd: Int32
-        let serverKey = "\(endpoint.host):\(endpoint.port)"
         if lookLower == "quic" {
             guard let res = try? performMimicHandshake(
                 baseAddr: baseAddr,
@@ -1033,10 +1049,12 @@ final class UDPMultiPath: @unchecked Sendable {
         struct SockAttempt {
             let fd: Int32
             let port: UInt16
+            let siteName: String
             let hs: MimicClientHandshake
             var lastSentAt: ContinuousClock.Instant
         }
-        var sockets: [SockAttempt] = [SockAttempt(fd: firstFD, port: firstPort, hs: firstHS, lastSentAt: .now)]
+        SiteChooser.shared.noteHelloWent(to: serverKey, name: serverName)
+        var sockets: [SockAttempt] = [SockAttempt(fd: firstFD, port: firstPort, siteName: serverName, hs: firstHS, lastSentAt: .now)]
         var handedOff = false
         defer {
             if !handedOff {
@@ -1079,26 +1097,41 @@ final class UDPMultiPath: @unchecked Sendable {
                     caps: mimicCaps,
                     oneKey: true
                 ), let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(sockets[activeSockIdx].port), setDF: baseAddr.family != AF_INET6) {
-                    sockets.append(SockAttempt(fd: freshFD, port: sockets[activeSockIdx].port, hs: fallbackHS, lastSentAt: .now))
+                    SiteChooser.shared.noteHelloWent(to: serverKey, name: serverName)
+                    sockets.append(SockAttempt(fd: freshFD, port: sockets[activeSockIdx].port, siteName: serverName, hs: fallbackHS, lastSentAt: .now))
                     activeSockIdx = sockets.count - 1
                     flightToSend = fallbackFlight
                 } else {
                     flightToSend = try sockets[activeSockIdx].hs.resend()
                 }
-            } else if attemptIdx == 3, let range = hopRange, range.hi > range.lo {
+            } else if attemptIdx == 3 {
                 let curPort = sockets[activeSockIdx].port
-                var freshPort = randomPort(lo: range.lo, hi: range.hi)
-                if freshPort == curPort {
-                    freshPort = (curPort < range.hi) ? (curPort + 1) : range.lo
-                }
-                if let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(freshPort), setDF: baseAddr.family != AF_INET6),
+                let cachedSpares = SiteChooser.shared.sparePorts(server: serverKey).filter { $0 != curPort }
+                let freshPort: UInt16? = {
+                    if let sp = cachedSpares.first { return sp }
+                    if let range = hopRange, range.hi > range.lo {
+                        var p = randomPort(lo: range.lo, hi: range.hi)
+                        if p == curPort { p = (curPort < range.hi) ? (curPort + 1) : range.lo }
+                        return p
+                    }
+                    return nil
+                }()
+                let altSite = SiteChooser.shared.primarySite(
+                    given: serverName,
+                    psk: psk,
+                    server: serverKey,
+                    unanswered: SiteChooser.siteTries
+                )
+                if let targetPort = freshPort,
+                   let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(targetPort), setDF: baseAddr.family != AF_INET6),
                    let (freshHS, freshFlight) = try? MimicClientHandshake.start(
                        psk: psk,
-                       serverName: serverName,
+                       serverName: altSite,
                        caps: mimicCaps,
                        oneKey: initialOneKey
                    ) {
-                    sockets.append(SockAttempt(fd: freshFD, port: freshPort, hs: freshHS, lastSentAt: .now))
+                    SiteChooser.shared.noteHelloWent(to: serverKey, name: altSite)
+                    sockets.append(SockAttempt(fd: freshFD, port: targetPort, siteName: altSite, hs: freshHS, lastSentAt: .now))
                     activeSockIdx = sockets.count - 1
                     flightToSend = freshFlight
                 } else {
@@ -1141,11 +1174,18 @@ final class UDPMultiPath: @unchecked Sendable {
                                 server: serverKey,
                                 peerAnnouncedTwoKeys: sess.peerAnnounced(TsubasaCrypto.capTwoKeys)
                             )
+                            let winner = sockets[idx]
+                            SiteChooser.shared.noteHelloAnswered(to: serverKey, name: winner.siteName)
+                            if winner.siteName != serverName {
+                                SiteChooser.shared.refuse(serverName)
+                            }
+                            if !sess.sparePorts.isEmpty {
+                                SiteChooser.shared.keepSparePorts(server: serverKey, ports: sess.sparePorts)
+                            }
                             let rttMs = max(1, Int((durationSeconds(.now - sockets[idx].lastSentAt) * 1000.0).rounded()))
                             if let second = try? sockets[idx].hs.secondFlight(), !second.isEmpty {
                                 try? sendRaw(sockets[idx].fd, second)
                             }
-                            let winner = sockets[idx]
                             for (otherIdx, other) in sockets.enumerated() where otherIdx != idx {
                                 Darwin.close(other.fd)
                             }
@@ -1174,7 +1214,7 @@ final class UDPMultiPath: @unchecked Sendable {
         sockets: [(fd: Int32, port: UInt16, pathIdx: UInt8)],
         psk: Data,
         sid: UInt32,
-        serverName: String,
+        serverNameForPath: (UInt8) -> String,
         fecEnabled: Bool = false,
         oneKey: Bool = false,
         allowCapBack: Bool = true,
@@ -1195,9 +1235,10 @@ final class UDPMultiPath: @unchecked Sendable {
         var entries: [Entry] = []
         entries.reserveCapacity(sockets.count)
         for s in sockets {
+            let pathSite = serverNameForPath(s.pathIdx)
             if let (hs, flight) = try? MimicClientHandshake.start(
                 psk: psk,
-                serverName: serverName,
+                serverName: pathSite,
                 caps: mimicCaps,
                 pathJoin: PathJoin(sid: sid, path: s.pathIdx),
                 oneKey: oneKey
@@ -1486,6 +1527,7 @@ final class UDPMultiPath: @unchecked Sendable {
         cap312: Bool,
         capBack: Bool,
         peerTwoKeys: Bool,
+        peerElsewhere: Bool,
         flowOverSeconds: Double,
         look: String,
         lookName: String,
@@ -1509,6 +1551,7 @@ final class UDPMultiPath: @unchecked Sendable {
         self.cap312 = cap312
         self.capBack = capBack
         self.peerTwoKeys = peerTwoKeys
+        self.peerElsewhere = peerElsewhere
         self.flowOverSeconds = flowOverSeconds
         self.look = look
         self.lookName = lookName
@@ -1584,9 +1627,16 @@ final class UDPMultiPath: @unchecked Sendable {
         }
         let caps = TsubasaCrypto.allCapabilities
         let useOneKey = !peerTwoKeys && HelloCapabilityCache.shared.useLegacyOneKey(server: serverKey, helloParam: helloParam)
+        let flowSite = SiteChooser.shared.siteForPath(
+            given: lookName,
+            psk: psk,
+            server: serverKey,
+            path: UInt8(pathIdx),
+            peerAnnouncedElsewhere: peerElsewhere
+        )
         guard let (hs, flight) = try? MimicClientHandshake.start(
             psk: psk,
-            serverName: lookName,
+            serverName: flowSite,
             caps: caps,
             pathJoin: PathJoin(sid: sessionID, path: UInt8(pathIdx), back: true),
             returns: true,
@@ -1767,7 +1817,15 @@ final class UDPMultiPath: @unchecked Sendable {
                         sockets: [(fd, newPort, UInt8(targetIdx))],
                         psk: self.psk,
                         sid: self.sessionID,
-                        serverName: self.lookName,
+                        serverNameForPath: { pathIdx in
+                            SiteChooser.shared.siteForPath(
+                                given: self.lookName,
+                                psk: self.psk,
+                                server: self.serverKey,
+                                path: pathIdx,
+                                peerAnnouncedElsewhere: self.peerElsewhere
+                            )
+                        },
                         oneKey: useOneKey,
                         allowCapBack: self.capBack,
                         timeoutSeconds: 0.75,

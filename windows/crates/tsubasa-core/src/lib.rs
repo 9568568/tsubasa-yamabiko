@@ -22,11 +22,11 @@ pub use crypto::{
     DecapsulationKey768, EncapsulationKey768, HybridInit, HybridInitiator, HybridReply, MlkemError,
     PathJoin, PieceCollector, ReplayVerdict, ReplayWindow, TsubasaCryptoError, TsubasaInitiator,
     TsubasaPacketHeader, TsubasaResponder, TsubasaSession, CAPABILITIES, CAP_310, CAP_312,
-    CAP_ALONG, CAP_ANY_CUT, CAP_BACK, CAP_CARRY, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_HOPS,
-    CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS, CIPHERTEXT_SIZE_768,
-    ENCAPSULATION_KEY_SIZE_768, FIELD_PIECE, HEADER_SIZE, HYBRID_INIT_MIN, HYBRID_KEM_CIPHER_SIZE,
-    HYBRID_KEM_KEY_SIZE, HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION, PIECES_LEAST, PIECES_MOST,
-    PROTOCOL_VERSION, PSK_SIZE, SHORT_HEADER_SIZE, SHORT_OVERHEAD,
+    CAP_ALONG, CAP_ANY_CUT, CAP_BACK, CAP_CARRY, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE,
+    CAP_HOPS, CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS, CIPHERTEXT_SIZE_768,
+    ENCAPSULATION_KEY_SIZE_768, FIELD_PIECE, FIELD_SPARE, HEADER_SIZE, HYBRID_INIT_MIN,
+    HYBRID_KEM_CIPHER_SIZE, HYBRID_KEM_KEY_SIZE, HYBRID_REPLY_MIN, MIN_PROTOCOL_VERSION,
+    PIECES_LEAST, PIECES_MOST, PROTOCOL_VERSION, PSK_SIZE, SHORT_HEADER_SIZE, SHORT_OVERHEAD,
 };
 pub use faketcp::{
     answer_tls_segments, AutoAct, AutoIn, AutoPhase, AutoTick, AutoWire, FakeTcpEndpoint,
@@ -39,14 +39,17 @@ pub use fec::{
     FECShortfall, RecoveredSymbol, RepairMeta,
 };
 pub use link::{
-    came_has, came_mark, pq_wait, Fates, HARQConfig, LinkEvent, PathStat, Reach, ReorderBuffer,
-    SizeWindowCalibrator, TsubasaLink, Weather, LONG_SILENCE, PQ_TIMEOUT, REACH_MIN, REACH_NEAR,
-    REACH_ROOM, REACH_RUN, REACH_SURE, REPORT_EVERY, WAY_LOSS_COST_S, WAY_ROOM,
+    came_has, came_mark, pq_wait, worth_telling, Fates, HARQConfig, LinkEvent, PathStat, Reach,
+    ReorderBuffer, SizeWindowCalibrator, TsubasaLink, Weather, LONG_SILENCE, PQ_TIMEOUT, REACH_MIN,
+    REACH_NEAR, REACH_ROOM, REACH_RUN, REACH_SURE, REPORT_EVERY, REPORT_WORTH_BYTES,
+    WAY_LOSS_COST_S, WAY_ROOM,
 };
 pub use mimic::{
-    ack_frame, fresh_x25519_public, number_len, HellosCache, MimicClientHandshake, MimicDataShaper,
-    MimicError, MimicServer, MimicShape, MimicTlsStream, WireShaper, DATA_OVERHEAD_CLIENT,
-    DATA_OVERHEAD_SERVER, DEFAULT_SHAPE, HELLOS_UNANSWERED,
+    ack_frame, fresh_x25519_public, number_len, ordered_site_names, site_draw_key,
+    split_ports_with_spare, HellosCache, MimicClientHandshake, MimicDataShaper, MimicError,
+    MimicServer, MimicShape, MimicTlsStream, SitePool, WireShaper, DATA_OVERHEAD_CLIENT,
+    DATA_OVERHEAD_SERVER, DEFAULT_SHAPE, HELLOS_UNANSWERED, SITE_BEHIND, SITE_CUT_FOR, SITE_KEPT,
+    SITE_LONG, SITE_NAMES, SITE_TRIES,
 };
 pub use node::{
     parse_also_endpoints, AppConfig, AppearancePreference, NodeConfig, RoutingPolicy, Scorecard,

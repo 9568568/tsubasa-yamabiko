@@ -147,6 +147,15 @@ class MainActivity : ComponentActivity() {
                         app.store.upsertNode(node, selectAsActive = true)
                         toastMessage.value = "已保存节点「${node.name.ifEmpty { node.server }}」"
                     },
+                    onImportNodes = { nodes ->
+                        app.store.upsertNodes(nodes, selectFirstAsActive = true)
+                        toastMessage.value = if (nodes.size == 1) {
+                            val n = nodes.first()
+                            "已导入节点「${n.name.ifEmpty { n.server }}」"
+                        } else {
+                            "已批量导入 ${nodes.size} 个节点"
+                        }
+                    },
                     onDeleteNode = { id ->
                         val wasActive = app.store.config.value.activeID == id
                         app.store.deleteNode(id)

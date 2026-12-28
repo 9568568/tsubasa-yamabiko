@@ -20,6 +20,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var obfsPrefix: String
     public var look: String
     public var lookName: String
+    public var hello: String
     public var pqEnabled: Bool
     public var fakeTCPPort: Int
     public var fecEnabled: Bool
@@ -45,6 +46,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case obfsPrefix = "obfs_prefix"
         case look
         case lookName = "look_name"
+        case hello
         case pqEnabled = "pq_enabled"
         case fakeTCPPort = "faketcp_port"
         case fecEnabled = "fec_enabled"
@@ -74,6 +76,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             obfsPrefix: "quic",
             look: "",
             lookName: "",
+            hello: "",
             pqEnabled: true,
             fakeTCPPort: 0,
             fecEnabled: true,
@@ -105,6 +108,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         obfsPrefix: String = "quic",
         look: String = "",
         lookName: String = "",
+        hello: String = "",
         pqEnabled: Bool = true,
         fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
@@ -133,6 +137,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.obfsPrefix = obfsPrefix
         self.look = look
         self.lookName = lookName
+        self.hello = hello
         self.pqEnabled = pqEnabled
         self.fakeTCPPort = fakeTCPPort
         self.fecEnabled = fecEnabled
@@ -166,6 +171,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
         look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
         fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
@@ -231,8 +237,12 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         let sniTrimmed = tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
         if !lookTrimmed.isEmpty {
             items.append(URLQueryItem(name: "look", value: lookTrimmed))
+            let helloTrimmed = hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if helloTrimmed == "browser" {
+                items.append(URLQueryItem(name: "hello", value: "browser"))
+            }
         } else if obfsEnabled {
-            let p = obfsPrefix.isEmpty ? "quic" : obfsPrefix.lowercased()
+            let p = obfsPrefix.isEmpty ? "tls" : obfsPrefix.lowercased()
             items.append(URLQueryItem(name: "obfs", value: p))
         } else {
             items.append(URLQueryItem(name: "obfs", value: "off"))
@@ -270,20 +280,86 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         return comps.string ?? "tsubasa://\(server)"
     }
 
-    /// Parses `tsubasa://password@host:port?obfs=quic&hop=15000-15999&sni=example.com#Name`
-    /// (plus v3.2.0 `look=quic|tls`, `transport=faketcp|faketcp-auto`, `faketcp=port`, `ip=` alias, `pq=0`)
+    /// Parses one or more `tsubasa://` share links (including upstream `tsubasa-tun -link -peers`
+    /// `<name>  tsubasa://...` lines, multi-line lists, and Base64-encoded subscriptions matching
+    /// `third_party/tsubasa/subscribe/subscribe.go`) or a single `Name=host:port` / `host:port`.
+    public static func parseImportBatch(_ raw: String, customName: String = "") throws -> [NodeConfig] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "Yamabiko", code: 1, userInfo: [NSLocalizedDescriptionKey: "请输入 tsubasa:// 节点链接或 主机:端口"])
+        }
+        let body = decodeBase64SubscriptionIfApplicable(trimmed) ?? trimmed
+        let lines = body
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if lines.count == 1 {
+            return [try parseImport(lines[0], customName: customName)]
+        }
+
+        var nodes: [NodeConfig] = []
+        let baseTs = Int64(Date().timeIntervalSince1970 * 1_000_000)
+        for (idx, line) in lines.enumerated() {
+            guard line.range(of: "tsubasa://", options: .caseInsensitive) != nil else { continue }
+            var node = try parseImport(line, customName: "")
+            node.id = "node-\(baseTs + Int64(idx))"
+            nodes.append(node)
+        }
+        guard !nodes.isEmpty else {
+            throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "未在订阅内容中找到有效的 tsubasa:// 节点链接"])
+        }
+        return nodes
+    }
+
+    private static func decodeBase64SubscriptionIfApplicable(_ text: String) -> String? {
+        if text.range(of: "tsubasa://", options: .caseInsensitive) != nil {
+            return nil
+        }
+        let compact = text.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard !compact.isEmpty else { return nil }
+        let urlNormalized = compact
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let candidates = compact == urlNormalized ? [compact] : [compact, urlNormalized]
+        for cand in candidates {
+            let rem = cand.count % 4
+            let padded = rem == 0 ? cand : (cand + String(repeating: "=", count: (4 - rem) % 4))
+            if let data = Data(base64Encoded: padded),
+               let decoded = String(data: data, encoding: .utf8),
+               decoded.range(of: "tsubasa://", options: .caseInsensitive) != nil {
+                return decoded
+            }
+        }
+        return nil
+    }
+
+    /// Parses `tsubasa://password@host:port?...#Name` (including official `AFK-in-RL/tsubasa` v313.33
+    /// `-link` / `-peers` format, `look=quic|tls` with optional `sni=`, `hello=browser`,
+    /// `transport=udp|tcp|faketcp|faketcp-auto`, `faketcp=port`, dual-stack `ip=v4,v6`, `also=`, `pq=0`)
     /// or `Name=host:port` or `host:port`.
     public static func parseImport(_ raw: String, customName: String = "") throws -> NodeConfig {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else {
+        let sRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sRaw.isEmpty else {
             throw NSError(domain: "Yamabiko", code: 1, userInfo: [NSLocalizedDescriptionKey: "请输入 tsubasa:// 节点链接或 主机:端口"])
         }
         var n = NodeConfig.emptyTemplate()
 
+        var s = sRaw
+        var peerPrefixName = ""
+        if !s.lowercased().hasPrefix("tsubasa://"),
+           let range = s.range(of: "tsubasa://", options: .caseInsensitive) {
+            let prefix = String(s[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty && !prefix.contains("=") {
+                peerPrefixName = prefix
+                s = String(s[range.lowerBound...])
+            }
+        }
+
         if s.lowercased().hasPrefix("tsubasa://") {
             guard let comps = URLComponents(string: s),
                   let rawHost = comps.host, !rawHost.isEmpty,
-                  let port = comps.port, port > 0 else {
+                  let port = comps.port, port > 0 && port <= 65535 else {
                 throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的 tsubasa:// 链接，请检查主机与端口"])
             }
             // Apple Foundation URLComponents returns bracketed IPv6 (e.g. "[2001:db8::2]") in `.host`.
@@ -305,9 +381,12 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                     n.password = user
                 }
             }
+            // Official `subscribe.go` semantics: omitting `obfs=` means obfs is OFF; omitting `hop=` means no port hopping.
+            n.obfsEnabled = false
+            n.obfsPrefix = ""
+            n.portHop = ""
+
             var sawLook = false
-            var sawHop = false
-            var sawIP = false
             var sawTransport = false
             if let q = comps.queryItems {
                 for item in q {
@@ -319,9 +398,15 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         if lv == "quic" || lv == "tls" {
                             n.look = lv
                             n.obfsEnabled = false
+                            n.obfsPrefix = ""
                             sawLook = true
                         } else if !lv.isEmpty {
                             throw NSError(domain: "Yamabiko", code: 4, userInfo: [NSLocalizedDescriptionKey: "不支持的拟态协议 look=\(v)（仅支持 quic 或 tls）"])
+                        }
+                    case "hello":
+                        let hv = v.lowercased()
+                        if hv == "browser" || hv == "legacy" || hv == "onekey" {
+                            n.hello = hv
                         }
                     case "obfs":
                         let ov = v.lowercased()
@@ -369,29 +454,27 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                             n.tcpInsecure = false
                         }
                     case "hop":
-                        sawHop = true
                         if v.lowercased() == "none" || v.lowercased() == "off" {
                             n.portHop = ""
                         } else {
                             n.portHop = v
                         }
                     case "tun", "ip":
-                        if k == "ip" && !v.isEmpty {
-                            sawIP = true
-                        }
                         if !v.isEmpty {
-                            // Upstream v312.25 `-multi -link` emits a masked network CIDR like
-                            // `10.9.0.0/24` (host bits == 0). Never copy `.0/24` verbatim:
-                            // leave empty for default `10.9.0.0/24` (uses stable deviceTunAddr),
-                            // or pick a valid random host IP within any other masked prefix.
-                            if TunAddressHelper.isMaskedIPv4Prefix(v) {
-                                if v == "10.9.0.0/24" {
+                            // Upstream `tsubasa-tun -link` can emit dual-stack `10.9.0.2/24,fd09::2/64`
+                            // or masked network CIDRs like `10.9.0.0/24`. Pick the IPv4 CIDR cleanly.
+                            let cidrs = v.split(separator: ",")
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                            let chosen = cidrs.first(where: { !$0.contains(":") }) ?? cidrs.first ?? v
+                            if TunAddressHelper.isMaskedIPv4Prefix(chosen) {
+                                if chosen == "10.9.0.0/24" {
                                     n.tunAddr = ""
                                 } else {
-                                    n.tunAddr = TunAddressHelper.pickRandomHost(inMaskedPrefix: v)
+                                    n.tunAddr = TunAddressHelper.pickRandomHost(inMaskedPrefix: chosen)
                                 }
-                            } else {
-                                n.tunAddr = v
+                            } else if !chosen.contains(":") {
+                                n.tunAddr = chosen
                             }
                         }
                     case "also":
@@ -403,6 +486,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         }
                     case "paths":
                         if let p = Int(v), p >= 1, p <= 8 { n.paths = p }
+                    case "via":
+                        if !v.isEmpty {
+                            throw NSError(domain: "Yamabiko", code: 7, userInfo: [NSLocalizedDescriptionKey: "暂不支持多跳中继链参数 via="])
+                        }
                     default:
                         break
                     }
@@ -410,9 +497,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             }
             if !n.look.isEmpty {
                 let cover = !n.lookName.isEmpty ? n.lookName : n.tcpSNI
-                guard !cover.isEmpty else {
-                    throw NSError(domain: "Yamabiko", code: 5, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态（look=\(n.look)）必须提供伪装域名（sni=）"])
-                }
+                // v313.33: `look=quic` and `look=tls` no longer require `sni=`; when empty,
+                // SiteChooser automatically selects from the built-in 16-site pool.
                 n.lookName = cover
                 n.tcpSNI = cover
                 n.obfsEnabled = false
@@ -420,16 +506,13 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                     n.transport = "tcp"
                 }
             }
-            // Upstream `tsubasa-tun -link` emits `look=` / `ip=` without `hop=`; never inject the
-            // legacy `15000-15999` default hop range when `hop=` was omitted on such links.
-            if !sawHop && (!n.look.isEmpty || sawIP) {
-                n.portHop = ""
-            }
             let preferredName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !preferredName.isEmpty {
                 n.name = preferredName
             } else if let frag = comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines), !frag.isEmpty {
                 n.name = frag
+            } else if !peerPrefixName.isEmpty {
+                n.name = peerPrefixName
             } else {
                 n.name = bareHost
             }
@@ -494,6 +577,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             obfsPrefix: obfsPrefix,
             look: look,
             lookName: effectiveLookName,
+            hello: hello,
             pqEnabled: pqEnabled,
             fakeTCPPort: fakeTCPPort,
             fecEnabled: fecEnabled,

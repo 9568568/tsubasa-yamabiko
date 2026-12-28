@@ -2,26 +2,26 @@
 
 > [English Version (docs/server-setup.md)](server-setup.md) · [返回 README](../README.zh-CN.md)
 >
-> **适用对象**：使用 **Yamabiko `v3.4.0`**（iOS / macOS / Android / Windows 独立非官方多平台原生客户端），希望在自有 Linux VPS 上部署 **`tsubasa-tun` `313.05-yamabiko`（Wire Protocol v2）** 服务端节点的用户 —— 支持 `:15300` 同端口并发自动识别（`look=quic`、`look=tls`、`obfs`、标准 `TCP/TLS` 与 HTTPS 伪装）、1-RTT 后量子 `CapPQ`（ML-KEM-768）、`CapAlong` 流式 UDP FEC、24 小时 `CapWaits`、可选内核 Fake-TCP、原生 `*.internal` Mesh、`nftables` 泛洪防护与 0.2 秒不断流热升级。
+> **适用对象**：使用 **Yamabiko `v3.5.0`**（iOS / macOS / Android / Windows 独立非官方多平台原生客户端），希望在自有 Linux VPS 上部署 **`tsubasa-tun` `313.33-yamabiko`（Wire Protocol v2）** 服务端节点的用户 —— 默认全功能一键部署（UDP 跳跃 + TCP `:15300` 自动识别 + Fake-TCP 自动选端口 + `-firewall`），同时内置中文交互菜单（`yamabiko-node`）与 AI Agent 无头 `--yes`/`--apply`/`--json` 模式。
 >
-> **上游致谢与非商业许可声明**：服务端核心源自 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)（`v313.05`，提交 `14fe23b`），采用 **PolyForm Noncommercial License 1.0.0**（源码可用，**非** OSI 开源许可，禁止未经上游授权的任何商业用途）。本仓库为独立非官方客户端与配套部署脚本，与 `AFK-in-RL` 无隶属或背书关系。部署脚本会将上游许可与声明安装至 `/usr/local/share/doc/tsubasa/{LICENSE,NOTICE}`。
+> **上游致谢与非商业许可声明**：服务端核心源自 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)（`v313.33`，提交 `58b7241`），采用 **PolyForm Noncommercial License 1.0.0**（源码可用，**非** OSI 开源许可，禁止未经上游授权的任何商业用途）。本仓库为独立非官方客户端与配套部署脚本，与 `AFK-in-RL` 无隶属或背书关系。部署脚本会将上游许可与声明安装至 `/usr/local/share/doc/tsubasa/{LICENSE,NOTICE}`。
 
 ---
 
-## 协议基线：Wire Protocol v2（`313.05-yamabiko`）
+## 协议基线：Wire Protocol v2（`313.33-yamabiko`）
 
 > [!IMPORTANT]
 > **Yamabiko Wire v2 全端客户端严格校验 Wire Protocol v2（`min=2, max=2`），不再兼容旧版 Wire Protocol v1（`v1.0.0-rc.*` / `1.2.x` / `30x`）服务端。**
 >
-> - **全新部署**：直接运行一键脚本即可安装 **`313.05-yamabiko`**（Wire Protocol v2）。
-> - **从 `>=313.05` 同代节点升级**：执行 `sudo ./yamabiko-node-install.sh --upgrade` —— 若启动参数与 systemd 单元未变，脚本自动走 **约 0.2 秒不断流 `systemctl reload`**（`anew` + `Hold()`/`GoOn()`）无感热切换。
+> - **全新部署**：直接运行一键脚本即可安装 **`313.33-yamabiko`**（Wire Protocol v2）。
+> - **从 `>=313.05` 同代节点升级**：执行 `sudo yamabiko-node --upgrade` —— 若启动参数与 systemd 单元未变，脚本自动走 **约 0.2 秒不断流 `systemctl reload`**（`anew` + `Hold()`/`GoOn()`）无感热切换。
 > - **从 Wire v1 旧节点跨代升级**：`--upgrade` 内置跨代安全拦截以防误断旧客户端。请确认四端已同步更新后，显式附加 `--allow-protocol-upgrade`：
 >   ```bash
 >   sudo ./yamabiko-node-install.sh --upgrade --allow-protocol-upgrade
 >   ```
 
-### `313.05-yamabiko` 核心能力
-- **上游 `AFK-in-RL/tsubasa v313.05` Wire v2 引擎**：1-RTT 后量子 **`CapPQ`（FIPS 203 ML-KEM-768 + X25519 `InPieces`）**、持续滑动窗口 **`CapAlong` 流式 UDP FEC**、紧凑 **`Cap312`** 多路径流条带化 + `brief` 交互专用条带、24 小时 **`CapWaits` + `KeepOver`** 会话保活、**`CapBack`** 0-RTT 瞬间恢复、主动 PMTU 探测（`CapProbed`）及 Linux `recvmmsg`/`sendmmsg` + UDP GSO 批量收发。
+### `313.33-yamabiko` 核心能力
+- **上游 `AFK-in-RL/tsubasa v313.33` Wire v2 引擎**：`CapElsewhere` 多路径差异化 SNI、握手备用端口下发（`fieldSpare=6`）、内置 16 站智能 SNI 轮换（免手填 `sni=`）、1-RTT 后量子 **`CapPQ`（FIPS 203 ML-KEM-768 + X25519 `InPieces`）**、持续滑动窗口 **`CapAlong` 流式 UDP FEC**、紧凑 **`Cap312`** 多路径流条带化 + `brief` 交互专用条带、24 小时 **`CapWaits` + `KeepOver`** 会话保活、**`CapBack`** 0-RTT 瞬间恢复、BBR `back`/`unheard` 上下行解耦、主动 PMTU 探测（`CapProbed`）及 Linux `recvmmsg`/`sendmmsg` + UDP GSO 批量收发。
 - **`:15300` 单端口多伪装并发自动识别（默认 `--look auto`）**：
   - **UDP（`15000-15999 -> :15300`）**：单端口同时兼容 Chrome 159 `look=quic`、传统 `-obfs`（`quic`/`dtls`/`tls`/`none`）与明文 Wire v2 客户端，并动态镜像 SNI。
   - **TCP（`:15300`，保留三栈移动回落）**：单一裸 TCP 监听套接字先通过 `StreamTLS` + `AcceptTLS` 探测首条 TLS 记录，同时无感路由 **Chrome 159 `look=tls`**（免证书 REALITY 风格拟态）、**标准 `TCP/TLS`**（`CapPQ` / `obfs=tls` / CA 认证或自签 TLS）以及**非客户端 HTTPS 主动探测**（有界 HTTP 伪装反代） —— 保障沙盒 iOS（`NEPacketTunnelProvider`）与非 Root Android（`VpnService`）在 UDP 被封锁环境下依然畅通。
@@ -50,13 +50,20 @@
 
 ---
 
-## 二、一键脚本部署（推荐）
+## 二、一键脚本部署（单脚本三模合一，推荐）
 
-在 VPS 上直接下载并运行 [scripts/install-node.sh](../scripts/install-node.sh)：
+在 VPS 上使用单一脚本 [scripts/install-node.sh](../scripts/install-node.sh)（安装后自动注册 `yamabiko-node` 快捷命令）：
 
 ```bash
-# 一键默认部署（--look auto，非 Cloudflare 默认 SNI：www.fastly.com）
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh && chmod +x yamabiko-node-install.sh && sudo ./yamabiko-node-install.sh
+# 1. 一键全功能默认部署（管道/非交互零提示：UDP + 跳跃 + TCP/TLS 自动识别 + 自动 Fake-TCP + www.fastly.com + 防火墙）
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh | sudo bash
+
+# 2. 交互式中文管理菜单（部署、秒级开关 Fake-TCP、切 SNI、Mesh、查链接、热升级、卸载）
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node.sh && chmod +x yamabiko-node.sh && sudo ./yamabiko-node.sh
+
+# 3. Agent / 自动化一键模式（--yes 零交互 + --json 纯净 JSON 输出 + --apply 2 秒改配免重编 Go）
+sudo yamabiko-node --yes --json
+sudo yamabiko-node --apply --faketcp-port 443 --sni www.fastly.com --json
 ```
 
 ### 常用部署组合
@@ -117,7 +124,7 @@ sudo ./yamabiko-node-install.sh --no-hop --port 15300
 
 > **内建安全加固特性**：
 > - 严格校验所有 CLI 参数（拒绝空白、换行、shell 元字符与 `..` 路径穿越）。
-> - 锁定上游 `AFK-in-RL/tsubasa` `v313.05` 提交 SHA（`14fe23b`），校验官方 Go 工具链 SHA-256（`GOTOOLCHAIN=local`）。
+> - 锁定上游 `AFK-in-RL/tsubasa` `v313.33` 提交 SHA（`58b7241`），校验官方 Go 工具链 SHA-256（`GOTOOLCHAIN=local`）。
 > - `mktemp -d`（`0700`）临时目录配合 `EXIT` 清理；写入密钥与 `/etc/tsubasa/tun.env`（`0600`）前通过 `umask 077` 与 `0700` 目录权限杜绝权限竞态。
 > - 若本机启用 **UFW**，自动放行入站端口并配置 `ufw route allow in on tsub0 out on <WAN_IF>`，避免默认 `DROP` 转发策略导致“连上却无外网”。
 > - 自动安装 `/usr/local/share/doc/tsubasa/{LICENSE,NOTICE}`。
@@ -127,7 +134,7 @@ sudo ./yamabiko-node-install.sh --no-hop --port 15300
 ```bash
 sudo ./yamabiko-node-install.sh --status      # 查看服务健康、/v1/users 与 /v1/flows、nft 防护/跳跃计数、Mesh 节点与日志
 sudo ./yamabiko-node-install.sh --show-link   # 重新打印 tsubasa:// 分享链接
-sudo ./yamabiko-node-install.sh --upgrade     # 无损升级（>=313.05 且参数未变时自动走 0.2s systemctl reload 热升级）
+sudo yamabiko-node --upgrade                 # 无损升级（>=313.05 且参数未变时自动走 0.2s systemctl reload 热升级）
 sudo ./yamabiko-node-install.sh --upgrade --allow-protocol-upgrade  # 确认 Wire v1 -> Wire v2 跨代升级
 sudo ./yamabiko-node-install.sh --uninstall   # 完整卸载服务、nft/UFW 规则、配置文件与脚本创建的 zram/swap
 ```
@@ -136,7 +143,7 @@ sudo ./yamabiko-node-install.sh --uninstall   # 完整卸载服务、nft/UFW 规
 
 ## 三、手动编译 / 交叉编译（高级用户）
 
-本仓库 `third_party/tsubasa/` 内置完整的 `313.05-yamabiko` 服务端源码（需要 **Go `1.27.5+`**；一键脚本在缺少 Go 时会自动安装 `go1.27.5`）。
+本仓库 `third_party/tsubasa/` 内置完整的 `313.33-yamabiko` 服务端源码（需要 **Go `1.27.5+`**；一键脚本在缺少 Go 时会自动安装 `go1.27.5`）。
 
 ### 3.1 本地交叉编译并交由脚本托管部署
 
@@ -198,7 +205,7 @@ sudo ./yamabiko-node-install.sh --binary ./tsubasa-tun --sni www.fastly.com --na
 ## 四、部署验收与控制面监控
 
 ```bash
-# 1. 验证服务端版本（应输出 313.05-yamabiko 与 wire protocol 2）
+# 1. 验证服务端版本（应输出 313.33-yamabiko 与 wire protocol 2）
 /usr/local/bin/tsubasa-tun -version
 
 # 2. 查看综合状态（服务、/v1/users、/v1/flows、nft 防护与跳跃计数、Mesh 节点、日志）
@@ -270,7 +277,7 @@ tsubasa://<PSK>@<VPS_IP_1>:15300?look=quic&sni=www.fastly.com&also=<VPS_IP_2>:15
 ## 六、常见问题排查
 
 1. **客户端提示协议不匹配或握手失败？**
-   - 检查 `/usr/local/bin/tsubasa-tun -version` 是否包含 `wire protocol 2`（`313.05-yamabiko`）。
+   - 检查 `/usr/local/bin/tsubasa-tun -version` 是否包含 `wire protocol 2`（`313.33-yamabiko`）。
    - 核对客户端连接密钥与 `/etc/tsubasa/tun.env` 中的 `TSUBASA_PASSWORD` 是否一致。
 2. **已连接，但无法访问外网？**
    - 检查 `sysctl net.ipv4.ip_forward` 是否为 `1`。
@@ -281,7 +288,7 @@ tsubasa://<PSK>@<VPS_IP_1>:15300?look=quic&sni=www.fastly.com&also=<VPS_IP_2>:15
    - 核对 `nft list table inet tsubasa_hop` 的 `iifname` 与 `ip -4 route show default` 主出口网卡是否一致（不一致时使用 `--wan-if <网卡名>` 重新部署）。
    - 实时查看日志：`journalctl -u tsubasa-tun -f`。
 4. **TCP `:15300` 同端口 `look=tls` 与标准 `TCP/TLS` 回落排查**
-   - `313.05-yamabiko` 默认 `--look auto` 已在单个 `:15300` 端口上同时兼容 Chrome 159 `look=tls` 与标准 `TCP/TLS`（并将主动 HTTPS 探测转至 `-tcp-masquerade`）。若使用纯 `--look quic` 模式，请确认 VPS 可正常访问所配置的 `--sni` / `--look-site`。
+   - `313.33-yamabiko` 默认 `--look auto` 已在单个 `:15300` 端口上同时兼容 Chrome 159 `look=tls` 与标准 `TCP/TLS`（并将主动 HTTPS 探测转至 `-tcp-masquerade`）。若使用纯 `--look quic` 模式，请确认 VPS 可正常访问所配置的 `--sni` / `--look-site`。
 5. **查看当前传输通道与后量子状态**
    - **`UDP+BBR`**：已协商 Wire v2 `-streams` 与 `CapAlong` 流式 UDP FEC（支持 Chrome 159 `look=quic`、`obfs` 或明文）。
    - **`TCP/TLS`**：UDP 受阻或严重劣化时已自动回落至 `:15300`（Chrome 159 `look=tls` 或标准 `TCP/TLS`）。

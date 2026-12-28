@@ -242,6 +242,17 @@ pub fn jittered_duration(d: Duration) -> Duration {
 
 /// How often an end that measures its paths asks the peer for a `FIELD_REPORT` (`link.ReportEvery`).
 pub const REPORT_EVERY: Duration = Duration::from_millis(250);
+/// Minimum wire bytes received since the last report on a path before emitting an earlier
+/// report when `every < REPORT_EVERY` (`PROTOCOL.md §5.3`, `link/fields.go:worthTelling`).
+pub const REPORT_WORTH_BYTES: u64 = 32 * 100;
+
+/// Reports whether a periodic `FIELD_REPORT` is due on a path (`PROTOCOL.md §5.3`, `link/fields.go:worthTelling`):
+/// at least `every` has elapsed since the previous report, AND either at least `3200` wire bytes
+/// have arrived since or `REPORT_EVERY` (250ms) has elapsed.
+#[inline]
+pub fn worth_telling(since: Duration, every: Duration, came_bytes: u64) -> bool {
+    !every.is_zero() && since >= every && (came_bytes >= REPORT_WORTH_BYTES || since >= REPORT_EVERY)
+}
 
 // MARK: - ReorderBuffer (Fixed power-of-2 ring, matching `internal/reorder/reorder.go`)
 
@@ -552,6 +563,8 @@ struct PathSend {
     on_trust: bool,
     promised: f64,
     sent: u64,
+    bytes: u64,
+    bytes_then: u64,
     last_send: Option<Instant>,
     unacked_since: Option<Instant>,
     reported_at: Option<Instant>,
@@ -576,6 +589,8 @@ impl Default for PathSend {
             on_trust: false,
             promised: 0.0,
             sent: 0,
+            bytes: 0,
+            bytes_then: 0,
             last_send: None,
             unacked_since: None,
             reported_at: None,
@@ -816,14 +831,21 @@ impl PathSet {
         self.state.lock().last_data = Some(now);
     }
 
-    fn note_send(&self, path: u8, now: Instant) {
+    fn note_send(&self, path: u8, size: usize, now: Instant) {
         let mut st = self.state.lock();
         let every = st.every;
         let s = &mut st.send[path as usize];
         s.sent = s.sent.wrapping_add(1);
+        s.bytes = s.bytes.wrapping_add(size as u64);
+        let came = s.bytes.wrapping_sub(s.bytes_then);
         if s.due_from.is_none()
-            && s.reported_at
-                .is_none_or(|r| now.saturating_duration_since(r) >= every)
+            && match s.reported_at {
+                None => true,
+                Some(r) => {
+                    every.is_zero()
+                        || worth_telling(now.saturating_duration_since(r), every, came)
+                }
+            }
         {
             s.due_from = Some(now);
         }
@@ -941,6 +963,7 @@ impl PathSet {
         st.send[idx].dead = false;
         st.send[idx].unacked_since = None;
         st.send[idx].reported_at = Some(now);
+        st.send[idx].bytes_then = st.send[idx].bytes;
         st.send[idx].due_from = None;
         Self::evaluate_locked(&mut st, estimators, now);
     }
@@ -1453,6 +1476,7 @@ struct PathRecv {
     coded: bool,
     told_at: Option<Instant>,
     told_pkts: u64,
+    told_bytes: u64,
     in_tally: LossTally,
 }
 
@@ -1850,6 +1874,7 @@ impl TsubasaLink {
                         coded: false,
                         told_at: None,
                         told_pkts: 0,
+                        told_bytes: 0,
                         in_tally: LossTally::default(),
                     };
                     MAX_PATHS
@@ -2172,6 +2197,10 @@ impl TsubasaLink {
 
     pub fn peer_announced(&self, cap: u64) -> bool {
         self.session.peer_announced(cap)
+    }
+
+    pub fn spare_ports(&self) -> &[u16] {
+        self.session.spare_ports()
     }
 
     pub fn set_carry(&self, n: usize) {
@@ -2733,6 +2762,7 @@ impl TsubasaLink {
                 let told_at = Instant::now();
                 p.told_at = Some(told_at);
                 p.told_pkts = p.pkts;
+                p.told_bytes = p.bytes;
                 let held = told_at
                     .saturating_duration_since(p.high_at)
                     .as_micros()
@@ -3077,7 +3107,7 @@ impl TsubasaLink {
         };
         self.estimators[path as usize].on_send_kind(ctr, wire.len(), now, kind);
         if traffic {
-            self.path_set.note_send(path, now);
+            self.path_set.note_send(path, wire.len(), now);
         }
         if (flags & FLAG_WANT) != 0 {
             self.asked(path, now);
@@ -4016,10 +4046,13 @@ impl TsubasaLink {
         let split_res = FrameCodec::split_fields(&plain);
         let (frame_res, fields, want) = match split_res {
             Ok((bare, body, flds, w)) => {
-                let parsed = FrameCodec::parse_body(bare, body).and_then(|mut f| {
-                    self.expand(&mut f)?;
-                    Ok(f)
-                });
+                let parsed = match FrameCodec::parse_body(bare, body) {
+                    Ok(mut f) => self.expand(&mut f).map(|()| f),
+                    // v313.33 / PROTOCOL.md: an unknown frame type from a newer release is ignored
+                    // as a no-op while still processing any trailing TLV fields and FLAG_WANT.
+                    Err(FrameError::UnknownType(_)) => Ok(ParsedFrame::new(FrameType::None)),
+                    Err(e) => Err(e),
+                };
                 (parsed, flds, w)
             }
             Err(e) => (Err(e), &[][..], false),
@@ -4097,10 +4130,18 @@ impl TsubasaLink {
 
                 let every = self.ctl.reports_every();
                 // FrameType::None (0x00) NEVER triggers periodic reports (prevents idle echo loop).
+                // v313.33 PROTOCOL.md §5.3: when `every < REPORT_EVERY` (250ms), defer until at
+                // least `3200` wire bytes have arrived since the last report or `250ms` has elapsed.
                 let periodic_due = !every.is_zero()
                     && frame_type.is_some_and(|ft| ft != FrameType::None)
-                    && p.told_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= every);
+                    && match p.told_at {
+                        None => true,
+                        Some(t) => worth_telling(
+                            now.saturating_duration_since(t),
+                            every,
+                            p.bytes.saturating_sub(p.told_bytes),
+                        ),
+                    };
                 if want || periodic_due {
                     self.ctl.owed.fetch_or(1u32 << pk.path, Ordering::AcqRel);
                 }

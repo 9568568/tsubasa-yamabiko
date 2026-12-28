@@ -69,10 +69,12 @@ public enum TsubasaCrypto {
     public static let capDatagramPacket: UInt64 = 1 << 19
     public static let capAnyCut: UInt64 = 1 << 20
     public static let capProbed: UInt64 = 1 << 21
-    /// Default `crypto.Capabilities` (`0x003D_9199`); add `capAlong` (`0x003F_9199`) when FEC is enabled.
+    /// v313.33 `CapElsewhere`: server shares spare ports (`fieldSpare = 6`) and answers per-flow look sites.
+    public static let capElsewhere: UInt64 = 1 << 22
+    /// Default `crypto.Capabilities` (`0x007D_9199`); add `capAlong` (`0x007F_9199`) when FEC is enabled.
     public static let allCapabilities: UInt64 =
         capPQ | capStream | capDatagram | cap310 | capBack | cap312
-        | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed
+        | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere
 
     static let pubSize = 32
     static let nonceSize = 12
@@ -101,6 +103,7 @@ public enum TsubasaCrypto {
     static let fieldPath: UInt8 = 3
     static let fieldHere: UInt8 = 4
     static let fieldPiece: UInt8 = 5
+    static let fieldSpare: UInt8 = 6
 
     /// Reconstructs a 56-bit packet number from its low 24 bits (`Cap312` `ShortHeader`),
     /// choosing the candidate nearest to `next` (matching `third_party/tsubasa/crypto/crypto.go:nearest`).
@@ -347,6 +350,8 @@ public final class TsubasaSession: @unchecked Sendable {
     public let version: UInt8
     public let caps: UInt64
     public let peerCaps: UInt64
+    /// Server spare ports announced in a hybrid handshake reply (`fieldSpare = 6`, `CapElsewhere`).
+    public let sparePorts: [UInt16]
 
     private struct PhaseKeys {
         let send: SymmetricKey
@@ -371,7 +376,8 @@ public final class TsubasaSession: @unchecked Sendable {
         initiator: Bool,
         version: UInt8,
         caps: UInt64,
-        peerCaps: UInt64 = 0
+        peerCaps: UInt64 = 0,
+        sparePorts: [UInt16] = []
     ) {
         let prk = TsubasaCrypto.hkdfExtractSHA256(secret: dh, salt: psk)
         var transcript = Data()
@@ -395,6 +401,7 @@ public final class TsubasaSession: @unchecked Sendable {
         self.version = version
         self.caps = caps
         self.peerCaps = peerCaps
+        self.sparePorts = sparePorts
         let emptyNums = [UInt64](repeating: 0, count: TsubasaCrypto.maxPaths)
         let emptyWins = [ReplayWindow?](repeating: nil, count: TsubasaCrypto.maxPaths)
         self.state = OSAllocatedUnfairLock(initialState: MutableState(
@@ -1388,6 +1395,7 @@ public final class TsubasaResponder: @unchecked Sendable {
         sid: UInt32,
         versions: [UInt8],
         here: UInt8? = nil,
+        sparePorts: [UInt16] = [],
         replyLen: Int
     ) throws -> HybridReply {
         let nonceData = TsubasaCrypto.randomBytes(TsubasaCrypto.nonceSize)
@@ -1402,11 +1410,26 @@ public final class TsubasaResponder: @unchecked Sendable {
         pt[10] = UInt8(truncatingIfNeeded: sid >> 8)
         pt[11] = UInt8(truncatingIfNeeded: sid)
         TsubasaCrypto.putFields(into: &pt, offset: 12, versions: versions, caps: caps)
-        let at = 12 + 2 + versions.count + 2 + 8
+        var at = 12 + 2 + versions.count + 2 + 8
         if let here, pt.count >= at + 3 {
             pt[at] = TsubasaCrypto.fieldHere
             pt[at + 1] = 1
             pt[at + 2] = here
+            at += 3
+        }
+        if !sparePorts.isEmpty {
+            let maxPorts = min(sparePorts.count, 127)
+            let need = 2 + maxPorts * 2
+            if pt.count >= at + need {
+                pt[at] = TsubasaCrypto.fieldSpare
+                pt[at + 1] = UInt8(maxPorts * 2)
+                var pos = at + 2
+                for p in sparePorts.prefix(maxPorts) {
+                    pt[pos] = UInt8(p >> 8)
+                    pt[pos + 1] = UInt8(p & 0xFF)
+                    pos += 2
+                }
+            }
         }
 
         let key = HybridInitiator.hybridReplyKey(psk: psk, ephC: ephC, ephS: ephS)
@@ -1541,6 +1564,18 @@ public final class HybridInitiator {
         return PathJoin(sid: s0 | s1 | s2 | s3, path: v[4], back: back)
     }
 
+    static func parsePorts(_ bytes: [UInt8]?) -> [UInt16] {
+        guard let bytes, bytes.count >= 2 else { return [] }
+        var out: [UInt16] = []
+        out.reserveCapacity(bytes.count / 2)
+        var i = 0
+        while i + 1 < bytes.count {
+            out.append((UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1]))
+            i += 2
+        }
+        return out
+    }
+
     static func makeHybridSession(
         psk: Data,
         dh: Data,
@@ -1553,7 +1588,8 @@ public final class HybridInitiator {
         peer: UInt64,
         shared: Data,
         kemKey: Data,
-        kemCipher: Data
+        kemCipher: Data,
+        sparePorts: [UInt16] = []
     ) throws -> TsubasaSession {
         let mCaps = mine | TsubasaCrypto.capPQ
         let pCaps = peer | TsubasaCrypto.capPQ
@@ -1566,7 +1602,8 @@ public final class HybridInitiator {
             initiator: initiator,
             version: version,
             caps: mCaps & pCaps,
-            peerCaps: pCaps
+            peerCaps: pCaps,
+            sparePorts: sparePorts
         )
         var transcript = Data(TsubasaCrypto.hybridLabel.utf8)
         transcript.append(kemKey)
@@ -1684,6 +1721,7 @@ public final class HybridInitiator {
         } else {
             self.gone = false
         }
+        let sparePorts = Self.parsePorts(Self.fieldValue(pt[12...], tag: TsubasaCrypto.fieldSpare))
 
         let peerPub: Curve25519.KeyAgreement.PublicKey
         do {
@@ -1711,7 +1749,8 @@ public final class HybridInitiator {
             peer: parsed.caps,
             shared: shared,
             kemKey: dk.encapsulationKey.bytes,
-            kemCipher: reply.kemCipher
+            kemCipher: reply.kemCipher,
+            sparePorts: sparePorts
         )
     }
 }

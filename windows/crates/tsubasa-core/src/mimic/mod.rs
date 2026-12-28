@@ -11,6 +11,7 @@ pub mod chrome_templates;
 pub mod data_shaper;
 pub mod handshake;
 pub mod quic_initial;
+pub mod sites;
 
 pub use chrome_templates::{
     build_server_hello, check_server_hello, choose_group, choose_suite, chrome_quic_template,
@@ -38,6 +39,10 @@ pub use quic_initial::{
     parse_initial_header, read_client_initial, read_varint, varint_len, CryptoStream,
     FlightParams, InitialHeader, InitialKeys, InitialSecrets, QuicFrame, FRAME_ACK, FRAME_ACK_ECN,
     FRAME_CONNECTION_CLOSE, FRAME_CRYPTO, FRAME_PADDING, FRAME_PING,
+};
+pub use sites::{
+    ordered_site_names, site_draw_key, split_ports_with_spare, SitePool, SITE_BEHIND, SITE_CUT_FOR,
+    SITE_KEPT, SITE_LONG, SITE_NAMES, SITE_TRIES,
 };
 
 use crate::crypto::TsubasaCryptoError;

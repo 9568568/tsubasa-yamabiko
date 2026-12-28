@@ -99,7 +99,7 @@ final class VPNManager {
 
         loadConfigWithMigration()
         loadCachedRules()
-        let fallbackMesh = MeshManager(rootURL: dir.appendingPathComponent("YamabikoMesh", isDirectory: true), runsName: "yamabiko-ios 313.05")
+        let fallbackMesh = MeshManager(rootURL: dir.appendingPathComponent("YamabikoMesh", isDirectory: true), runsName: "yamabiko-ios 313.33")
         fallbackMesh.loadAndStart()
         self.localMeshManager = fallbackMesh
         self.meshStatus = fallbackMesh.statusSnapshot()
@@ -641,13 +641,19 @@ final class VPNManager {
 
     // MARK: - Node & Theme Management
 
+    @discardableResult
     func importNode(input: String, customName: String = "") throws -> NodeConfig {
-        let node = try NodeConfig.parseImport(input, customName: customName)
-        config.nodes.append(node)
-        config.activeID = node.id
+        let imported = try NodeConfig.parseImportBatch(input, customName: customName)
+        config.nodes.append(contentsOf: imported)
+        let last = imported.last!
+        config.activeID = last.id
         saveConfig()
-        showToast("已导入「\(node.name)」")
-        return node
+        if imported.count == 1 {
+            showToast("已导入「\(last.name)」")
+        } else {
+            showToast("已批量导入 \(imported.count) 个节点")
+        }
+        return last
     }
 
     func saveNode(_ rawNode: NodeConfig) throws {
@@ -672,9 +678,6 @@ final class VPNManager {
         }
         if !node.look.isEmpty {
             let cover = node.lookName.isEmpty ? node.tcpSNI : node.lookName
-            guard !cover.isEmpty else {
-                throw NSError(domain: "Yamabiko", code: 12, userInfo: [NSLocalizedDescriptionKey: "启用浏览器拟态必须填写伪装域名 (SNI)"])
-            }
             node.lookName = cover
             node.tcpSNI = cover
             node.obfsEnabled = false

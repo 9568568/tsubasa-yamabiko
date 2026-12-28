@@ -3,12 +3,12 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner.svg" />
-  <img alt="Yamabiko — Native Multi-Platform Client &amp; Decentralized Mesh Stack for tsubasa v313.05" src="docs/assets/banner.svg" width="100%" />
+  <img alt="Yamabiko — Native Multi-Platform Client &amp; Decentralized Mesh Stack for tsubasa v313.33" src="docs/assets/banner.svg" width="100%" />
 </picture>
 
 <br />
 
-**Native multi-platform clients (macOS · iOS · Android · Windows), decentralized `*.internal` Mesh, and hardened Linux deployment for [`tsubasa`](https://github.com/AFK-in-RL/tsubasa) Wire Protocol v2 (`313.05-yamabiko`).**
+**Native multi-platform clients (macOS · iOS · Android · Windows), decentralized `*.internal` Mesh, and hardened Linux deployment for [`tsubasa`](https://github.com/AFK-in-RL/tsubasa) Wire Protocol v2 (`313.33-yamabiko`).**
 
 *Swift + C NEON/PMULL SIMD · Kotlin/JVM · Rust + GPUI — Zero Go runtime on clients · Zero Electron/WebView · Zero bundled nodes*
 
@@ -16,7 +16,7 @@
   <a href="https://github.com/theslugger/yamabiko-slugger/releases/latest"><img src="https://img.shields.io/github/v/release/theslugger/yamabiko-slugger?style=flat-square&color=008803&label=Release" alt="Latest Release" /></a>
   <a href="https://github.com/theslugger/yamabiko-slugger/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/theslugger/yamabiko-slugger/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Windows%20%C2%B7%20Linux-0071E3?style=flat-square" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Protocol-tsubasa%20v313.05-00866B?style=flat-square" alt="Protocol tsubasa v313.05" />
+  <img src="https://img.shields.io/badge/Protocol-tsubasa%20v313.33-00866B?style=flat-square" alt="Protocol tsubasa v313.33" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-6A3D9A?style=flat-square" alt="PolyForm Noncommercial 1.0.0" /></a>
 </p>
 
@@ -42,7 +42,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>⚡ 3-Language Native Core (Zero Go / Zero Electron)</strong><br />
-      Clean-room native protocol &amp; Mesh engines in <strong>Swift + C ARMv8 <code>PMULL+EOR3</code> SIMD</strong> (Apple), <strong>pure Kotlin/JVM</strong> (Android, zero NDK), and <strong>Rust + GPUI</strong> (Windows) — verified against live Go <code>v313.05</code> interop tests on every CI run.
+      Clean-room native protocol &amp; Mesh engines in <strong>Swift + C ARMv8 <code>PMULL+EOR3</code> SIMD</strong> (Apple), <strong>pure Kotlin/JVM</strong> (Android, zero NDK), and <strong>Rust + GPUI</strong> (Windows) — verified against live Go <code>v313.33</code> interop tests on every CI run.
     </td>
     <td width="50%" valign="top">
       <strong>📱 &lt;15 MiB iOS Memory Engineering</strong><br />
@@ -51,7 +51,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>🔐 <code>v313.05</code> 1-RTT PQ + <code>CapAlong</code> FEC + 24h <code>CapWaits</code></strong><br />
+      <strong>🔐 <code>v313.33</code> 1-RTT PQ + <code>CapAlong</code> FEC + <code>CapElsewhere</code></strong><br />
       FIPS 203 <strong>ML-KEM-768 + X25519</strong> 1-RTT <code>InPieces</code> handshake, continuous sliding-window streaming UDP FEC (<code>CapAlong</code>), compact <code>Cap312</code> multi-path striping, 24-hour idle retention (<code>CapWaits</code> / <code>KeepOver</code>), and <code>CapBack</code> 0-RTT resume.
     </td>
     <td width="50%" valign="top">
@@ -62,7 +62,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>🕸️ Decentralized Native Mesh (<code>*.internal</code> &amp; <code>Machines</code>)</strong><br />
-      Bit-exact Go <code>v313.05</code> Mesh CRDT, Ed25519 certs, pairwise X25519 keys, read-only BitTorrent DHT discovery, strict 1-hop blind relay, scoped <code>*.internal</code> DNS, QR invite/share, <code>NAME.internal</code> / <code>BY&gt;NAME.internal</code> exits, and remote Linux node inspector with 60 s <code>tryAfar</code> rollback.
+      Bit-exact Go <code>v313.33</code> Mesh CRDT, Ed25519 certs, pairwise X25519 keys, read-only BitTorrent DHT discovery, strict 1-hop blind relay, scoped <code>*.internal</code> DNS, QR invite/share, <code>NAME.internal</code> / <code>BY&gt;NAME.internal</code> exits, and remote Linux node inspector with 60 s <code>tryAfar</code> rollback.
     </td>
     <td width="50%" valign="top">
       <strong>🛡️ 0.2 s Zero-Downtime Reload &amp; Flood Shield</strong><br />
@@ -92,7 +92,7 @@ flowchart LR
     end
 
     subgraph Server["Linux VPS and Private Mesh"]
-        SRV["tsubasa-tun 313.05-yamabiko · 0.2s Live Reload · nftables Flood Shield"]
+        SRV["tsubasa-tun 313.33-yamabiko · 0.2s Live Reload · nftables Flood Shield"]
         MESH["*.internal Mesh · Scoped DNS · Machines UI · Direct and Relay Exits"]
     end
 
@@ -125,44 +125,41 @@ flowchart LR
 
 ---
 
-## One-Click Server Deploy
+## One-Click Server Deploy (Unified Script: Full-Feature · Interactive · Agent CLI)
 
-Deploy **`313.05-yamabiko`** on any Linux VPS (Debian 12/13, Ubuntu 22.04/24.04, Rocky/Alma 9, `amd64` or `arm64`) with a single copy-paste command:
+One consolidated script ([`scripts/install-node.sh`](scripts/install-node.sh)) deploys **`313.33-yamabiko`** on any Linux VPS (Debian 12/13, Ubuntu 22.04/24.04, Rocky/Alma 9, `amd64` or `arm64`) and registers the `yamabiko-node` shortcut:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node-install.sh && chmod +x yamabiko-node-install.sh && sudo ./yamabiko-node-install.sh
+# 1. One-click full-featured deploy (UDP :15300 + port-hop + TCP/TLS auto-detect + Fake-TCP auto :443/15301 + Fastly SNI + firewall)
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh | sudo bash
+
+# 2. Interactive Chinese management menu (install / toggle Fake-TCP / switch SNI / Mesh / links / live reload / uninstall)
+curl -fsSL https://raw.githubusercontent.com/theslugger/yamabiko-slugger/main/scripts/install-node.sh -o yamabiko-node.sh && chmod +x yamabiko-node.sh && sudo ./yamabiko-node.sh
+
+# 3. AI Agent / automation headless CLI (zero prompts + pure JSON stdout + 2s --apply config reload without Go rebuild)
+sudo yamabiko-node --yes --json
+sudo yamabiko-node --apply --faketcp-port 443 --sni www.fastly.com --json
 ```
 
 > [!TIP]
-> **Zero-Config Simultaneous Auto-Detection on `:15300`**
-> Out of the box (`--look auto`), a single `tsubasa-tun` instance on **UDP `15000-15999 → :15300`** and **TCP `:15300`** automatically detects and serves **Chrome 159 `look=quic`**, **Chrome 159 `look=tls`**, **`obfs=tls`**, **plain UDP**, and **standard `TCP/TLS` (+ bounded HTTPS masquerade for active probes)** at the same time — defaulting to the non-Cloudflare, TLS 1.3 + HTTP/3 (`X25519MLKEM768`) cover SNI **`www.fastly.com`** (`www.fastly.com:443`).
-
-### Common Deployment Recipes
-
-```bash
-# 1. Zero-cert Chrome 159 QUIC/TLS 1.3 mimicry (default cover SNI: www.fastly.com)
-sudo ./yamabiko-node-install.sh --look quic --sni www.fastly.com --name MyNode
-
-# 2. Triple-stack + Native Mesh (UDP + TCP/TLS auto-detect + Fake-TCP + Mesh + Flood Shield)
-sudo ./yamabiko-node-install.sh --look auto --sni www.fastly.com --faketcp-port 15301 --mesh /etc/tsubasa/mesh --mesh-new --name MyNode
-
-# 3. CA-verified TLS with Let's Encrypt (strict outer SNI verification + HTTPS masquerade)
-sudo ./yamabiko-node-install.sh --domain vpn.example.com --name MyNode
-```
+> **Full-Featured Out of the Box + Official Upstream `v313.33` Interop**
+> By default, a single `tsubasa-tun` process enables **UDP `15000-15999 → :15300`**, **TCP `:15300`** simultaneous auto-detection (**Chrome 159 `look=quic`**, **`look=tls`**, **`obfs=tls`**, **plain UDP**, and **standard `TCP/TLS` + HTTPS masquerade**), **Fake-TCP** (auto-selecting `:443` when free, else `:15301`, with non-Cloudflare **`www.fastly.com:443`** cover splice), and **`-firewall`** (flood shield + OpenNAT + CVE-2021-3773 isolation). All four Yamabiko clients also natively import official upstream `AFK-in-RL/tsubasa` `v313.33` links (including SNI-less `look=quic`/`look=tls` auto-16-site rotation, `-peers` lines, dual-stack `ip=`, and Base64/multi-line subscriptions).
 
 ### Quick Flags Reference
 
 | Flag | Default / Example | Description |
 |---|---|---|
-| `--sni <domain>` | `www.fastly.com` | Sets the cover SNI domain (and self-signed CN / `--look-site <domain>:443` shorthand). Non-Cloudflare Fastly default verified for TLS 1.3 + HTTP/3 `X25519MLKEM768`. |
-| `--look <mode>` | `auto` (`auto` \| `quic` \| `none`) | `auto` simultaneously serves `look=quic`, `look=tls`, `obfs=tls`, standard `TCP/TLS`, and HTTPS masquerade on `:15300`; `quic` skips local certs and splices probes to `--look-site` (`www.fastly.com:443`). |
-| `--faketcp-port <port\|range>` | off (e.g. `15301` or `15400-15463`) | Enables kernel Fake-TCP alongside UDP & TCP/TLS on the same TUN (single port or ≤64-port range, distinct from `:15300`). |
-| `--mesh <dir>` | off (e.g. `/etc/tsubasa/mesh`) | Enables native Mesh on the VPS; pair with `--mesh-new` (prints one-time `tsubasa-owner:` key) or `TSUBASA_MESH_JOIN=...` and optional `--out NAME`. |
-| `--upgrade` | — | Lossless in-place upgrade; automatically runs **0.2 s `systemctl reload`** live handoff when already on `>=313.05` and flags are unchanged. |
-| `--status` | — | Inspects service health, `/v1/users`, `/v1/flows`, `nftables` flood-shield/port-hop counters, Mesh peers, and recent logs. |
-| `--uninstall` | — | Cleanly removes systemd services, `nftables`/UFW rules, configs, and script-created `zram`/swap. |
+| `-y, --yes` | auto on pipe | Headless one-click full-featured install (zero interactive prompts). |
+| `--menu` | auto on TTY (no args) | Launches the interactive management menu (also available anytime via `sudo yamabiko-node`). |
+| `--apply` | — | Fast (~2 s) config-only update on an existing node without recompiling Go (toggle Fake-TCP, SNI, look, ports, Mesh). |
+| `--json` | off | Emits pure structured JSON on `stdout` (`--yes`, `--apply`, `--upgrade`, `--show-link`, `--status`) for AI Agents & automation. |
+| `--faketcp-port <auto\|port\|range\|none>` | `auto` (`443` else `15301`) | Kernel Fake-TCP port or ≤64-port range alongside UDP & TCP/TLS (`--no-faketcp` or `none` disables). |
+| `--sni <domain>` | `www.fastly.com` | Cover SNI domain (self-signed CN & `--look-site <domain>:443` shorthand; non-Cloudflare Fastly default). |
+| `--look <mode>` | `auto` (`auto` \| `quic` \| `none`) | `auto` serves `look=quic`, `look=tls`, `obfs=tls`, standard `TCP/TLS`, and HTTPS masquerade on `:15300`; `quic` skips local certs. |
+| `--mesh <dir>` | off (e.g. `/etc/tsubasa/mesh`) | Enables native Mesh on the VPS (`--mesh-new`, `TSUBASA_MESH_JOIN=...`, optional `--out NAME`). |
+| `--upgrade` / `--status` / `--show-link` / `--uninstall` | — | 0.2 s `systemctl reload` upgrade, live `/v1/users` & `/v1/flows` status, 3-format links (universal / Fake-TCP / official upstream `v313.33`), or full cleanup. |
 
-> Open cloud firewall ports: **UDP `15000-15999`**, **TCP `15300`**, plus optional **TCP `15301`** (if using `--faketcp-port`) and **TCP `80`** (only during Let's Encrypt `--domain` issuance). Full server guide: **[docs/server-setup.md](docs/server-setup.md)** ([中文部署指南](docs/server-setup-guide.md)).
+> Open cloud firewall ports: **UDP `15000-15999`**, **TCP `15300`**, **TCP `443`** (or your chosen Fake-TCP port), and **TCP `80`** (only during Let's Encrypt `--domain` issuance). Full server guide: **[docs/server-setup.md](docs/server-setup.md)** ([中文部署指南](docs/server-setup-guide.md)).
 
 ---
 
@@ -174,10 +171,10 @@ Download prebuilt releases from **[GitHub Releases (`releases/latest`)](https://
 
 | Platform | Artifact | Requirements & Stack | Notes & Special Guidance |
 |---|---|---|---|
-| **macOS** | `Yamabiko-macOS-v3.4.1-arm64.dmg` | macOS `14.0+` (`arm64` / `x86_64`) · SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | Drag `Yamabiko.app` into `/Applications`. For ad-hoc signed builds, clear Gatekeeper quarantine once: `xattr -cr /Applications/Yamabiko.app`. Supports Proxy, `utun` TUN, Root Fake-TCP (`SOCK_RAW` + BPF + ref-counted `pf` anchor), and `/etc/resolver/internal` Mesh. |
-| **Windows** | `Yamabiko-Windows-v3.4.1-x64-Setup.exe`<br />`Yamabiko-Windows-v3.4.1-x64-Portable.zip` | Windows `10 / 11 / Server` (`x64`) · Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | Bundles official WHQL-signed `wintun.dll` 0.14.1 (SHA-256 verified) + NRPT `.internal` Mesh DNS. **Unbundled WinDivert note**: Optional Fake-TCP dynamically loads user-supplied official WHQL-signed **WinDivert 2.2+** (`WinDivert.dll` + `WinDivert64.sys` placed beside `yamabiko-daemon.exe`, never bundled due to LGPLv3/GPLv2). *Anti-cheat caution: disable Fake-TCP when playing games with kernel anti-cheat (Vanguard, BattlEye, EAC, ACE).* |
-| **Android** | `Yamabiko-Android-v3.4.1.apk` | Android `8.0+` (`API 26–35`) · Pure Kotlin/JVM + Jetpack Compose M3 + `VpnService` | Signed Release APK with zero NDK/CGO, Quick Settings Tile, per-app bypass, interactive confirmation on `tsubasa://` deep links, and `addSearchDomain("internal")` Mesh. Non-root sandbox automatically uses Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` fallback. |
-| **iOS** | `Yamabiko-iOS-v3.4.1-unsigned.ipa` | iOS `17.0+` (`arm64`) · SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL (`<15 MiB`) | **TrollStore**: Install directly — ad-hoc entitlements include `packet-tunnel-provider` and `TROLLTROLL` IPC (`sendProviderMessage` telemetry/logs work out of the box). **Self-Sign (Feather / ESign / Sideloadly / Xcode)**: Sign both `Yamabiko.app` (`<your.id>`) and `PlugIns/PacketTunnel.appex` (`<your.id>.tunnel`) with a **paid Apple Developer certificate** with `Network Extensions (packet-tunnel-provider)` (bundle IDs derive dynamically; no hardcoded App Group needed). *Free 7-day Apple IDs cannot sign Network Extensions.* |
+| **macOS** | `Yamabiko-macOS-v3.5.0-arm64.dmg` | macOS `14.0+` (`arm64` / `x86_64`) · SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | Drag `Yamabiko.app` into `/Applications`. For ad-hoc signed builds, clear Gatekeeper quarantine once: `xattr -cr /Applications/Yamabiko.app`. Supports Proxy, `utun` TUN, Root Fake-TCP (`SOCK_RAW` + BPF + ref-counted `pf` anchor), and `/etc/resolver/internal` Mesh. |
+| **Windows** | `Yamabiko-Windows-v3.5.0-x64-Setup.exe`<br />`Yamabiko-Windows-v3.5.0-x64-Portable.zip` | Windows `10 / 11 / Server` (`x64`) · Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | Bundles official WHQL-signed `wintun.dll` 0.14.1 (SHA-256 verified) + NRPT `.internal` Mesh DNS. **Unbundled WinDivert note**: Optional Fake-TCP dynamically loads user-supplied official WHQL-signed **WinDivert 2.2+** (`WinDivert.dll` + `WinDivert64.sys` placed beside `yamabiko-daemon.exe`, never bundled due to LGPLv3/GPLv2). *Anti-cheat caution: disable Fake-TCP when playing games with kernel anti-cheat (Vanguard, BattlEye, EAC, ACE).* |
+| **Android** | `Yamabiko-Android-v3.5.0.apk` | Android `8.0+` (`API 26–35`) · Pure Kotlin/JVM + Jetpack Compose M3 + `VpnService` | Signed Release APK with zero NDK/CGO, Quick Settings Tile, per-app bypass, interactive confirmation on `tsubasa://` deep links, and `addSearchDomain("internal")` Mesh. Non-root sandbox automatically uses Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` fallback. |
+| **iOS** | `Yamabiko-iOS-v3.5.0-unsigned.ipa` | iOS `17.0+` (`arm64`) · SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL (`<15 MiB`) | **TrollStore**: Install directly — ad-hoc entitlements include `packet-tunnel-provider` and `TROLLTROLL` IPC (`sendProviderMessage` telemetry/logs work out of the box). **Self-Sign (Feather / ESign / Sideloadly / Xcode)**: Sign both `Yamabiko.app` (`<your.id>`) and `PlugIns/PacketTunnel.appex` (`<your.id>.tunnel`) with a **paid Apple Developer certificate** with `Network Extensions (packet-tunnel-provider)` (bundle IDs derive dynamically; no hardcoded App Group needed). *Free 7-day Apple IDs cannot sign Network Extensions.* |
 
 *\*Client UI strings are currently in Simplified Chinese (`zh_CN`); localization PRs are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).*
 
@@ -195,10 +192,10 @@ We deeply respect the upstream authors of [`AFK-in-RL/tsubasa`](https://github.c
 
 | Dimension | Upstream (`AFK-in-RL/tsubasa` & `AFK-in-RL/yamabiko`) | Yamabiko Native Fork (`theslugger/yamabiko-slugger`) |
 |---|---|---|
-| **Protocol & Cryptography** | **Pioneered** `tsubasa` Wire v2 (`v313.05`), 1-RTT ML-KEM-768 PQ, `CapAlong` streaming FEC, `CapWaits`, Chrome 159 mimicry, kernel Fake-TCP, Mesh CRDT/DHT, and 0.2 s `anew` reload. | Tracks upstream `v313.05` (`14fe23b`) bit-for-bit; core protocol changes belong upstream. |
+| **Protocol & Cryptography** | **Pioneered** `tsubasa` Wire v2 (`v313.33`), 1-RTT ML-KEM-768 PQ, `CapElsewhere` 16-site SNI rotation, upload/download ACK separation, `CapAlong` streaming FEC, `CapWaits`, Chrome 159 mimicry, kernel Fake-TCP, Mesh CRDT/DHT, and 0.2 s `anew` reload. | Tracks upstream `v313.33` (`58b7241`) bit-for-bit across all 4 native clients + full official `tsubasa://` & subscription import compatibility. |
 | **Client Runtime & UI** | Reference Go binary + original upstream Apple/web UI inspiration. | **Zero Go runtime on clients**: native **SwiftUI** (macOS/iOS), **Jetpack Compose M3** (Android), and **Rust + GPUI** (Windows), all with native `Machines` Mesh UI & QR codes. |
 | **iOS Memory Engineering** | Go runtime footprint challenges iOS's 50 MiB `NEPacketTunnelProvider` Jetsam limit. | Purpose-built **Swift + C NEON/`PMULL+EOR3`** core targeting **`<15 MiB`** active memory under heavy loss. |
-| **UDP-Blocked Mobile Fallback** | Upstream `v312.25+`/`v313.05` removed `-tcp-listen` (UDP & Fake-TCP only). | **Preserves triple-stack TCP/TLS** + simultaneous `:15300` auto-detect (`look=tls` + `TCP/TLS` + HTTPS masquerade) so sandboxed iOS & non-root Android work on UDP-blocked networks. |
+| **UDP-Blocked Mobile Fallback** | Upstream `v312.25+`/`v313.33` removed `-tcp-listen` (UDP & Fake-TCP only). | **Preserves triple-stack TCP/TLS** + simultaneous `:15300` auto-detect (`look=tls` + `TCP/TLS` + HTTPS masquerade) so sandboxed iOS & non-root Android work on UDP-blocked networks. |
 | **Split Routing & Deployment** | General-purpose L3/stream VPN & CLI flags. | Built-in MIT China IPv4 split-routing baseline (`gaoyifan/china-operator-ip`), `noHTTP3` active refusal, Strict Privacy DNS, and hardened one-click `scripts/install-node.sh`. |
 
 ---
@@ -226,7 +223,7 @@ We deeply respect the upstream authors of [`AFK-in-RL/tsubasa`](https://github.c
    - Enable **Strict Privacy DNS** (or Global Mode) if you want zero domestic DNS queries for unlisted domains.
    - TUN Rule Mode filters RFC 1918 replies in `isDirectPublicIPv4` (private dotted corporate domains will not resolve via router DHCP DNS in TUN Rule Mode; scoped Mesh `*.internal` is handled separately).
 5. **Transport & Upstream Compatibility Details**:
-   - Connecting to a **vanilla upstream `AFK-in-RL/tsubasa v313.05`** server (without this repo's TCP/TLS overlay): use `transport=udp`, `faketcp`, or `faketcp-auto`.
+   - Connecting to a **vanilla upstream `AFK-in-RL/tsubasa v313.33`** server (without this repo's TCP/TLS overlay): use `transport=udp`, `faketcp`, or `faketcp-auto` (or import upstream `-link` / `-link -peers` URIs directly — including SNI-less `look=quic` / `look=tls`).
    - Under traditional `-obfs` mode, setting `sni` (via `--domain` / CA cert) enforces strict outer TLS CA + hostname validation (`insecure=1` never overrides `sni`). Leaving `sni` empty (self-signed mode) skips outer CA verification while inner X25519 + ML-KEM-768 + PSK still authenticates the tunnel; prefer `--look auto`/`--look quic` or `--domain` in production.
    - **Fake-TCP limits**: Supported on Linux Server, macOS Root TUN Daemon, and Windows Admin Service (with user-supplied WinDivert 2.2+ — *may conflict with kernel game anti-cheat*). Sandboxed iOS and non-root Android fall back automatically to UDP (`look=quic`) / TCP (`look=tls` or `TCP/TLS`).
    - **Unported upstream features**: Multi-hop relay chains (`CapCarry` / `CapHops`, `via=`), HTTP/base64 subscription auto-fetch, and IPv6 exit TUN.
@@ -255,7 +252,7 @@ yamabiko-slugger/
 │   ├── crates/yamabiko-daemon/ # Windows Proxy/WinTun/WinDivert daemon + YamabikoService SCM
 │   ├── crates/yamabiko-app/  # Rust + GPUI native desktop UI
 │   └── installer/yamabiko.iss  # Inno Setup 6 x64 installer
-├── third_party/tsubasa/      # Vendored AFK-in-RL/tsubasa (313.05-yamabiko) + TCP/TLS overlay
+├── third_party/tsubasa/      # Vendored AFK-in-RL/tsubasa (313.33-yamabiko) + TCP/TLS overlay
 ├── scripts/
 │   ├── install-node.sh       # Hardened one-click Linux VPS deployment script
 │   └── update-rules.py       # MIT China IPv4 split-routing generator
@@ -279,7 +276,7 @@ cd yamabiko-slugger
 - **macOS (`macOS 14+`, `Swift 5.10+`, `Go 1.27.5+`)**:
   ```bash
   (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
-  ./macos/build.sh            # Produces macos/dist/Yamabiko-macOS-v3.4.1-<arch>.dmg
+  ./macos/build.sh            # Produces macos/dist/Yamabiko-macOS-v3.5.0-<arch>.dmg
   ```
 - **iOS (`Xcode 16+`, `xcodegen`)**:
   ```bash

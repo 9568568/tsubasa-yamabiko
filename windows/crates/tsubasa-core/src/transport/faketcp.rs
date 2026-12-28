@@ -15,12 +15,12 @@
 
 use crate::crypto::{
     TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_ALONG,
-    CAP_ANY_CUT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS,
-    CAP_WAITS,
+    CAP_ANY_CUT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_STREAM,
+    CAP_TWO_KEYS, CAP_WAITS,
 };
 use crate::faketcp::{syn_isn, FakeTcpEndpoint, RecordShaper, SegClient, MAX_PAYLOAD};
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
-use crate::mimic::{MimicError, WireShaper};
+use crate::mimic::{ordered_site_names, MimicError, WireShaper};
 use crate::obfs::{ObfsMode, Obfuscator, ShortObfuscator};
 use crate::transport::{RingLogger, ServerEndpoint, TsubasaEngineError};
 use parking_lot::{Condvar, Mutex};
@@ -299,7 +299,10 @@ impl FakeTcpTransport {
         let look_trimmed = params.look.trim().to_ascii_lowercase();
         let use_seg_look = !look_trimmed.is_empty();
         let effective_look_name = if params.look_name.trim().is_empty() {
-            params.endpoint.host.trim().to_string()
+            ordered_site_names("", &params.psk, &remote_addr.to_string())
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| params.endpoint.host.trim().to_string())
         } else {
             params.look_name.trim().to_string()
         };
@@ -385,7 +388,8 @@ impl FakeTcpTransport {
             | CAP_WAITS
             | CAP_DATAGRAM_PACKET
             | CAP_ANY_CUT
-            | CAP_PROBED;
+            | CAP_PROBED
+            | CAP_ELSEWHERE;
         if fec_enabled {
             caps |= CAP_ALONG;
         }
