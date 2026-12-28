@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.2] - 2026-12-28
+
+### Fixed
+- **iOS Cellular Data (4G/5G) UDP Connectivity (`PacketTunnelProvider` + `UDPMultiPath`)**:
+  - **IPv6-Only NAT64 Synthesis & Route Loop Fix**: Pre-detects carrier NAT64 synthesis (`getaddrinfo(ipv4_literal, AF_UNSPEC)` before `setTunnelNetworkSettings` installs `utun`'s `10.9.0.42` IPv4 address), excludes `64:ff9b::/96` (RFC 6052), `64:ff9b:1::/48` (RFC 8215), and carrier-specific PREF64 NAT64 IPv6 targets from `ipv6.includedRoutes = [::/0]` so `Refuser6` never blackholes UDP peers, and synthesizes RFC 7050 `ipv4only.arpa` / `64:ff9b::/96` addresses on Wi-Fi -> IPv6-only 5G handoff.
+  - **Physical Outbound Interface Binding (`IP_BOUND_IF` / `IPV6_BOUND_IF`)**: Captures the active physical interface (`pdp_ip0` / `en0`) via `NWPathMonitor` before starting the tunnel and on every path update, binds POSIX UDP sockets directly to the physical interface with automatic unbound fallback on transient handoffs, clears stale `ResolvedAddress` cache on network switches, and adds `100.64.0.0/10` (RFC 6598 Cellular CGNAT) to iOS `privateLANs`.
+  - **Low-MTU Cellular `EMSGSIZE` DF Recovery**: Automatically clears `IP_DONTFRAG`/`IPV6_DONTFRAG` and retries once whenever a low-MTU cellular/CLAT path returns `EMSGSIZE` during Chrome 159 QUIC mimicry, ML-KEM-768 PQ handshakes, or regular UDP transmission.
+- **Windows App, Window, System Tray & Installer Icon (`windows/`)**:
+  - Added multi-resolution `windows/assets/yamabiko.ico` (`16/24/32/48/64/128/256` RGBA PNG frames) and embedded it as Win32 resource ID `1` into `Yamabiko.exe` via `windows/crates/yamabiko-app/build.rs` (`winresource`), fixing missing icons in File Explorer, Desktop shortcuts, Start Menu, Task Manager, and Uninstall entries.
+  - Applied `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) to the GPUI main window HWND (`win_platform::apply_window_icon`), loaded resource ID `1` directly in the Windows system tray (`Icon::from_resource`), and configured `SetupIconFile` in `windows/installer/yamabiko.iss`.
+
+---
+
 ## [3.5.1] - 2026-12-28
 
 ### Mobile Split-Routing Rules Parity (iOS & Android) + Unified 4-Platform Rules Refresh

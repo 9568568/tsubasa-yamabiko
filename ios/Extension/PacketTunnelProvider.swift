@@ -214,6 +214,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
         SplitRules.shared.setCustomDomains(direct: config.customDirectDomains, proxy: config.customProxyDomains)
 
+        let initialPhysIf = probeInitialPhysicalInterfaceName()
+        engine.setOutboundInterface(name: initialPhysIf)
+
         guard let resolved = resolveTunnelEndpoints(config: config, endpoint: endpoint) else {
             completionHandler(makeError(code: 1005, message: "无法解析服务器域名：\(endpoint.host)"))
             return
@@ -223,7 +226,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         self.activeConfig = config
         self.resolvedEndpoints = resolved
         let settings = buildNetworkSettings(config: config, resolved: resolved, meshCIDRs: meshCIDRs)
-        logger.info("startTunnel server=\(config.server, privacy: .private) remote=\(resolved.remoteAddress, privacy: .private) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
+        logger.info("startTunnel server=\(config.server, privacy: .private) remote=\(resolved.remoteAddress, privacy: .private) physIf=\(initialPhysIf ?? "auto", privacy: .public) exclV4=\(resolved.excludedV4.count) exclV6=\(resolved.excludedV6.count) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
@@ -320,6 +323,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             self?.mesh?.stop()
             self?.mesh = nil
             self?.resolvedEndpoints = nil
+            self?.engine.setOutboundInterface(name: nil)
             self?.engine.stop()
             completionHandler()
         }
@@ -513,6 +517,41 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
     }
 
+    /// Performs a fast (<150ms) synchronous NWPathMonitor probe to capture the active physical
+    /// interface (`en0` / `pdp_ip0`) before `setTunnelNetworkSettings` installs `utun` routes.
+    private func probeInitialPhysicalInterfaceName() -> String? {
+        let sem = DispatchSemaphore(value: 0)
+        let box = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let probeQueue = DispatchQueue(label: "\(Self.mainBundleID).path-probe")
+        let mon = NWPathMonitor()
+        mon.pathUpdateHandler = { path in
+            let name = Self.primaryPhysicalInterfaceName(from: path)
+            let signaled = box.withLock { cur -> Bool in
+                if cur != nil { return false }
+                cur = name ?? ""
+                return true
+            }
+            if signaled {
+                mon.cancel()
+                sem.signal()
+            }
+        }
+        mon.start(queue: probeQueue)
+        _ = sem.wait(timeout: .now() + .milliseconds(150))
+        mon.cancel()
+        let picked = box.withLock { $0 }
+        return (picked?.isEmpty == false) ? picked : nil
+    }
+
+    private static func primaryPhysicalInterfaceName(from path: NWPath) -> String? {
+        let candidates = path.availableInterfaces.filter { $0.type != .other && $0.type != .loopback }
+        // Prefer wiredEthernet / wifi / cellular in NWPath's system-ranked order.
+        if let first = candidates.first(where: { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }) {
+            return first.name
+        }
+        return candidates.first?.name
+    }
+
     // MARK: - Wi-Fi <-> 5G Network Path Transition Observer
 
     private func startObservingDefaultPath() {
@@ -524,6 +563,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             self.tunnelQueue.async {
                 let stopping = self.stoppingLock.withLock { $0 }
                 guard !stopping else { return }
+                let physIf = Self.primaryPhysicalInterfaceName(from: path)
                 let ifaces = path.availableInterfaces
                     .filter { $0.type != .other && $0.type != .loopback }
                     .map { "\($0.name):\($0.type)" }
@@ -531,9 +571,21 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 let sig = "\(path.status)|\(path.isExpensive)|\(ifaces)"
                 let prev = self.lastNWPathSig
                 self.lastNWPathSig = sig
+                if path.status == .satisfied {
+                    self.engine.setOutboundInterface(name: physIf)
+                }
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
-                self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public)) -> make-before-break reconnect")
+                self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public), physIf=\(physIf ?? "auto", privacy: .public)) -> make-before-break reconnect")
                 if !self.isMeshOnlyMode {
+                    // Refresh NAT64-synthesized IPv6 exclusions when transitioning between Wi-Fi and IPv6-only cellular.
+                    if let cfg = self.activeConfig,
+                       let ep = ServerEndpoint.parse(cfg.server),
+                       let prevResolved = self.resolvedEndpoints,
+                       let refreshed = self.resolveTunnelEndpoints(config: cfg, endpoint: ep),
+                       Set(refreshed.excludedV6) != Set(prevResolved.excludedV6) {
+                        self.resolvedEndpoints = refreshed
+                        self.scheduleNetworkSettingsRefresh()
+                    }
                     self.engine.handleNetworkPathChange()
                 }
                 self.mesh?.handleNetworkPathChange()
@@ -623,8 +675,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         var engineCfg = config
         let primaryIP: String
         if isIPv4Literal(endpoint.host) {
-            primaryIP = endpoint.host
-            appendV4(primaryIP)
+            appendV4(endpoint.host)
+            // On iOS IPv6-only cellular (NAT64), getaddrinfo(ipv4_literal, AF_UNSPEC) BEFORE utun
+            // starts synthesizes a carrier-specific PREF64 IPv6 address (with v4s empty).
+            // Exclude it from ipv6.includedRoutes (::/0) AND pass the synthesized IPv6 to engineCfg
+            // so utun's 10.9.0.42 IPv4 address cannot later trick getaddrinfo back into AF_INET.
+            let (v4s, nat64V6s) = resolveEndpointLiterals(endpoint.host)
+            for ip6 in nat64V6s { appendV6(ip6) }
+            if v4s.isEmpty, let nat64 = nat64V6s.first {
+                primaryIP = nat64
+                engineCfg.server = formatHostPort(nat64, port: endpoint.port)
+            } else {
+                primaryIP = endpoint.host
+            }
         } else if isIPv6Literal(endpoint.host) {
             primaryIP = endpoint.host
             appendV6(primaryIP)
@@ -656,7 +719,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 }
                 if isIPv4Literal(ep.host) {
                     appendV4(ep.host)
-                    resolvedAlso.append(formatHostPort(ep.host, port: ep.port))
+                    let (v4s, nat64V6s) = resolveEndpointLiterals(ep.host)
+                    for ip6 in nat64V6s { appendV6(ip6) }
+                    if v4s.isEmpty, let nat64 = nat64V6s.first {
+                        resolvedAlso.append(formatHostPort(nat64, port: ep.port))
+                    } else {
+                        resolvedAlso.append(formatHostPort(ep.host, port: ep.port))
+                    }
                 } else if isIPv6Literal(ep.host) {
                     appendV6(ep.host)
                     resolvedAlso.append(formatHostPort(ep.host, port: ep.port))
@@ -724,6 +793,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let privateLANs: [(UInt32, Int)] = [
             (0x7F00_0000, 8),  // 127.0.0.0/8
             (0x0A00_0000, 8),  // 10.0.0.0/8
+            (0x6440_0000, 10), // 100.64.0.0/10 (RFC 6598 Cellular CGNAT, matching Android)
             (0xA9FE_0000, 16), // 169.254.0.0/16
             (0xAC10_0000, 12), // 172.16.0.0/12
             (0xC0A8_0000, 16), // 192.168.0.0/16
@@ -769,6 +839,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             NEIPv6Route(destinationAddress: "::1", networkPrefixLength: 128),
             NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
             NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7),
+            // RFC 6052 Well-Known NAT64 & RFC 8215 Local-Use NAT64 prefixes: keep cellular
+            // IPv6-only NAT64 UDP traffic outside utun so Refuser6 never blackholes tunnel peers.
+            NEIPv6Route(destinationAddress: "64:ff9b::", networkPrefixLength: 96),
+            NEIPv6Route(destinationAddress: "64:ff9b:1::", networkPrefixLength: 48),
         ]
         for ip6 in excludedV6Hosts.sorted() {
             excludedV6.append(NEIPv6Route(destinationAddress: ip6, networkPrefixLength: 128))

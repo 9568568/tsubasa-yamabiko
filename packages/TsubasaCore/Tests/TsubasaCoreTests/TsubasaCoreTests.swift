@@ -36,7 +36,21 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.1-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.2-swift")
+        XCTAssertEqual(UDPSocketSlot.darwinIPBoundIf, 25)
+        XCTAssertEqual(UDPSocketSlot.darwinIPv6BoundIf, 125)
+        UDPSocketSlot.setOutboundInterface(name: "lo0")
+        XCTAssertGreaterThan(UDPSocketSlot.currentOutboundInterface().index, 0)
+        XCTAssertEqual(UDPSocketSlot.currentOutboundInterface().name, "lo0")
+        let loFam = UDPSocketSlot.interfaceAddressFamilies(index: UDPSocketSlot.currentOutboundInterface().index)
+        XCTAssertTrue(loFam.hasV4)
+        UDPSocketSlot.setOutboundInterface(name: nil)
+        XCTAssertEqual(UDPSocketSlot.currentOutboundInterface().index, 0)
+        ResolvedAddress.clearCache()
+        var v4 = in_addr()
+        XCTAssertEqual(inet_pton(AF_INET, "198.51.100.7", &v4), 1)
+        let nat64 = ResolvedAddress.synthesizeNAT64(ipv4: v4, port: 15300)
+        XCTAssertEqual(nat64.family, AF_INET6)
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)

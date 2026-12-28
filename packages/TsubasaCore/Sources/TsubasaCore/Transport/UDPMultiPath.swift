@@ -11,6 +11,10 @@ struct ResolvedAddress: Sendable {
 
     private static let lastKnownCache = OSAllocatedUnfairLock<[String: ResolvedAddress]>(initialState: [:])
 
+    static func clearCache() {
+        lastKnownCache.withLock { $0.removeAll(keepingCapacity: true) }
+    }
+
     static func resolve(host: String, port: UInt16) throws -> ResolvedAddress {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
@@ -30,14 +34,38 @@ struct ResolvedAddress: Sendable {
         }
         defer { freeaddrinfo(res) }
 
+        let boundIf = UDPSocketSlot.currentOutboundInterface().index
+        let preferV6: Bool
+        if boundIf > 0 {
+            let fam = UDPSocketSlot.interfaceAddressFamilies(index: boundIf)
+            preferV6 = !fam.hasV4 && fam.hasV6
+        } else {
+            preferV6 = false
+        }
+
         var chosen = first
         var cur: UnsafeMutablePointer<addrinfo>? = first
+        let desiredFamily = preferV6 ? AF_INET6 : AF_INET
         while let c = cur {
-            if c.pointee.ai_family == AF_INET {
+            if c.pointee.ai_family == desiredFamily {
                 chosen = c
                 break
             }
             cur = c.pointee.ai_next
+        }
+
+        // On iOS IPv6-only cellular (NAT64) after utun adds 10.9.0.42, getaddrinfo(ipv4_literal)
+        // may return AF_INET instead of synthesizing NAT64. If the bound physical interface has
+        // IPv6 only (no IPv4), synthesize the carrier's NAT64 IPv6 directly (RFC 7050 / 64:ff9b::/96).
+        if preferV6 && chosen.pointee.ai_family == AF_INET,
+           let sa = chosen.pointee.ai_addr {
+            let ipv4Addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            let nat64 = Self.synthesizeNAT64(ipv4: ipv4Addr, port: port)
+            lastKnownCache.withLock { cache in
+                if cache.count > 64 { cache.removeAll(keepingCapacity: true) }
+                cache[cacheKey] = nat64
+            }
+            return nat64
         }
 
         var storage = sockaddr_storage()
@@ -52,6 +80,51 @@ struct ResolvedAddress: Sendable {
             cache[cacheKey] = resolved
         }
         return resolved
+    }
+
+    /// Synthesizes an IPv6 NAT64 address for an IPv4 target using the carrier's RFC 7050
+    /// `ipv4only.arpa` /96 prefix when discoverable, falling back to RFC 6052 `64:ff9b::/96`.
+    static func synthesizeNAT64(ipv4: in_addr, port: UInt16) -> ResolvedAddress {
+        var sin6 = sockaddr_in6()
+        sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        sin6.sin6_family = sa_family_t(AF_INET6)
+        sin6.sin6_port = port.bigEndian
+
+        // Default RFC 6052 Well-Known Prefix 64:ff9b::/96
+        var prefix = [UInt8](repeating: 0, count: 16)
+        prefix[0] = 0x00; prefix[1] = 0x64; prefix[2] = 0xFF; prefix[3] = 0x9B
+
+        // Probe RFC 7050 ipv4only.arpa (192.0.0.170 / 192.0.0.171) for non-standard carrier PREF64.
+        var hints = addrinfo()
+        hints.ai_family = AF_INET6
+        hints.ai_socktype = SOCK_DGRAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        if getaddrinfo("ipv4only.arpa", nil, &hints, &res) == 0, let first = res {
+            defer { freeaddrinfo(res) }
+            if let sa = first.pointee.ai_addr {
+                sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { p6 in
+                    var raw6 = p6.pointee.sin6_addr
+                    let b = withUnsafeBytes(of: &raw6) { Array($0) }
+                    if b.count == 16 && b[12] == 192 && b[13] == 0 && b[14] == 0 && (b[15] == 170 || b[15] == 171) {
+                        for i in 0..<12 { prefix[i] = b[i] }
+                    }
+                }
+            }
+        }
+
+        let ipBytes = withUnsafeBytes(of: ipv4.s_addr) { Array($0) }
+        if ipBytes.count == 4 {
+            prefix[12] = ipBytes[0]
+            prefix[13] = ipBytes[1]
+            prefix[14] = ipBytes[2]
+            prefix[15] = ipBytes[3]
+        }
+        withUnsafeMutableBytes(of: &sin6.sin6_addr) { dst in
+            for i in 0..<16 { dst[i] = prefix[i] }
+        }
+        var storage = sockaddr_storage()
+        memcpy(&storage, &sin6, MemoryLayout<sockaddr_in6>.size)
+        return ResolvedAddress(storage: storage, length: socklen_t(MemoryLayout<sockaddr_in6>.size), family: AF_INET6)
     }
 
     func withPort(_ newPort: UInt16) -> ResolvedAddress {
@@ -92,8 +165,84 @@ final class UDPSocketSlot: @unchecked Sendable {
     private let stateLock: OSAllocatedUnfairLock<SlotState>
 
     private static let maxHeldPackets = 64
+    static let darwinIPBoundIf: Int32 = 25
+    static let darwinIPv6BoundIf: Int32 = 125
     private static let darwinIPDontFrag: Int32 = 28
     private static let darwinIPv6DontFrag: Int32 = 62
+
+    /// Optional preferred physical outbound interface index (e.g. `pdp_ip0` / `en0` on iOS)
+    /// bound via `IP_BOUND_IF` / `IPV6_BOUND_IF` so POSIX UDP sockets never loop into `utun`
+    /// under cellular NAT64 / IPv6-only routing tables.
+    private static let outboundIfLock = OSAllocatedUnfairLock<(index: UInt32, name: String)>(initialState: (0, ""))
+
+    static func setOutboundInterface(name: String?) {
+        let trimmed = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            outboundIfLock.withLock { $0 = (0, "") }
+            return
+        }
+        let idx = trimmed.withCString { if_nametoindex($0) }
+        outboundIfLock.withLock { $0 = (idx, idx > 0 ? trimmed : "") }
+    }
+
+    static func currentOutboundInterface() -> (index: UInt32, name: String) {
+        outboundIfLock.withLock { $0 }
+    }
+
+    /// Inspects active global/CGNAT IPv4 and non-link-local IPv6 addresses on an interface index.
+    static func interfaceAddressFamilies(index: UInt32) -> (hasV4: Bool, hasV6: Bool) {
+        guard index > 0 else { return (false, false) }
+        var nameBuf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+        guard if_indextoname(index, &nameBuf) != nil else { return (false, false) }
+        let targetName = String(cString: nameBuf)
+
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return (false, false) }
+        defer { freeifaddrs(first) }
+
+        var hasV4 = false
+        var hasV6 = false
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let node = cur {
+            if let cname = node.pointee.ifa_name,
+               String(cString: cname) == targetName,
+               (Int32(node.pointee.ifa_flags) & IFF_UP) != 0,
+               let sa = node.pointee.ifa_addr {
+                let fam = Int32(sa.pointee.sa_family)
+                if fam == AF_INET {
+                    hasV4 = true
+                } else if fam == AF_INET6 {
+                    let isLinkLocal = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 -> Bool in
+                        var a6 = sin6.pointee.sin6_addr
+                        return withUnsafeBytes(of: &a6) { b in
+                            b.count >= 2 && b[0] == 0xFE && (b[1] & 0xC0) == 0x80
+                        }
+                    }
+                    if !isLinkLocal {
+                        hasV6 = true
+                    }
+                }
+            }
+            cur = node.pointee.ifa_next
+        }
+        return (hasV4, hasV6)
+    }
+
+    /// Sends one UDP datagram; if the link returns `EMSGSIZE` (e.g., low-MTU cellular / CLAT),
+    /// clears `IP_DONTFRAG` / `IPV6_DONTFRAG` and immediately retries once.
+    @discardableResult
+    static func sendWithDFRecovery(fd: Int32, family: Int32, data: Data) -> Int {
+        var rc = data.withUnsafeBytes { raw in
+            Darwin.send(fd, raw.baseAddress, raw.count, 0)
+        }
+        if rc < 0 && errno == EMSGSIZE {
+            clearDontFragment(fd: fd, family: family)
+            rc = data.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress, raw.count, 0)
+            }
+        }
+        return rc
+    }
 
     /// Sets IP Don't-Fragment (`IP_DONTFRAG` / `IPV6_DONTFRAG`) on a UDP socket (`v313.05`).
     static func setDontFragment(fd: Int32, family: Int32) {
@@ -103,6 +252,27 @@ final class UDPSocketSlot: @unchecked Sendable {
         } else if family == AF_INET6 {
             _ = setsockopt(fd, IPPROTO_IPV6, darwinIPv6DontFrag, &one, socklen_t(MemoryLayout<Int32>.size))
         }
+    }
+
+    /// Clears IP Don't-Fragment on a UDP socket (fallback if a low-MTU cellular/CLAT link returns `EMSGSIZE`).
+    static func clearDontFragment(fd: Int32, family: Int32) {
+        var zero: Int32 = 0
+        if family == AF_INET {
+            _ = setsockopt(fd, IPPROTO_IP, darwinIPDontFrag, &zero, socklen_t(MemoryLayout<Int32>.size))
+        } else if family == AF_INET6 {
+            _ = setsockopt(fd, IPPROTO_IPV6, darwinIPv6DontFrag, &zero, socklen_t(MemoryLayout<Int32>.size))
+        }
+    }
+
+    @discardableResult
+    private static func bindToInterface(fd: Int32, family: Int32, ifIndex: UInt32) -> Bool {
+        var idx = ifIndex
+        if family == AF_INET {
+            return setsockopt(fd, IPPROTO_IP, darwinIPBoundIf, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0
+        } else if family == AF_INET6 {
+            return setsockopt(fd, IPPROTO_IPV6, darwinIPv6BoundIf, &idx, socklen_t(MemoryLayout<UInt32>.size)) == 0
+        }
+        return false
     }
 
     /// Queries the local outgoing interface MTU for a connected UDP socket (`relay/mtu_other.go`, v313.05).
@@ -216,10 +386,24 @@ final class UDPSocketSlot: @unchecked Sendable {
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         }
 
+        // Bind to active physical interface (e.g. pdp_ip0 / en0 on iOS) when known so POSIX UDP
+        // bypasses utun even under carrier IPv6-only NAT64; gracefully fall back to unbound if
+        // connect() fails due to a transient interface/address-family mismatch during handoff.
+        let boundIf = currentOutboundInterface().index
+        let didBind = boundIf > 0 && bindToInterface(fd: fd, family: addr.family, ifIndex: boundIf)
+
         var storage = addr.storage
-        let rc = withUnsafePointer(to: &storage) { ptr in
+        var rc = withUnsafePointer(to: &storage) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(fd, sa, addr.length)
+            }
+        }
+        if rc != 0 && didBind {
+            _ = bindToInterface(fd: fd, family: addr.family, ifIndex: 0)
+            rc = withUnsafePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, addr.length)
+                }
             }
         }
         guard rc == 0 else {
@@ -406,9 +590,7 @@ final class UDPSocketSlot: @unchecked Sendable {
     @discardableResult
     func sendRawDatagram(_ raw: Data) -> Bool {
         if stateLock.withLock({ $0.closed }) { return false }
-        let sent = raw.withUnsafeBytes { buf in
-            Darwin.send(fd, buf.baseAddress, buf.count, 0)
-        }
+        let sent = Self.sendWithDFRecovery(fd: fd, family: addr.family, data: raw)
         if sent < 0 {
             let e = errno
             if e == ENOBUFS || e == EAGAIN || e == EWOULDBLOCK || e == EMSGSIZE {
@@ -808,12 +990,15 @@ final class UDPMultiPath: @unchecked Sendable {
         func sendAll(_ pkts: [Data]) throws {
             for w in pkts {
                 let wire = shaper?.wrap(w) ?? w
-                let rc = wire.withUnsafeBytes { raw in
-                    Darwin.send(fd, raw.baseAddress, raw.count, 0)
-                }
+                let rc = UDPSocketSlot.sendWithDFRecovery(fd: fd, family: AF_INET, data: wire)
                 if rc < 0 {
                     let e = errno
-                    if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS {
+                    if e == EMSGSIZE {
+                        UDPSocketSlot.clearDontFragment(fd: fd, family: AF_INET6)
+                        let rc6 = wire.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+                        if rc6 >= 0 { continue }
+                    }
+                    if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != EMSGSIZE {
                         throw TsubasaEngineError.handshakeFailed("PQ UDP send failed (errno=\(e))")
                     }
                 }
@@ -1064,9 +1249,7 @@ final class UDPMultiPath: @unchecked Sendable {
 
         func sendRaw(_ fd: Int32, _ datagrams: [Data]) throws {
             for d in datagrams {
-                let rc = d.withUnsafeBytes { raw in
-                    Darwin.send(fd, raw.baseAddress, raw.count, 0)
-                }
+                let rc = UDPSocketSlot.sendWithDFRecovery(fd: fd, family: baseAddr.family, data: d)
                 if rc < 0 {
                     let e = errno
                     if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != EMSGSIZE {
@@ -1353,9 +1536,7 @@ final class UDPMultiPath: @unchecked Sendable {
             for _ in 0..<count {
                 let hello = try initiator.makeHello()
                 let wireHello = shaper?.wrap(hello) ?? hello
-                let rc = wireHello.withUnsafeBytes { raw in
-                    Darwin.send(fd, raw.baseAddress, raw.count, 0)
-                }
+                let rc = UDPSocketSlot.sendWithDFRecovery(fd: fd, family: baseAddr.family, data: wireHello)
                 if rc < 0 {
                     let e = errno
                     if e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != EMSGSIZE {

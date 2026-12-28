@@ -5924,7 +5924,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsubasa-core"
-version = "3.5.1"
+version = "3.5.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6997,6 +6997,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
+ "version_check",
+]
+
+[[package]]
 name = "wintun"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7084,7 +7094,7 @@ checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 
 [[package]]
 name = "yamabiko-app"
-version = "3.5.1"
+version = "3.5.2"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -7099,11 +7109,12 @@ dependencies = [
  "tsubasa-core",
  "unicode-segmentation",
  "windows 0.62.2",
+ "winresource",
 ]
 
 [[package]]
 name = "yamabiko-daemon"
-version = "3.5.1"
+version = "3.5.2"
 dependencies = [
  "parking_lot",
  "rand 0.8.8",

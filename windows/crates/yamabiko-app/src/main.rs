@@ -67,7 +67,10 @@ async fn open_main_window(
         })
     });
     let handle = task.await.ok()?;
-    let _ = cx.update(|cx| cx.activate(true));
+    let _ = cx.update(|cx| {
+        cx.activate(true);
+        win_platform::apply_window_icon();
+    });
     Some(handle)
 }
 

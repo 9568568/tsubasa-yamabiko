@@ -1660,7 +1660,7 @@ class TsubasaCoreTest {
 
     @Test
     fun engineVersionIs340Kotlin() {
-        assertEquals("3.5.1-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
+        assertEquals("3.5.2-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
     }
 
     @Test

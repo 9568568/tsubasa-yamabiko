@@ -13,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.5.1-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.5.2-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
 
 private var failures = 0
 
@@ -55,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.5.1-swift",
-        "TsubasaEngine.engineVersion == 3.5.1-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.5.2-swift",
+        "TsubasaEngine.engineVersion == 3.5.2-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1694,7 +1694,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.5.1-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.5.2-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()

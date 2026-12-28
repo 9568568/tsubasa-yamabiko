@@ -22,17 +22,22 @@ mod imp {
     use tokio::sync::mpsc::UnboundedSender;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
     use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
-    use windows::core::PCWSTR;
+    use windows::core::{BOOL, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
     use windows::Win32::Networking::WinInet::{
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
         REG_DWORD, REG_SZ,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, TranslateMessage, MSG, SW_HIDE,
+        DispatchMessageW, EnumWindows, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+        IsWindowVisible, LoadImageW, SendMessageW, TranslateMessage, ICON_BIG, ICON_SMALL,
+        IMAGE_ICON, LR_SHARED, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE,
+        WM_SETICON,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -273,8 +278,80 @@ mod imp {
             .ok();
     }
 
-    /// Generates a crisp 32x32 Yamabiko Shinkansen-green circular badge RGBA icon in memory.
+    struct WindowIconPayload {
+        pid: u32,
+        big_icon: isize,
+        small_icon: isize,
+    }
+
+    unsafe extern "system" fn enum_set_window_icon(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let payload = &*(lparam.0 as *const WindowIconPayload);
+        let mut win_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        if win_pid == payload.pid && IsWindowVisible(hwnd).as_bool() {
+            if payload.big_icon != 0 {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(payload.big_icon)),
+                );
+            }
+            if payload.small_icon != 0 {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(payload.small_icon)),
+                );
+            }
+        }
+        BOOL(1)
+    }
+
+    /// Applies the embedded Win32 icon resource #1 (`yamabiko.ico`) to visible top-level windows
+    /// owned by this process so the titlebar, taskbar, and Alt+Tab switcher display the Yamabiko icon.
+    pub fn apply_window_icon() {
+        unsafe {
+            let Ok(hmod) = GetModuleHandleW(PCWSTR::null()) else {
+                return;
+            };
+            let hinst = Some(HINSTANCE(hmod.0));
+            let res_id = PCWSTR(1u16 as usize as *const u16);
+            let big_cx = GetSystemMetrics(SM_CXICON);
+            let big_cy = GetSystemMetrics(SM_CYICON);
+            let sm_cx = GetSystemMetrics(SM_CXSMICON);
+            let sm_cy = GetSystemMetrics(SM_CYSMICON);
+
+            let big_icon = LoadImageW(hinst, res_id, IMAGE_ICON, big_cx, big_cy, LR_SHARED)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0);
+            let small_icon = LoadImageW(hinst, res_id, IMAGE_ICON, sm_cx, sm_cy, LR_SHARED)
+                .map(|h| h.0 as isize)
+                .unwrap_or(0);
+            if big_icon == 0 && small_icon == 0 {
+                return;
+            }
+            let payload = WindowIconPayload {
+                pid: std::process::id(),
+                big_icon,
+                small_icon,
+            };
+            let _ = EnumWindows(
+                Some(enum_set_window_icon),
+                LPARAM(&payload as *const WindowIconPayload as isize),
+            );
+        }
+    }
+
+    /// Loads the embedded Win32 icon resource #1 (`yamabiko.ico`) for the system tray,
+    /// falling back to a crisp 32x32 Shinkansen-green circular badge RGBA icon in memory.
     fn build_shinkansen_tray_icon() -> Icon {
+        if let Ok(icon) = Icon::from_resource(1, None)
+            .or_else(|_| Icon::from_resource(1, Some((32, 32))))
+        {
+            return icon;
+        }
         let sz = 32usize;
         let mut rgba = vec![0u8; sz * sz * 4];
         let c = 15.5f32;
@@ -310,6 +387,8 @@ mod imp {
 mod imp {
     use super::*;
     use tokio::sync::mpsc::UnboundedSender;
+
+    pub fn apply_window_icon() {}
 
     pub fn trim_working_set() {}
 
@@ -364,7 +443,7 @@ mod imp {
 }
 
 pub use imp::{
-    acquire_single_instance, app_data_dir, control_token_path, install_windows_service_uac,
-    recover_system_proxy_if_dirty, set_system_proxy, spawn_user_daemon, start_tray_thread,
-    trim_working_set,
+    acquire_single_instance, app_data_dir, apply_window_icon, control_token_path,
+    install_windows_service_uac, recover_system_proxy_if_dirty, set_system_proxy,
+    spawn_user_daemon, start_tray_thread, trim_working_set,
 };

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "3.5.1"
+  #define MyAppVersion "3.5.2"
 #endif
 
 #ifndef DistDir
@@ -24,6 +24,7 @@ DefaultDirName={autopf}\Yamabiko
 DefaultGroupName=Yamabiko
 AllowNoIcons=yes
 LicenseFile=..\..\LICENSE
+SetupIconFile=..\assets\yamabiko.ico
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

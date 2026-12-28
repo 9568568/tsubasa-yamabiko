@@ -63,7 +63,7 @@ class TsubasaEngine(
     private val sites: Sites = Sites.default
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.5.1-kotlin"
+        const val ENGINE_VERSION = "3.5.2-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
         private const val STREAM_IDLE_SECONDS = 120.0
         private const val STREAM_IDLE_WAITS_SECONDS = 24.0 * 3600.0 // 24h under CapWaits (bit 18)

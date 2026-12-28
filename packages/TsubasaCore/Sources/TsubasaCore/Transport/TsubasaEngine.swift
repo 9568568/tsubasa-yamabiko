@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.5.1-swift"
+    public static let engineVersion = "3.5.2-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -1017,11 +1017,19 @@ public final class TsubasaEngine: @unchecked Sendable {
         }
     }
 
+    /// Binds POSIX UDP sockets to the active physical interface (e.g. `pdp_ip0` / `en0` on iOS)
+    /// via `IP_BOUND_IF` / `IPV6_BOUND_IF` and clears stale DNS/NAT64 cache entries.
+    public func setOutboundInterface(name: String?) {
+        UDPSocketSlot.setOutboundInterface(name: name)
+        ResolvedAddress.clearCache()
+    }
+
     /// Network path transition hook (Wi-Fi <-> 5G / Hotspot / Ethernet):
     /// seamlessly re-handshakes make-before-break without dropping the VPN interface.
     /// If a reconnect is already in flight on the old dead interface, bumps `pathGeneration`
     /// and flags `pendingPathChange` so the new interface is dialed immediately without waiting.
     public func handleNetworkPathChange() {
+        ResolvedAddress.clearCache()
         let shouldStart = stateLock.withLock { st -> Bool in
             guard st.running && !st.sleeping else { return false }
             st.pathGeneration &+= 1
