@@ -63,6 +63,10 @@ class YamabikoVpnService : VpnService() {
         const val ACTION_DISCONNECT = "com.theslugger.yamabiko.ACTION_DISCONNECT"
         const val EXTRA_CONFIG_JSON = "config_json"
         const val EXTRA_BYPASS_PACKAGES = "bypass_packages"
+        const val EXTRA_APP_ROUTING_MODE = "app_routing_mode"
+        const val EXTRA_APP_PACKAGES = "app_packages"
+        const val APP_ROUTING_PROXY_SELECTED = "proxy_selected"
+        const val APP_ROUTING_BYPASS_SELECTED = "bypass_selected"
         const val EXTRA_MESH_EXIT = "mesh_exit"
         const val EXTRA_TUN_ADDR = "tun_addr"
         const val EXTRA_ROUTING_POLICY = "routing_policy"
@@ -83,11 +87,17 @@ class YamabikoVpnService : VpnService() {
             activeInstance?.syncTelemetrySchedule()
         }
 
-        fun start(context: Context, config: TunnelConfig, bypassPackages: List<String> = emptyList()) {
+        fun start(
+            context: Context,
+            config: TunnelConfig,
+            appPackages: List<String> = emptyList(),
+            appRoutingMode: String = APP_ROUTING_PROXY_SELECTED
+        ) {
             val intent = Intent(context, YamabikoVpnService::class.java).apply {
                 action = ACTION_CONNECT
                 putExtra(EXTRA_CONFIG_JSON, json.encodeToString(config))
-                putStringArrayListExtra(EXTRA_BYPASS_PACKAGES, ArrayList(bypassPackages))
+                putExtra(EXTRA_APP_ROUTING_MODE, appRoutingMode)
+                putStringArrayListExtra(EXTRA_APP_PACKAGES, ArrayList(appPackages))
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -103,7 +113,8 @@ class YamabikoVpnService : VpnService() {
             routingPolicy: String = "rule",
             strictPrivacyDNS: Boolean = false,
             allowHTTP3: Boolean = false,
-            bypassPackages: List<String> = emptyList()
+            appPackages: List<String> = emptyList(),
+            appRoutingMode: String = APP_ROUTING_PROXY_SELECTED
         ) {
             val intent = Intent(context, YamabikoVpnService::class.java).apply {
                 action = ACTION_CONNECT_MESH
@@ -112,7 +123,8 @@ class YamabikoVpnService : VpnService() {
                 putExtra(EXTRA_ROUTING_POLICY, routingPolicy)
                 putExtra(EXTRA_STRICT_PRIVACY_DNS, strictPrivacyDNS)
                 putExtra(EXTRA_ALLOW_HTTP3, allowHTTP3)
-                putStringArrayListExtra(EXTRA_BYPASS_PACKAGES, ArrayList(bypassPackages))
+                putExtra(EXTRA_APP_ROUTING_MODE, appRoutingMode)
+                putStringArrayListExtra(EXTRA_APP_PACKAGES, ArrayList(appPackages))
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -183,9 +195,12 @@ class YamabikoVpnService : VpnService() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                val bypassPkgs = intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
+                val appMode = intent.getStringExtra(EXTRA_APP_ROUTING_MODE)
+                    ?: if (intent.hasExtra(EXTRA_BYPASS_PACKAGES)) APP_ROUTING_BYPASS_SELECTED else APP_ROUTING_PROXY_SELECTED
+                val appPkgs = intent.getStringArrayListExtra(EXTRA_APP_PACKAGES)
+                    ?: intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
                 promoteToForeground("正在连接 ${cfg.name.ifEmpty { cfg.server }}…")
-                serviceExec.execute { startTunnelBlocking(cfg, bypassPkgs) }
+                serviceExec.execute { startTunnelBlocking(cfg, appPkgs, appMode) }
                 return START_STICKY
             }
             ACTION_CONNECT_MESH -> {
@@ -195,10 +210,13 @@ class YamabikoVpnService : VpnService() {
                 val policy = intent.getStringExtra(EXTRA_ROUTING_POLICY) ?: "rule"
                 val strictPrivacy = intent.getBooleanExtra(EXTRA_STRICT_PRIVACY_DNS, false)
                 val allowH3 = intent.getBooleanExtra(EXTRA_ALLOW_HTTP3, false)
-                val bypassPkgs = intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
+                val appMode = intent.getStringExtra(EXTRA_APP_ROUTING_MODE)
+                    ?: if (intent.hasExtra(EXTRA_BYPASS_PACKAGES)) APP_ROUTING_BYPASS_SELECTED else APP_ROUTING_PROXY_SELECTED
+                val appPkgs = intent.getStringArrayListExtra(EXTRA_APP_PACKAGES)
+                    ?: intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
                 val label = exitSpec?.displayName ?: "仅网格内网 (直连)"
                 promoteToForeground("正在连接网格 · $label…")
-                serviceExec.execute { startMeshTunnelBlocking(exitSpec, tunAddr, policy, strictPrivacy, allowH3, bypassPkgs) }
+                serviceExec.execute { startMeshTunnelBlocking(exitSpec, tunAddr, policy, strictPrivacy, allowH3, appPkgs, appMode) }
                 return START_STICKY
             }
         }
@@ -265,7 +283,7 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
-    private fun startTunnelBlocking(cfg: TunnelConfig, bypassPackages: List<String>) {
+    private fun startTunnelBlocking(cfg: TunnelConfig, appPackages: List<String>, appRoutingMode: String) {
         stopTunnelInternal(null)
         stopping.set(false)
         TunnelRuntime.onStateChanged(VpnState.CONNECTING)
@@ -324,7 +342,7 @@ class YamabikoVpnService : VpnService() {
             TunnelRuntime.setMeshOnlyVpn(false)
 
             // 2. Establish Android TUN interface with Rule Mode or Global Mode routing.
-            val pfd = buildTunInterface(cfg, ep.host, bypassPackages)
+            val pfd = buildTunInterface(cfg, ep.host, appPackages, appRoutingMode)
                 ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
             tunFd = pfd
 
@@ -437,7 +455,8 @@ class YamabikoVpnService : VpnService() {
         routingPolicy: String,
         strictPrivacyDNS: Boolean,
         allowHTTP3: Boolean,
-        bypassPackages: List<String>
+        appPackages: List<String>,
+        appRoutingMode: String
     ) {
         stopTunnelInternal(null)
         stopping.set(false)
@@ -478,7 +497,7 @@ class YamabikoVpnService : VpnService() {
             dnsInterceptor = interceptor
             val linkOnly = LinkOnlyFilter(tunAddr)
 
-            val pfd = buildMeshTunInterface(tunAddr, vdns, exitSpec, isRule, bypassPackages, mesh)
+            val pfd = buildMeshTunInterface(tunAddr, vdns, exitSpec, isRule, appPackages, appRoutingMode, mesh)
                 ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
             tunFd = pfd
             mesh.protectAllSockets { sock -> protect(sock) }
@@ -551,12 +570,61 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
+    /**
+     * Applies Android per-app UID routing while strictly obeying `VpnService.Builder`'s mutual
+     * exclusion between `addAllowedApplication` and `addDisallowedApplication`:
+     * - `proxy_selected` (default in Rule Mode): calls `addAllowedApplication` only for selected
+     *   installed packages (never `packageName`), so all unselected domestic/system apps bypass
+     *   the VPN natively at the kernel level.
+     * - `bypass_selected` / Global Mode: excludes `packageName` (anti-loop) plus any bypassed apps.
+     */
+    private fun applyPerAppRouting(
+        b: Builder,
+        ruleMode: Boolean,
+        appRoutingMode: String,
+        appPackages: List<String>
+    ): String {
+        val isProxySelected = ruleMode && appRoutingMode == APP_ROUTING_PROXY_SELECTED
+        if (isProxySelected) {
+            var applied = 0
+            for (pkg in appPackages) {
+                if (pkg == packageName || pkg.isBlank()) continue
+                try {
+                    b.addAllowedApplication(pkg)
+                    applied += 1
+                } catch (_: Exception) {
+                    // Package not installed on this device -> ignore silently.
+                }
+            }
+            if (applied > 0) {
+                return "mode=proxy_selected, proxiedApps=$applied"
+            }
+            Log.w(TAG, "Proxy whitelist matched 0 installed apps; falling back to self-exclude only")
+        }
+        // Anti-loop: always exclude Yamabiko itself when not using addAllowedApplication.
+        try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+        var bypassed = 0
+        if (ruleMode && !isProxySelected && appPackages.isNotEmpty()) {
+            for (pkg in appPackages) {
+                if (pkg == packageName || pkg.isBlank()) continue
+                try {
+                    b.addDisallowedApplication(pkg)
+                    bypassed += 1
+                } catch (_: Exception) {
+                    // Package not installed on this device -> ignore silently.
+                }
+            }
+        }
+        return if (ruleMode) "mode=bypass_selected, bypassedApps=$bypassed" else "mode=global"
+    }
+
     private fun buildMeshTunInterface(
         tunAddr: String,
         vdns: String,
         exitSpec: MeshExitSpec?,
         ruleMode: Boolean,
-        bypassPackages: List<String>,
+        appPackages: List<String>,
+        appRoutingMode: String,
         mesh: MeshRuntime
     ): ParcelFileDescriptor? {
         val parts = tunAddr.split("/")
@@ -570,11 +638,11 @@ class YamabikoVpnService : VpnService() {
             .addDnsServer(vdns)
             .addSearchDomain("internal")
 
-        try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
 
         val meshPrefixes = mesh.insidePrefixes()
         if (exitSpec == null) {
+            try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
             // Mesh-only mode: route ONLY mesh 10.x.y.z inside IPs, Behind CIDRs, and virtual DNS.
             try { b.addRoute(vdns, 32) } catch (_: Exception) {}
             for (p in meshPrefixes) {
@@ -589,12 +657,7 @@ class YamabikoVpnService : VpnService() {
         }
 
         // Mesh Exit mode (NAME.internal or BY>NAME.internal): route internet + mesh inside prefixes
-        if (ruleMode && bypassPackages.isNotEmpty()) {
-            for (pkg in bypassPackages) {
-                if (pkg == packageName || pkg.isBlank()) continue
-                try { b.addDisallowedApplication(pkg) } catch (_: Exception) {}
-            }
-        }
+        applyPerAppRouting(b, ruleMode, appRoutingMode, appPackages)
         val baseExcludes = mutableListOf(
             IPv4CIDR(SplitRules.parseIPv4HostOrder("127.0.0.0")!!, 8),
             IPv4CIDR(SplitRules.parseIPv4HostOrder("10.0.0.0")!!, 8),
@@ -634,7 +697,8 @@ class YamabikoVpnService : VpnService() {
     private fun buildTunInterface(
         cfg: TunnelConfig,
         serverHost: String,
-        bypassPackages: List<String>
+        appPackages: List<String>,
+        appRoutingMode: String
     ): ParcelFileDescriptor? {
         val parts = cfg.tunAddr.split("/")
         val tunIP = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "10.9.0.42"
@@ -711,22 +775,7 @@ class YamabikoVpnService : VpnService() {
             try { b.addSearchDomain("internal") } catch (_: Exception) {}
         }
 
-        // Anti-loop: always exclude Yamabiko itself.
-        try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
-
-        // In Rule Mode, apply per-app bypass for matched common local apps & user selections.
-        var appliedApps = 0
-        if (ruleMode && bypassPackages.isNotEmpty()) {
-            for (pkg in bypassPackages) {
-                if (pkg == packageName || pkg.isBlank()) continue
-                try {
-                    b.addDisallowedApplication(pkg)
-                    appliedApps += 1
-                } catch (_: Exception) {
-                    // Package not installed on this device -> ignore silently.
-                }
-            }
-        }
+        val appRoutingLog = applyPerAppRouting(b, ruleMode, appRoutingMode, appPackages)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             b.setMetered(false)
@@ -760,7 +809,7 @@ class YamabikoVpnService : VpnService() {
                 for (c in bypass) {
                     try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
                 }
-                Log.i(TAG, "Rule mode established (API33+): excluded=${bypass.size} cidrs (100% CN), bypassedApps=$appliedApps, vdns=${dnsList.firstOrNull()}")
+                Log.i(TAG, "Rule mode established (API33+): excluded=${bypass.size} cidrs (100% CN), $appRoutingLog, vdns=${dnsList.firstOrNull()}")
             }
             if (tunNetAddr != null) {
                 try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
@@ -778,7 +827,7 @@ class YamabikoVpnService : VpnService() {
             if (tunNetAddr != null) {
                 try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
             }
-            Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs (<= /20 CN), bypassedApps=$appliedApps")
+            Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs (<= /20 CN), $appRoutingLog")
         } else {
             // Android 8–12 (API 26–32) Global Mode: exclude RFC 1918 / loopback / link-local / CGNAT / multicast
             // via exact IPv4 CIDR complement, then re-add the TUN subnet.

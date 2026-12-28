@@ -185,6 +185,75 @@ class NodeStore(context: Context) {
         update { cfg -> cfg.copy(routingPolicy = policy) }
     }
 
+    fun setAppRoutingMode(mode: com.theslugger.yamabiko.model.AppRoutingMode) {
+        update { cfg -> cfg.copy(appRoutingMode = mode) }
+    }
+
+    fun setProxyCommonApps(enabled: Boolean) {
+        update { cfg -> cfg.copy(proxyCommonApps = enabled) }
+    }
+
+    fun setAppProxied(pkg: String, proxied: Boolean) {
+        update { cfg ->
+            val isPreset = CommonProxyApps.packages.contains(pkg)
+            val custom = cfg.customProxyApps.toMutableSet()
+            val excluded = cfg.excludedProxyApps.toMutableSet()
+            if (isPreset && cfg.proxyCommonApps) {
+                if (proxied) {
+                    excluded.remove(pkg)
+                } else {
+                    excluded.add(pkg)
+                    custom.remove(pkg)
+                }
+            } else {
+                if (proxied) {
+                    custom.add(pkg)
+                    excluded.remove(pkg)
+                } else {
+                    custom.remove(pkg)
+                }
+            }
+            cfg.copy(
+                customProxyApps = custom.sorted(),
+                excludedProxyApps = excluded.sorted()
+            )
+        }
+    }
+
+    fun resetAppSelectionToPreset() {
+        update { cfg ->
+            when (cfg.appRoutingMode) {
+                com.theslugger.yamabiko.model.AppRoutingMode.PROXY_SELECTED -> cfg.copy(
+                    proxyCommonApps = true,
+                    customProxyApps = emptyList(),
+                    excludedProxyApps = emptyList()
+                )
+                com.theslugger.yamabiko.model.AppRoutingMode.BYPASS_SELECTED -> cfg.copy(
+                    bypassCommonApps = true,
+                    customBypassApps = emptyList(),
+                    excludedCommonApps = emptyList()
+                )
+            }
+        }
+    }
+
+    fun clearAppSelection() {
+        update { cfg ->
+            when (cfg.appRoutingMode) {
+                com.theslugger.yamabiko.model.AppRoutingMode.PROXY_SELECTED -> cfg.copy(
+                    proxyCommonApps = false,
+                    customProxyApps = emptyList(),
+                    excludedProxyApps = emptyList()
+                )
+                com.theslugger.yamabiko.model.AppRoutingMode.BYPASS_SELECTED -> cfg.copy(
+                    bypassCommonApps = false,
+                    customBypassApps = emptyList(),
+                    excludedCommonApps = emptyList()
+                )
+            }
+        }
+    }
+
     fun setBypassCommonApps(enabled: Boolean) {
         update { cfg -> cfg.copy(bypassCommonApps = enabled) }
     }

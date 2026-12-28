@@ -7,6 +7,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.theslugger.yamabiko.YamabikoApp
 import com.theslugger.yamabiko.data.CommonBypassApps
+import com.theslugger.yamabiko.data.CommonProxyApps
 import com.theslugger.yamabiko.data.RootHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +63,8 @@ class YamabikoTileService : TileService() {
                     customDirectDomains = cfg.customDirectDomains,
                     customProxyDomains = cfg.customProxyDomains
                 ),
-                cfg.effectiveBypassPackages(CommonBypassApps.packages)
+                cfg.effectiveAppPackages(CommonProxyApps.packages, CommonBypassApps.packages),
+                cfg.appRoutingMode.wireValue
             )
             syncTile()
         }

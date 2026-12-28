@@ -549,6 +549,20 @@ enum class RoutingPolicy(val wireValue: String, val title: String, val subtitle:
 }
 
 @Serializable
+enum class AppRoutingMode(val wireValue: String, val title: String, val subtitle: String) {
+    @SerialName("proxy_selected") PROXY_SELECTED(
+        "proxy_selected",
+        "仅代理勾选",
+        "仅勾选的应用经隧道转发，其余全部应用（含未收录国内 App）原生直连"
+    ),
+    @SerialName("bypass_selected") BYPASS_SELECTED(
+        "bypass_selected",
+        "绕过勾选",
+        "勾选的应用原生直连，其余应用经规则分流"
+    )
+}
+
+@Serializable
 enum class AppearancePreference(val title: String) {
     @SerialName("system") SYSTEM("自动"),
     @SerialName("light") LIGHT("浅色"),
@@ -567,6 +581,10 @@ data class AppConfig(
     @SerialName("device_tun_addr") val deviceTunAddr: String = generateDeviceTunAddr(),
     @SerialName("routing_policy") val routingPolicy: RoutingPolicy = RoutingPolicy.RULE,
     @SerialName("strict_privacy_dns") val strictPrivacyDNS: Boolean = false,
+    @SerialName("app_routing_mode") val appRoutingMode: AppRoutingMode = AppRoutingMode.PROXY_SELECTED,
+    @SerialName("proxy_common_apps") val proxyCommonApps: Boolean = true,
+    @SerialName("custom_proxy_apps") val customProxyApps: List<String> = emptyList(),
+    @SerialName("excluded_proxy_apps") val excludedProxyApps: List<String> = emptyList(),
     @SerialName("bypass_common_apps") val bypassCommonApps: Boolean = true,
     @SerialName("custom_bypass_apps") val customBypassApps: List<String> = emptyList(),
     @SerialName("excluded_common_apps") val excludedCommonApps: List<String> = emptyList(),
@@ -579,6 +597,17 @@ data class AppConfig(
     val activeNode: NodeConfig?
         get() = nodes.firstOrNull { it.id == activeID } ?: nodes.firstOrNull()
 
+    fun effectiveProxyPackages(preset: Set<String>): List<String> {
+        if (routingPolicy != RoutingPolicy.RULE) return emptyList()
+        val set = LinkedHashSet<String>()
+        if (proxyCommonApps) {
+            set.addAll(preset)
+            set.removeAll(excludedProxyApps.toSet())
+        }
+        set.addAll(customProxyApps)
+        return set.toList()
+    }
+
     fun effectiveBypassPackages(preset: Set<String>): List<String> {
         if (routingPolicy != RoutingPolicy.RULE) return emptyList()
         val set = LinkedHashSet<String>()
@@ -588,6 +617,13 @@ data class AppConfig(
         }
         set.addAll(customBypassApps)
         return set.toList()
+    }
+
+    fun effectiveAppPackages(proxyPreset: Set<String>, bypassPreset: Set<String>): List<String> {
+        return when (appRoutingMode) {
+            AppRoutingMode.PROXY_SELECTED -> effectiveProxyPackages(proxyPreset)
+            AppRoutingMode.BYPASS_SELECTED -> effectiveBypassPackages(bypassPreset)
+        }
     }
 
     companion object {

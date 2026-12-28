@@ -21,6 +21,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added multi-resolution `windows/assets/yamabiko.ico` (`16/24/32/48/64/128/256` RGBA PNG frames) and embedded it as Win32 resource ID `1` into `Yamabiko.exe` via `windows/crates/yamabiko-app/build.rs` (`winresource`), fixing missing icons in File Explorer, Desktop shortcuts, Start Menu, Task Manager, and Uninstall entries.
   - Applied `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) to the GPUI main window HWND (`win_platform::apply_window_icon`), loaded resource ID `1` directly in the Windows system tray (`Icon::from_resource`), and configured `SetupIconFile` in `windows/installer/yamabiko.iss`.
 
+### Changed
+- **Android Per-App Split-Routing Flipped to Proxy Whitelist by Default (`仅代理勾选`)**:
+  - Switched Android Rule Mode per-app routing default from domestic-app blacklist (`addDisallowedApplication`) to **proxy whitelist (`addAllowedApplication`)** backed by curated `CommonProxyApps` (~95 international browsers, Google Play/GMS, AI, social, media, and dev apps) so all unselected domestic and unknown apps stay 100% natively direct at the kernel UID level with zero missed-app leakage.
+  - Preserved an optional **`绕过勾选`** (`BYPASS_SELECTED`) toggle for power users, added `全部 / 已选 / 推荐` filter chips, `显示系统应用` toggle, `恢复推荐 / 清空` quick actions, single-reconnect apply on dialog close, and a zero-installed-app guard preventing accidental full-device fallback.
+  - Added Chinese OEM `com.android.permission.GET_INSTALLED_APPS` permission support (`MIUI/HyperOS`, `ColorOS`, `OriginOS`, `HarmonyOS`), automatic silent "blank-pass" detection when a ROM restricts reading installed apps, inline guidance banners with 1-tap runtime prompt & System Settings deep link, automatic refresh on resume, and manual package-name entry fallback.
+
 ---
 
 ## [3.5.1] - 2026-12-28

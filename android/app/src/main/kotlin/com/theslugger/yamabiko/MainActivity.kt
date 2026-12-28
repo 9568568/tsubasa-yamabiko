@@ -20,8 +20,12 @@ import androidx.lifecycle.lifecycleScope
 import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
 import com.theslugger.tsubasa.transport.NodeProbeResult
 import com.theslugger.tsubasa.transport.NodeProber
+import com.theslugger.yamabiko.data.AppListPermissionHelper
+import com.theslugger.yamabiko.data.AppListPermissionStatus
 import com.theslugger.yamabiko.data.CommonBypassApps
+import com.theslugger.yamabiko.data.CommonProxyApps
 import com.theslugger.yamabiko.data.RootHelper
+import com.theslugger.yamabiko.model.AppRoutingMode
 import com.theslugger.yamabiko.model.AppearancePreference
 import com.theslugger.yamabiko.model.NodeConfig
 import com.theslugger.yamabiko.model.RoutingPolicy
@@ -50,6 +54,22 @@ class MainActivity : ComponentActivity() {
     private val pendingJoinLine = MutableStateFlow<String?>(null)
     private val nodeProbeResults = MutableStateFlow<Map<String, NodeProbeResult>>(emptyMap())
     private val probingNodes = MutableStateFlow(false)
+    private val appListRefreshEpoch = MutableStateFlow(0)
+    private val appListPermissionPromptVisible = MutableStateFlow(false)
+    private var appListPromptForMeshSpec: MeshExitSpec? = null
+    private var appListPromptIsMesh: Boolean = false
+
+    private val appListPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        appListRefreshEpoch.value = appListRefreshEpoch.value + 1
+        if (granted) {
+            appListPermissionPromptVisible.value = false
+            toastMessage.value = "已授予「读取应用列表」权限"
+        } else {
+            toastMessage.value = "系统未弹出或已拒绝授权，请点「前往系统设置」开启「读取应用列表」"
+        }
+    }
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -97,6 +117,8 @@ class MainActivity : ComponentActivity() {
             val pendingJoin by pendingJoinLine.collectAsState()
             val probeResults by nodeProbeResults.collectAsState()
             val isProbingNodes by probingNodes.collectAsState()
+            val appListEpoch by appListRefreshEpoch.collectAsState()
+            val showAppListPrompt by appListPermissionPromptVisible.collectAsState()
 
             val darkTheme = when (appConfig.look.appearance) {
                 AppearancePreference.SYSTEM -> isSystemInDarkTheme()
@@ -166,8 +188,27 @@ class MainActivity : ComponentActivity() {
                     onSetRoutingPolicy = { policy -> setRoutingPolicy(policy) },
                     onSetStrictPrivacyDNS = { enabled -> setStrictPrivacyDNS(enabled) },
                     onSetCustomDomains = { direct, proxy -> setCustomDomains(direct, proxy) },
-                    onSetBypassCommonApps = { enabled -> setBypassCommonApps(enabled) },
-                    onSetAppBypassed = { pkg, bypassed -> setAppBypassed(pkg, bypassed) },
+                    onSetAppRoutingMode = { mode -> setAppRoutingMode(mode) },
+                    onSetCommonAppsEnabled = { enabled -> setCommonAppsEnabled(enabled) },
+                    onSetAppSelected = { pkg, selected -> setAppSelected(pkg, selected) },
+                    onResetAppSelectionToPreset = { app.store.resetAppSelectionToPreset() },
+                    onClearAppSelection = { app.store.clearAppSelection() },
+                    onApplyAppRoutingChanges = { applyAppRoutingChangesIfActive() },
+                    appListRefreshEpoch = appListEpoch,
+                    onRequestAppListPermission = { requestAppListPermission() },
+                    onOpenAppPermissionSettings = { AppListPermissionHelper.openAppPermissionSettings(this) },
+                    onManualRefreshAppList = { appListRefreshEpoch.value = appListRefreshEpoch.value + 1 },
+                    showAppListPermissionPrompt = showAppListPrompt,
+                    supportsOemAppListPermission = AppListPermissionHelper.supportsOemRuntimePermission(packageManager),
+                    onDismissAppListPermissionPrompt = { appListPermissionPromptVisible.value = false },
+                    onConnectWithoutWhitelistGuard = {
+                        appListPermissionPromptVisible.value = false
+                        if (appListPromptIsMesh) {
+                            launchMeshTunnel(appListPromptForMeshSpec, ignoreWhitelistEmptyGuard = true)
+                        } else {
+                            launchActiveTunnel(ignoreWhitelistEmptyGuard = true)
+                        }
+                    },
                     onSetAllowHTTP3 = { enabled -> setAllowHTTP3(enabled) },
                     onProbeNodes = { probeAllNodes() },
                     nodeProbeResults = probeResults,
@@ -242,6 +283,16 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         app.store.reload()
+        appListRefreshEpoch.value = appListRefreshEpoch.value + 1
+    }
+
+    private fun requestAppListPermission() {
+        if (AppListPermissionHelper.supportsOemRuntimePermission(packageManager)) {
+            appListPermissionLauncher.launch(AppListPermissionHelper.OEM_GET_INSTALLED_APPS)
+        } else {
+            toastMessage.value = "请在「权限管理」中允许「读取应用列表」"
+            AppListPermissionHelper.openAppPermissionSettings(this)
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -307,19 +358,63 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setBypassCommonApps(enabled: Boolean) {
-        app.store.setBypassCommonApps(enabled)
+    private fun setAppRoutingMode(mode: AppRoutingMode) {
+        if (app.store.config.value.appRoutingMode == mode) return
+        app.store.setAppRoutingMode(mode)
+        toastMessage.value = "应用分流已切换为「${mode.title}」"
         if (isTunnelActive() && app.store.config.value.routingPolicy == RoutingPolicy.RULE) {
-            toastMessage.value = "正在应用直连规则…"
             connectWithConsentCheck()
         }
     }
 
-    private fun setAppBypassed(pkg: String, bypassed: Boolean) {
-        app.store.setAppBypassed(pkg, bypassed)
+    private fun setCommonAppsEnabled(enabled: Boolean) {
+        val mode = app.store.config.value.appRoutingMode
+        when (mode) {
+            AppRoutingMode.PROXY_SELECTED -> app.store.setProxyCommonApps(enabled)
+            AppRoutingMode.BYPASS_SELECTED -> app.store.setBypassCommonApps(enabled)
+        }
         if (isTunnelActive() && app.store.config.value.routingPolicy == RoutingPolicy.RULE) {
+            toastMessage.value = if (mode == AppRoutingMode.PROXY_SELECTED) {
+                "正在应用代理应用规则…"
+            } else {
+                "正在应用直连应用规则…"
+            }
             connectWithConsentCheck()
         }
+    }
+
+    private fun setAppSelected(pkg: String, selected: Boolean) {
+        when (app.store.config.value.appRoutingMode) {
+            AppRoutingMode.PROXY_SELECTED -> app.store.setAppProxied(pkg, selected)
+            AppRoutingMode.BYPASS_SELECTED -> app.store.setAppBypassed(pkg, selected)
+        }
+    }
+
+    private fun applyAppRoutingChangesIfActive() {
+        if (isTunnelActive() && app.store.config.value.routingPolicy == RoutingPolicy.RULE) {
+            toastMessage.value = "正在应用新的应用分流规则…"
+            connectWithConsentCheck()
+        }
+    }
+
+    private fun hasAnyInstalledPackage(packages: List<String>): Boolean {
+        val pm = packageManager
+        for (pkg in packages) {
+            if (pkg == packageName || pkg.isBlank()) continue
+            val installed = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getApplicationInfo(pkg, 0)
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (installed) return true
+        }
+        return false
     }
 
     private fun setAllowHTTP3(enabled: Boolean) {
@@ -425,9 +520,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun launchActiveTunnel() {
+    private fun launchActiveTunnel(ignoreWhitelistEmptyGuard: Boolean = false) {
         val cfg = app.store.config.value
         val node = cfg.activeNode ?: return
+        val appPkgs = cfg.effectiveAppPackages(CommonProxyApps.packages, CommonBypassApps.packages)
+        if (!ignoreWhitelistEmptyGuard &&
+            cfg.routingPolicy == RoutingPolicy.RULE &&
+            cfg.appRoutingMode == AppRoutingMode.PROXY_SELECTED
+        ) {
+            if (appPkgs.isEmpty()) {
+                toastMessage.value = "当前未勾选任何代理应用，请先在「设置 -> 管理代理应用」勾选至少一个应用"
+                TunnelRuntime.onStateChanged(VpnState.DISCONNECTED)
+                return
+            }
+            if (!hasAnyInstalledPackage(appPkgs)) {
+                val permStatus = AppListPermissionHelper.loadInstalledAppsWithStatus(this).status
+                if (permStatus != AppListPermissionStatus.GRANTED) {
+                    appListPromptIsMesh = false
+                    appListPromptForMeshSpec = null
+                    appListPermissionPromptVisible.value = true
+                } else {
+                    toastMessage.value = "已选代理应用在本机均未安装，请先在「设置 -> 管理代理应用」勾选本机已安装应用"
+                }
+                TunnelRuntime.onStateChanged(VpnState.DISCONNECTED)
+                return
+            }
+        }
         TunnelRuntime.onStateChanged(VpnState.CONNECTING)
         lifecycleScope.launch {
             try {
@@ -443,7 +561,8 @@ class MainActivity : ComponentActivity() {
                         customDirectDomains = cfg.customDirectDomains,
                         customProxyDomains = cfg.customProxyDomains
                     ),
-                    cfg.effectiveBypassPackages(CommonBypassApps.packages)
+                    appPackages = appPkgs,
+                    appRoutingMode = cfg.appRoutingMode.wireValue
                 )
             } catch (e: Exception) {
                 TunnelRuntime.onStateChanged(VpnState.DISCONNECTED, e.message ?: "密钥派生失败")
@@ -470,8 +589,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun launchMeshTunnel(spec: MeshExitSpec?) {
+    private fun launchMeshTunnel(spec: MeshExitSpec?, ignoreWhitelistEmptyGuard: Boolean = false) {
         val cfg = app.store.config.value
+        val appPkgs = cfg.effectiveAppPackages(CommonProxyApps.packages, CommonBypassApps.packages)
+        if (!ignoreWhitelistEmptyGuard &&
+            spec != null &&
+            cfg.routingPolicy == RoutingPolicy.RULE &&
+            cfg.appRoutingMode == AppRoutingMode.PROXY_SELECTED
+        ) {
+            if (appPkgs.isEmpty()) {
+                toastMessage.value = "当前未勾选任何代理应用，请先在「设置 -> 管理代理应用」勾选至少一个应用"
+                TunnelRuntime.onStateChanged(VpnState.DISCONNECTED)
+                return
+            }
+            if (!hasAnyInstalledPackage(appPkgs)) {
+                val permStatus = AppListPermissionHelper.loadInstalledAppsWithStatus(this).status
+                if (permStatus != AppListPermissionStatus.GRANTED) {
+                    appListPromptIsMesh = true
+                    appListPromptForMeshSpec = spec
+                    appListPermissionPromptVisible.value = true
+                } else {
+                    toastMessage.value = "已选代理应用在本机均未安装，请先在「设置 -> 管理代理应用」勾选本机已安装应用"
+                }
+                TunnelRuntime.onStateChanged(VpnState.DISCONNECTED)
+                return
+            }
+        }
         TunnelRuntime.onStateChanged(VpnState.CONNECTING)
         YamabikoVpnService.startMesh(
             context = this,
@@ -480,7 +623,8 @@ class MainActivity : ComponentActivity() {
             routingPolicy = cfg.routingPolicy.wireValue,
             strictPrivacyDNS = cfg.strictPrivacyDNS,
             allowHTTP3 = cfg.allowHTTP3,
-            bypassPackages = cfg.effectiveBypassPackages(CommonBypassApps.packages)
+            appPackages = appPkgs,
+            appRoutingMode = cfg.appRoutingMode.wireValue
         )
     }
 }

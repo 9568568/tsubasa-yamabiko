@@ -372,4 +372,79 @@ class V31333ParityAndImportTest {
         assertEquals("暂不支持多跳中继链参数 via=", ex.message)
         assertFalse(ex.message.orEmpty().contains("TopSecretBatchPw"))
     }
+
+    @Test
+    fun androidPerAppRoutingDefaultsToProxyWhitelistAndPreservesLegacyCompat() {
+        val defaultCfg = com.theslugger.yamabiko.model.AppConfig()
+        assertEquals(com.theslugger.yamabiko.model.AppRoutingMode.PROXY_SELECTED, defaultCfg.appRoutingMode)
+        assertTrue(defaultCfg.proxyCommonApps)
+
+        val proxyPreset = com.theslugger.yamabiko.data.CommonProxyApps.packages
+        val bypassPreset = com.theslugger.yamabiko.data.CommonBypassApps.packages
+        assertTrue(proxyPreset.contains("com.android.chrome"))
+        assertTrue(proxyPreset.contains("org.telegram.messenger"))
+        assertTrue(proxyPreset.contains("com.twitter.android"))
+        assertTrue(proxyPreset.contains("com.google.android.youtube"))
+        assertTrue(proxyPreset.contains("com.openai.chatgpt"))
+        assertTrue(proxyPreset.contains("com.android.vending"))
+        assertTrue(proxyPreset.contains("com.google.android.gms"))
+        assertFalse(proxyPreset.contains("com.tencent.mm"), "Domestic WeChat must not be in proxy whitelist")
+        assertFalse(proxyPreset.contains("com.eg.android.AlipayGphone"), "Domestic Alipay must not be in proxy whitelist")
+        assertFalse(proxyPreset.contains("com.theslugger.yamabiko"), "Yamabiko self must never be in proxy whitelist")
+
+        val effDefault = defaultCfg.effectiveAppPackages(proxyPreset, bypassPreset)
+        assertEquals(proxyPreset.size, effDefault.size)
+        assertTrue(effDefault.contains("org.telegram.messenger"))
+
+        // Custom additions + exclusions in proxy whitelist mode
+        val customized = defaultCfg.copy(
+            customProxyApps = listOf("com.custom.overseas"),
+            excludedProxyApps = listOf("com.android.chrome")
+        )
+        val effCustom = customized.effectiveAppPackages(proxyPreset, bypassPreset)
+        assertTrue(effCustom.contains("com.custom.overseas"))
+        assertFalse(effCustom.contains("com.android.chrome"))
+
+        // Disabling preset keeps only manually selected customProxyApps
+        val manualOnly = customized.copy(proxyCommonApps = false)
+        assertEquals(listOf("com.custom.overseas"), manualOnly.effectiveAppPackages(proxyPreset, bypassPreset))
+
+        // Global mode clears per-app restriction list
+        val globalCfg = customized.copy(routingPolicy = com.theslugger.yamabiko.model.RoutingPolicy.GLOBAL)
+        assertTrue(globalCfg.effectiveAppPackages(proxyPreset, bypassPreset).isEmpty())
+
+        // Optional secondary BYPASS_SELECTED mode still honors CommonBypassApps
+        val bypassModeCfg = defaultCfg.copy(
+            appRoutingMode = com.theslugger.yamabiko.model.AppRoutingMode.BYPASS_SELECTED
+        )
+        val effBypass = bypassModeCfg.effectiveAppPackages(proxyPreset, bypassPreset)
+        assertTrue(effBypass.contains("com.tencent.mm"))
+        assertFalse(effBypass.contains("org.telegram.messenger"))
+
+        // Legacy v3.5.1 config JSON without new fields deserializes cleanly into PROXY_SELECTED default
+        val legacyJson = """{"routing_policy":"rule","bypass_common_apps":true,"custom_bypass_apps":["com.local.app"]}"""
+        val decoded = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            .decodeFromString<com.theslugger.yamabiko.model.AppConfig>(legacyJson)
+        assertEquals(com.theslugger.yamabiko.model.AppRoutingMode.PROXY_SELECTED, decoded.appRoutingMode)
+        assertTrue(decoded.proxyCommonApps)
+        assertEquals(listOf("com.local.app"), decoded.customBypassApps)
+
+        // OEM app-list permission & MIUI blank-pass classification
+        assertEquals(
+            com.theslugger.yamabiko.data.AppListPermissionStatus.OEM_PERMISSION_DENIED,
+            com.theslugger.yamabiko.data.AppListPermissionHelper.classifyStatus(supportsOem = true, oemGranted = false, nonSelfAppCount = 0)
+        )
+        assertEquals(
+            com.theslugger.yamabiko.data.AppListPermissionStatus.RESTRICTED_EMPTY,
+            com.theslugger.yamabiko.data.AppListPermissionHelper.classifyStatus(supportsOem = true, oemGranted = true, nonSelfAppCount = 1)
+        )
+        assertEquals(
+            com.theslugger.yamabiko.data.AppListPermissionStatus.RESTRICTED_EMPTY,
+            com.theslugger.yamabiko.data.AppListPermissionHelper.classifyStatus(supportsOem = false, oemGranted = true, nonSelfAppCount = 0)
+        )
+        assertEquals(
+            com.theslugger.yamabiko.data.AppListPermissionStatus.GRANTED,
+            com.theslugger.yamabiko.data.AppListPermissionHelper.classifyStatus(supportsOem = true, oemGranted = true, nonSelfAppCount = 42)
+        )
+    }
 }

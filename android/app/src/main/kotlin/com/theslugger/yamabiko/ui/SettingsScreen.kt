@@ -1,7 +1,5 @@
 package com.theslugger.yamabiko.ui
 
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -57,21 +56,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.transport.TsubasaEngine
+import com.theslugger.yamabiko.data.AppListLoadResult
+import com.theslugger.yamabiko.data.AppListPermissionHelper
+import com.theslugger.yamabiko.data.AppListPermissionStatus
 import com.theslugger.yamabiko.data.CommonBypassApps
+import com.theslugger.yamabiko.data.CommonProxyApps
+import com.theslugger.yamabiko.data.InstalledAppEntry
 import com.theslugger.yamabiko.data.RuleStatusInfo
 import com.theslugger.yamabiko.model.AppConfig
+import com.theslugger.yamabiko.model.AppRoutingMode
 import com.theslugger.yamabiko.model.AppearancePreference
 import com.theslugger.yamabiko.model.RoutingPolicy
 import com.theslugger.yamabiko.model.ShinkansenLine
 import com.theslugger.yamabiko.vpn.RuntimeUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-
-private data class InstalledAppEntry(
-    val packageName: String,
-    val label: String,
-    val isPreset: Boolean
-)
 
 @Composable
 fun SettingsScreen(
@@ -82,8 +81,16 @@ fun SettingsScreen(
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSetStrictPrivacyDNS: (Boolean) -> Unit = {},
     onSetCustomDomains: (List<String>, List<String>) -> Unit = { _, _ -> },
-    onSetBypassCommonApps: (Boolean) -> Unit,
-    onSetAppBypassed: (String, Boolean) -> Unit,
+    onSetAppRoutingMode: (AppRoutingMode) -> Unit = {},
+    onSetCommonAppsEnabled: (Boolean) -> Unit,
+    onSetAppSelected: (String, Boolean) -> Unit,
+    onResetAppSelectionToPreset: () -> Unit = {},
+    onClearAppSelection: () -> Unit = {},
+    onApplyAppRoutingChanges: () -> Unit = {},
+    appListRefreshEpoch: Int = 0,
+    onRequestAppListPermission: () -> Unit = {},
+    onOpenAppPermissionSettings: () -> Unit = {},
+    onManualRefreshAppList: () -> Unit = {},
     onSetAllowHTTP3: (Boolean) -> Unit = {},
     onRefreshRules: () -> Unit,
     onSetThemeLine: (Int) -> Unit,
@@ -95,21 +102,36 @@ fun SettingsScreen(
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     var showAppPicker by remember { mutableStateOf(false) }
+    var appPickerInitialSet by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showCustomDomainsDialog by remember { mutableStateOf(false) }
-    var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
+    var appListResult by remember {
+        mutableStateOf<AppListLoadResult?>(null)
+    }
     var legalDialogContent by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-    LaunchedEffect(Unit) {
-        installedApps = withContext(Dispatchers.IO) {
-            loadInstalledUserApps(context.packageManager, context.packageName)
+    LaunchedEffect(appListRefreshEpoch) {
+        appListResult = withContext(Dispatchers.IO) {
+            AppListPermissionHelper.loadInstalledAppsWithStatus(context)
         }
     }
 
-    val effectiveBypassSet = remember(appConfig) {
-        appConfig.effectiveBypassPackages(CommonBypassApps.packages).toSet()
+    val installedApps = appListResult?.apps.orEmpty()
+    val appListStatus = appListResult?.status ?: AppListPermissionStatus.GRANTED
+    val supportsOemPerm = appListResult?.supportsOemRuntimePermission ?: false
+    val isAppListRestricted = appListResult != null && appListStatus != AppListPermissionStatus.GRANTED
+
+    val isProxySelectedMode = appConfig.appRoutingMode == AppRoutingMode.PROXY_SELECTED
+    val activePresetSet = if (isProxySelectedMode) CommonProxyApps.packages else CommonBypassApps.packages
+    val effectiveSelectedSet = remember(appConfig) {
+        appConfig.effectiveAppPackages(CommonProxyApps.packages, CommonBypassApps.packages).toSet()
     }
-    val matchedInstalledCount = remember(installedApps, effectiveBypassSet) {
-        installedApps.count { effectiveBypassSet.contains(it.packageName) }
+    val visibleUserApps = remember(installedApps, activePresetSet, effectiveSelectedSet) {
+        installedApps.filter { app ->
+            !app.isSystem || app.hasLauncher || activePresetSet.contains(app.packageName) || effectiveSelectedSet.contains(app.packageName)
+        }
+    }
+    val matchedInstalledCount = remember(installedApps, effectiveSelectedSet) {
+        installedApps.count { effectiveSelectedSet.contains(it.packageName) }
     }
 
     Column(
@@ -143,31 +165,84 @@ fun SettingsScreen(
 
                 if (appConfig.routingPolicy == RoutingPolicy.RULE) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Text("应用分流模式", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (mode in AppRoutingMode.entries) {
+                            FilterChip(
+                                selected = appConfig.appRoutingMode == mode,
+                                onClick = { onSetAppRoutingMode(mode) },
+                                label = { Text(mode.title) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Text(
+                        text = appConfig.appRoutingMode.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("常用应用直连", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                text = "已放行 $matchedInstalledCount 个本机应用（微信、支付宝、地图等）",
+                                text = if (isProxySelectedMode) "常用海外应用代理" else "常用国内应用直连",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (isProxySelectedMode) {
+                                    "已勾选 $matchedInstalledCount 个本机应用（浏览器、Telegram、YouTube、AI 等）走代理，其余全部原生直连"
+                                } else {
+                                    "已放行 $matchedInstalledCount 个本机应用（微信、支付宝、地图等）原生直连"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Switch(
-                            checked = appConfig.bypassCommonApps,
-                            onCheckedChange = onSetBypassCommonApps
+                            checked = if (isProxySelectedMode) appConfig.proxyCommonApps else appConfig.bypassCommonApps,
+                            onCheckedChange = onSetCommonAppsEnabled
+                        )
+                    }
+
+                    if (isAppListRestricted) {
+                        AppListPermissionBanner(
+                            status = appListStatus,
+                            supportsOemRuntimePermission = supportsOemPerm,
+                            onRequestPermission = onRequestAppListPermission,
+                            onOpenSettings = onOpenAppPermissionSettings,
+                            onRefresh = onManualRefreshAppList
+                        )
+                    } else if (isProxySelectedMode && installedApps.isNotEmpty() && matchedInstalledCount == 0) {
+                        Text(
+                            text = "提示：当前未勾选任何已安装的代理应用，请点击下方按钮勾选至少一个需要代理的应用。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
                         )
                     }
 
                     OutlinedButton(
-                        onClick = { showAppPicker = true },
+                        onClick = {
+                            appPickerInitialSet = effectiveSelectedSet
+                            showAppPicker = true
+                        },
                         shape = CircleShape,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("管理应用分流（${matchedInstalledCount} / ${installedApps.size}）")
+                        val btnTitle = if (isProxySelectedMode) "管理代理应用" else "管理直连应用"
+                        val suffix = if (isAppListRestricted) {
+                            "（权限受限 · 已选 ${effectiveSelectedSet.size}）"
+                        } else {
+                            "（${matchedInstalledCount} / ${visibleUserApps.size}）"
+                        }
+                        Text("$btnTitle$suffix")
                     }
 
                     OutlinedButton(
@@ -457,11 +532,26 @@ fun SettingsScreen(
     }
 
     if (showAppPicker) {
-        AppBypassPickerDialog(
-            apps = installedApps,
-            bypassedSet = effectiveBypassSet,
-            onToggleApp = onSetAppBypassed,
-            onDismiss = { showAppPicker = false }
+        AppRoutingPickerDialog(
+            mode = appConfig.appRoutingMode,
+            allApps = installedApps,
+            appListStatus = appListStatus,
+            supportsOemRuntimePermission = supportsOemPerm,
+            presetSet = activePresetSet,
+            selectedSet = effectiveSelectedSet,
+            manualCustomPackages = if (isProxySelectedMode) appConfig.customProxyApps else appConfig.customBypassApps,
+            onToggleApp = onSetAppSelected,
+            onResetPreset = onResetAppSelectionToPreset,
+            onClearAll = onClearAppSelection,
+            onRequestPermission = onRequestAppListPermission,
+            onOpenSettings = onOpenAppPermissionSettings,
+            onRefresh = onManualRefreshAppList,
+            onDismiss = {
+                showAppPicker = false
+                if (effectiveSelectedSet != appPickerInitialSet) {
+                    onApplyAppRoutingChanges()
+                }
+            }
         )
     }
 
@@ -511,24 +601,159 @@ private fun loadBundledLegalAsset(context: android.content.Context, fileName: St
 }
 
 @Composable
-private fun AppBypassPickerDialog(
-    apps: List<InstalledAppEntry>,
-    bypassedSet: Set<String>,
+private fun AppListPermissionBanner(
+    status: AppListPermissionStatus,
+    supportsOemRuntimePermission: Boolean,
+    onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onRefresh: () -> Unit
+) {
+    val headline = when (status) {
+        AppListPermissionStatus.OEM_PERMISSION_DENIED -> "未授予「读取应用列表」权限"
+        AppListPermissionStatus.RESTRICTED_EMPTY -> "系统限制了应用列表（返回为空）"
+        AppListPermissionStatus.GRANTED -> return
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = headline,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Text(
+                text = "部分系统（小米 / OPPO / vivo / 华为等）默认拒绝或返回空白应用列表，导致应用分流无法读取本机应用。请先授权（应用信息 → 权限管理 → 读取应用列表 → 允许），返回后将自动刷新。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (supportsOemRuntimePermission) {
+                    Button(onClick = onRequestPermission) {
+                        Text("请求权限", fontSize = 12.sp)
+                    }
+                }
+                OutlinedButton(onClick = onOpenSettings) {
+                    Text("前往系统设置", fontSize = 12.sp)
+                }
+                TextButton(onClick = onRefresh) {
+                    Text("刷新", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppRoutingPickerDialog(
+    mode: AppRoutingMode,
+    allApps: List<InstalledAppEntry>,
+    appListStatus: AppListPermissionStatus,
+    supportsOemRuntimePermission: Boolean,
+    presetSet: Set<String>,
+    selectedSet: Set<String>,
+    manualCustomPackages: List<String>,
     onToggleApp: (String, Boolean) -> Unit,
+    onResetPreset: () -> Unit,
+    onClearAll: () -> Unit,
+    onRequestPermission: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onRefresh: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val isProxyMode = mode == AppRoutingMode.PROXY_SELECTED
     var query by remember { mutableStateOf("") }
-    val filtered = remember(apps, bypassedSet, query) {
-        val q = query.trim().lowercase()
-        apps.filter { q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
-            .sortedWith(compareByDescending<InstalledAppEntry> { bypassedSet.contains(it.packageName) }.thenBy { it.label })
+    var filterTab by remember { mutableStateOf(0) } // 0 = 全部, 1 = 已勾选, 2 = 推荐
+    var showSystemApps by remember { mutableStateOf(false) }
+    var manualPkgInput by remember { mutableStateOf("") }
+    var autoPromptedOnce by remember { mutableStateOf(false) }
+
+    // If the ROM supports the runtime GET_INSTALLED_APPS dialog and it is currently denied,
+    // prompt once automatically when the user opens the app picker.
+    LaunchedEffect(appListStatus, supportsOemRuntimePermission) {
+        if (!autoPromptedOnce &&
+            appListStatus == AppListPermissionStatus.OEM_PERMISSION_DENIED &&
+            supportsOemRuntimePermission
+        ) {
+            autoPromptedOnce = true
+            onRequestPermission()
+        }
     }
+
+    val combinedApps = remember(allApps, manualCustomPackages) {
+        val known = allApps.map { it.packageName }.toHashSet()
+        val extras = manualCustomPackages
+            .filter { it.isNotBlank() && !known.contains(it) }
+            .map { InstalledAppEntry(packageName = it, label = it, isSystem = false, hasLauncher = true) }
+        allApps + extras
+    }
+
+    val filtered = remember(combinedApps, presetSet, selectedSet, query, filterTab, showSystemApps) {
+        val q = query.trim().lowercase()
+        combinedApps.filter { app ->
+            val isSelected = selectedSet.contains(app.packageName)
+            val isPreset = presetSet.contains(app.packageName)
+            val passesSystem = showSystemApps || !app.isSystem || app.hasLauncher || isPreset || isSelected
+            val passesTab = when (filterTab) {
+                1 -> isSelected
+                2 -> isPreset
+                else -> true
+            }
+            val passesQuery = q.isEmpty() ||
+                app.label.lowercase().contains(q) ||
+                app.packageName.lowercase().contains(q)
+            passesSystem && passesTab && passesQuery
+        }.sortedWith(
+            compareByDescending<InstalledAppEntry> { selectedSet.contains(it.packageName) }
+                .thenByDescending { presetSet.contains(it.packageName) }
+                .thenBy { it.label }
+        )
+    }
+    val selectedVisibleCount = remember(combinedApps, selectedSet) {
+        combinedApps.count { selectedSet.contains(it.packageName) }
+    }
+    val installedPkgSet = remember(allApps) { allApps.map { it.packageName }.toHashSet() }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("应用分流管理（勾选为直连）", style = MaterialTheme.typography.titleMedium) },
+        title = {
+            Text(
+                text = if (isProxyMode) "应用分流管理（勾选为走代理）" else "应用分流管理（勾选为直连）",
+                style = MaterialTheme.typography.titleMedium
+            )
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (appListStatus != AppListPermissionStatus.GRANTED) {
+                    AppListPermissionBanner(
+                        status = appListStatus,
+                        supportsOemRuntimePermission = supportsOemRuntimePermission,
+                        onRequestPermission = onRequestPermission,
+                        onOpenSettings = onOpenSettings,
+                        onRefresh = onRefresh
+                    )
+                } else {
+                    Text(
+                        text = if (isProxyMode) {
+                            "仅已勾选的应用经隧道转发（规则模式下国内网站仍直连）；未勾选应用 100% 原生直连。"
+                        } else {
+                            "已勾选的应用绕过隧道原生直连；其余应用经规则分流。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
@@ -536,53 +761,144 @@ private fun AppBypassPickerDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 360.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(filtered, key = { it.packageName }) { app ->
-                        val checked = bypassedSet.contains(app.packageName)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onToggleApp(app.packageName, !checked) }
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    FilterChip(
+                        selected = filterTab == 0,
+                        onClick = { filterTab = 0 },
+                        label = { Text("全部", fontSize = 12.sp) }
+                    )
+                    FilterChip(
+                        selected = filterTab == 1,
+                        onClick = { filterTab = 1 },
+                        label = { Text("已选 $selectedVisibleCount", fontSize = 12.sp) }
+                    )
+                    FilterChip(
+                        selected = filterTab == 2,
+                        onClick = { filterTab = 2 },
+                        label = { Text("推荐", fontSize = 12.sp) }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { showSystemApps = !showSystemApps }
+                    ) {
+                        Checkbox(
+                            checked = showSystemApps,
+                            onCheckedChange = { showSystemApps = it }
+                        )
+                        Text("显示系统应用", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = onResetPreset) {
+                            Text("恢复推荐", fontSize = 12.sp)
+                        }
+                        TextButton(onClick = onClearAll) {
+                            Text("清空", fontSize = 12.sp)
+                        }
+                    }
+                }
+                if (appListStatus != AppListPermissionStatus.GRANTED) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = manualPkgInput,
+                            onValueChange = { manualPkgInput = it },
+                            placeholder = { Text("手动包名，如 org.telegram.messenger", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                val pkg = manualPkgInput.trim()
+                                if (pkg.contains('.') && !pkg.contains(' ')) {
+                                    onToggleApp(pkg, true)
+                                    manualPkgInput = ""
+                                }
+                            }
                         ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = { onToggleApp(app.packageName, it) }
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
+                            Text("添加")
+                        }
+                    }
+                }
+                if (filtered.isEmpty()) {
+                    Text(
+                        text = if (appListStatus != AppListPermissionStatus.GRANTED) {
+                            "未读取到已安装应用。请点击上方「请求权限」或「前往系统设置」开启「读取应用列表」后返回自动刷新，或直接按包名手动添加。"
+                        } else {
+                            "没有匹配的应用。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        items(filtered, key = { it.packageName }) { app ->
+                            val checked = selectedSet.contains(app.packageName)
+                            val isPreset = presetSet.contains(app.packageName)
+                            val isManualOnly = !installedPkgSet.contains(app.packageName)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onToggleApp(app.packageName, !checked) }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { onToggleApp(app.packageName, it) }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = app.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (isManualOnly) {
+                                            Text(
+                                                text = "手动",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.tertiary
+                                            )
+                                        } else if (isPreset) {
+                                            Text(
+                                                text = if (isProxyMode) "推荐" else "常用",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = app.label,
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        text = app.packageName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (app.isPreset) {
-                                        Text(
-                                            text = "常用",
-                                            fontSize = 10.sp,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
                                 }
-                                Text(
-                                    text = app.packageName,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
                             }
                         }
                     }
@@ -593,31 +909,6 @@ private fun AppBypassPickerDialog(
             TextButton(onClick = onDismiss) { Text("完成") }
         }
     )
-}
-
-private fun loadInstalledUserApps(pm: PackageManager, selfPackage: String): List<InstalledAppEntry> {
-    val result = ArrayList<InstalledAppEntry>()
-    val all = try {
-        pm.getInstalledApplications(PackageManager.GET_META_DATA)
-    } catch (_: Exception) {
-        emptyList()
-    }
-    for (info in all) {
-        if (info.packageName == selfPackage) continue
-        val isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-        val isUpdatedSystem = (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-        val isPreset = CommonBypassApps.packages.contains(info.packageName)
-        val hasLauncher = pm.getLaunchIntentForPackage(info.packageName) != null
-        if (!isSystem || isUpdatedSystem || isPreset || hasLauncher) {
-            val label = try {
-                pm.getApplicationLabel(info).toString().ifBlank { info.packageName }
-            } catch (_: Exception) {
-                info.packageName
-            }
-            result.add(InstalledAppEntry(info.packageName, label, isPreset))
-        }
-    }
-    return result.sortedBy { it.label }
 }
 
 @Composable

@@ -53,6 +53,7 @@ import com.theslugger.tsubasa.transport.NodeProbeResult
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.yamabiko.data.RuleStatusInfo
 import com.theslugger.yamabiko.model.AppConfig
+import com.theslugger.yamabiko.model.AppRoutingMode
 import com.theslugger.yamabiko.model.AppearancePreference
 import com.theslugger.yamabiko.model.NodeConfig
 import com.theslugger.yamabiko.model.RoutingPolicy
@@ -80,8 +81,20 @@ fun YamabikoRoot(
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSetStrictPrivacyDNS: (Boolean) -> Unit = {},
     onSetCustomDomains: (List<String>, List<String>) -> Unit = { _, _ -> },
-    onSetBypassCommonApps: (Boolean) -> Unit,
-    onSetAppBypassed: (String, Boolean) -> Unit,
+    onSetAppRoutingMode: (AppRoutingMode) -> Unit = {},
+    onSetCommonAppsEnabled: (Boolean) -> Unit,
+    onSetAppSelected: (String, Boolean) -> Unit,
+    onResetAppSelectionToPreset: () -> Unit = {},
+    onClearAppSelection: () -> Unit = {},
+    onApplyAppRoutingChanges: () -> Unit = {},
+    appListRefreshEpoch: Int = 0,
+    onRequestAppListPermission: () -> Unit = {},
+    onOpenAppPermissionSettings: () -> Unit = {},
+    onManualRefreshAppList: () -> Unit = {},
+    showAppListPermissionPrompt: Boolean = false,
+    supportsOemAppListPermission: Boolean = false,
+    onDismissAppListPermissionPrompt: () -> Unit = {},
+    onConnectWithoutWhitelistGuard: () -> Unit = {},
     onSetAllowHTTP3: (Boolean) -> Unit = {},
     onProbeNodes: () -> Unit = {},
     nodeProbeResults: Map<String, NodeProbeResult> = emptyMap(),
@@ -228,8 +241,16 @@ fun YamabikoRoot(
                     runtime = runtime,
                     currentLine = line,
                     onSetRoutingPolicy = onSetRoutingPolicy,
-                    onSetBypassCommonApps = onSetBypassCommonApps,
-                    onSetAppBypassed = onSetAppBypassed,
+                    onSetAppRoutingMode = onSetAppRoutingMode,
+                    onSetCommonAppsEnabled = onSetCommonAppsEnabled,
+                    onSetAppSelected = onSetAppSelected,
+                    onResetAppSelectionToPreset = onResetAppSelectionToPreset,
+                    onClearAppSelection = onClearAppSelection,
+                    onApplyAppRoutingChanges = onApplyAppRoutingChanges,
+                    appListRefreshEpoch = appListRefreshEpoch,
+                    onRequestAppListPermission = onRequestAppListPermission,
+                    onOpenAppPermissionSettings = onOpenAppPermissionSettings,
+                    onManualRefreshAppList = onManualRefreshAppList,
                     onSetStrictPrivacyDNS = onSetStrictPrivacyDNS,
                     onSetCustomDomains = onSetCustomDomains,
                     onSetAllowHTTP3 = onSetAllowHTTP3,
@@ -249,6 +270,54 @@ fun YamabikoRoot(
             defaultSelectAsActive = appConfig.nodes.isEmpty(),
             onConfirm = { selectAsActive -> onConfirmPendingImport(pendingImportNode, selectAsActive) },
             onDismiss = onDismissPendingImport
+        )
+    }
+
+    if (showAppListPermissionPrompt) {
+        AlertDialog(
+            onDismissRequest = onDismissAppListPermissionPrompt,
+            title = { Text("需要「读取应用列表」权限", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "系统默认拒绝或返回了空白应用列表，导致「仅代理勾选」分流无法识别已安装的应用。",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "请授予「读取应用列表」权限后重新连接（小米 / OPPO / vivo / 华为等机型如未弹窗，请点「前往系统设置 -> 权限管理 -> 读取应用列表 -> 允许」）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (supportsOemAppListPermission) {
+                        Button(onClick = {
+                            onDismissAppListPermissionPrompt()
+                            onRequestAppListPermission()
+                        }) {
+                            Text("授予权限")
+                        }
+                    }
+                    TextButton(onClick = {
+                        onDismissAppListPermissionPrompt()
+                        onOpenAppPermissionSettings()
+                    }) {
+                        Text("前往系统设置")
+                    }
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onConnectWithoutWhitelistGuard) {
+                        Text("暂不授权直接连")
+                    }
+                    TextButton(onClick = onDismissAppListPermissionPrompt) {
+                        Text("取消")
+                    }
+                }
+            }
         )
     }
 }
