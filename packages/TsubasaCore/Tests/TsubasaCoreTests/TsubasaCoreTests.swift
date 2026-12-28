@@ -36,7 +36,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.0-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.1-swift")
         XCTAssertEqual(TsubasaCrypto.protocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.minProtocolVersion, 2)
         XCTAssertEqual(TsubasaCrypto.capHops, 1 << 6)
@@ -731,11 +731,26 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testPhase2SplitRulesPrivacyDNSAndRedaction() {
-        XCTAssertEqual(SplitRules.proxyDomainSuffixes.count, 61)
+        XCTAssertEqual(SplitRules.proxyDomainSuffixes.count, SplitRuleData.proxyDomainSuffixes.count)
+        XCTAssertGreaterThanOrEqual(SplitRules.proxyDomainSuffixes.count, 200)
         XCTAssertTrue(SplitRules.shared.matchesProxyDomain("api.openai.com"))
         XCTAssertTrue(SplitRules.shared.matchesProxyDomain("github.com"))
+        XCTAssertTrue(SplitRules.shared.matchesProxyDomain("www.speedtest.net"))
+        XCTAssertTrue(SplitRules.shared.matchesProxyDomain("speed.cloudflare.com"))
         XCTAssertFalse(SplitRules.shared.matchesProxyDomain("taobao.com"))
+        XCTAssertTrue(SplitRules.shared.isDirectDomain("chat.deepseek.com"))
         XCTAssertTrue(SplitRules.ruleUpdateURLs.allSatisfy { $0.absoluteString.contains("gaoyifan/china-operator-ip") && $0.absoluteString.hasSuffix("/china.txt") })
+
+        // Verify iOS <= /22 route budget helper and custom domain override precedence.
+        let iosRoutes = SplitRules.shared.bypassCIDRs(maxPrefixLen: 22, maxRoutes: 3000)
+        XCTAssertGreaterThan(iosRoutes.count, 2500)
+        XCTAssertLessThanOrEqual(iosRoutes.count, 3000)
+        SplitRules.shared.setCustomDomains(direct: ["github.com"], proxy: ["example.cn"])
+        defer { SplitRules.shared.setCustomDomains(direct: [], proxy: []) }
+        XCTAssertTrue(SplitRules.shared.isDirectDomain("api.github.com"))
+        XCTAssertFalse(SplitRules.shared.matchesProxyDomain("api.github.com"))
+        XCTAssertTrue(SplitRules.shared.matchesProxyDomain("sub.example.cn"))
+        XCTAssertFalse(SplitRules.shared.isDirectDomain("sub.example.cn"))
 
         XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0x0000_0000, prefixLen: 1)))
         XCTAssertFalse(SplitRules.isValidPublicBypassCIDR(IPv4CIDR(network: 0x0A00_0000, prefixLen: 8)))
@@ -2145,28 +2160,30 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testV332iOSJetsamConfigRecvCapAndPromptWindows() throws {
-        // 1. Verify tightened iOS Jetsam constants and recvCap bounds.
-        XCTAssertEqual(StreamConfig.iosDefaultConnWindow, 6 << 20)
-        XCTAssertEqual(StreamConfig.iosDefaultStreamWindow, 4 << 20)
-        XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSpan, 32768)
-        XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSets, 512)
-        XCTAssertEqual(StreamConn.iosRecvCapLimit, 14 << 20)
+        // 1. Verify Jetsam-safe high-throughput iOS constants and recvCap bounds.
+        XCTAssertEqual(StreamConfig.iosDefaultConnWindow, 16 << 20)
+        XCTAssertEqual(StreamConfig.iosDefaultStreamWindow, 8 << 20)
+        XCTAssertEqual(StreamConfig.iosDefaultSendBuffer, 4 << 20)
+        XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSpan, 65536)
+        XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSets, 1024)
+        XCTAssertEqual(StreamConn.iosRecvCapLimit, 22 << 20)
 
-        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true), 14 << 20)
-        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true), 14 << 20)
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true), 22 << 20)
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true), 22 << 20)
         XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 4 << 20, isIOS: true), 12 << 20)
         XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: false), 68 << 20)
 
         // Verify current platform's StreamConfig defaults.
         let defCfg = StreamConfig(send: { _, _ in true }, maxPacket: { 1280 })
         #if os(iOS)
-        XCTAssertEqual(defCfg.connWindow, 6 << 20)
-        XCTAssertEqual(defCfg.streamWindow, 4 << 20)
-        XCTAssertEqual(defCfg.maxRecvSpan, 32768)
-        XCTAssertEqual(defCfg.maxRecvSets, 512)
+        XCTAssertEqual(defCfg.connWindow, 16 << 20)
+        XCTAssertEqual(defCfg.streamWindow, 8 << 20)
+        XCTAssertEqual(defCfg.sendBuffer, 4 << 20)
+        XCTAssertEqual(defCfg.maxRecvSpan, 65536)
+        XCTAssertEqual(defCfg.maxRecvSets, 1024)
         let defConn = StreamConn(config: defCfg)
         defer { defConn.close() }
-        XCTAssertLessThanOrEqual(defConn.recvCapForTesting(), 14 << 20)
+        XCTAssertLessThanOrEqual(defConn.recvCapForTesting(), 22 << 20)
         #else
         XCTAssertEqual(defCfg.connWindow, 32 << 20)
         XCTAssertEqual(defCfg.streamWindow, 16 << 20)
@@ -2177,7 +2194,7 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(defConn.recvCapForTesting(), 68 << 20)
         #endif
 
-        // 2. Verify StreamConn configured with iOS windows promptly advertises fWindows(4M, 6M) on packet #1 before fOpen.
+        // 2. Verify StreamConn configured with iOS windows promptly advertises fWindows(8M, 16M) on packet #1 before fOpen.
         let firstPktSem = DispatchSemaphore(value: 0)
         let capturedFirst = OSAllocatedUnfairLock<Data?>(initialState: nil)
         let iosConn = StreamConn(config: StreamConfig(
@@ -2207,9 +2224,9 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(parsed.pn, 1)
         let winIdx = try XCTUnwrap(parsed.frames.firstIndex { $0.type == .windows })
         let openIdx = try XCTUnwrap(parsed.frames.firstIndex { $0.type == .open })
-        XCTAssertLessThan(winIdx, openIdx, "fWindows must precede fOpen on packet #1 so server respects 6M/4M immediately")
-        XCTAssertEqual(parsed.frames[winIdx].id, 4 << 20)
-        XCTAssertEqual(parsed.frames[winIdx].max, 6 << 20)
+        XCTAssertLessThan(winIdx, openIdx, "fWindows must precede fOpen on packet #1 so server respects 16M/8M immediately")
+        XCTAssertEqual(parsed.frames[winIdx].id, 8 << 20)
+        XCTAssertEqual(parsed.frames[winIdx].max, 16 << 20)
     }
 
     // MARK: - v313.05 Core Protocol, Exact Go Vectors, PR #45 Chrome 159, CapAlong, CapProbed, CapDatagramPacket, PMULL+EOR3 & Mesh Hooks

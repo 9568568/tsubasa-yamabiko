@@ -39,6 +39,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var routingPolicy: String    // "rule" | "global"
     public var strictPrivacyDNS: Bool
     public var allowHTTP3: Bool         // false = refuse UDP:443 QUIC Initials via RFC 9000 VN (noHTTP3)
+    public var customDirectDomains: [String]
+    public var customProxyDomains: [String]
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() != "global"
@@ -77,6 +79,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
         case allowHTTP3 = "allow_http3"
+        case customDirectDomains = "custom_direct_domains"
+        case customProxyDomains = "custom_proxy_domains"
     }
 
     public init(
@@ -111,7 +115,9 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         maxWire: Int = 1360,
         routingPolicy: String = "rule",
         strictPrivacyDNS: Bool = false,
-        allowHTTP3: Bool = false
+        allowHTTP3: Bool = false,
+        customDirectDomains: [String] = [],
+        customProxyDomains: [String] = []
     ) {
         self.name = name
         self.server = server
@@ -145,6 +151,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
         self.allowHTTP3 = allowHTTP3
+        self.customDirectDomains = customDirectDomains
+        self.customProxyDomains = customProxyDomains
     }
 
     public init(from decoder: Decoder) throws {
@@ -181,6 +189,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         routingPolicy = try c.decodeIfPresent(String.self, forKey: .routingPolicy) ?? "rule"
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
         allowHTTP3 = try c.decodeIfPresent(Bool.self, forKey: .allowHTTP3) ?? false
+        customDirectDomains = try c.decodeIfPresent([String].self, forKey: .customDirectDomains) ?? []
+        customProxyDomains = try c.decodeIfPresent([String].self, forKey: .customProxyDomains) ?? []
     }
 }
 

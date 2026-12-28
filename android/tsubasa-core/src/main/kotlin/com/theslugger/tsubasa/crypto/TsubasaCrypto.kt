@@ -594,19 +594,19 @@ class TsubasaSession internal constructor(
             (path.toLong() shl TsubasaCrypto.PATH_SHIFT) or num
 
         val hdrLen = headerSize
-        val header = ByteArray(hdrLen)
-        header[0] = (id ushr 24).toByte()
-        header[1] = (id ushr 16).toByte()
-        header[2] = (id ushr 8).toByte()
-        header[3] = id.toByte()
+        val out = ByteArray(hdrLen + plaintext.size + TsubasaCrypto.TAG_SIZE)
+        out[0] = (id ushr 24).toByte()
+        out[1] = (id ushr 16).toByte()
+        out[2] = (id ushr 8).toByte()
+        out[3] = id.toByte()
         if (shortHeaders) {
-            header[4] = (ctr ushr TsubasaCrypto.PATH_SHIFT).toByte()
-            header[5] = (ctr ushr 16).toByte()
-            header[6] = (ctr ushr 8).toByte()
-            header[7] = ctr.toByte()
+            out[4] = (ctr ushr TsubasaCrypto.PATH_SHIFT).toByte()
+            out[5] = (ctr ushr 16).toByte()
+            out[6] = (ctr ushr 8).toByte()
+            out[7] = ctr.toByte()
         } else {
             for (i in 0 until 8) {
-                header[4 + i] = (ctr ushr ((7 - i) * 8)).toByte()
+                out[4 + i] = (ctr ushr ((7 - i) * 8)).toByte()
             }
         }
 
@@ -617,13 +617,14 @@ class TsubasaSession internal constructor(
 
         val cipher = TsubasaCrypto.gcmCipherTL.get()
         cipher.init(Cipher.ENCRYPT_MODE, k.sendKey, GCMParameterSpec(128, nonce))
-        cipher.updateAAD(header)
-        val ctAndTag = cipher.doFinal(plaintext)
-
-        val out = ByteArray(hdrLen + ctAndTag.size)
-        System.arraycopy(header, 0, out, 0, hdrLen)
-        System.arraycopy(ctAndTag, 0, out, hdrLen, ctAndTag.size)
-        return out to ctr
+        cipher.updateAAD(out, 0, hdrLen)
+        val written = cipher.doFinal(plaintext, 0, plaintext.size, out, hdrLen)
+        val finalBuf = if (written == plaintext.size + TsubasaCrypto.TAG_SIZE) {
+            out
+        } else {
+            out.copyOf(hdrLen + written)
+        }
+        return finalBuf to ctr
     }
 
     data class OpenedPacket(val plaintext: ByteArray, val header: TsubasaPacketHeader, val ctr: Long)

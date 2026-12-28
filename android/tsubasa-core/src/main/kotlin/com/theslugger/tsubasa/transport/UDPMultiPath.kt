@@ -148,13 +148,13 @@ internal class UDPSocketSlot(
             val sock = DatagramSocket()
             try {
                 protector?.invoke(sock)
-                for (sz in intArrayOf(1 shl 20, 512 shl 10, 256 shl 10)) {
+                for (sz in intArrayOf(4 shl 20, 2 shl 20, 1 shl 20, 512 shl 10)) {
                     try {
                         sock.receiveBufferSize = sz
                         break
                     } catch (_: Exception) {}
                 }
-                for (sz in intArrayOf(1 shl 20, 512 shl 10, 256 shl 10)) {
+                for (sz in intArrayOf(4 shl 20, 2 shl 20, 1 shl 20, 512 shl 10)) {
                     try {
                         sock.sendBufferSize = sz
                         break

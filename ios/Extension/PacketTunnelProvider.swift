@@ -207,11 +207,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             return
         }
 
-        // Apply any cached/updated rule pack passed from the Main App before building routes.
+        // Apply any cached/updated rule pack and custom domain overrides passed from the Main App before building routes.
         if let rulesB64 = proto.providerConfiguration?["rules_b64"] as? String, !rulesB64.isEmpty {
             let rulesVer = (proto.providerConfiguration?["rules_ver"] as? String) ?? ""
             _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
         }
+        SplitRules.shared.setCustomDomains(direct: config.customDirectDomains, proxy: config.customProxyDomains)
 
         guard let resolved = resolveTunnelEndpoints(config: config, endpoint: endpoint) else {
             completionHandler(makeError(code: 1005, message: "无法解析服务器域名：\(endpoint.host)"))
@@ -747,9 +748,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
         let excludedV6Hosts = Set(resolved.excludedV6)
         if config.isRuleMode {
-            // Zero-false-positive <= /18 prefix subset (~1,106 routes, 98.2% coverage) stays well within
-            // iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling while keeping direct traffic native.
-            let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 18)
+            // Zero-false-positive <= /22 prefix subset (~2,830 routes, 99.84% China IPv4 coverage,
+            // auto-guarded <= 3,000 routes) keeps transient NEIPv4Route overhead under ~0.6 MiB
+            // within iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling.
+            let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 22, maxRoutes: 3000)
             excluded.reserveCapacity(excluded.count + bypass.count)
             for cidr in bypass {
                 excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))

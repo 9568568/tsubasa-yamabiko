@@ -1,4 +1,5 @@
 import SwiftUI
+import TsubasaCore
 import UIKit
 import YamabikoShared
 
@@ -8,7 +9,7 @@ struct SettingsView: View {
     @State private var themeHaptic = 0
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.1"
     }
 
     var body: some View {
@@ -34,7 +35,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("规则库版本")
                                 .font(.subheadline)
-                            Text("\(vpn.ruleVersion) · \(vpn.ruleCount) 条网段（每 7 天自动更新）")
+                            Text("\(vpn.ruleVersion) · \(vpn.ruleCount) 网段 · \(SplitRules.shared.directDomainCount) 直连 / \(SplitRules.shared.proxyDomainCount) 代理域名")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -49,6 +50,37 @@ struct SettingsView: View {
                             }
                         }
                         .disabled(vpn.isUpdatingRules)
+                    }
+
+                    if vpn.config.routingPolicy == .rule {
+                        NavigationLink {
+                            CustomDomainRulesView()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("自定义分流域名")
+                                        .font(.subheadline)
+                                    Text("直连 \(vpn.config.customDirectDomains.count) 条 · 代理 \(vpn.config.customProxyDomains.count) 条（优先于内置规则）")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { vpn.config.strictPrivacyDNS },
+                            set: { enabled in Task { await vpn.setStrictPrivacyDNS(enabled) } }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("严格隐私 DNS")
+                                    .font(.subheadline)
+                                Text("仅内置直连域名查国内 DNS，其余全部经加密隧道解析，防止 DNS 泄露与测速误解析")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(vpn.isBusy)
                     }
 
                     Toggle(isOn: Binding(
@@ -256,6 +288,62 @@ private struct DiagnosticsLogsView: View {
         }
         .task {
             await vpn.refreshLogs()
+        }
+    }
+}
+
+// MARK: - Custom Direct / Proxy Domain Rules Editor
+
+private struct CustomDomainRulesView: View {
+    @Environment(VPNManager.self) private var vpn
+    @Environment(\.dismiss) private var dismiss
+    @State private var proxyText: String = ""
+    @State private var directText: String = ""
+
+    var body: some View {
+        Form {
+            Section {
+                TextEditor(text: $proxyText)
+                    .font(.footnote.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .frame(minHeight: 110)
+            } header: {
+                Text("强制代理域名（每行或逗号分隔）")
+            } footer: {
+                Text("匹配域名及其所有子域名（如 example.com 同时匹配 api.example.com），优先级最高，可覆盖内置直连规则。")
+            }
+
+            Section {
+                TextEditor(text: $directText)
+                    .font(.footnote.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .frame(minHeight: 110)
+            } header: {
+                Text("强制直连域名（每行或逗号分隔）")
+            } footer: {
+                Text("匹配域名直接经国内 DNS 解析与本地直连，可覆盖内置代理规则。")
+            }
+        }
+        .navigationTitle("自定义分流域名")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("保存") {
+                    let direct = SplitRules.parseDomainRuleList(directText)
+                    let proxy = SplitRules.parseDomainRuleList(proxyText)
+                    Task {
+                        await vpn.setCustomDomains(direct: direct, proxy: proxy)
+                        dismiss()
+                    }
+                }
+                .fontWeight(.semibold)
+            }
+        }
+        .onAppear {
+            proxyText = vpn.config.customProxyDomains.joined(separator: "\n")
+            directText = vpn.config.customDirectDomains.joined(separator: "\n")
         }
     }
 }

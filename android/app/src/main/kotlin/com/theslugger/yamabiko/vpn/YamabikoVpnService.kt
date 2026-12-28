@@ -66,6 +66,7 @@ class YamabikoVpnService : VpnService() {
         const val EXTRA_MESH_EXIT = "mesh_exit"
         const val EXTRA_TUN_ADDR = "tun_addr"
         const val EXTRA_ROUTING_POLICY = "routing_policy"
+        const val EXTRA_STRICT_PRIVACY_DNS = "strict_privacy_dns"
         const val EXTRA_ALLOW_HTTP3 = "allow_http3"
 
         private val json = Json { ignoreUnknownKeys = true }
@@ -100,6 +101,7 @@ class YamabikoVpnService : VpnService() {
             exitSpec: MeshExitSpec?,
             tunAddr: String,
             routingPolicy: String = "rule",
+            strictPrivacyDNS: Boolean = false,
             allowHTTP3: Boolean = false,
             bypassPackages: List<String> = emptyList()
         ) {
@@ -108,6 +110,7 @@ class YamabikoVpnService : VpnService() {
                 putExtra(EXTRA_MESH_EXIT, exitSpec?.wireString.orEmpty())
                 putExtra(EXTRA_TUN_ADDR, tunAddr)
                 putExtra(EXTRA_ROUTING_POLICY, routingPolicy)
+                putExtra(EXTRA_STRICT_PRIVACY_DNS, strictPrivacyDNS)
                 putExtra(EXTRA_ALLOW_HTTP3, allowHTTP3)
                 putStringArrayListExtra(EXTRA_BYPASS_PACKAGES, ArrayList(bypassPackages))
             }
@@ -140,7 +143,7 @@ class YamabikoVpnService : VpnService() {
     private var tunFd: ParcelFileDescriptor? = null
     private var readerThread: Thread? = null
     private var writerThread: Thread? = null
-    private val writeQueue = ArrayBlockingQueue<ByteArray>(1024)
+    private val writeQueue = ArrayBlockingQueue<ByteArray>(4096)
     private var telemetryExec: ScheduledExecutorService? = null
     private var telemetryFuture: ScheduledFuture<*>? = null
     private val telemetryLock = ReentrantLock()
@@ -190,11 +193,12 @@ class YamabikoVpnService : VpnService() {
                 val exitSpec = if (exitRaw.isBlank()) null else MeshExitSpec.parse(exitRaw)
                 val tunAddr = intent.getStringExtra(EXTRA_TUN_ADDR)?.takeIf { it.isNotBlank() } ?: "10.9.0.42/24"
                 val policy = intent.getStringExtra(EXTRA_ROUTING_POLICY) ?: "rule"
+                val strictPrivacy = intent.getBooleanExtra(EXTRA_STRICT_PRIVACY_DNS, false)
                 val allowH3 = intent.getBooleanExtra(EXTRA_ALLOW_HTTP3, false)
                 val bypassPkgs = intent.getStringArrayListExtra(EXTRA_BYPASS_PACKAGES).orEmpty()
                 val label = exitSpec?.displayName ?: "仅网格内网 (直连)"
                 promoteToForeground("正在连接网格 · $label…")
-                serviceExec.execute { startMeshTunnelBlocking(exitSpec, tunAddr, policy, allowH3, bypassPkgs) }
+                serviceExec.execute { startMeshTunnelBlocking(exitSpec, tunAddr, policy, strictPrivacy, allowH3, bypassPkgs) }
                 return START_STICKY
             }
         }
@@ -283,12 +287,14 @@ class YamabikoVpnService : VpnService() {
             val remoteDNS = cfg.dns.firstOrNull() ?: "1.1.1.1"
             val hasMesh = mesh?.snapshot()?.hasAnyNetwork == true
 
+            SplitRules.setCustomDomains(cfg.customDirectDomains, cfg.customProxyDomains)
+
             val interceptor: PacketDNSInterceptor? = if (cfg.isRuleMode || hasMesh) {
                 PacketDNSInterceptor(
                     virtualDNS = vdns,
                     remoteDNS = remoteDNS,
                     suppressHTTPSSVCB = !cfg.allowHTTP3,
-                    strictPrivacyDNS = !cfg.isRuleMode,
+                    strictPrivacyDNS = !cfg.isRuleMode || cfg.strictPrivacyDNS,
                     meshHostResolver = if (mesh != null) { q -> mesh.resolveInternalHost(q, selfTunIp4) } else null,
                     udpProtector = { sock -> protect(sock) },
                     sendToTunnel = { pkt -> eng.pushPacket(pkt) },
@@ -328,10 +334,16 @@ class YamabikoVpnService : VpnService() {
             val inStream = FileInputStream(pfd.fileDescriptor)
 
             writerThread = Thread({
+                val batch = ArrayList<ByteArray>(64)
                 try {
                     while (!stopping.get()) {
-                        val pkt = writeQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                        outStream.write(pkt)
+                        val first = writeQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        outStream.write(first)
+                        batch.clear()
+                        val drained = writeQueue.drainTo(batch, 64)
+                        for (i in 0 until drained) {
+                            outStream.write(batch[i])
+                        }
                     }
                 } catch (_: InterruptedException) {
                 } catch (e: Exception) {
@@ -423,6 +435,7 @@ class YamabikoVpnService : VpnService() {
         exitSpec: MeshExitSpec?,
         tunAddr: String,
         routingPolicy: String,
+        strictPrivacyDNS: Boolean,
         allowHTTP3: Boolean,
         bypassPackages: List<String>
     ) {
@@ -455,7 +468,7 @@ class YamabikoVpnService : VpnService() {
                 virtualDNS = vdns,
                 remoteDNS = remoteDns,
                 suppressHTTPSSVCB = !allowHTTP3,
-                strictPrivacyDNS = !isRule,
+                strictPrivacyDNS = !isRule || strictPrivacyDNS,
                 meshHostResolver = { q -> mesh.resolveInternalHost(q, selfTunIp4) },
                 meshOnlyMode = meshOnly,
                 udpProtector = { sock -> protect(sock) },
@@ -475,10 +488,16 @@ class YamabikoVpnService : VpnService() {
             val inStream = FileInputStream(pfd.fileDescriptor)
 
             writerThread = Thread({
+                val batch = ArrayList<ByteArray>(64)
                 try {
                     while (!stopping.get()) {
-                        val pkt = writeQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                        outStream.write(pkt)
+                        val first = writeQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        outStream.write(first)
+                        batch.clear()
+                        val drained = writeQueue.drainTo(batch, 64)
+                        for (i in 0 until drained) {
+                            outStream.write(batch[i])
+                        }
                     }
                 } catch (_: InterruptedException) {
                 } catch (e: Exception) {
@@ -592,13 +611,13 @@ class YamabikoVpnService : VpnService() {
                 try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
             }
             if (ruleMode) {
-                for (c in SplitRules.bypassCIDRs(maxPrefixLen = 19)) {
+                for (c in SplitRules.bypassCIDRs(maxPrefixLen = 32, maxRoutes = 5500)) {
                     try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
                 }
             }
         } else {
             val excl = ArrayList<IPv4CIDR>(baseExcludes)
-            if (ruleMode) excl.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 17))
+            if (ruleMode) excl.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 20, maxRoutes = 2200))
             for (c in SplitRules.complementCIDRs(excl)) {
                 try { b.addRoute(c.toInetAddress(), c.prefixLen) } catch (_: Exception) {}
             }
@@ -735,21 +754,23 @@ class YamabikoVpnService : VpnService() {
                 try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
             }
             if (ruleMode) {
-                // Zero-false-positive <= /19 subset (~1,355 routes, 98.9% coverage, ~110 KB Binder parcel).
-                val bypass = SplitRules.bypassCIDRs(maxPrefixLen = 19)
+                // Full CN IPv4 bypass (~4,109 routes, 100% desktop parity, ~330 KB Binder parcel;
+                // auto-guarded <= 5,500 routes so future remote updates never exceed Binder limits).
+                val bypass = SplitRules.bypassCIDRs(maxPrefixLen = 32, maxRoutes = 5500)
                 for (c in bypass) {
                     try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
                 }
-                Log.i(TAG, "Rule mode established (API33+): excluded=${bypass.size} cidrs, bypassedApps=$appliedApps, vdns=${dnsList.firstOrNull()}")
+                Log.i(TAG, "Rule mode established (API33+): excluded=${bypass.size} cidrs (100% CN), bypassedApps=$appliedApps, vdns=${dnsList.firstOrNull()}")
             }
             if (tunNetAddr != null) {
                 try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
             }
         } else if (ruleMode) {
-            // Android 8–12 (API 26–32): no excludeRoute -> compute exact complement of LAN + <= /17 CN CIDRs.
-            val allExcluded = ArrayList<IPv4CIDR>(baseExcludes.size + 1000)
+            // Android 8–12 (API 26–32): no excludeRoute -> compute exact complement of LAN + <= /20 CN CIDRs
+            // (~1,633 CN CIDRs -> ~3,059 complement routes, 99.29% coverage, well below 1 MiB Binder limit).
+            val allExcluded = ArrayList<IPv4CIDR>(baseExcludes.size + 1800)
             allExcluded.addAll(baseExcludes)
-            allExcluded.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 17))
+            allExcluded.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 20, maxRoutes = 2200))
             val included = SplitRules.complementCIDRs(allExcluded)
             for (c in included) {
                 try { b.addRoute(c.toInetAddress(), c.prefixLen) } catch (_: Exception) {}
@@ -757,7 +778,7 @@ class YamabikoVpnService : VpnService() {
             if (tunNetAddr != null) {
                 try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
             }
-            Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs, bypassedApps=$appliedApps")
+            Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs (<= /20 CN), bypassedApps=$appliedApps")
         } else {
             // Android 8–12 (API 26–32) Global Mode: exclude RFC 1918 / loopback / link-local / CGNAT / multicast
             // via exact IPv4 CIDR complement, then re-add the TUN subnet.

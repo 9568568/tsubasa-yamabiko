@@ -55,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.transport.TsubasaEngine
 import com.theslugger.yamabiko.data.CommonBypassApps
 import com.theslugger.yamabiko.data.RuleStatusInfo
@@ -79,6 +80,8 @@ fun SettingsScreen(
     runtime: RuntimeUiState,
     currentLine: ShinkansenLine,
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
+    onSetStrictPrivacyDNS: (Boolean) -> Unit = {},
+    onSetCustomDomains: (List<String>, List<String>) -> Unit = { _, _ -> },
     onSetBypassCommonApps: (Boolean) -> Unit,
     onSetAppBypassed: (String, Boolean) -> Unit,
     onSetAllowHTTP3: (Boolean) -> Unit = {},
@@ -92,6 +95,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     var showAppPicker by remember { mutableStateOf(false) }
+    var showCustomDomainsDialog by remember { mutableStateOf(false) }
     var installedApps by remember { mutableStateOf<List<InstalledAppEntry>>(emptyList()) }
     var legalDialogContent by remember { mutableStateOf<Pair<String, String>?>(null) }
 
@@ -165,6 +169,34 @@ fun SettingsScreen(
                     ) {
                         Text("管理应用分流（${matchedInstalledCount} / ${installedApps.size}）")
                     }
+
+                    OutlinedButton(
+                        onClick = { showCustomDomainsDialog = true },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("自定义分流域名（直连 ${appConfig.customDirectDomains.size} / 代理 ${appConfig.customProxyDomains.size}）")
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("严格隐私 DNS", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "仅内置直连域名查国内 DNS，其余全部经加密隧道解析，防止 DNS 泄露与测速误解析",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = appConfig.strictPrivacyDNS,
+                            onCheckedChange = onSetStrictPrivacyDNS
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -196,7 +228,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("规则库版本", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                         Text(
-                            text = "${ruleStatus.version} · ${ruleStatus.cidrCount} 条网段（每 7 天自动更新）",
+                            text = "${ruleStatus.version} · ${ruleStatus.cidrCount} 网段 · ${SplitRules.directDomainCount} 直连 / ${SplitRules.proxyDomainCount} 代理域名",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -433,6 +465,18 @@ fun SettingsScreen(
         )
     }
 
+    if (showCustomDomainsDialog) {
+        CustomDomainRulesDialog(
+            initialDirect = appConfig.customDirectDomains,
+            initialProxy = appConfig.customProxyDomains,
+            onSave = { direct, proxy ->
+                showCustomDomainsDialog = false
+                onSetCustomDomains(direct, proxy)
+            },
+            onDismiss = { showCustomDomainsDialog = false }
+        )
+    }
+
     legalDialogContent?.let { (title, body) ->
         AlertDialog(
             onDismissRequest = { legalDialogContent = null },
@@ -574,6 +618,65 @@ private fun loadInstalledUserApps(pm: PackageManager, selfPackage: String): List
         }
     }
     return result.sortedBy { it.label }
+}
+
+@Composable
+private fun CustomDomainRulesDialog(
+    initialDirect: List<String>,
+    initialProxy: List<String>,
+    onSave: (List<String>, List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var proxyText by remember(initialProxy) { mutableStateOf(initialProxy.joinToString("\n")) }
+    var directText by remember(initialDirect) { mutableStateOf(initialDirect.joinToString("\n")) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("自定义分流域名", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "每行或逗号分隔域名后缀（自动匹配子域名）。自定义代理 > 自定义直连 > 内置规则。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = proxyText,
+                    onValueChange = { proxyText = it },
+                    label = { Text("强制代理域名") },
+                    placeholder = { Text("例如 example.com") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = directText,
+                    onValueChange = { directText = it },
+                    label = { Text("强制直连域名") },
+                    placeholder = { Text("例如 company.internal.org") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onSave(
+                    SplitRules.parseDomainRuleList(directText),
+                    SplitRules.parseDomainRuleList(proxyText)
+                )
+            }) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @Composable

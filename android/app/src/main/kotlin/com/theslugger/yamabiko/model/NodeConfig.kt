@@ -148,7 +148,10 @@ data class NodeConfig(
         pskHex: String,
         deviceTunAddr: String,
         routingPolicy: RoutingPolicy = RoutingPolicy.RULE,
-        allowHTTP3: Boolean = false
+        strictPrivacyDNS: Boolean = false,
+        allowHTTP3: Boolean = false,
+        customDirectDomains: List<String> = emptyList(),
+        customProxyDomains: List<String> = emptyList()
     ): TunnelConfig {
         val rawTun = tunAddr.trim()
         val effTun = if (rawTun.isEmpty()) {
@@ -196,7 +199,10 @@ data class NodeConfig(
             dns = dns.ifEmpty { listOf("1.1.1.1", "8.8.8.8") },
             maxWire = 1360,
             routingPolicy = routingPolicy.wireValue,
+            strictPrivacyDNS = strictPrivacyDNS,
             allowHTTP3 = allowHTTP3,
+            customDirectDomains = customDirectDomains,
+            customProxyDomains = customProxyDomains,
             also = also.map { it.trim() }.filter { it.isNotEmpty() }
         )
     }
@@ -560,9 +566,12 @@ data class AppConfig(
     @SerialName("active_id") val activeID: String = "",
     @SerialName("device_tun_addr") val deviceTunAddr: String = generateDeviceTunAddr(),
     @SerialName("routing_policy") val routingPolicy: RoutingPolicy = RoutingPolicy.RULE,
+    @SerialName("strict_privacy_dns") val strictPrivacyDNS: Boolean = false,
     @SerialName("bypass_common_apps") val bypassCommonApps: Boolean = true,
     @SerialName("custom_bypass_apps") val customBypassApps: List<String> = emptyList(),
     @SerialName("excluded_common_apps") val excludedCommonApps: List<String> = emptyList(),
+    @SerialName("custom_direct_domains") val customDirectDomains: List<String> = emptyList(),
+    @SerialName("custom_proxy_domains") val customProxyDomains: List<String> = emptyList(),
     @SerialName("allow_http3") val allowHTTP3: Boolean = false,
     val nodes: List<NodeConfig> = emptyList(),
     val look: LookTheme = LookTheme()

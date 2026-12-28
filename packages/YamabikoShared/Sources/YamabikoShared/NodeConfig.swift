@@ -538,7 +538,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         deviceTunAddr: String,
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
-        allowHTTP3: Bool = false
+        allowHTTP3: Bool = false,
+        customDirectDomains: [String] = [],
+        customProxyDomains: [String] = []
     ) -> TunnelConfig {
         let rawTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         var effectiveTun: String
@@ -592,7 +594,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             maxWire: 1360,
             routingPolicy: routingPolicy.rawValue,
             strictPrivacyDNS: strictPrivacyDNS,
-            allowHTTP3: allowHTTP3
+            allowHTTP3: allowHTTP3,
+            customDirectDomains: customDirectDomains,
+            customProxyDomains: customProxyDomains
         )
     }
 }
@@ -670,6 +674,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var routingPolicy: RoutingPolicy = .rule
     public var strictPrivacyDNS: Bool = false
     public var allowHTTP3: Bool = false
+    public var customDirectDomains: [String] = []
+    public var customProxyDomains: [String] = []
     public var nodes: [NodeConfig] = []
     public var look: LookTheme = LookTheme()
 
@@ -679,6 +685,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case routingPolicy = "routing_policy"
         case strictPrivacyDNS = "strict_privacy_dns"
         case allowHTTP3 = "allow_http3"
+        case customDirectDomains = "custom_direct_domains"
+        case customProxyDomains = "custom_proxy_domains"
         case nodes
         case look
     }
@@ -689,6 +697,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         routingPolicy: RoutingPolicy = .rule,
         strictPrivacyDNS: Bool = false,
         allowHTTP3: Bool = false,
+        customDirectDomains: [String] = [],
+        customProxyDomains: [String] = [],
         nodes: [NodeConfig] = [],
         look: LookTheme = LookTheme()
     ) {
@@ -697,6 +707,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.routingPolicy = routingPolicy
         self.strictPrivacyDNS = strictPrivacyDNS
         self.allowHTTP3 = allowHTTP3
+        self.customDirectDomains = customDirectDomains
+        self.customProxyDomains = customProxyDomains
         self.nodes = nodes
         self.look = look
     }
@@ -708,6 +720,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
         strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
         allowHTTP3 = try c.decodeIfPresent(Bool.self, forKey: .allowHTTP3) ?? false
+        customDirectDomains = try c.decodeIfPresent([String].self, forKey: .customDirectDomains) ?? []
+        customProxyDomains = try c.decodeIfPresent([String].self, forKey: .customProxyDomains) ?? []
         nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }

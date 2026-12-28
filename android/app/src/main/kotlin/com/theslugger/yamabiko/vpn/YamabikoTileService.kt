@@ -53,7 +53,15 @@ class YamabikoTileService : TileService() {
             val pskHex = app.store.deriveOrGetPskHex(node.password)
             YamabikoVpnService.start(
                 this@YamabikoTileService,
-                node.toTunnelConfig(pskHex, cfg.deviceTunAddr, cfg.routingPolicy, cfg.allowHTTP3),
+                node.toTunnelConfig(
+                    pskHex = pskHex,
+                    deviceTunAddr = cfg.deviceTunAddr,
+                    routingPolicy = cfg.routingPolicy,
+                    strictPrivacyDNS = cfg.strictPrivacyDNS,
+                    allowHTTP3 = cfg.allowHTTP3,
+                    customDirectDomains = cfg.customDirectDomains,
+                    customProxyDomains = cfg.customProxyDomains
+                ),
                 cfg.effectiveBypassPackages(CommonBypassApps.packages)
             )
             syncTile()

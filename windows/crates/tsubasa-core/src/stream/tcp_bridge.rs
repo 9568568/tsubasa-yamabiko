@@ -18,8 +18,8 @@ const FLAG_ACK: u8 = 0x10;
 
 const OUR_WSCALE: u8 = 7; // 128x scale -> up to ~8 MiB window in 16-bit field
 const MAX_CONNECTIONS: usize = 1024;
-const LOCAL_RECV_WINDOW: usize = 512 * 1024;
-const MAX_LOCAL_IN_FLIGHT: usize = 512 * 1024;
+const LOCAL_RECV_WINDOW: usize = 2 * 1024 * 1024;
+const MAX_LOCAL_IN_FLIGHT: usize = 2 * 1024 * 1024;
 const MAX_OUT_OF_ORDER_SEGS: usize = 32;
 const RETX_INTERVAL_SEC: f64 = 0.200;
 const MAX_RETX_ATTEMPTS: usize = 12;

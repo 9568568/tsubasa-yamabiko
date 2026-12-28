@@ -873,9 +873,10 @@ class TsubasaV313Test {
             idleTimeoutSeconds = 0.0,
             keepaliveSeconds = 0.0
         )
-        assertEquals(4L shl 20, TsubasaEngine.ANDROID_STREAM_WINDOW)
-        assertEquals(16L shl 20, TsubasaEngine.ANDROID_CONN_WINDOW)
-        assertEquals(4 shl 20, TsubasaEngine.ANDROID_SEND_BUFFER)
+        assertEquals(8L shl 20, TsubasaEngine.ANDROID_STREAM_WINDOW)
+        assertEquals(32L shl 20, TsubasaEngine.ANDROID_CONN_WINDOW)
+        assertEquals(8 shl 20, TsubasaEngine.ANDROID_SEND_BUFFER)
+        assertEquals(16L shl 20, p2Cfg.streamTop)
         val connPr41 = StreamConn(p2Cfg)
         try {
             val st = connPr41.open("example.com:80")

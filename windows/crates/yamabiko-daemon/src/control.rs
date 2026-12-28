@@ -20,7 +20,7 @@ use tsubasa_core::{
     TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
 };
 
-pub const DAEMON_VERSION: &str = "3.5.0-rust";
+pub const DAEMON_VERSION: &str = "3.5.1-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 

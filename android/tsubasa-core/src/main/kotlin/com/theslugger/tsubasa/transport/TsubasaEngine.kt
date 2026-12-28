@@ -63,17 +63,19 @@ class TsubasaEngine(
     private val sites: Sites = Sites.default
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.5.0-kotlin"
+        const val ENGINE_VERSION = "3.5.1-kotlin"
         private const val IDLE_QUIET_SECONDS = 5.5
         private const val STREAM_IDLE_SECONDS = 120.0
         private const val STREAM_IDLE_WAITS_SECONDS = 24.0 * 3600.0 // 24h under CapWaits (bit 18)
         private const val STREAM_KEEPALIVE_SECONDS = 20.0
         private const val LOOK_HOP_DEFAULT_SECONDS = 900.0 // 15m default under look (`relay.go:3682`)
         private const val PACKETS_OPEN_NANOS = 120_000_000_000L // 2m (`rest.go:93`)
-        // P2 Android memory hardening (#342): tighter per-session windows so low-RAM Android devices never OOM under 35% loss
-        internal const val ANDROID_STREAM_WINDOW: Long = 4L shl 20   // 4 MiB
-        internal const val ANDROID_CONN_WINDOW: Long = 16L shl 20    // 16 MiB
-        internal const val ANDROID_SEND_BUFFER: Int = 4 shl 20       // 4 MiB
+        // Desktop-parity Android StreamConn flow-control bounds:
+        // 8 MiB streamWindow matches PROTOCOL_INITIAL_STREAM_WINDOW so streamTop scales to connWindow/2 (16 MiB),
+        // unlocking >600 Mbps single-stream & >1 Gbps multi-stream BDP @ 200ms RTT.
+        internal const val ANDROID_STREAM_WINDOW: Long = 8L shl 20   // 8 MiB (streamTop = 16 MiB)
+        internal const val ANDROID_CONN_WINDOW: Long = 32L shl 20    // 32 MiB
+        internal const val ANDROID_SEND_BUFFER: Int = 8 shl 20       // 8 MiB
 
         internal fun findUnsupportedVersion(t: Throwable?): TsubasaCryptoException.UnsupportedVersion? {
             var cur = t
@@ -1357,9 +1359,12 @@ class TsubasaEngine(
         val now = System.nanoTime()
         var sawProgress = false
         var sawData = false
+        var singleStreamPath = -1
+        var singleStreamToken = 0L
+        var singleStreamData: ByteArray? = null
         var streamPackets: ArrayList<Triple<Long, Int, ByteArray>>? = null
         var datagramPackets: ArrayList<StreamWireCodec.DecodedDatagramPacket>? = null
-        val toDeliver = ArrayList<ByteArray>()
+        var toDeliver: ArrayList<ByteArray>? = null
 
         for (ev in events) {
             when (ev) {
@@ -1380,15 +1385,31 @@ class TsubasaEngine(
                             list.addAll(rb.release(now))
                             list
                         }
-                        toDeliver.addAll(ready)
+                        if (ready.isNotEmpty()) {
+                            val out = toDeliver ?: ArrayList<ByteArray>(ready.size).also { toDeliver = it }
+                            out.addAll(ready)
+                        }
                     } else {
-                        toDeliver.add(ev.payload)
+                        val out = toDeliver ?: ArrayList<ByteArray>(2).also { toDeliver = it }
+                        out.add(ev.payload)
                     }
                 }
                 is LinkEvent.Stream -> {
                     sawProgress = true
-                    val list = streamPackets ?: ArrayList<Triple<Long, Int, ByteArray>>(1).also { streamPackets = it }
-                    list.add(Triple(ev.token, ev.path, ev.data))
+                    if (singleStreamData == null && streamPackets == null) {
+                        singleStreamToken = ev.token
+                        singleStreamPath = ev.path
+                        singleStreamData = ev.data
+                    } else {
+                        val list = streamPackets ?: ArrayList<Triple<Long, Int, ByteArray>>(4).also {
+                            streamPackets = it
+                            singleStreamData?.let { first ->
+                                it.add(Triple(singleStreamToken, singleStreamPath, first))
+                                singleStreamData = null
+                            }
+                        }
+                        list.add(Triple(ev.token, ev.path, ev.data))
+                    }
                 }
                 is LinkEvent.FecCfg -> {
                     lk.setRedundancy(ev.redundancy)
@@ -1476,7 +1497,8 @@ class TsubasaEngine(
         // stream control frame (e.g. ACK_FREQ after 10s minRTT window rollover) marks an owed
         // FieldReport/FieldSeen, flush it directly on the RX thread instead of re-arming the 40 Hz
         // fast timer just to emit a standalone TypeNone 25ms later.
-        val hasOpenStreams = if (streamPackets != null) {
+        val hasStreamEvents = singleStreamData != null || streamPackets != null
+        val hasOpenStreams = if (hasStreamEvents) {
             val sc = stateLock.withLock { streamConn }
             sc != null && sc.openStreamCount > 0
         } else false
@@ -1486,14 +1508,24 @@ class TsubasaEngine(
 
         val stillDue = !isStream && lk.isDue
         var targetConn: StreamConn? = null
+        var matchedSinglePath = -1
+        var matchedSingleData: ByteArray? = null
         var matchedStreamPackets: ArrayList<Pair<Int, ByteArray>>? = null
         var matchedDatagrams: ArrayList<Pair<Long, ByteArray>>? = null
         val wakeWire: UDPMultiPath? = stateLock.withLock {
             lastRXNanos = now
             val sp = streamPackets
+            val sSingle = singleStreamData
             val dp = datagramPackets
             val sc = streamConn
-            if (sp != null && sc != null) {
+            if (sSingle != null && sc != null) {
+                if (singleStreamToken == streamToken) {
+                    targetConn = sc
+                    matchedSinglePath = singleStreamPath
+                    matchedSingleData = sSingle
+                    bytesDown += sSingle.size.toLong()
+                }
+            } else if (sp != null && sc != null) {
                 val tok = streamToken
                 var validBytes = 0L
                 for (i in sp.indices) {
@@ -1530,11 +1562,12 @@ class TsubasaEngine(
                 txUnansweredSinceNanos = null
                 allDeadSinceNanos = null
             }
-            val activeStreamRx = matchedStreamPackets != null && (hasOpenStreams || fastFuture != null)
+            val matchedAnyStream = matchedSingleData != null || matchedStreamPackets != null
+            val activeStreamRx = matchedAnyStream && (hasOpenStreams || fastFuture != null)
             if (sawData || activeStreamRx) {
                 consecutiveDeadUDPs = 0
                 lastDataActivityNanos = now
-                lastDataActivityReason = "rx-stream=${streamPackets?.size ?: 0}-data=${toDeliver.size}"
+                lastDataActivityReason = "rx-stream=${if (sSingle != null) 1 else (sp?.size ?: 0)}-data=${toDeliver?.size ?: 0}"
                 wakeFastTimerLocked(resumePortHop = true)
             } else if (stillDue) {
                 wakeFastTimerLocked(resumePortHop = false)
@@ -1545,9 +1578,14 @@ class TsubasaEngine(
         }
         wakeWire?.setIdle(false)
         val tc = targetConn
-        val mp = matchedStreamPackets
-        if (tc != null && mp != null && mp.isNotEmpty()) {
-            tc.receiveBatchOn(mp)
+        val ms = matchedSingleData
+        if (tc != null && ms != null) {
+            tc.receiveOn(matchedSinglePath, ms)
+        } else {
+            val mp = matchedStreamPackets
+            if (tc != null && mp != null && mp.isNotEmpty()) {
+                tc.receiveBatchOn(mp)
+            }
         }
         val md = matchedDatagrams
         if (tc != null && md != null && md.isNotEmpty()) {
@@ -1558,7 +1596,8 @@ class TsubasaEngine(
         if (isStream && tr is ActiveTransport.Stream) {
             tr.stream.heard(events)
         }
-        if (toDeliver.isNotEmpty()) deliverDown(toDeliver)
+        val td = toDeliver
+        if (td != null && td.isNotEmpty()) deliverDown(td)
     }
 
     private fun deliverDown(packets: List<ByteArray>) {

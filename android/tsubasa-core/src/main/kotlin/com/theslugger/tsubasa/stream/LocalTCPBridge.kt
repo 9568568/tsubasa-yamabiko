@@ -43,12 +43,13 @@ class LocalTCPBridge(
         private const val FLAG_ACK = 0x10
 
         private const val OUR_WSCALE = 7 // 128x scale -> up to ~8 MiB window in 16-bit field
-        private const val MAX_CONNECTIONS = 512
-        private const val LOCAL_RECV_WINDOW = 512 * 1024
-        private const val MAX_LOCAL_IN_FLIGHT = 512 * 1024
-        private const val MAX_DELIVER_BATCH = 32
-        private const val MAX_SEGS_PER_FLOW_PER_TURN = 16
-        private const val MAX_SEGS_PER_BRIDGE_TURN = 32
+        private const val MAX_CONNECTIONS = 1024
+        private const val LOCAL_RECV_WINDOW = 2 * 1024 * 1024
+        private const val MAX_LOCAL_IN_FLIGHT = 2 * 1024 * 1024
+        private const val MAX_DELIVER_BATCH = 64
+        private const val MAX_SEGS_PER_FLOW_PER_TURN = 64
+        private const val MAX_SEGS_PER_BRIDGE_TURN = 128
+        private const val MAX_INBOUND_QUEUE_PKTS = 4096
         private const val MAX_RETX_PER_BURST = 8
         private const val MIN_SEG_RETX_GAP_SEC = 0.004
         private const val MAX_OUT_OF_ORDER_SEGS = 32
@@ -329,6 +330,12 @@ class LocalTCPBridge(
     private val pendingEventKeys = LinkedHashSet<FlowKey>()
     private var pendingEventsScheduled = false
 
+    // Coalesces rapid single-packet outbound bursts from Android's TUN reader thread into
+    // batched `bridgeExec` turns instead of submitting one Runnable + SingletonList per packet.
+    private val pendingInboundLock = ReentrantLock()
+    private var pendingInbound = ArrayList<ByteArray>(64)
+    private var pendingInboundScheduled = false
+
     // Owned strictly by `bridgeExec`
     private val conns = HashMap<FlowKey, TCPConn>()
     private var timerFuture: ScheduledFuture<*>? = null
@@ -344,6 +351,10 @@ class LocalTCPBridge(
         pendingEventsLock.withLock {
             pendingEventKeys.clear()
             pendingEventsScheduled = false
+        }
+        pendingInboundLock.withLock {
+            pendingInbound.clear()
+            pendingInboundScheduled = false
         }
         try {
             val f = bridgeExec.submit {
@@ -364,8 +375,8 @@ class LocalTCPBridge(
 
     /**
      * Zero-list-allocation fast path for single-packet TUN readers (e.g., Android `YamabikoVpnService`).
-     * Returns `true` if the packet was captured by the TCP bridge, `false` if it should pass through
-     * to the classic FEC datagram tunnel.
+     * Coalesces rapid outbound TCP packets (ACKs / upload segments) into batched `bridgeExec` turns
+     * instead of allocating a Runnable + List per packet.
      */
     fun interceptOutboundSingle(pkt: ByteArray, allowNewStreams: Boolean): Boolean {
         if (stopped) return false
@@ -383,12 +394,74 @@ class LocalTCPBridge(
             }
         }
         if (!capture) return false
-        try {
-            bridgeExec.execute { safeProcessInbound(listOf(pkt)) }
-        } catch (_: RejectedExecutionException) {
-            return false
-        }
+        enqueueInboundSingle(pkt)
         return true
+    }
+
+    private fun enqueueInboundSingle(pkt: ByteArray) {
+        val shouldDispatch = pendingInboundLock.withLock {
+            if (stopped) return@withLock false
+            if (pendingInbound.size < MAX_INBOUND_QUEUE_PKTS) {
+                pendingInbound.add(pkt)
+            }
+            if (pendingInboundScheduled) {
+                false
+            } else {
+                pendingInboundScheduled = true
+                true
+            }
+        }
+        if (shouldDispatch) {
+            try {
+                bridgeExec.execute { drainInboundFromOS() }
+            } catch (_: RejectedExecutionException) {
+                pendingInboundLock.withLock {
+                    pendingInboundScheduled = false
+                }
+            }
+        }
+    }
+
+    private fun enqueueInboundBatch(batch: List<ByteArray>) {
+        if (batch.isEmpty()) return
+        val shouldDispatch = pendingInboundLock.withLock {
+            if (stopped) return@withLock false
+            val room = MAX_INBOUND_QUEUE_PKTS - pendingInbound.size
+            if (room > 0) {
+                val n = minOf(room, batch.size)
+                for (i in 0 until n) pendingInbound.add(batch[i])
+            }
+            if (pendingInboundScheduled) {
+                false
+            } else {
+                pendingInboundScheduled = true
+                true
+            }
+        }
+        if (shouldDispatch) {
+            try {
+                bridgeExec.execute { drainInboundFromOS() }
+            } catch (_: RejectedExecutionException) {
+                pendingInboundLock.withLock {
+                    pendingInboundScheduled = false
+                }
+            }
+        }
+    }
+
+    private fun drainInboundFromOS() {
+        while (!stopped) {
+            val batch = pendingInboundLock.withLock {
+                if (pendingInbound.isEmpty()) {
+                    pendingInboundScheduled = false
+                    return
+                }
+                val taken = pendingInbound
+                pendingInbound = ArrayList(64)
+                taken
+            }
+            safeProcessInbound(batch)
+        }
     }
 
     /**
@@ -431,9 +504,7 @@ class LocalTCPBridge(
 
         val batch = captured
         if (batch != null && batch.isNotEmpty()) {
-            try {
-                bridgeExec.execute { safeProcessInbound(batch) }
-            } catch (_: RejectedExecutionException) {}
+            enqueueInboundBatch(batch)
         }
         return passthrough
     }

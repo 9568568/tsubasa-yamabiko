@@ -67,12 +67,14 @@ public struct StreamConfig: Sendable {
     public static let protocolInitialStreamWindow: UInt64 = 8 << 20
     public static let protocolInitialConnWindow: UInt64 = 32 << 20
 
-    /// Platform default receive bounds: tightened on iOS to stay well under the 50 MiB
-    /// `NEPacketTunnelProvider` Jetsam ceiling (6 MiB connWindow still sustains >200 Mbps @ 230ms RTT).
-    public static let iosDefaultConnWindow: UInt64 = 6 << 20
-    public static let iosDefaultStreamWindow: UInt64 = 4 << 20
-    public static let iosDefaultMaxRecvSpan: Int = 32768
-    public static let iosDefaultMaxRecvSets: Int = 512
+    /// Platform default receive & send bounds: tuned on iOS to sustain gigabit-class BDP speedtests
+    /// (16 MiB connWindow / 8 MiB streamWindow / 4 MiB sendBuffer -> >600 Mbps DL & >160 Mbps UL @ 200ms RTT)
+    /// while `iosRecvCapLimit` (22 MiB) keeps worst-case extension RSS well below Apple's 50 MiB Jetsam ceiling.
+    public static let iosDefaultConnWindow: UInt64 = 16 << 20
+    public static let iosDefaultStreamWindow: UInt64 = 8 << 20
+    public static let iosDefaultSendBuffer: Int = 4 << 20
+    public static let iosDefaultMaxRecvSpan: Int = 65536
+    public static let iosDefaultMaxRecvSets: Int = 1024
     public static let macDefaultMaxRecvSpan: Int = 1 << 18
     public static let macDefaultMaxRecvSets: Int = 1 << 12
     /// Byte-bounded datagram receive queue ceilings (`CapDatagramPacket`, v313.05).
@@ -189,15 +191,15 @@ public struct StreamConfig: Sendable {
         self.maxDatagramPacket = maxDatagramPacket
         self.maxPacket = maxPacket
         self.resume = resume
-        // Keep iOS safely under the 50 MiB NEPacketTunnelProvider Jetsam ceiling:
-        // 6 MiB connWindow / 4 MiB streamWindow / 32768 maxRecvSpan / 512 maxRecvSets / 1 MiB sendBuffer / 512 KiB dgram rx.
-        // On macOS v313.05: 32 MiB connWindow / 16 MiB streamWindow / 262144 maxRecvSpan / 4096 maxRecvSets / 4 MiB dgram rx.
+        // Keep iOS safely under the 50 MiB NEPacketTunnelProvider Jetsam ceiling while unlocking high-BDP speedtests:
+        // 16 MiB connWindow / 8 MiB streamWindow / 65536 maxRecvSpan / 1024 maxRecvSets / 4 MiB sendBuffer / 512 KiB dgram rx.
+        // On macOS v313.05: 32 MiB connWindow / 16 MiB streamWindow / 262144 maxRecvSpan / 4096 maxRecvSets / 8 MiB sendBuffer / 4 MiB dgram rx.
         #if os(iOS)
         self.connWindow = connWindow ?? Self.iosDefaultConnWindow
         self.streamWindow = streamWindow ?? Self.iosDefaultStreamWindow
         self.maxRecvSpan = maxRecvSpan ?? Self.iosDefaultMaxRecvSpan
         self.maxRecvSets = maxRecvSets ?? Self.iosDefaultMaxRecvSets
-        self.sendBuffer = sendBuffer ?? (1 << 20)
+        self.sendBuffer = sendBuffer ?? Self.iosDefaultSendBuffer
         self.keepaliveSeconds = keepaliveSeconds ?? 25.0
         self.maxStreams = max(1, maxStreams ?? 1024)
         self.maxDatagramsInBytes = maxDatagramsInBytes ?? Self.iosMaxDatagramsInBytes
@@ -1824,7 +1826,7 @@ public final class StreamConn: @unchecked Sendable {
 
     // MARK: - Inbound Packet, Report & Stripe Rebuild Handling
 
-    public static let iosRecvCapLimit: Int = 14 << 20
+    public static let iosRecvCapLimit: Int = 22 << 20
 
     public static func computeRecvCap(connWindow: UInt64, isIOS: Bool) -> Int {
         let raw = Int(clamping: (connWindow &* 2) &+ UInt64(4 << 20))

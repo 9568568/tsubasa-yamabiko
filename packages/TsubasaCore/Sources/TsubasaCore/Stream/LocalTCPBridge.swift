@@ -25,15 +25,15 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private static let ourWScale: UInt8 = 7 // 128x scale -> up to ~8 MiB window in 16-bit field
     #if os(iOS)
     private static let maxConnections = 512
-    private static let localRecvWindow = 512 * 1024
-    private static let maxLocalInFlight = 512 * 1024
-    #else
-    private static let maxConnections = 1024
     private static let localRecvWindow = 1024 * 1024
     private static let maxLocalInFlight = 1024 * 1024
+    #else
+    private static let maxConnections = 1024
+    private static let localRecvWindow = 2048 * 1024
+    private static let maxLocalInFlight = 2048 * 1024
     #endif
     private static let maxDeliverBatch = 32
-    private static let maxSegsPerFlowPerTurn = 16
+    private static let maxSegsPerFlowPerTurn = 32
     private static let maxSegsPerBridgeTurn = 32
     private static let maxRetxPerBurst = 8
     private static let minSegRetxGapSec: Double = 0.004

@@ -99,6 +99,10 @@ final class VPNManager {
 
         loadConfigWithMigration()
         loadCachedRules()
+        SplitRules.shared.setCustomDomains(
+            direct: config.customDirectDomains,
+            proxy: config.customProxyDomains
+        )
         let fallbackMesh = MeshManager(rootURL: dir.appendingPathComponent("YamabikoMesh", isDirectory: true), runsName: "yamabiko-ios 313.33")
         fallbackMesh.loadAndStart()
         self.localMeshManager = fallbackMesh
@@ -210,7 +214,9 @@ final class VPNManager {
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: config.routingPolicy,
             strictPrivacyDNS: config.strictPrivacyDNS,
-            allowHTTP3: config.allowHTTP3
+            allowHTTP3: config.allowHTTP3,
+            customDirectDomains: config.customDirectDomains,
+            customProxyDomains: config.customProxyDomains
         )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
@@ -296,6 +302,32 @@ final class VPNManager {
         showToast(allow ? "已允许 HTTP/3 (QUIC)" : "已关闭 HTTP/3（改走 BBR Streams 加速）")
 
         if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    func setStrictPrivacyDNS(_ enabled: Bool) async {
+        guard config.strictPrivacyDNS != enabled else { return }
+        config.strictPrivacyDNS = enabled
+        saveConfig()
+        showToast(enabled ? "已开启严格隐私 DNS（未知域名直走隧道解析）" : "已关闭严格隐私 DNS（启用智能竞速分流）")
+
+        if isConnectedOrConnecting, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    func setCustomDomains(direct: [String], proxy: [String]) async {
+        let normDirect = SplitRules.parseDomainRuleList(direct.joined(separator: "\n"))
+        let normProxy = SplitRules.parseDomainRuleList(proxy.joined(separator: "\n"))
+        guard config.customDirectDomains != normDirect || config.customProxyDomains != normProxy else { return }
+        config.customDirectDomains = normDirect
+        config.customProxyDomains = normProxy
+        SplitRules.shared.setCustomDomains(direct: normDirect, proxy: normProxy)
+        saveConfig()
+        showToast("已保存自定义分流规则（直连 \(normDirect.count) / 代理 \(normProxy.count)）")
+
+        if isConnectedOrConnecting, config.routingPolicy == .rule, let node = activeNode {
             await connect(node: node)
         }
     }

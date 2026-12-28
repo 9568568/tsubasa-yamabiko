@@ -173,6 +173,10 @@ final class DaemonController: @unchecked Sendable {
             let strictPrivacyDNS = req.tunnel.strictPrivacyDNS
             let allowHTTP3 = req.tunnel.allowHTTP3
             let wantGlobal = req.mode.lowercased() == "tun"
+            SplitRules.shared.setCustomDomains(
+                direct: req.tunnel.customDirectDomains,
+                proxy: req.tunnel.customProxyDomains
+            )
 
             stateLock.withLock { $0.activeAllowHTTP3 = allowHTTP3 }
 

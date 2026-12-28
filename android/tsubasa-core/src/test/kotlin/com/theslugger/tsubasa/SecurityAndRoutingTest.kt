@@ -46,14 +46,38 @@ class SecurityAndRoutingTest {
     }
 
     @Test
-    fun matchesProxyDomainCanonical61SuffixesAndBoundaries() {
-        assertEquals(61, SplitRules.proxyDomainSuffixes.size)
+    fun matchesProxyDomainCanonicalSuffixesAndBoundaries() {
+        assertEquals(SplitRuleData.proxyDomainSuffixes.size, SplitRules.proxyDomainSuffixes.size)
+        assertTrue(SplitRules.proxyDomainSuffixes.size >= 200)
         val directSet = SplitRuleData.directDomainSuffixes.map { it.lowercase() }.toSet()
         for (d in SplitRules.proxyDomainSuffixes) {
             assertFalse(directSet.contains(d.lowercase()), "Proxy domain $d must not overlap directDomainSuffixes")
             assertTrue(SplitRules.matchesProxyDomain(d), "Exact proxy domain should match: $d")
             assertTrue(SplitRules.matchesProxyDomain("sub.$d"), "Subdomain should match: sub.$d")
             assertTrue(SplitRules.matchesProxyDomain("API.${d.uppercase()}."), "Case/trailing dot should match: $d")
+        }
+
+        // Speedtest & newly expanded direct/proxy domains
+        assertTrue(SplitRules.matchesProxyDomain("www.speedtest.net"))
+        assertTrue(SplitRules.matchesProxyDomain("speed.cloudflare.com"))
+        assertTrue(SplitRules.isDirectDomain("chat.deepseek.com"))
+        assertTrue(SplitRules.isDirectDomain("www.doubao.com"))
+
+        // Route-budget helper for Android API 33+ (100% CN) and API <33 (<= /20)
+        val fullCn = SplitRules.bypassCIDRs(maxPrefixLen = 32, maxRoutes = 5500)
+        assertTrue(fullCn.size >= 4000 && fullCn.size <= 5500)
+        val legacyCn = SplitRules.bypassCIDRs(maxPrefixLen = 20, maxRoutes = 2200)
+        assertTrue(legacyCn.size in 1500..2200)
+
+        // Custom domain override precedence: custom proxy > custom direct > built-in
+        try {
+            SplitRules.setCustomDomains(direct = listOf("github.com"), proxy = listOf("example.cn"))
+            assertTrue(SplitRules.isDirectDomain("api.github.com"))
+            assertFalse(SplitRules.matchesProxyDomain("api.github.com"))
+            assertTrue(SplitRules.matchesProxyDomain("sub.example.cn"))
+            assertFalse(SplitRules.isDirectDomain("sub.example.cn"))
+        } finally {
+            SplitRules.setCustomDomains(emptyList(), emptyList())
         }
 
         // Label-boundary safety: suffixes must not match arbitrary string endings

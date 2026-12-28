@@ -58,6 +58,10 @@ class NodeStore(context: Context) {
 
     init {
         loadCachedRulePack()
+        SplitRules.setCustomDomains(
+            _config.value.customDirectDomains,
+            _config.value.customProxyDomains
+        )
     }
 
     private fun loadCachedRulePack() {
@@ -187,6 +191,22 @@ class NodeStore(context: Context) {
 
     fun setAllowHTTP3(enabled: Boolean) {
         update { cfg -> cfg.copy(allowHTTP3 = enabled) }
+    }
+
+    fun setStrictPrivacyDNS(enabled: Boolean) {
+        update { cfg -> cfg.copy(strictPrivacyDNS = enabled) }
+    }
+
+    fun setCustomDomains(direct: List<String>, proxy: List<String>) {
+        val normDirect = SplitRules.parseDomainRuleList(direct.joinToString("\n"))
+        val normProxy = SplitRules.parseDomainRuleList(proxy.joinToString("\n"))
+        SplitRules.setCustomDomains(normDirect, normProxy)
+        update { cfg ->
+            cfg.copy(
+                customDirectDomains = normDirect,
+                customProxyDomains = normProxy
+            )
+        }
     }
 
     fun setAppBypassed(pkg: String, bypassed: Boolean) {

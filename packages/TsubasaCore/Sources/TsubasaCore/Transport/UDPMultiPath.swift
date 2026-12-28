@@ -194,7 +194,7 @@ final class UDPSocketSlot: @unchecked Sendable {
         }
 
         #if os(iOS)
-        let bufLadder = [2 << 20, 1 << 20, 512 << 10]
+        let bufLadder = [4 << 20, 2 << 20, 1 << 20, 512 << 10]
         #else
         let bufLadder = [4 << 20, 2 << 20, 1 << 20, 512 << 10]
         #endif

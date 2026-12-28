@@ -114,16 +114,96 @@ DIRECT_DOMAIN_SUFFIXES = sorted(set([
     "cmbchina.com", "ccb.com", "abchina.com", "boc.cn", "bankcomm.com",
     "pingan.com", "unionpay.com", "95516.com", "cib.com.cn", "citicbank.com",
     "eastmoney.com", "10jqka.com.cn", "futunn.com", "xueqiu.com",
-    # Office / Dev / AI / Utilities
+    "psbc.com", "cebbank.com", "boc.com",
+    # Office / Dev / AI / Utilities / Education / Games
     "wps.com", "wps.cn", "kdocs.cn", "ksyun.com", "ks-cdn.com", "kingsoft.com",
     "csdn.net", "csdnimg.cn", "juejin.cn", "gitee.com", "cnblogs.com",
     "oschina.net", "segmentfault.com", "jianshu.com", "yuque.com",
-    "deepseek.com", "moonshot.cn", "zhipuai.cn", "bigmodel.cn", "baichuan-ai.com",
+    "deepseek.com", "doubao.com", "kimi.com", "moonshot.cn", "tongyi.com",
+    "qwen.ai", "zhipuai.cn", "bigmodel.cn", "baichuan-ai.com",
+    "minimax.chat", "hailuoai.com", "iflytek.com", "sensetime.com",
+    "volcengineapi.com", "myhuaweicloud.com", "jdcloud-api.com", "qcloudimg.com",
+    "feishu.net", "shimo.im", "mubu.com", "flomoapp.com", "lanhuapp.com",
+    "mastergo.com", "processon.com", "nowcoder.com", "chaoxing.com",
+    "zhihuishu.com", "icourse163.org", "kurogame.com", "papegames.com",
+    "seasungames.com", "netease.im", "163yun.com", "hdslb.net",
+    "myapp.com", "umeng.com", "umengcloud.com", "getui.com", "tanx.com",
+    "tbcache.com", "alicdn.net", "kugou.net", "pinduoduo.net", "tuyacn.com",
+    "10010.com",
     "360.cn", "360.com", "qhimg.com", "so.com", "sogou.com", "sogo.com",
     "qiniu.com", "qiniucdn.com", "qbox.me", "upyun.com", "upaiyun.com",
     "chinacache.net", "wangsu.com", "wscdns.com", "kunlunsl.com",
     "alidns.com", "dnspod.cn", "doh.pub",
 ]))
+
+# Canonical overseas/proxy domain suffixes shared across Swift (iOS/macOS), Kotlin (Android), and Rust (Windows).
+# Matching domains skip domestic plaintext DNS probing and route straight through the encrypted tunnel.
+PROXY_DOMAIN_SUFFIXES = sorted(set([
+    # Speedtest & Network Diagnostics (critical so Rule Mode speedtests never hit domestic DNS/IPs)
+    "speedtest.net", "ooklaserver.net", "fast.com", "speed.cloudflare.com",
+    "cloudflare.com", "cloudflare.net", "cloudflare-dns.com", "cf-ipfs.com",
+    "workers.dev", "pages.dev", "r2.dev", "trycloudflare.com",
+    # AI & Coding Assistants
+    "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+    "anthropic.com", "claude.ai", "claudeusercontent.com",
+    "gemini.google.com", "aistudio.google.com", "notebooklm.google.com", "deepmind.google",
+    "x.ai", "grok.com", "perplexity.ai", "poe.com", "character.ai",
+    "mistral.ai", "cohere.com", "huggingface.co", "hf.co", "replicate.com",
+    "cursor.com", "cursor.sh", "windsurf.com", "codeium.com",
+    # Google & YouTube Ecosystem
+    "google.com", "google.co.jp", "google.com.hk", "google.com.tw", "goo.gl",
+    "googleapis.com", "googleusercontent.com", "gstatic.com", "ggpht.com",
+    "gvt1.com", "gvt2.com", "gmail.com", "android.com", "chromium.org",
+    "withgoogle.com", "firebaseio.com", "youtube.com", "youtu.be",
+    "googlevideo.com", "ytimg.com", "yt3.ggpht.com",
+    # Developer Platforms, Cloud & Registries
+    "github.com", "githubusercontent.com", "githubassets.com", "github.io",
+    "gitlab.com", "bitbucket.org", "stackoverflow.com", "stackexchange.com",
+    "docker.com", "docker.io", "ghcr.io", "gcr.io", "k8s.io", "quay.io",
+    "npmjs.org", "npmjs.com", "yarnpkg.com", "pypi.org", "pythonhosted.org",
+    "crates.io", "rust-lang.org", "golang.org", "go.dev", "pkg.go.dev",
+    "brew.sh", "cocoapods.org", "mvnrepository.com",
+    "aws.amazon.com", "vercel.com", "vercel.app", "supabase.co", "supabase.com",
+    "netlify.com", "netlify.app", "fly.io", "render.com", "railway.app",
+    "herokuapp.com", "digitalocean.com", "linode.com", "vultr.com", "hetzner.com",
+    "figma.com", "notion.so", "notion.com", "linear.app", "obsidian.md",
+    "raycast.com", "sentry.io", "datadoghq.com", "arxiv.org",
+    # Social, Messaging & Tech Communities
+    "x.com", "twitter.com", "twimg.com", "t.co",
+    "t.me", "telegram.org", "telegram.me", "tdesktop.com", "telesco.pe", "telegra.ph",
+    "discord.com", "discordapp.com", "discordapp.net", "discord.gg",
+    "whatsapp.com", "whatsapp.net", "signal.org", "line.me", "slack.com",
+    "facebook.com", "fb.com", "fbcdn.net", "messenger.com", "meta.com",
+    "instagram.com", "cdninstagram.com", "threads.net",
+    "tiktok.com", "tiktokv.com", "tiktokcdn.com", "snapchat.com",
+    "reddit.com", "redd.it", "redditmedia.com", "redditstatic.com",
+    "pinterest.com", "pinimg.com", "tumblr.com", "quora.com", "medium.com",
+    "substack.com", "mastodon.social", "bsky.app", "bsky.social",
+    "v2ex.com", "nodeseek.com", "linux.do", "hostloc.com",
+    "lowendtalk.com", "lowendspirit.com", "news.ycombinator.com",
+    # Streaming, Music, Creative & News
+    "netflix.com", "nflxvideo.net", "nflxso.net", "nflximg.net", "nflxext.com",
+    "disneyplus.com", "bamgrid.com", "dssott.com", "hbomax.com", "max.com",
+    "hulu.com", "primevideo.com", "twitch.tv", "twitchcdn.net", "jtvnw.net",
+    "spotify.com", "spotifycdn.com", "scdn.co", "soundcloud.com", "sndcdn.com",
+    "vimeo.com", "vimeocdn.com", "nicovideo.jp", "pixiv.net", "pximg.net",
+    "patreon.com", "fanbox.cc", "dlsite.com", "dmm.co.jp",
+    "bahamut.com.tw", "gamer.com.tw",
+    "bbc.com", "bbc.co.uk", "nytimes.com", "wsj.com", "ft.com",
+    "bloomberg.com", "reuters.com", "economist.com",
+    "wikipedia.org", "wikimedia.org", "duckduckgo.com", "archive.org",
+    # Gaming, Storage & Privacy Tools
+    "steamcommunity.com", "steampowered.com", "steamstatic.com",
+    "epicgames.com", "riotgames.com", "roblox.com",
+    "dropbox.com", "mega.nz", "proton.me", "proton.com", "protonmail.com",
+    "tuta.com", "1password.com", "bitwarden.com", "apkmirror.com", "f-droid.org",
+]))
+
+# Guardrail: guarantee zero overlap and zero `.cn` shadowing between direct & proxy domain tables.
+_direct_set = set(DIRECT_DOMAIN_SUFFIXES)
+for _pd in PROXY_DOMAIN_SUFFIXES:
+    assert _pd not in _direct_set, f"Overlap between DIRECT and PROXY domains: {_pd}"
+    assert not (_pd == "cn" or _pd.endswith(".cn")), f"Proxy domain must not shadow .cn direct TLD: {_pd}"
 
 
 def is_disallowed_network(net: ipaddress.IPv4Network) -> bool:
@@ -200,6 +280,7 @@ def write_swift(out_path: pathlib.Path, nets: list[ipaddress.IPv4Network], b64: 
     total_ips = sum(n.num_addresses for n in nets)
     b64_lines = "\n".join(f'        "{line}",' for line in chunk_lines(b64, 100))
     dom_lines = "\n".join(f'        "{d}",' for d in DIRECT_DOMAIN_SUFFIXES)
+    proxy_lines = "\n".join(f'        "{d}",' for d in PROXY_DOMAIN_SUFFIXES)
     content = f'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Auto-generated by scripts/update-rules.py on {date_str}
 // Data source: gaoyifan/china-operator-ip (MIT License) — ip-lists/china.txt
@@ -222,6 +303,11 @@ public enum SplitRuleData {{
     public static let directDomainSuffixes: [String] = [
 {dom_lines}
     ]
+
+    /// Canonical overseas/proxy domain suffixes (matched by exact domain or ".suffix").
+    public static let proxyDomainSuffixes: [String] = [
+{proxy_lines}
+    ]
 }}
 '''
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,6 +320,7 @@ def write_kotlin(out_path: pathlib.Path, nets: list[ipaddress.IPv4Network], b64:
     chunks = chunk_lines(b64, 100)
     b64_array = ",\n".join(f'        "{line}"' for line in chunks)
     dom_lines = ",\n".join(f'        "{d}"' for d in DIRECT_DOMAIN_SUFFIXES)
+    proxy_lines = ",\n".join(f'        "{d}"' for d in PROXY_DOMAIN_SUFFIXES)
     content = f'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Auto-generated by scripts/update-rules.py on {date_str}
 // Data source: gaoyifan/china-operator-ip (MIT License) — ip-lists/china.txt
@@ -256,6 +343,11 @@ object SplitRuleData {{
     val directDomainSuffixes: Array<String> = arrayOf(
 {dom_lines}
     )
+
+    /** Canonical overseas/proxy domain suffixes (matched by exact domain or ".suffix"). */
+    val proxyDomainSuffixes: Array<String> = arrayOf(
+{proxy_lines}
+    )
 }}
 '''
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,6 +359,7 @@ def write_rust(out_path: pathlib.Path, nets: list[ipaddress.IPv4Network], b64: s
     chunks = chunk_lines(b64, 100)
     b64_concat = "\n".join(f'    "{line}",' for line in chunks)
     dom_lines = "\n".join(f'    "{d}",' for d in DIRECT_DOMAIN_SUFFIXES)
+    proxy_lines = "\n".join(f'    "{d}",' for d in PROXY_DOMAIN_SUFFIXES)
     content = f'''// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Auto-generated by scripts/update-rules.py on {date_str}
 // Data source: gaoyifan/china-operator-ip (MIT License) — ip-lists/china.txt
@@ -285,6 +378,11 @@ pub const PACKED_CIDRS_BASE64: &str = concat!(
 /// Fast-path direct domain suffixes (matched by exact domain or ".suffix").
 pub const DIRECT_DOMAIN_SUFFIXES: &[&str] = &[
 {dom_lines}
+];
+
+/// Canonical overseas/proxy domain suffixes (matched by exact domain or ".suffix").
+pub const PROXY_DOMAIN_SUFFIXES: &[&str] = &[
+{proxy_lines}
 ];
 '''
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -306,8 +404,11 @@ def main() -> int:
     write_rust(rust_out, nets, b64, date_str)
 
     total_ips = sum(n.num_addresses for n in nets)
-    print(f"Generated rules ({date_str}): {len(nets)} collapsed CIDRs, {total_ips:,} total IPs, {len(DIRECT_DOMAIN_SUFFIXES)} direct domains, b64={len(b64)} bytes")
-    for max_p, label in ((17, "Android 8-12"), (18, "iOS"), (19, "Android 13+")):
+    print(
+        f"Generated rules ({date_str}): {len(nets)} collapsed CIDRs, {total_ips:,} total IPs, "
+        f"{len(DIRECT_DOMAIN_SUFFIXES)} direct domains, {len(PROXY_DOMAIN_SUFFIXES)} proxy domains, b64={len(b64)} bytes"
+    )
+    for max_p, label in ((20, "Android 8-12"), (22, "iOS"), (32, "Android 13+ / Desktop")):
         sub = [n for n in nets if n.prefixlen <= max_p]
         sub_ips = sum(n.num_addresses for n in sub)
         pct = (sub_ips / total_ips * 100.0) if total_ips else 0.0

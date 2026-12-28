@@ -82,17 +82,58 @@ object CommonBypassApps {
         "air.tv.douyu.android",             // 斗鱼
         "com.dragon.read",                  // 番茄免费小说
         "com.tencent.weread",               // 微信读书
-        // 工具、网盘、政务与办公
+        // 工具、AI、网盘、政务与办公
+        "com.deepseek.chat",                // DeepSeek
+        "com.larus.nova",                   // 豆包
+        "com.moonshot.kimichat",            // Kimi
+        "com.tencent.hunyuan.app.chat",     // 腾讯元宝
+        "com.aliyun.tongyi",                // 通义
+        "com.zhipuai.qingyan",              // 智谱清言
+        "com.iflytek.spark",                // 讯飞星火
         "com.baidu.searchbox",              // 百度
         "com.baidu.netdisk",                // 百度网盘
         "com.alicloud.databox",             // 阿里云盘
+        "com.ylmf.androidclient",           // 115网盘
+        "com.xunlei.downloadprovider",      // 迅雷
         "com.quark.browser",                // 夸克
+        "com.UCMobile",                     // UC浏览器
+        "com.tencent.mtt",                  // QQ浏览器
         "cn.wps.moffice_eng",               // WPS Office
+        "com.tencent.docs",                 // 腾讯文档
         "com.tencent.wemeet.app",           // 腾讯会议
+        "com.tencent.androidqqmail",        // QQ邮箱
+        "com.netease.mail",                 // 网易邮箱大师
         "com.youdao.dict",                  // 网易有道词典
+        "com.lemon.lv",                     // 剪映
+        "com.mt.mtxx.mtxx",                 // 美图秀秀
+        "com.xt.retouch",                   // 醒图
+        "com.tencent.wetype",               // 微信输入法
+        "com.sohu.inputmethod.sogou",       // 搜狗输入法
+        "com.iflytek.inputmethod",          // 讯飞输入法
         "com.tmri.app.main",                // 交管12123
         "cn.gov.tax.its",                   // 个人所得税
+        "cn.hsa.app",                       // 国家医保服务平台
+        "cn.xuexi.android",                 // 学习强国
         "com.xiaomi.smarthome",             // 米家
-        "com.huawei.smarthome"              // 智慧生活
+        "com.xiaomi.shop",                  // 小米商城
+        "com.mi.health",                    // 小米运动健康
+        "com.huawei.smarthome",             // 智慧生活
+        "com.vmall.client",                 // 华为商城
+        "com.huawei.health",                // 华为运动健康
+        "com.gotokeep.keep",                // Keep
+        // 餐饮、出行补充与热门国服游戏
+        "com.t3go.passenger",               // T3出行
+        "com.yek.android.kfc.activitys",    // 肯德基
+        "com.mcdonalds.gma.cn",             // 麦当劳
+        "com.starbucks.cn",                 // 星巴克
+        "com.miHoYo.Yuanshen",              // 原神
+        "com.miHoYo.hkrpg",                 // 崩坏：星穹铁道
+        "com.miHoYo.Nap",                   // 绝区零
+        "com.hypergryph.arknights",         // 明日方舟
+        "com.kurogame.mingchao",            // 鸣潮
+        "com.tencent.tmgp.sgame",           // 王者荣耀
+        "com.tencent.tmgp.pubgmhd",         // 和平精英
+        "com.tencent.jkchess",              // 金铲铲之战
+        "com.netease.party"                 // 蛋仔派对
     )
 }

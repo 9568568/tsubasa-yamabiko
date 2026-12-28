@@ -164,6 +164,8 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onSetRoutingPolicy = { policy -> setRoutingPolicy(policy) },
+                    onSetStrictPrivacyDNS = { enabled -> setStrictPrivacyDNS(enabled) },
+                    onSetCustomDomains = { direct, proxy -> setCustomDomains(direct, proxy) },
                     onSetBypassCommonApps = { enabled -> setBypassCommonApps(enabled) },
                     onSetAppBypassed = { pkg, bypassed -> setAppBypassed(pkg, bypassed) },
                     onSetAllowHTTP3 = { enabled -> setAllowHTTP3(enabled) },
@@ -329,6 +331,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun setStrictPrivacyDNS(enabled: Boolean) {
+        if (app.store.config.value.strictPrivacyDNS == enabled) return
+        app.store.setStrictPrivacyDNS(enabled)
+        toastMessage.value = if (enabled) "已开启严格隐私 DNS（未知域名直走隧道解析）" else "已关闭严格隐私 DNS（启用智能竞速分流）"
+        if (isTunnelActive()) {
+            connectWithConsentCheck()
+        }
+    }
+
+    private fun setCustomDomains(direct: List<String>, proxy: List<String>) {
+        app.store.setCustomDomains(direct, proxy)
+        val cur = app.store.config.value
+        toastMessage.value = "已保存自定义分流规则（直连 ${cur.customDirectDomains.size} / 代理 ${cur.customProxyDomains.size}）"
+        if (isTunnelActive() && cur.routingPolicy == RoutingPolicy.RULE) {
+            connectWithConsentCheck()
+        }
+    }
+
     private fun probeAllNodes() {
         if (probingNodes.value) return
         val nodes = app.store.config.value.nodes
@@ -414,7 +434,15 @@ class MainActivity : ComponentActivity() {
                 val pskHex = app.store.deriveOrGetPskHex(node.password)
                 YamabikoVpnService.start(
                     this@MainActivity,
-                    node.toTunnelConfig(pskHex, cfg.deviceTunAddr, cfg.routingPolicy, cfg.allowHTTP3),
+                    node.toTunnelConfig(
+                        pskHex = pskHex,
+                        deviceTunAddr = cfg.deviceTunAddr,
+                        routingPolicy = cfg.routingPolicy,
+                        strictPrivacyDNS = cfg.strictPrivacyDNS,
+                        allowHTTP3 = cfg.allowHTTP3,
+                        customDirectDomains = cfg.customDirectDomains,
+                        customProxyDomains = cfg.customProxyDomains
+                    ),
                     cfg.effectiveBypassPackages(CommonBypassApps.packages)
                 )
             } catch (e: Exception) {
@@ -450,6 +478,7 @@ class MainActivity : ComponentActivity() {
             exitSpec = spec,
             tunAddr = cfg.deviceTunAddr,
             routingPolicy = cfg.routingPolicy.wireValue,
+            strictPrivacyDNS = cfg.strictPrivacyDNS,
             allowHTTP3 = cfg.allowHTTP3,
             bypassPackages = cfg.effectiveBypassPackages(CommonBypassApps.packages)
         )

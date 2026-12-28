@@ -10,6 +10,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.1] - 2026-12-28
+
+### Mobile Split-Routing Rules Parity (iOS & Android) + Unified 4-Platform Rules Refresh
+- **Expanded China IPv4 Coverage on Mobile**: Refreshed `gaoyifan/china-operator-ip` (`2026-12-28`, 4,109 collapsed CN IPv4 CIDRs) and upgraded mobile OS route tables with automatic route-budget guards (`maxRoutes`):
+  - **Android 13+ (API 33+)**: Upgraded `excludeRoute` from `<= /19` (1,355 routes, 98.89%) to **100% full 4,109 CN CIDRs** (desktop parity, guarded `<= 5,500`).
+  - **iOS (`NEPacketTunnelProvider`)**: Upgraded `excludedRoutes` from `<= /18` (1,102 routes, 98.16%) to **`<= /22` (~2,830 routes, 99.84% China IPv4 coverage**, guarded `<= 3,000` for Jetsam/XPC safety).
+  - **Android 8–12 (API 26–32)**: Upgraded complement routes from `<= /17` (97.19%) to **`<= /20` (99.29% coverage)**, guarded `<= 2,200` CN CIDRs.
+- **Unified Domain Rules (`304` Direct / `219` Proxy across Swift, Kotlin, Rust)**: Single-source generated `proxyDomainSuffixes` (`61 -> 219`) and `directDomainSuffixes` (`267 -> 304`) via `scripts/update-rules.py`, adding major speedtest (`speedtest.net`, `ooklaserver.net`, `fast.com`, `speed.cloudflare.com`), AI, dev/cloud, streaming, and community domains so Rule Mode speedtests never mis-resolve via domestic DNS.
+- **Strict Privacy DNS & Custom Domain Overrides on Mobile**: Exposed **Strict Privacy DNS** toggle and **Custom Direct/Proxy Domain Rules** editor (precedence: custom proxy > custom direct > built-in) in iOS `SettingsView` and Android `SettingsScreen`, fixed Android `YamabikoVpnService` ignoring `strictPrivacyDNS` in Rule Mode (and wired `YamabikoTileService`), and expanded Android `CommonBypassApps` (`87 -> 128` apps).
+
+### Mobile Speedtest & High-BDP Throughput Optimization (iOS & Android)
+- **iOS Jetsam-Safe High-BDP Tuning**: Raised iOS `StreamConfig` defaults from `6 MiB conn / 4 MiB stream / 1 MiB send` (previously capping 200 ms upload at ~40 Mbps) to **`16 MiB conn / 8 MiB stream / 4 MiB send`** (`iosRecvCapLimit = 22 MiB`, preserving ~16+ MiB headroom below Apple's 50 MiB Jetsam ceiling), doubled iOS `LocalTCPBridge` windows (`512 KiB -> 1 MiB`) and per-flow turn burst (`16 -> 32`, filling Darwin's 32-pkt `utun` batch per turn), and raised iOS UDP `SO_RCVBUF`/`SO_SNDBUF` ladder to request `4 MiB` first.
+- **Android Desktop-Parity Throughput Tuning**: Raised Android `StreamConn` bounds to desktop parity (**`32 MiB conn / 8 MiB stream (streamTop = 16 MiB) / 8 MiB send`**), upgraded Android `LocalTCPBridge` (`2 MiB` windows, `64` per-flow / `128` per-turn burst, **batched inbound OS packet coalescing** eliminating 20k+ per-packet executor submissions/sec), raised `YamabikoVpnService` TUN write queue (`1024 -> 4096`) with `drainTo(batch, 64)`, raised UDP socket buffers (`1 MiB -> 4 MiB`), eliminated extra per-packet `ByteArray` copies in `TsubasaCrypto.seal`, and added a zero-list single-stream RX fast path in `TsubasaEngine`.
+- **Desktop TUN Bonus**: Raised macOS & Windows `LocalTCPBridge` windows to `2 MiB` and synced expanded `219`-domain proxy rules to macOS and Windows.
+
+---
+
 ## [3.5.0] - 2026-12-28
 
 ### Full Upstream `v313.33` Parity Across Server & All 4 Native Clients (Swift, Kotlin, Rust)
