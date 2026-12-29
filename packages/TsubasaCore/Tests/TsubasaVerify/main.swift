@@ -5007,8 +5007,10 @@ private func runV313MeshEngineAndLiveGoInteropChecks() throws {
         }
         check(forced2HopOK, "Live Forced 2-Hop `hub>alpha.internal` Exit/Beside stream routes strictly via `hub` (`handedOnBytes` incremented)")
 
-        // 3. Zero-public-IP DHT invitation & `MeshManager` Exit state check!
+        // 3. Zero-public-IP DHT invitation, MeshDoor stable port preservation & default localKeeperHandler `/v1/about`!
         var meshZeroIPOK = false
+        var doorStableOK = false
+        var defaultKeeperOK = false
         if meshReady {
             let mgrDir = tmp.appendingPathComponent("mgr-udp-test")
             let mgr = MeshManager(rootURL: mgrDir, runsName: "mgr-test")
@@ -5019,8 +5021,69 @@ private func runV313MeshEngineAndLiveGoInteropChecks() throws {
             let zeroIPInviteOK = invSelf.hasPrefix("tsubasa-join:")
             check(zeroIPInviteOK, "Zero-public-IP `invite` succeeds with DHT enabled (`tsubasa-join:` with `addr=nil` hint)")
             meshZeroIPOK = zeroIPInviteOK && !mgr.hasActiveExit
+
+            // MeshDoor.rebindAfterNetworkChange(force: false) must preserve the live UDP port when interface & local IP did not change!
+            let testQ = DispatchQueue(label: "verify.mesh.door")
+            let door = MeshDoor(queue: testQ) { _, _ in }
+            defer { door.close() }
+            let p1 = try door.ensureOpen(port: 0)
+            let reboundSame = door.rebindAfterNetworkChange(force: false)
+            let p2 = door.localPort
+            let reboundForced = door.rebindAfterNetworkChange(force: true)
+            let p3 = door.localPort
+            doorStableOK = (p1 > 0 && !reboundSame && p2 == p1 && reboundForced && p3 > 0)
+
+            // Default `localKeeperHandler` on MeshManager answers `/v1/about` with valid RemoteAbout JSON!
+            let mgrDirB = tmp.appendingPathComponent("mgr-keeper-peer")
+            let invWithAddr = try mgr.doAsk(MeshAsk(do: "invite", can: "open,admit,manage", at: ["127.0.0.1:1"])).line ?? ""
+            if invWithAddr.hasPrefix("tsubasa-join:") {
+                let mgrB = MeshManager(rootURL: mgrDirB, runsName: "mgr-peer")
+                defer { mgrB.stop() }
+                // Smoke check that a newly created MeshManager has default localKeeperHandler wired via live 2-node MeshManager join
+                let mgrDir1 = tmp.appendingPathComponent("mgr-k1")
+                let mgrDir2 = tmp.appendingPathComponent("mgr-k2")
+                let m1 = MeshManager(rootURL: mgrDir1, runsName: "m1-keeper")
+                let m2 = MeshManager(rootURL: mgrDir2, runsName: "m2-keeper")
+                defer { m1.stop(); m2.stop() }
+                _ = try m1.createNetwork(name: "kone")
+                // Open m1's door via zero-IP invite while findEnabled=true, then bind loopback static addr for m2 join
+                _ = try m1.doAsk(MeshAsk(do: "invite", can: "open,admit,manage"))
+                m1.setFindEnabled(false)
+                m2.setFindEnabled(false)
+                let portDL = Date().addingTimeInterval(3.0)
+                while Date() < portDL && m1.primaryDoorPort == 0 {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                let m1Port = m1.primaryDoorPort
+                if m1Port > 0 {
+                    _ = try m1.doAsk(MeshAsk(do: "change", who: "kone", at: ["127.0.0.1:\(m1Port)"]))
+                    let loopInv = try m1.doAsk(MeshAsk(do: "invite", can: "own")).line ?? ""
+                    try m2.join(line: loopInv, name: "ktwo")
+                    let dl = Date().addingTimeInterval(8.0)
+                    while Date() < dl {
+                        let s1 = m1.statusSnapshot()
+                        let s2 = m2.statusSnapshot()
+                        if s2.state == "in"
+                            && s1.nodes.contains(where: { $0.name == "ktwo" && $0.online })
+                            && s2.nodes.contains(where: { $0.name == "kone" && $0.online }) {
+                            break
+                        }
+                        Thread.sleep(forTimeInterval: 0.1)
+                    }
+                    // Rank-1 founder `kone` inspecting rank-2 member `ktwo` via default `localKeeperHandler`
+                    let inspect = m1.inspectRemoteNode(nameOrID: "ktwo")
+                    defaultKeeperOK = (inspect.about?.program == "yamabiko" && inspect.about?.version == TsubasaEngine.engineVersion)
+                    if !defaultKeeperOK {
+                        fputs("    [defaultKeeper diag] about=\(String(describing: inspect.about)) err=\(String(describing: inspect.error)) s1=\(m1.statusSnapshot().nodes.map { "\($0.name):\($0.online)" })\n", stderr)
+                    }
+                } else {
+                    fputs("    [defaultKeeper diag] m1.primaryDoorPort == 0\n", stderr)
+                }
+            }
         }
         check(meshZeroIPOK, "MeshManager zero-IP DHT invitation + clean Exit state management")
+        check(doorStableOK, "MeshDoor.rebindAfterNetworkChange(force:false) preserves live UDP port when physical interface/IP is unchanged")
+        check(defaultKeeperOK, "MeshManager default localKeeperHandler answers remote GET /v1/about over `tsubasa:`")
     }
 }
 

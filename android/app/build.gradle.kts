@@ -52,7 +52,7 @@ android {
         applicationId = "com.theslugger.yamabiko"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 46)
+        versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 47)
         versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "3.5.6"
 
         if (enableNativeGF256) {

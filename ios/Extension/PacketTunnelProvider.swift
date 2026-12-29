@@ -65,6 +65,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private var resolvedEndpoints: ResolvedTunnelEndpoints?
     private var isMeshOnlyMode: Bool = false
     private var settingsRefreshWorkItem: DispatchWorkItem?
+    private var lastAppliedNetworkSettingsSig: String = ""
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
@@ -143,12 +144,32 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         return mgr
     }
 
+    private func networkSettingsSignature(meshCIDRs: [String], hasActiveExit: Bool, peerEndpoints: [String]) -> String {
+        let sortedCIDRs = meshCIDRs.sorted().joined(separator: ",")
+        let sortedPeers = hasActiveExit ? peerEndpoints.sorted().joined(separator: ",") : ""
+        let excl6 = resolvedEndpoints?.excludedV6.sorted().joined(separator: ",") ?? ""
+        return "\(isMeshOnlyMode)|\(hasActiveExit)|\(sortedCIDRs)|\(sortedPeers)|\(excl6)"
+    }
+
     private func scheduleNetworkSettingsRefresh() {
         settingsRefreshWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self, !self.stoppingLock.withLock({ $0 }) else { return }
             let meshMgr = self.ensureMeshManager()
             let meshCIDRs = meshMgr.statusSnapshot().insideCIDRs
+            let hasActiveExit = meshMgr.hasActiveExit
+            let peerEndpoints = hasActiveExit ? meshMgr.peerEndpointIPs() : []
+            let sig = self.networkSettingsSignature(
+                meshCIDRs: meshCIDRs,
+                hasActiveExit: hasActiveExit,
+                peerEndpoints: peerEndpoints
+            )
+            // Avoid redundant `setTunnelNetworkSettings` calls on routine Mesh gossip ticks:
+            // re-applying identical settings on iOS blinks utun & disturbs active peer sessions.
+            if sig == self.lastAppliedNetworkSettingsSig {
+                return
+            }
+            self.lastAppliedNetworkSettingsSig = sig
             if self.isMeshOnlyMode {
                 let tunAddr = self.activeConfig?.tunAddr ?? "10.9.0.42/24"
                 let mtu = self.activeConfig?.tunMTU ?? 1280
@@ -156,8 +177,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     tunAddr: tunAddr,
                     mtu: mtu,
                     meshCIDRs: meshCIDRs,
-                    hasActiveExit: meshMgr.hasActiveExit,
-                    peerEndpoints: meshMgr.peerEndpointIPs()
+                    hasActiveExit: hasActiveExit,
+                    peerEndpoints: peerEndpoints
                 )
                 self.setTunnelNetworkSettings(settings) { _ in }
             } else if let cfg = self.activeConfig, let resolved = self.resolvedEndpoints {
@@ -178,24 +199,35 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             return
         }
 
+        // Capture physical outbound interface BEFORE `ensureMeshManager()` opens the UDP MeshDoor
+        // so `IP_BOUND_IF` pins Mesh/DHT traffic to en0/pdp_ip0 from the very first packet!
+        let initialPhysIf = probeInitialPhysicalInterfaceName()
+        updatePhysicalInterfaceIndex(from: initialPhysIf)
+        self.lastAppliedNetworkSettingsSig = ""
+
         let meshOnly = (proto.providerConfiguration?["mesh_only"] as? Bool) ?? false
         let meshMgr = ensureMeshManager()
         let meshCIDRs = meshMgr.statusSnapshot().insideCIDRs
 
         if meshOnly {
-            let initialPhysIf = probeInitialPhysicalInterfaceName()
-            updatePhysicalInterfaceIndex(from: initialPhysIf)
             let tunAddr = (proto.providerConfiguration?["tun_addr"] as? String) ?? "10.9.0.42/24"
             let mtu = 1280
+            let hasActiveExit = meshMgr.hasActiveExit
+            let peerEndpoints = hasActiveExit ? meshMgr.peerEndpointIPs() : []
             let settings = buildMeshOnlyNetworkSettings(
                 tunAddr: tunAddr,
                 mtu: mtu,
                 meshCIDRs: meshCIDRs,
-                hasActiveExit: meshMgr.hasActiveExit,
-                peerEndpoints: meshMgr.peerEndpointIPs()
+                hasActiveExit: hasActiveExit,
+                peerEndpoints: peerEndpoints
             )
             self.isMeshOnlyMode = true
             self.activeConfig = TunnelConfig(name: "Mesh", server: "", pskHex: "", tunAddr: tunAddr, tunMTU: mtu)
+            self.lastAppliedNetworkSettingsSig = networkSettingsSignature(
+                meshCIDRs: meshCIDRs,
+                hasActiveExit: hasActiveExit,
+                peerEndpoints: peerEndpoints
+            )
             setTunnelNetworkSettings(settings) { [weak self] error in
                 guard let self else { return }
                 if let error {
@@ -270,8 +302,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             legacyProxy: config.customProxyDomains
         )
 
-        let initialPhysIf = probeInitialPhysicalInterfaceName()
-        updatePhysicalInterfaceIndex(from: initialPhysIf)
         engine.setOutboundInterface(name: initialPhysIf)
 
         guard let resolved = resolveTunnelEndpoints(config: config, endpoint: endpoint) else {
@@ -282,6 +312,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         self.isMeshOnlyMode = false
         self.activeConfig = config
         self.resolvedEndpoints = resolved
+        self.lastAppliedNetworkSettingsSig = networkSettingsSignature(
+            meshCIDRs: meshCIDRs,
+            hasActiveExit: meshMgr.hasActiveExit,
+            peerEndpoints: meshMgr.hasActiveExit ? meshMgr.peerEndpointIPs() : []
+        )
         let settings = buildNetworkSettings(config: config, resolved: resolved, meshCIDRs: meshCIDRs)
         logger.info("startTunnel server=\(config.server, privacy: .private) remote=\(resolved.remoteAddress, privacy: .private) physIf=\(initialPhysIf ?? "auto", privacy: .public) exclV4=\(resolved.excludedV4.count) exclV6=\(resolved.excludedV6.count) tun=\(config.tunAddr, privacy: .public) mtu=\(config.tunMTU) policy=\(config.routingPolicy, privacy: .public)")
 
@@ -387,6 +422,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         tunnelQueue.async { [weak self] in
             self?.settingsRefreshWorkItem?.cancel()
             self?.settingsRefreshWorkItem = nil
+            self?.lastAppliedNetworkSettingsSig = ""
             self?.mesh?.stop()
             self?.mesh = nil
             self?.resolvedEndpoints = nil
@@ -418,6 +454,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     ) {
         guard let completionHandler else { return }
         if let first = messageData.first, first == UInt8(ascii: "{") {
+            if let req = try? decoder.decode(ExtMeshIPCRequest.self, from: messageData), req.op == "remote" {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else { completionHandler(nil); return }
+                    let resp = self.handleMeshIPC(messageData)
+                    completionHandler(resp)
+                }
+                return
+            }
             tunnelQueue.async { [weak self] in
                 guard let self else { completionHandler(nil); return }
                 let resp = self.handleMeshIPC(messageData)

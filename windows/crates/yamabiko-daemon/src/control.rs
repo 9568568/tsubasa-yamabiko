@@ -2135,11 +2135,11 @@ mod tests {
         // 9. Malicious /connect payloads (DNS injection, bad tunAddr, bad server, privileged port) -> 400
         let bad_payloads = [
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1 & calc.exe"] },
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1 & calc.exe"] },
                 "mode": "tun", "socks_port": 1080, "http_port": 1081
             }),
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "127.0.0.1/24", "dns": ["1.1.1.1"] },
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "127.0.0.1/24", "dns": ["1.1.1.1"] },
                 "mode": "tun", "socks_port": 1080, "http_port": 1081
             }),
             serde_json::json!({
@@ -2147,23 +2147,23 @@ mod tests {
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"] },
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"] },
                 "mode": "proxy", "socks_port": 80, "http_port": 1081
             }),
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "http3", "look_name": "www.cloudflare.com" },
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "http3", "look_name": "www.cloudflare.com" },
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "quic", "look_name": "bad;host.com" },
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "quic", "look_name": "bad;host.com" },
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "transport": "kcp" },
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "transport": "kcp" },
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
             serde_json::json!({
-                "tunnel": { "server": "1.2.3.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "also": "not-an-ip;whoami" },
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "also": "not-an-ip;whoami" },
                 "mode": "proxy", "socks_port": 1080, "http_port": 1081
             }),
         ];
@@ -2180,7 +2180,7 @@ mod tests {
         // 10. Valid v3.2.0 look=quic & faketcp-auto payloads pass validate_connect_request
         let good_look: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
             "tunnel": {
-                "server": "1.2.3.4:443",
+                "server": "203.0.113.4:443",
                 "psk_hex": "00",
                 "tun_addr": "10.9.0.42/24",
                 "dns": ["1.1.1.1"],
@@ -2199,7 +2199,7 @@ mod tests {
         // v313.33: look=quic without look_name is valid (auto-selects from 16-site SNI pool).
         let good_look_auto: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
             "tunnel": {
-                "server": "1.2.3.4:443",
+                "server": "203.0.113.4:443",
                 "psk_hex": "00",
                 "tun_addr": "10.9.0.42/24",
                 "dns": ["1.1.1.1"],

@@ -348,7 +348,8 @@ class YamabikoVpnService : VpnService() {
                     virtualDNSIP = SplitRules.parseIPv4HostOrder(vdns) ?: 0L,
                     remoteDNSIP = SplitRules.parseIPv4HostOrder(remoteDNS) ?: 0x0101_0101L,
                     activeExit = null,
-                    deliverToTUN = { pkts -> enqueueToTun(pkts) }
+                    deliverToTUN = { pkts -> enqueueToTun(pkts) },
+                    adapterIp4 = selfTunIp4 ?: 0x0A09_002AL
                 )
             } else null
             meshRouter = mRouter
@@ -503,7 +504,8 @@ class YamabikoVpnService : VpnService() {
                 remoteDNSIP = remoteDnsIp4,
                 activeExit = exitSpec,
                 enforceBlockRules = isRule,
-                deliverToTUN = { pkts -> enqueueToTun(pkts) }
+                deliverToTUN = { pkts -> enqueueToTun(pkts) },
+                adapterIp4 = selfTunIp4 ?: 0x0A09_002AL
             )
             meshRouter = mRouter
 

@@ -14,8 +14,8 @@
 //! - Multi-network `MeshManager` (owner network + unlimited isolated guest shares).
 
 use crate::crypto::{
-    TsubasaInitiator, TsubasaResponder, CAPABILITIES, CAP_312, CAP_DATAGRAM, CAP_DATAGRAM_PACKET,
-    CAP_STREAM,
+    TsubasaCryptoError, TsubasaInitiator, TsubasaResponder, CAPABILITIES, CAP_312, CAP_DATAGRAM,
+    CAP_DATAGRAM_PACKET, CAP_STREAM,
 };
 use crate::link::{LinkEvent, TsubasaLink, WAY_LOSS_COST_S, WAY_ROOM};
 use crate::mesh::dht::{DhtError, DhtNode, DHT_ENTRIES};
@@ -29,7 +29,8 @@ use crate::mesh::remote::{
     STREAM_TARGET_THINGS,
 };
 use crate::mesh::wire::{is_share_line, unmap_ip, unmap_sockaddr, Place, Rights};
-use crate::obfs::{ObfsMode, Obfuscator};
+use crate::mimic::WireShaper;
+use crate::obfs::{ObfsError, ObfsMode, Obfuscator, ShortObfuscator};
 use crate::stream::{
     parse_datagram_packet, MeshDatagramCodec, MeshDatagramReassembler, StreamConfig, StreamConn,
     TsubasaStream, RESET_NOT_GIVEN,
@@ -54,6 +55,8 @@ use tokio::sync::Notify;
 pub const MESH_RUNS_LABEL: &str = "yamabiko 313.70";
 pub const NODE_KEEPALIVE: Duration = Duration::from_secs(10);
 pub const NODE_QUIET: Duration = Duration::from_secs(25);
+pub const NODE_DEAD_SILENT: Duration = Duration::from_secs(30);
+pub const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const KEEP_AFTER: Duration = Duration::from_secs(60);
 pub const MAP_ROOM: usize = 1100;
 pub const OPEN_EVERY: Duration = Duration::from_secs(10);
@@ -401,14 +404,72 @@ impl MeshDoor {
 
 // MARK: - Peer Session & Bidirectional Talk (`relay/mesh.go`, `relay/talk.go`)
 
+enum SessionShaper {
+    None,
+    Long(Obfuscator),
+    Short(ShortObfuscator),
+}
+
+impl SessionShaper {
+    fn for_session(psk: &[u8; 32], direct: bool, cap_312: bool) -> Self {
+        if !direct {
+            Self::None
+        } else if cap_312 {
+            Self::Short(ShortObfuscator::new(psk, ObfsMode::Plain))
+        } else {
+            Self::Long(Obfuscator::new(psk, ObfsMode::Plain))
+        }
+    }
+
+    fn overhead(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Long(o) => WireShaper::overhead(o),
+            Self::Short(s) => s.overhead_bytes(),
+        }
+    }
+
+    fn wrap(&self, bare: &[u8]) -> Vec<u8> {
+        match self {
+            Self::None => bare.to_vec(),
+            Self::Long(o) => o.wrap(bare),
+            Self::Short(s) => s.wrap(bare),
+        }
+    }
+
+    fn unwrap(&self, pkt: &[u8]) -> Result<Vec<u8>, ObfsError> {
+        match self {
+            Self::None => Ok(pkt.to_vec()),
+            Self::Long(o) => o.unwrap(pkt),
+            Self::Short(s) => s.unwrap(pkt),
+        }
+    }
+
+    fn peek_sid(&self, pkt: &[u8]) -> Option<u32> {
+        match self {
+            Self::None => {
+                if pkt.len() < 4 {
+                    None
+                } else {
+                    Some(u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]))
+                }
+            }
+            Self::Long(o) => WireShaper::peek_sid(o, pkt),
+            Self::Short(s) => s.peek_sid(pkt),
+        }
+    }
+}
+
 struct PeerSession {
     peer_id: NodeId,
     mine: bool,
     psk: [u8; 32],
-    remote_addr: SocketAddr,
+    remote_addr: Mutex<SocketAddr>,
     via_relay: Option<NodeId>,
     link: Arc<TsubasaLink>,
-    obfs: Option<Arc<Obfuscator>>,
+    shaper: SessionShaper,
+    created_at: Instant,
+    ready_flushed: AtomicBool,
     last_rx: Mutex<Instant>,
     last_tx: Mutex<Instant>,
     last_knock: Mutex<Instant>,
@@ -424,13 +485,34 @@ impl PeerSession {
         self.last_rx.lock().elapsed() > NODE_QUIET
     }
 
-    fn seal_wire(&self, bare: &[u8]) -> Vec<u8> {
-        if let Some(ref o) = self.obfs {
-            o.wrap(bare)
-        } else {
-            bare.to_vec()
-        }
+    fn is_dead_silent(&self) -> bool {
+        self.last_rx.lock().elapsed() > NODE_DEAD_SILENT
     }
+
+    fn seal_wire(&self, bare: &[u8]) -> Vec<u8> {
+        self.shaper.wrap(bare)
+    }
+
+    fn unwrap_wire(&self, pkt: &[u8]) -> Result<Vec<u8>, ObfsError> {
+        self.shaper.unwrap(pkt)
+    }
+
+    fn peek_sid(&self, pkt: &[u8]) -> Option<u32> {
+        self.shaper.peek_sid(pkt)
+    }
+}
+
+fn default_system_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{os}/{arch}")
 }
 
 pub struct MeshTalk {
@@ -470,8 +552,10 @@ pub struct MeshRuntime {
     my_places: Mutex<Vec<Place>>,
     find_enabled: AtomicBool,
     runs_label: String,
+    began_iso: String,
     sessions: Arc<Mutex<HashMap<NodeId, Arc<PeerSession>>>>,
     pending_dials: Arc<Mutex<HashMap<NodeId, (TsubasaInitiator, [u8; 32], Vec<SocketAddr>)>>>,
+    responders: Arc<Mutex<HashMap<(NodeId, [u8; 32]), Arc<TsubasaResponder>>>>,
     talks: Arc<Mutex<HashMap<(NodeId, u32), Arc<MeshTalk>>>>,
     halves: Arc<Mutex<HashMap<NodeId, u32>>>,
     seen_from: Arc<Mutex<HashMap<NodeId, SocketAddr>>>,
@@ -483,6 +567,7 @@ pub struct MeshRuntime {
     keeper_handler: Mutex<Option<LocalKeeperHandler>>,
     local_things: Arc<Mutex<Vec<MeshThing>>>,
     wake: Arc<Notify>,
+    dial_now: AtomicBool,
     stopped: Arc<AtomicBool>,
 }
 
@@ -522,8 +607,10 @@ impl MeshRuntime {
             my_places: Mutex::new(Vec::new()),
             find_enabled: AtomicBool::new(find_enabled),
             runs_label,
+            began_iso: chrono::Utc::now().to_rfc3339(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pending_dials: Arc::new(Mutex::new(HashMap::new())),
+            responders: Arc::new(Mutex::new(HashMap::new())),
             talks: Arc::new(Mutex::new(HashMap::new())),
             halves: Arc::new(Mutex::new(HashMap::new())),
             seen_from: Arc::new(Mutex::new(HashMap::new())),
@@ -535,6 +622,7 @@ impl MeshRuntime {
             keeper_handler: Mutex::new(None),
             local_things: Arc::new(Mutex::new(Vec::new())),
             wake: Arc::new(Notify::new()),
+            dial_now: AtomicBool::new(false),
             stopped: Arc::new(AtomicBool::new(false)),
         });
 
@@ -643,14 +731,14 @@ impl MeshRuntime {
         self.sessions
             .lock()
             .get(&peer)
-            .is_some_and(|s| s.is_direct() && !s.is_quiet())
+            .is_some_and(|s| s.is_direct() && !s.link.pq_pending() && !s.is_quiet())
     }
 
     /// Returns `(online, direct, via_relay_id, rtt_ms)` for `peer`.
     pub fn peer_status(&self, peer: NodeId) -> (bool, bool, Option<NodeId>, Option<u64>) {
         let guard = self.sessions.lock();
         if let Some(s) = guard.get(&peer) {
-            if !s.is_quiet() {
+            if !s.link.pq_pending() && !s.is_quiet() {
                 let paths = s.link.paths_snapshot();
                 let rtt_ms = paths.first().map(|p| p.rtt_ms.max(1) as u64);
                 return (true, s.is_direct(), s.via_relay, rtt_ms);
@@ -681,7 +769,8 @@ impl MeshRuntime {
             .encode_via(to.0, how, datagram)
             .map_err(|e| format!("encode_via failed: {e}"))?;
         let wire = sess.seal_wire(&bare);
-        self.door.send_to(&wire, sess.remote_addr).await?;
+        let target = *sess.remote_addr.lock();
+        self.door.send_to(&wire, target).await?;
         Ok(datagram.len())
     }
 
@@ -711,7 +800,8 @@ impl MeshRuntime {
         // Final destination (`VIA_PASSED_ON` set): deliver bare inner packet to session `from` (via `from`, peer `node`).
         let via_addr = by_way(from);
         let to_maker = (how & VIA_TO_MAKER) != 0;
-        self.process_inner_mesh_packet(node, Some(from), via_addr, to_maker, &datagram)
+        let _ = self
+            .process_inner_mesh_packet(node, Some(from), via_addr, to_maker, &datagram)
             .await;
     }
 
@@ -722,82 +812,154 @@ impl MeshRuntime {
         remote_addr: SocketAddr,
         _to_maker: bool,
         bare: &[u8],
-    ) {
-        // Check existing session for `peer_id` first.
-        let existing = self.sessions.lock().get(&peer_id).cloned();
-        if let Some(sess) = existing {
-            if let Ok(events) = sess.link.decode(bare) {
-                *sess.last_rx.lock() = Instant::now();
-                self.handle_link_events(peer_id, &sess, events).await;
-                return;
+    ) -> bool {
+        // Check existing session for `peer_id` first (non-zero SID data/control/PQ packets).
+        if bare.len() >= 4 && bare[0..4] != [0, 0, 0, 0] {
+            let existing = self.sessions.lock().get(&peer_id).cloned();
+            if let Some(sess) = existing {
+                if let Ok(events) = sess.link.decode(bare) {
+                    *sess.last_rx.lock() = Instant::now();
+                    self.handle_link_events(peer_id, &sess, events).await;
+                    return true;
+                }
             }
         }
-        // Otherwise attempt responder handshake under pairwise PSK (`Map::shared` or `Map::outs`).
+        // Otherwise attempt responder handshake (including multi-piece `accept_pieces` from
+        // Android/Go/Swift `inPieces()`) using a persistent per-(peer, psk) `TsubasaResponder`.
         let psk = {
             let mut m = self.map.lock();
             m.shared(peer_id)
                 .or_else(|| m.outs(SystemTime::now()).remove(&peer_id))
         };
         let Some(psk) = psk else {
-            return;
+            return false;
         };
-        let caps = CAPABILITIES | CAP_STREAM | CAP_312 | CAP_DATAGRAM | CAP_DATAGRAM_PACKET;
-        let Ok(resp) = TsubasaResponder::new(&psk, caps) else {
-            return;
+        let resp = {
+            let mut resps = self.responders.lock();
+            if let Some(r) = resps.get(&(peer_id, psk)) {
+                Arc::clone(r)
+            } else {
+                let caps =
+                    CAPABILITIES | CAP_STREAM | CAP_312 | CAP_DATAGRAM | CAP_DATAGRAM_PACKET;
+                let Ok(r) = TsubasaResponder::new(&psk, caps) else {
+                    return false;
+                };
+                let arc = Arc::new(r);
+                resps.insert((peer_id, psk), Arc::clone(&arc));
+                arc
+            }
         };
-        let Ok((reply_wire, tsubasa_sess)) = resp.accept(bare) else {
-            return;
+        let (replies, maybe_sess) = match resp.accept_pieces(bare, remote_addr.ip()) {
+            Ok(res) => res,
+            Err(TsubasaCryptoError::More | TsubasaCryptoError::Replay) => return true,
+            Err(_) => return false,
         };
+
+        // Handshake replies are ALWAYS wrapped with long `Obfuscator` on direct UDP (bare via relay),
+        // even when `CAP_312` is negotiated (ShortObfuscator begins on post-handshake packets).
+        let long_obfs = if via_relay.is_none() {
+            Some(Obfuscator::new(&psk, ObfsMode::Plain))
+        } else {
+            None
+        };
+        for reply_wire in replies {
+            if let Some(relay) = via_relay {
+                let _ = self
+                    .hand_via(relay, peer_id, VIA_TO_MAKER, &reply_wire)
+                    .await;
+            } else if let Some(ref o) = long_obfs {
+                let wire = o.wrap(&reply_wire);
+                let _ = self.door.send_to(&wire, remote_addr).await;
+            }
+        }
+
+        let Some(tsubasa_sess) = maybe_sess else {
+            return true;
+        };
+        let cap_312 = tsubasa_sess.has_capability(CAP_312);
+        let shaper = SessionShaper::for_session(&psk, via_relay.is_none(), cap_312);
         let Ok(link) = TsubasaLink::new(
             tsubasa_sess,
             DropWindow::default(),
             MESH_DEFAULT_MAX_WIRE,
             SizingPolicy::Auto,
         ) else {
-            return;
+            return true;
         };
         let link = Arc::new(link);
+        link.enable_obfs(shaper.overhead());
         link.set_between_nodes();
         if via_relay.is_some() {
             link.mark_path_via(0, true);
         } else {
             link.say_from(remote_addr);
         }
-        let obfs = if via_relay.is_none() {
-            Some(Arc::new(Obfuscator::new(&psk, ObfsMode::Plain)))
-        } else {
-            None
-        };
         let now_inst = Instant::now();
         let sess = Arc::new(PeerSession {
             peer_id,
             mine: false,
             psk,
-            remote_addr,
+            remote_addr: Mutex::new(remote_addr),
             via_relay,
             link: Arc::clone(&link),
-            obfs,
+            shaper,
+            created_at: now_inst,
+            ready_flushed: AtomicBool::new(false),
             last_rx: Mutex::new(now_inst),
             last_tx: Mutex::new(now_inst),
             last_knock: Mutex::new(now_inst),
             peer_half: Mutex::new(None),
         });
 
-        // Send handshake reply (via relay or direct door).
-        if let Some(relay) = via_relay {
-            let _ = self
-                .hand_via(relay, peer_id, VIA_TO_MAKER, &reply_wire)
-                .await;
-        } else {
-            let wire = sess.seal_wire(&reply_wire);
-            let _ = self.door.send_to(&wire, remote_addr).await;
-        }
-
         self.install_session(peer_id, sess).await;
+        true
+    }
+
+    fn close_talks_for(&self, peer_id: NodeId) {
+        let mut talks = self.talks.lock();
+        let keys: Vec<(NodeId, u32)> = talks
+            .keys()
+            .copied()
+            .filter(|&(p, _)| p == peer_id)
+            .collect();
+        for k in keys {
+            if let Some(t) = talks.remove(&k) {
+                t.conn.close();
+            }
+        }
     }
 
     async fn install_session(&self, peer_id: NodeId, sess: Arc<PeerSession>) {
+        // Close stale talks from any prior session and rotate our talk half for the fresh link.
+        self.close_talks_for(peer_id);
+        self.halves.lock().insert(peer_id, draw_half());
         self.sessions.lock().insert(peer_id, Arc::clone(&sess));
+
+        // Queue `FieldHave` inside `LinkControl` right away so it ships as soon as PQ completes.
+        let digest = self.map.lock().digest_for(peer_id);
+        let my_half = self.my_half_for(peer_id);
+        sess.link.say_have(digest.0, my_half);
+
+        if sess.link.pq_pending() {
+            if sess.mine {
+                if let Ok(frames) = sess.link.pq_initiate() {
+                    for f in frames {
+                        self.send_on_session(&sess, &f).await;
+                    }
+                }
+            }
+            self.wake.notify_waiters();
+        } else {
+            self.on_session_ready(peer_id, &sess).await;
+        }
+    }
+
+    /// Runs exactly once per session when the link is ready for phase-1 traffic (immediately for
+    /// non-PQ / 1-RTT `accept_pieces` links, or right after 2-step `CapPQ` completes).
+    async fn on_session_ready(&self, peer_id: NodeId, sess: &Arc<PeerSession>) {
+        if sess.ready_flushed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let now = SystemTime::now();
         let digest = {
             let mut m = self.map.lock();
@@ -807,7 +969,14 @@ impl MeshRuntime {
         let my_half = self.my_half_for(peer_id);
         sess.link.say_have(digest.0, my_half);
         for pkt in sess.link.ask() {
-            self.send_on_session(&sess, &pkt).await;
+            self.send_on_session(sess, &pkt).await;
+        }
+        for pkt in sess.link.tell() {
+            self.send_on_session(sess, &pkt).await;
+        }
+        if !sess.mine {
+            let ka = sess.link.keepalive();
+            self.send_on_session(sess, &ka).await;
         }
         self.wake.notify_waiters();
     }
@@ -819,7 +988,8 @@ impl MeshRuntime {
             let _ = self.hand_via(relay, sess.peer_id, how, bare).await;
         } else {
             let wire = sess.seal_wire(bare);
-            let _ = self.door.send_to(&wire, sess.remote_addr).await;
+            let target = *sess.remote_addr.lock();
+            let _ = self.door.send_to(&wire, target).await;
         }
     }
 
@@ -862,6 +1032,7 @@ impl MeshRuntime {
                 }
             }
         }
+        self.dial_now.store(true, Ordering::Release);
     }
 
     async fn handle_link_events(
@@ -873,6 +1044,25 @@ impl MeshRuntime {
         let now = SystemTime::now();
         for ev in events {
             match ev {
+                LinkEvent::Reply { datagrams } => {
+                    for pkt in datagrams {
+                        self.send_on_session(sess, &pkt).await;
+                    }
+                    if !sess.link.pq_pending() {
+                        self.on_session_ready(peer_id, sess).await;
+                    }
+                }
+                LinkEvent::Answer { path } => {
+                    if !sess.link.pq_pending() {
+                        if let Some(pkt) = sess.link.tell_on(path) {
+                            self.send_on_session(sess, &pkt).await;
+                        } else {
+                            for pkt in sess.link.tell() {
+                                self.send_on_session(sess, &pkt).await;
+                            }
+                        }
+                    }
+                }
                 LinkEvent::Have { digest, half } => {
                     *sess.peer_half.lock() = Some(half);
                     let (was_in, now_in) = {
@@ -1027,7 +1217,7 @@ impl MeshRuntime {
                 if let Some(rs) = relay_sess {
                     if let Ok((_, via_bare)) = rs.link.encode_via(sess_send.peer_id.0, how, &bare) {
                         let wire = rs.seal_wire(&via_bare);
-                        let target = rs.remote_addr;
+                        let target = *rs.remote_addr.lock();
                         let door = Arc::clone(&door_send);
                         rt_send.spawn(async move {
                             let _ = door.send_to(&wire, target).await;
@@ -1036,7 +1226,7 @@ impl MeshRuntime {
                 }
             } else {
                 let wire = sess_send.seal_wire(&bare);
-                let target = sess_send.remote_addr;
+                let target = *sess_send.remote_addr.lock();
                 let door = Arc::clone(&door_send);
                 rt_send.spawn(async move {
                     let _ = door.send_to(&wire, target).await;
@@ -1070,6 +1260,7 @@ impl MeshRuntime {
         let map_acc = Arc::clone(&self.map);
         let keeper_acc = self.keeper_handler.lock().clone();
         let things_acc = Arc::clone(&self.local_things);
+        let began_acc = self.began_iso.clone();
         let rt_acc = self.rt.clone();
         self.rt.spawn(async move {
             loop {
@@ -1078,9 +1269,12 @@ impl MeshRuntime {
                         let map_s = Arc::clone(&map_acc);
                         let keeper_s = keeper_acc.clone();
                         let things_s = Arc::clone(&things_acc);
+                        let began_s = began_acc.clone();
                         rt_acc.spawn(async move {
-                            handle_inbound_mesh_stream(peer_id, stream, map_s, keeper_s, things_s)
-                                .await;
+                            handle_inbound_mesh_stream(
+                                peer_id, stream, map_s, keeper_s, things_s, began_s,
+                            )
+                            .await;
                         });
                     }
                     Err(_) => break,
@@ -1296,7 +1490,7 @@ impl MeshRuntime {
             let now_sys = SystemTime::now();
             let now_inst = Instant::now();
 
-            // 1. Flush due `TypeMap` gossip frames & `FieldHave` declarations.
+            // 1. Flush due `TypeMap` gossip frames to PQ-ready sessions.
             let outs = {
                 let mut m = self.map.lock();
                 m.due(now_sys, |_| MAP_ROOM)
@@ -1304,18 +1498,44 @@ impl MeshRuntime {
             for o in outs {
                 let sess_opt = self.sessions.lock().get(&o.to).cloned();
                 if let Some(sess) = sess_opt {
-                    let slices: Vec<&[u8]> = o.msgs.iter().map(Vec::as_slice).collect();
-                    if let Ok(bare) = sess.link.encode_map(&slices) {
-                        self.send_on_session(&sess, &bare).await;
-                        self.map_datagrams_sent.fetch_add(1, Ordering::Relaxed);
+                    if !sess.link.pq_pending() {
+                        let slices: Vec<&[u8]> = o.msgs.iter().map(Vec::as_slice).collect();
+                        if let Ok(bare) = sess.link.encode_map(&slices) {
+                            self.send_on_session(&sess, &bare).await;
+                            self.map_datagrams_sent.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
 
-            // 2. Keepalives & 10s NAT hole-punching knocks for relayed-only sessions.
+            // 2. Drive PQ ticks (and 8s PQ timeout), flush `tell()` declarations/reports,
+            //    send 10s keepalives, prune dead sessions silent > 30s, and knock relayed peers.
             let active_sessions: Vec<Arc<PeerSession>> =
                 self.sessions.lock().values().cloned().collect();
+            let mut dead_sessions: Vec<(NodeId, Arc<PeerSession>)> = Vec::new();
             for sess in active_sessions {
+                if sess.link.pq_pending() {
+                    if sess.created_at.elapsed() > PQ_HANDSHAKE_TIMEOUT
+                        || sess.link.pq_err().is_some()
+                    {
+                        dead_sessions.push((sess.peer_id, sess));
+                    } else if sess.mine {
+                        for pkt in sess.link.pq_tick() {
+                            self.send_on_session(&sess, &pkt).await;
+                        }
+                    }
+                    continue;
+                }
+                if !sess.ready_flushed.load(Ordering::Acquire) {
+                    self.on_session_ready(sess.peer_id, &sess).await;
+                }
+                if sess.is_dead_silent() {
+                    dead_sessions.push((sess.peer_id, sess));
+                    continue;
+                }
+                for pkt in sess.link.tell() {
+                    self.send_on_session(&sess, &pkt).await;
+                }
                 if sess.last_tx.lock().elapsed() >= NODE_KEEPALIVE {
                     let ka = sess.link.keepalive();
                     self.send_on_session(&sess, &ka).await;
@@ -1328,14 +1548,34 @@ impl MeshRuntime {
                     }
                 }
             }
+            if !dead_sessions.is_empty() {
+                for (pid, dead_sess) in dead_sessions {
+                    let removed = {
+                        let mut map = self.sessions.lock();
+                        if map.get(&pid).is_some_and(|cur| Arc::ptr_eq(cur, &dead_sess)) {
+                            map.remove(&pid);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if removed {
+                        self.close_talks_for(pid);
+                        self.map.lock().down(pid, now_sys);
+                    }
+                }
+            }
 
-            // 3. Dial missing peers periodically (fast 2s cadence when whereabouts exist).
+            // 3. Dial missing peers periodically (fast 2s cadence when whereabouts exist,
+            //    or immediately after graduating from an invitation PSK).
             let dial_interval = if !self.whereabouts.lock().is_empty() {
                 Duration::from_secs(2)
             } else {
                 Duration::from_secs(5)
             };
-            if now_inst.duration_since(last_dial) >= dial_interval {
+            if self.dial_now.swap(false, Ordering::AcqRel)
+                || now_inst.duration_since(last_dial) >= dial_interval
+            {
                 last_dial = now_inst;
                 self.dial_missing_peers().await;
             }
@@ -1396,37 +1636,70 @@ impl MeshRuntime {
                 }
             }
         }
-        // Try active direct sessions matching `from`.
-        let matched = self
-            .sessions
-            .lock()
-            .values()
-            .find(|s| s.is_direct() && s.remote_addr == from)
-            .cloned();
-        if let Some(sess) = matched {
-            let bare = if let Some(ref obfs) = sess.obfs {
-                obfs.unwrap(pkt).unwrap_or_else(|_| pkt.to_vec())
-            } else {
-                pkt.to_vec()
+        // Try active direct sessions: matching `from` first, then all remaining direct sessions
+        // so roaming peers (new NAT port or IP) continue seamlessly without dropping the link.
+        let direct_sessions: Vec<Arc<PeerSession>> = {
+            let guard = self.sessions.lock();
+            let mut same_addr = Vec::new();
+            let mut other_addr = Vec::new();
+            for s in guard.values() {
+                if !s.is_direct() {
+                    continue;
+                }
+                if *s.remote_addr.lock() == from {
+                    same_addr.push(Arc::clone(s));
+                } else {
+                    other_addr.push(Arc::clone(s));
+                }
+            }
+            same_addr.extend(other_addr);
+            same_addr
+        };
+        for sess in direct_sessions {
+            if sess.peek_sid(pkt) != Some(sess.link.id()) {
+                continue;
+            }
+            let Ok(bare) = sess.unwrap_wire(pkt) else {
+                continue;
             };
             if let Ok(events) = sess.link.decode(&bare) {
                 *sess.last_rx.lock() = Instant::now();
+                let roamed = {
+                    let mut ra = sess.remote_addr.lock();
+                    if *ra != from {
+                        *ra = from;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if roamed {
+                    sess.link.say_from(from);
+                }
                 self.handle_link_events(sess.peer_id, &sess, events).await;
                 return;
             }
         }
-        // Check pending outbound initiator dials waiting for responder reply (any dialed candidate addr).
+        // Check pending outbound initiator dials waiting for responder reply (prefer matching dialed
+        // addr, then allow reply from a roamed NAT port because `init.finish` authenticates PSK+ECDH).
         let completed_dial = {
             let mut pd = self.pending_dials.lock();
-            let mut found: Option<(NodeId, [u8; 32], SocketAddr, crate::crypto::TsubasaSession)> = None;
-            for (&pid, (init, psk, addrs)) in pd.iter() {
-                if !addrs.contains(&from) {
-                    continue;
+            let mut found: Option<(NodeId, [u8; 32], SocketAddr, crate::crypto::TsubasaSession)> =
+                None;
+            for pass in 0..2 {
+                for (&pid, (init, psk, addrs)) in pd.iter() {
+                    let addr_match = addrs.contains(&from);
+                    if (pass == 0 && !addr_match) || (pass == 1 && addr_match) {
+                        continue;
+                    }
+                    let obfs = Obfuscator::new(psk, ObfsMode::Plain);
+                    let bare = obfs.unwrap(pkt).unwrap_or_else(|_| pkt.to_vec());
+                    if let Ok(ts_sess) = init.finish(&bare) {
+                        found = Some((pid, *psk, from, ts_sess));
+                        break;
+                    }
                 }
-                let obfs = Obfuscator::new(psk, ObfsMode::Plain);
-                let bare = obfs.unwrap(pkt).unwrap_or_else(|_| pkt.to_vec());
-                if let Ok(ts_sess) = init.finish(&bare) {
-                    found = Some((pid, *psk, from, ts_sess));
+                if found.is_some() {
                     break;
                 }
             }
@@ -1436,6 +1709,8 @@ impl MeshRuntime {
             found
         };
         if let Some((peer_id, psk, remote_addr, ts_sess)) = completed_dial {
+            let cap_312 = ts_sess.has_capability(CAP_312);
+            let shaper = SessionShaper::for_session(&psk, true, cap_312);
             if let Ok(link) = TsubasaLink::new(
                 ts_sess,
                 DropWindow::default(),
@@ -1443,16 +1718,19 @@ impl MeshRuntime {
                 SizingPolicy::Auto,
             ) {
                 let link = Arc::new(link);
+                link.enable_obfs(shaper.overhead());
                 link.set_between_nodes();
                 let now_inst = Instant::now();
                 let sess = Arc::new(PeerSession {
                     peer_id,
                     mine: true,
                     psk,
-                    remote_addr,
+                    remote_addr: Mutex::new(remote_addr),
                     via_relay: None,
                     link,
-                    obfs: Some(Arc::new(Obfuscator::new(&psk, ObfsMode::Plain))),
+                    shaper,
+                    created_at: now_inst,
+                    ready_flushed: AtomicBool::new(false),
                     last_rx: Mutex::new(now_inst),
                     last_tx: Mutex::new(now_inst),
                     last_knock: Mutex::new(now_inst),
@@ -1462,7 +1740,7 @@ impl MeshRuntime {
                 return;
             }
         }
-        // Try responder handshake against all known active/revoked peers' pairwise PSKs.
+        // Try responder handshake (including multi-piece `accept_pieces`) against all known peers' PSKs.
         let candidates: Vec<(NodeId, [u8; 32])> = {
             let mut m = self.map.lock();
             let now = SystemTime::now();
@@ -1487,9 +1765,12 @@ impl MeshRuntime {
         for (peer_id, psk) in candidates {
             let obfs = Obfuscator::new(&psk, ObfsMode::Plain);
             let bare = obfs.unwrap(pkt).unwrap_or_else(|_| pkt.to_vec());
-            if bare.len() >= 4 && bare[0..4] == [0, 0, 0, 0] {
-                self.process_inner_mesh_packet(peer_id, None, from, false, &bare)
-                    .await;
+            if bare.len() >= 4
+                && bare[0..4] == [0, 0, 0, 0]
+                && self
+                    .process_inner_mesh_packet(peer_id, None, from, false, &bare)
+                    .await
+            {
                 return;
             }
         }
@@ -1644,50 +1925,87 @@ impl MeshRuntime {
             .any(|p| !p.near && mine.contains(&unmap_ip(p.addr.ip())))
     }
 
+    fn is_same_lan_subnet(&self, peer_ip: IpAddr) -> bool {
+        let IpAddr::V4(peer_v4) = unmap_ip(peer_ip) else {
+            return false;
+        };
+        if peer_v4.is_loopback() {
+            return true;
+        }
+        let local_lan = self.local_lan_place().or_else(|| {
+            self.my_places
+                .lock()
+                .iter()
+                .find(|p| p.near)
+                .copied()
+        });
+        let Some(lan) = local_lan else {
+            return false;
+        };
+        let IpAddr::V4(local_v4) = unmap_ip(lan.addr.ip()) else {
+            return false;
+        };
+        local_v4.octets()[0..3] == peer_v4.octets()[0..3]
+    }
+
     fn meet_addresses(&self, peer_id: NodeId) -> Vec<SocketAddr> {
-        let mut addrs = Vec::new();
+        let mut near_addrs = Vec::new();
+        let mut direct_addrs = Vec::new();
+        let mut seen_addrs = Vec::new();
+        let push_uniq = |dst: &mut Vec<SocketAddr>, a: SocketAddr| {
+            let u = unmap_sockaddr(a);
+            if !dst.contains(&u) {
+                dst.push(u);
+            }
+        };
+
         let node = self.map.lock().node(peer_id);
         let reached = !node.cert.at.is_empty()
             || node.said.at.iter().any(|p| !p.seen && !p.near);
         let mine = self.my_outside_ips();
         let peer_outside = Self::outside_ips_of(&node);
         let same = peer_outside.iter().any(|ip| mine.contains(ip));
+        let both_unknown_outside = mine.is_empty() && peer_outside.is_empty();
 
         for a in &node.cert.at {
-            let u = unmap_sockaddr(*a);
-            if !addrs.contains(&u) {
-                addrs.push(u);
-            }
+            push_uniq(&mut direct_addrs, *a);
         }
         for p in &node.said.at {
-            let u = unmap_sockaddr(p.addr);
-            if (!p.seen && !p.near) || (p.seen && !reached) || (p.near && same) {
-                if !addrs.contains(&u) {
-                    addrs.push(u);
+            if p.near {
+                if same || both_unknown_outside || self.is_same_lan_subnet(p.addr.ip()) {
+                    push_uniq(&mut near_addrs, p.addr);
                 }
+            } else if !p.seen {
+                push_uniq(&mut direct_addrs, p.addr);
+            } else if !reached {
+                push_uniq(&mut seen_addrs, p.addr);
             }
         }
         if let Some(wb) = self.whereabouts.lock().get(&peer_id) {
             let same_wb = Self::behind_one(&wb.at, &mine);
-            // Put LAN `Near` addresses first when behind the same router so symmetric-NAT LAN peers
-            // connect immediately over LAN!
-            if same_wb {
-                for p in &wb.at {
-                    if p.near {
-                        let u = unmap_sockaddr(p.addr);
-                        if !addrs.contains(&u) {
-                            addrs.push(u);
-                        }
+            let wb_has_outside = wb.at.iter().any(|p| !p.near);
+            let wb_both_unknown = mine.is_empty() && !wb_has_outside;
+            for p in &wb.at {
+                if p.near {
+                    if same_wb || wb_both_unknown || self.is_same_lan_subnet(p.addr.ip()) {
+                        push_uniq(&mut near_addrs, p.addr);
                     }
+                } else {
+                    push_uniq(&mut seen_addrs, p.addr);
                 }
             }
-            for p in &wb.at {
-                if !p.near || same_wb {
-                    let u = unmap_sockaddr(p.addr);
-                    if !addrs.contains(&u) {
-                        addrs.push(u);
-                    }
-                }
+        }
+
+        // Order: LAN `Near` addresses FIRST (sub-millisecond same-LAN connect), then static/cert
+        // endpoints, then reflexive public `Seen` endpoints.
+        let mut addrs = Vec::with_capacity(near_addrs.len() + direct_addrs.len() + seen_addrs.len());
+        for a in near_addrs
+            .into_iter()
+            .chain(direct_addrs)
+            .chain(seen_addrs)
+        {
+            if !addrs.contains(&a) {
+                addrs.push(a);
             }
         }
         addrs
@@ -2189,6 +2507,7 @@ pub async fn handle_inbound_mesh_stream(
     map: Arc<Mutex<MeshMap>>,
     keeper_handler: Option<LocalKeeperHandler>,
     local_things: Arc<Mutex<Vec<MeshThing>>>,
+    began_iso: String,
 ) {
     let what = stream.addr();
 
@@ -2225,9 +2544,7 @@ pub async fn handle_inbound_mesh_stream(
         if let Some(h) = keeper_handler {
             h(from, stream);
         } else {
-            let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write(resp).await;
-            stream.close_write();
+            handle_default_keeper_stream(stream, &began_iso).await;
         }
         return;
     }
@@ -2316,6 +2633,60 @@ pub async fn handle_inbound_mesh_stream(
     } else {
         bridge_tcp_stream(stream, dst).await;
     }
+}
+
+async fn handle_default_keeper_stream(stream: TsubasaStream, began_iso: &str) {
+    let mut req = Vec::with_capacity(512);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while req.len() < 8192 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match stream.read(4096, Some(rem)).await {
+            Ok(chunk) if !chunk.is_empty() => {
+                req.extend_from_slice(&chunk);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let req_str = String::from_utf8_lossy(&req);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    if method.eq_ignore_ascii_case("GET")
+        && (path == "/v1/about" || path.starts_with("/v1/about?"))
+    {
+        let about = RemoteAbout {
+            program: "yamabiko".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            system: default_system_label(),
+            began: began_iso.to_string(),
+            on_trial: false,
+            out: String::new(),
+            out_is_there: false,
+        };
+        if let Ok(body) = serde_json::to_vec(&about) {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut resp = Vec::with_capacity(head.len() + body.len());
+            resp.extend_from_slice(head.as_bytes());
+            resp.extend_from_slice(&body);
+            let _ = stream.write(&resp).await;
+            stream.close_write();
+            return;
+        }
+    }
+    let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let _ = stream.write(resp).await;
+    stream.close_write();
 }
 
 async fn bridge_tcp_stream(stream: TsubasaStream, dst: SocketAddr) {
@@ -3199,10 +3570,12 @@ mod v31370_runtime_tests {
                 peer_id,
                 mine: true,
                 psk: stale_inv_psk,
-                remote_addr: "127.0.0.1:40000".parse().unwrap(),
+                remote_addr: Mutex::new("127.0.0.1:40000".parse().unwrap()),
                 via_relay: None,
                 link: Arc::clone(&link),
-                obfs: None,
+                shaper: SessionShaper::None,
+                created_at: now_inst,
+                ready_flushed: AtomicBool::new(true),
                 last_rx: Mutex::new(now_inst),
                 last_tx: Mutex::new(now_inst),
                 last_knock: Mutex::new(now_inst),
@@ -3216,10 +3589,12 @@ mod v31370_runtime_tests {
                 peer_id,
                 mine: true,
                 psk: real_psk,
-                remote_addr: "127.0.0.1:40000".parse().unwrap(),
+                remote_addr: Mutex::new("127.0.0.1:40000".parse().unwrap()),
                 via_relay: None,
                 link,
-                obfs: None,
+                shaper: SessionShaper::None,
+                created_at: now_inst,
+                ready_flushed: AtomicBool::new(true),
                 last_rx: Mutex::new(now_inst),
                 last_tx: Mutex::new(now_inst),
                 last_knock: Mutex::new(now_inst),
@@ -3231,6 +3606,225 @@ mod v31370_runtime_tests {
             );
 
             runtime.stop();
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn runtime_live_cap_pq_cap312_short_obfs_stream_about_pieces_and_lan_near() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "yamabiko-mesh-live-pq-312-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let now = SystemTime::now();
+
+            // 1. Found network on Node A (with Manage + Own rights) and invite Node B.
+            let dir_a = MeshDir::new(tmp.join("node-a"));
+            let _owner = dir_a.found("alpha", Rights::OWN, now).expect("found A");
+            let rt_a = MeshRuntime::start(
+                dir_a,
+                tokio::runtime::Handle::current(),
+                MESH_RUNS_LABEL.into(),
+                false,
+            )
+            .expect("start A");
+            // Open Node A's UDP door explicitly and register its loopback endpoint on Node A's cert
+            // so the invitation line naturally carries Node A's dialable address (matching server invite).
+            rt_a.door.ensure_open().await.expect("open A door");
+            let a_port = rt_a.door.local_addr().expect("A addr").port();
+            let a_addr: SocketAddr = format!("127.0.0.1:{a_port}").parse().unwrap();
+            rt_a.do_ask(Ask {
+                action: "change".into(),
+                who: "alpha".into(),
+                at: Some(vec![a_addr.to_string()]),
+                ..Ask::default()
+            })
+            .expect("set A static addr");
+
+            // Invite Node B (no self-loop `at` on B; B receives A's `a_addr` hint in the join line).
+            let inv_ans = rt_a
+                .do_ask(Ask {
+                    action: "invite".into(),
+                    can: "own".into(),
+                    ..Ask::default()
+                })
+                .expect("invite B");
+
+            // 2. Join Node B with the invitation line & start Node B.
+            let dir_b = MeshDir::new(tmp.join("node-b"));
+            dir_b.join(&inv_ans.line, "beta").expect("join B");
+            let rt_b = MeshRuntime::start(
+                dir_b,
+                tokio::runtime::Handle::current(),
+                MESH_RUNS_LABEL.into(),
+                false,
+            )
+            .expect("start B");
+            rt_b.door.ensure_open().await.expect("open B door");
+            let b_port = rt_b.door.local_addr().expect("B addr").port();
+            let b_addr: SocketAddr = format!("127.0.0.1:{b_port}").parse().unwrap();
+
+            let id_a = rt_a.map().lock().self_id();
+            let id_b = rt_b.map().lock().self_id();
+
+            // 3. Wait for B -> A invitation handshake + 2-step CAP_PQ + CAP_312 ShortObfuscator +
+            //    TypeMap graduation -> permanent pairwise PSK reconnect + FieldHave + MeshTalk!
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut connected = false;
+            while Instant::now() < deadline {
+                let a_knows_b = rt_a.map().lock().knows(id_b);
+                let b_is_in = rt_b.map().lock().is_in();
+                let (a_on, a_dir, _, _) = rt_a.peer_status(id_b);
+                let (b_on, b_dir, _, _) = rt_b.peer_status(id_a);
+                let a_talk = rt_a.talks.lock().keys().any(|&(p, _)| p == id_b);
+                let b_talk = rt_b.talks.lock().keys().any(|&(p, _)| p == id_a);
+                if a_knows_b && b_is_in && a_on && a_dir && b_on && b_dir && a_talk && b_talk {
+                    // Also confirm permanent pairwise PSK session is installed (not invite PSK)
+                    let perm_ok = {
+                        let s_b = rt_b.sessions.lock().get(&id_a).cloned();
+                        s_b.is_some_and(|s| rt_b.session_allows_talk(id_a, &s))
+                    };
+                    if perm_ok {
+                        connected = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if !connected {
+                let a_knows_b = rt_a.map().lock().knows(id_b);
+                let b_is_in = rt_b.map().lock().is_in();
+                let a_sess: Vec<_> = rt_a
+                    .sessions
+                    .lock()
+                    .iter()
+                    .map(|(k, s)| (k.to_hex(), s.link.pq_pending(), s.link.secured(), *s.remote_addr.lock()))
+                    .collect();
+                let b_sess: Vec<_> = rt_b
+                    .sessions
+                    .lock()
+                    .iter()
+                    .map(|(k, s)| (k.to_hex(), s.link.pq_pending(), s.link.secured(), *s.remote_addr.lock()))
+                    .collect();
+                let a_talks: Vec<_> = rt_a.talks.lock().keys().map(|(p, t)| (p.to_hex(), *t)).collect();
+                let b_talks: Vec<_> = rt_b.talks.lock().keys().map(|(p, t)| (p.to_hex(), *t)).collect();
+                let b_meet_a = rt_b.meet_addresses(id_a);
+                let a_meet_b = rt_a.meet_addresses(id_b);
+                panic!(
+                    "DIAG: id_a={} id_b={} a_knows_b={} b_is_in={} a_sess={:?} b_sess={:?} a_talks={:?} b_talks={:?} b_meet_a={:?} a_meet_b={:?}",
+                    id_a.to_hex(),
+                    id_b.to_hex(),
+                    a_knows_b,
+                    b_is_in,
+                    a_sess,
+                    b_sess,
+                    a_talks,
+                    b_talks,
+                    b_meet_a,
+                    a_meet_b
+                );
+            }
+
+            // Verify both sessions negotiated CAP_312 (0B ShortObfuscator) AND completed ML-KEM-768 PQ!
+            {
+                let sa = rt_a.sessions.lock().get(&id_b).cloned().unwrap();
+                let sb = rt_b.sessions.lock().get(&id_a).cloned().unwrap();
+                assert!(sa.link.has_capability(CAP_312));
+                assert!(sb.link.has_capability(CAP_312));
+                assert_eq!(sa.shaper.overhead(), 0, "CAP_312 Plain must use 0B ShortObfuscator");
+                assert_eq!(sb.shaper.overhead(), 0, "CAP_312 Plain must use 0B ShortObfuscator");
+                assert!(!sa.link.pq_pending() && sa.link.secured(), "A must finish ML-KEM-768 PQ");
+                assert!(!sb.link.pq_pending() && sb.link.secured(), "B must finish ML-KEM-768 PQ");
+            }
+
+            // 4. Test default built-in `local_keeper_handler` via bidirectional `TsubasaStream` (`GET /v1/about`)!
+            let about_b = rt_a
+                .remote_about(id_b)
+                .await
+                .expect("A -> B remote_about over tsubasa: stream");
+            assert_eq!(about_b.program, "yamabiko");
+            assert_eq!(about_b.version, env!("CARGO_PKG_VERSION"));
+            assert!(!about_b.system.is_empty());
+            assert!(!about_b.on_trial);
+
+            let about_a = rt_b
+                .remote_about(id_a)
+                .await
+                .expect("B -> A remote_about over tsubasa: stream");
+            assert_eq!(about_a.program, "yamabiko");
+            assert_eq!(about_a.version, env!("CARGO_PKG_VERSION"));
+
+            // 5. Verify `meet_addresses()` includes LAN `Near` addresses BEFORE public `Seen` addresses
+            //    even when outside IPs are empty or mismatched on the same LAN /24!
+            {
+                let peer_c = NodeKey::from_seed([0x77; 32]).id();
+                rt_a.whereabouts.lock().insert(
+                    peer_c,
+                    Whereabouts {
+                        at: vec![
+                            Place {
+                                addr: "203.0.113.50:41234".parse().unwrap(),
+                                seen: true,
+                                near: false,
+                                moves: true,
+                            },
+                            Place {
+                                addr: b_addr, // loopback / same LAN
+                                seen: false,
+                                near: true,
+                                moves: false,
+                            },
+                        ],
+                        when: SystemTime::now(),
+                    },
+                );
+                let addrs = rt_a.meet_addresses(peer_c);
+                assert_eq!(
+                    addrs.first().copied(),
+                    Some(b_addr),
+                    "LAN Near address must be dialed BEFORE public Seen address: {addrs:?}"
+                );
+            }
+
+            // 6. Verify persistent responder handles multi-piece (`in_pieces`) 1-RTT PQ handshake!
+            {
+                let psk_c = rt_a.map().lock().shared(id_b).unwrap();
+                let caps = CAPABILITIES | CAP_STREAM | CAP_312 | CAP_DATAGRAM | CAP_DATAGRAM_PACKET;
+                let mut init = TsubasaInitiator::new(&psk_c, caps).unwrap();
+                init.in_pieces();
+                let count = init.pieces_count();
+                assert!(count >= 2, "TsubasaInitiator::in_pieces must emit multi-piece handshake");
+                let fake_peer = NodeKey::from_seed([0x88; 32]).id();
+                let test_resp = Arc::new(TsubasaResponder::new(&psk_c, caps).unwrap());
+                rt_a.responders.lock().insert((fake_peer, psk_c), Arc::clone(&test_resp));
+                let mut got_sess = false;
+                for _ in 0..(count + 2) {
+                    let piece = init.make_hello().unwrap();
+                    match test_resp.accept_pieces(&piece, IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+                        Err(TsubasaCryptoError::More) => {}
+                        Ok((replies, Some(sess))) => {
+                            assert!(!replies.is_empty());
+                            assert!(sess.upgraded(), "1-RTT pieces handshake must complete PQ");
+                            got_sess = true;
+                            break;
+                        }
+                        Ok((_, None)) => {}
+                        Err(e) => panic!("unexpected accept_pieces error: {e:?}"),
+                    }
+                }
+                assert!(got_sess, "persistent responder must assemble multi-piece handshake");
+            }
+
+            rt_b.stop();
+            rt_a.stop();
             let _ = std::fs::remove_dir_all(&tmp);
         });
     }

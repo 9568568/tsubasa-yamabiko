@@ -40,6 +40,7 @@ final class UTUNDevice: @unchecked Sendable {
         var installedRuleCIDRs: [IPv4CIDR] = []
         var installedMeshCIDRs: [String] = []
         var internalResolverActive: Bool = false
+        var installedInternalDNS: String? = nil
         var physGateway: String?
         var physGatewayV6: String?
         var bypassServerIPs: [String] = []
@@ -431,17 +432,31 @@ final class UTUNDevice: @unchecked Sendable {
     }
 
     /// Configures macOS `/etc/resolver/internal` and `/etc/resolver/search.internal` (`netcfg/names_darwin.go`).
-    /// Never overwrites files lacking our `# yamabiko\n` header; pass `nil` to cleanly remove.
+    /// Never overwrites files lacking our `# yamabiko\n` header; skips redundant disk writes when unchanged.
     func setInternalResolver(dnsIP: String?) {
-        if let dnsIP, !dnsIP.isEmpty {
-            guard ControlInputValidator.isValidIPv4(dnsIP) else { return }
-            Self.writeManagedResolverFile(name: "internal", content: "nameserver \(dnsIP)\n")
+        let normalized: String? = (dnsIP?.isEmpty == false) ? dnsIP : nil
+        let unchanged = stateLock.withLock { st -> Bool in
+            if st.installedInternalDNS == normalized && st.internalResolverActive == (normalized != nil) {
+                return true
+            }
+            return false
+        }
+        if unchanged { return }
+        if let normalized {
+            guard ControlInputValidator.isValidIPv4(normalized) else { return }
+            Self.writeManagedResolverFile(name: "internal", content: "nameserver \(normalized)\n")
             Self.writeManagedResolverFile(name: "search.internal", content: "search internal\n")
-            stateLock.withLock { $0.internalResolverActive = true }
+            stateLock.withLock {
+                $0.internalResolverActive = true
+                $0.installedInternalDNS = normalized
+            }
         } else {
             Self.writeManagedResolverFile(name: "internal", content: "")
             Self.writeManagedResolverFile(name: "search.internal", content: "")
-            stateLock.withLock { $0.internalResolverActive = false }
+            stateLock.withLock {
+                $0.internalResolverActive = false
+                $0.installedInternalDNS = nil
+            }
         }
     }
 

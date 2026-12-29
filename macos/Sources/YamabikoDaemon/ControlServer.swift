@@ -114,6 +114,7 @@ final class DaemonController: @unchecked Sendable {
     private struct State {
         var running: Bool = false
         var meshOnlyUTUN: Bool = false
+        var meshAttachedUTUNName: String = ""
         var mode: String = "proxy"
         var routingPolicy: String = "rule"
         var utun: UTUNDevice?
@@ -324,6 +325,7 @@ final class DaemonController: @unchecked Sendable {
             let m = st.pathMonitor
             st.running = false
             st.meshOnlyUTUN = false
+            st.meshAttachedUTUNName = ""
             st.utun = nil
             st.dnsInterceptor = nil
             st.pathMonitor = nil
@@ -351,6 +353,7 @@ final class DaemonController: @unchecked Sendable {
 
         guard active else {
             mesh.detachTUN()
+            stateLock.withLock { $0.meshAttachedUTUNName = "" }
             if !running, let utun = existingUTUN {
                 let (oldInt, oldMon) = stateLock.withLock { st -> (PacketDNSInterceptor?, NWPathMonitor?) in
                     let i = st.dnsInterceptor
@@ -377,11 +380,18 @@ final class DaemonController: @unchecked Sendable {
                 let interceptor = makeDNSInterceptor(utun: utun, dnsServers: ["1.1.1.1", "8.8.8.8"])
                 stateLock.withLock { $0.dnsInterceptor = interceptor }
             }
-            mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280, virtualDNSIP: vdns) { [weak self] pkts in
-                let activeInt = self?.stateLock.withLock { $0.dnsInterceptor }
-                let delivered = activeInt?.interceptInbound(pkts) ?? pkts
-                if !delivered.isEmpty {
-                    utun.writeIPv4Packets(delivered)
+            let needsAttach = stateLock.withLock { st -> Bool in
+                if st.meshAttachedUTUNName == utun.name { return false }
+                st.meshAttachedUTUNName = utun.name
+                return true
+            }
+            if needsAttach {
+                mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280, virtualDNSIP: vdns) { [weak self] pkts in
+                    let activeInt = self?.stateLock.withLock { $0.dnsInterceptor }
+                    let delivered = activeInt?.interceptInbound(pkts) ?? pkts
+                    if !delivered.isEmpty {
+                        utun.writeIPv4Packets(delivered)
+                    }
                 }
             }
             if !running {
@@ -442,6 +452,7 @@ final class DaemonController: @unchecked Sendable {
             stateLock.withLock { st in
                 st.utun = utun
                 st.meshOnlyUTUN = true
+                st.meshAttachedUTUNName = utun.name
                 st.dnsInterceptor = interceptor
             }
             mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280, virtualDNSIP: vdns) { [weak self] pkts in

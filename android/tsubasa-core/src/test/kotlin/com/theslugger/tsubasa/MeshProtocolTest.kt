@@ -35,6 +35,7 @@ import com.theslugger.tsubasa.mesh.runtime.MeshNetworkState
 import com.theslugger.tsubasa.mesh.runtime.MeshRuntime
 import com.theslugger.tsubasa.mesh.runtime.MeshStreamAcl
 import com.theslugger.tsubasa.mesh.runtime.MeshTalkTokens
+import com.theslugger.tsubasa.mesh.runtime.MeshTunRouter
 import com.theslugger.tsubasa.mesh.runtime.MeshVia
 import com.theslugger.tsubasa.routing.PacketDNSInterceptor
 import com.theslugger.tsubasa.routing.SplitRules
@@ -1188,13 +1189,251 @@ class MeshProtocolTest {
             val fakeInvitePsk = ByteArray(32) { 0x5A }
             assertTrue(inst.canTalkOnSession(kB.id(), realPsk))
             assertFalse(inst.canTalkOnSession(kB.id(), fakeInvitePsk))
+
+            // Bug 2 fix: same-LAN Near peer is dialed (and prioritized ahead of Seen!) even when `mine` is non-empty
+            inst.localSubnetsProvider = { listOf(MeshAddr.parse("192.168.200.10")!! to 24) }
+            val sameLanPeer = MeshAddrPort.parse("192.168.200.42:40001")!!
+            val otherLanPeer = MeshAddrPort.parse("10.88.0.5:40001")!!
+            val wanPeer = MeshAddrPort.parse("198.51.100.77:51000")!!
+            // Peer only has Near LAN address (no Seen/At) while Android already knows its own public WAN IP (`mine` non-empty)
+            mEntry.at = listOf(MeshPlace(sameLanPeer, near = true))
+            val lanOnlyTargets = inst.meetTargetsLocked(kB.id())
+            assertEquals(listOf(sameLanPeer), lanOnlyTargets, "Same-LAN Near peer must be dialed even when mine is non-empty")
+
+            // When peer has both Seen WAN and same-LAN Near, Near must be prioritized FIRST
+            mEntry.at = listOf(
+                MeshPlace(wanPeer, seen = true),
+                MeshPlace(sameLanPeer, near = true)
+            )
+            val prioritized = inst.meetTargetsLocked(kB.id())
+            assertEquals(listOf(sameLanPeer, wanPeer), prioritized, "Same-LAN Near address must be tried ahead of Seen WAN")
+
+            // Unrelated foreign private subnet must NOT be dialed when mine is non-empty and not behind same WAN IP
+            mEntry.at = listOf(MeshPlace(otherLanPeer, near = true))
+            assertTrue(inst.meetTargetsLocked(kB.id()).isEmpty(), "Foreign private LAN must not be dialed")
         } finally {
             rt.stop()
             rtDir.deleteRecursively()
         }
     }
 
+    @Test
+    fun liveTwoNodeMeshPqHandshakeGossipKeeperAndIcmpIpStreamRoundTrip() {
+        // Test BOTH 2-RTT PQ (useInPiecesOnDial=false, matching non-InPieces Mac/iOS/Windows peers)
+        // and 1-RTT InPieces PQ (default) end-to-end across two live MeshRuntime instances over UDP!
+        for (useInPieces in listOf(false, true)) {
+            val dirA = Files.createTempDirectory("mesh-live-a-$useInPieces").toFile()
+            val dirB = Files.createTempDirectory("mesh-live-b-$useInPieces").toFile()
+            val rtA = MeshRuntime(dirA, runsVersion = "yamabiko 313.70")
+            val rtB = MeshRuntime(dirB, runsVersion = "yamabiko 313.70")
+            var routerA: MeshTunRouter? = null
+            var routerB: MeshTunRouter? = null
+            try {
+                rtA.setFindEnabled(false)
+                rtB.setFindEnabled(false)
+                rtA.createNetwork("node-a")
+                rtA.start()
+
+                val instA = assertNotNull(rtA.ownerInstanceForTest())
+                instA.useInPiecesOnDial = useInPieces
+                val portA = instA.door.localPort
+                assertTrue(portA > 0, "Node A UDP door must be bound")
+
+                // Advertise Node A's loopback door address so Node B dials it directly over UDP
+                val now = System.currentTimeMillis()
+                rtA.doAsk(
+                    MeshAsk(doAction = "change", who = "node-a", at = listOf("127.0.0.1:$portA")),
+                    nowMs = now
+                )
+
+                val inv = rtA.doAsk(
+                    MeshAsk(doAction = "invite", can = "own", at = listOf("127.0.0.1:$portA")),
+                    nowMs = now
+                )
+                assertTrue(inv.line.startsWith("tsubasa-join:"), "Invite failed: $inv")
+
+                rtB.join(inv.line, "node-b", nowMs = now)
+                val instB = assertNotNull(rtB.ownerInstanceForTest())
+                instB.useInPiecesOnDial = useInPieces
+                rtB.start()
+
+                // Wait for invite -> bootstrap PQ -> TypeMap admission -> permanent pairwise PQ -> FieldHave + convergence!
+                val deadline = System.currentTimeMillis() + 12_000L
+                var converged = false
+                while (System.currentTimeMillis() < deadline) {
+                    val sA = rtA.snapshot()
+                    val sB = rtB.snapshot()
+                    if (sA.state == MeshNetworkState.ACTIVE &&
+                        sB.state == MeshNetworkState.ACTIVE &&
+                        sA.peers.size == 2 &&
+                        sB.peers.size == 2 &&
+                        sA.peers.all { it.online } &&
+                        sB.peers.all { it.online } &&
+                        sA.digestHex == sB.digestHex
+                    ) {
+                        converged = true
+                        break
+                    }
+                    Thread.sleep(100)
+                }
+                assertTrue(
+                    converged,
+                    "2-node Mesh (useInPieces=$useInPieces) failed to converge: A=${rtA.snapshot()} B=${rtB.snapshot()}"
+                )
+
+                // Verify tsubasa: HTTP /v1/about succeeds over PQ-upgraded Talk stream
+                val about = rtB.httpClient().getAbout("node-a")
+                assertEquals("yamabiko", about.program)
+                assertEquals("313.70", about.version)
+
+                // Verify `"ip:"` ICMP Echo Request -> Echo Reply round-trip through MeshTunRouter!
+                val adapterA = SplitRules.parseIPv4HostOrder("10.9.0.11")!!
+                val adapterB = SplitRules.parseIPv4HostOrder("10.9.0.22")!!
+                val insideA = SplitRules.parseIPv4HostOrder(rtA.snapshot().selfInsideIp)!!
+                val insideB = SplitRules.parseIPv4HostOrder(rtB.snapshot().selfInsideIp)!!
+
+                val tunAInbox = CopyOnWriteArrayList<ByteArray>()
+                val tunBInbox = CopyOnWriteArrayList<ByteArray>()
+                val reqLatch = CountDownLatch(1)
+                val repLatch = CountDownLatch(1)
+
+                routerA = MeshTunRouter(
+                    runtime = rtA,
+                    tunMTU = 1280,
+                    deliverToTUN = { pkts ->
+                        tunAInbox.addAll(pkts)
+                        repLatch.countDown()
+                    },
+                    adapterIp4 = adapterA
+                )
+                routerB = MeshTunRouter(
+                    runtime = rtB,
+                    tunMTU = 1280,
+                    deliverToTUN = { pkts ->
+                        tunBInbox.addAll(pkts)
+                        reqLatch.countDown()
+                    },
+                    adapterIp4 = adapterB
+                )
+
+                val pingPayload = "yamabiko-icmp-$useInPieces".toByteArray(Charsets.UTF_8)
+                val echoReq = buildIcmpv4EchoPacket(
+                    srcIp4 = adapterA,
+                    dstIp4 = insideB,
+                    icmpType = 8,
+                    id = 0x1234,
+                    seq = 1,
+                    payload = pingPayload
+                )
+                assertTrue(routerA.interceptOutbound(echoReq), "MeshTunRouter must capture ICMP to mesh peer")
+                assertTrue(reqLatch.await(5, TimeUnit.SECONDS), "Node B did not receive ICMP Echo Request over ip: stream")
+
+                val gotReq = tunBInbox.first()
+                assertEquals(1, gotReq[9].toInt() and 0xFF, "Delivered packet must be ICMPv4")
+                assertEquals(insideA, readU32BE(gotReq, 12), "Outbound srcIP must be rewritten from adapterA to insideA")
+                assertEquals(adapterB, readU32BE(gotReq, 16), "Inbound dstIP must be rewritten from insideB to adapterB")
+                assertEquals(0, ipv4HeaderChecksum(gotReq), "Rewritten IPv4 header checksum on Node B must be valid")
+                assertEquals(8, gotReq[20].toInt() and 0xFF, "ICMP type must be Echo Request (8)")
+                assertContentEquals(pingPayload, gotReq.copyOfRange(28, gotReq.size))
+
+                // Simulate Node B kernel replying to ICMP Echo Request
+                val echoReply = buildIcmpv4EchoPacket(
+                    srcIp4 = adapterB,
+                    dstIp4 = insideA,
+                    icmpType = 0,
+                    id = 0x1234,
+                    seq = 1,
+                    payload = pingPayload
+                )
+                assertTrue(routerB.interceptOutbound(echoReply), "Node B MeshTunRouter must forward ICMP Echo Reply")
+                assertTrue(repLatch.await(5, TimeUnit.SECONDS), "Node A did not receive ICMP Echo Reply over ip: stream")
+
+                val gotRep = tunAInbox.first()
+                assertEquals(1, gotRep[9].toInt() and 0xFF)
+                assertEquals(insideB, readU32BE(gotRep, 12), "Reply srcIP must be insideB")
+                assertEquals(adapterA, readU32BE(gotRep, 16), "Reply dstIP must be rewritten back to adapterA")
+                assertEquals(0, ipv4HeaderChecksum(gotRep), "Rewritten IPv4 header checksum on Node A must be valid")
+                assertEquals(0, gotRep[20].toInt() and 0xFF, "ICMP type must be Echo Reply (0)")
+                assertContentEquals(pingPayload, gotRep.copyOfRange(28, gotRep.size))
+            } finally {
+                routerA?.stop()
+                routerB?.stop()
+                rtA.stop()
+                rtB.stop()
+                dirA.deleteRecursively()
+                dirB.deleteRecursively()
+            }
+        }
+    }
+
     // ---- Test Helpers ----
+
+    private fun readU32BE(b: ByteArray, off: Int): Long =
+        ((b[off].toLong() and 0xFFL) shl 24) or
+            ((b[off + 1].toLong() and 0xFFL) shl 16) or
+            ((b[off + 2].toLong() and 0xFFL) shl 8) or
+            (b[off + 3].toLong() and 0xFFL)
+
+    private fun ipv4HeaderChecksum(pkt: ByteArray): Int {
+        var sum = 0
+        var i = 0
+        while (i < 20) {
+            sum += ((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+        return sum.inv() and 0xFFFF
+    }
+
+    private fun buildIcmpv4EchoPacket(
+        srcIp4: Long,
+        dstIp4: Long,
+        icmpType: Int,
+        id: Int,
+        seq: Int,
+        payload: ByteArray
+    ): ByteArray {
+        val total = 20 + 8 + payload.size
+        val b = ByteArray(total)
+        b[0] = 0x45
+        b[2] = ((total ushr 8) and 0xFF).toByte()
+        b[3] = (total and 0xFF).toByte()
+        b[6] = 0x40
+        b[8] = 64
+        b[9] = 1
+        b[12] = ((srcIp4 ushr 24) and 0xFFL).toByte()
+        b[13] = ((srcIp4 ushr 16) and 0xFFL).toByte()
+        b[14] = ((srcIp4 ushr 8) and 0xFFL).toByte()
+        b[15] = (srcIp4 and 0xFFL).toByte()
+        b[16] = ((dstIp4 ushr 24) and 0xFFL).toByte()
+        b[17] = ((dstIp4 ushr 16) and 0xFFL).toByte()
+        b[18] = ((dstIp4 ushr 8) and 0xFFL).toByte()
+        b[19] = (dstIp4 and 0xFFL).toByte()
+        val ipCs = ipv4HeaderChecksum(b)
+        b[10] = ((ipCs ushr 8) and 0xFF).toByte()
+        b[11] = (ipCs and 0xFF).toByte()
+
+        b[20] = icmpType.toByte()
+        b[21] = 0
+        b[24] = ((id ushr 8) and 0xFF).toByte()
+        b[25] = (id and 0xFF).toByte()
+        b[26] = ((seq ushr 8) and 0xFF).toByte()
+        b[27] = (seq and 0xFF).toByte()
+        System.arraycopy(payload, 0, b, 28, payload.size)
+
+        var sum = 0
+        var i = 20
+        while (i + 1 < total) {
+            sum += ((b[i].toInt() and 0xFF) shl 8) or (b[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < total) sum += (b[i].toInt() and 0xFF) shl 8
+        while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
+        val icmpCs = sum.inv() and 0xFFFF
+        b[22] = ((icmpCs ushr 8) and 0xFF).toByte()
+        b[23] = (icmpCs and 0xFF).toByte()
+        return b
+    }
 
     private fun buildDnsQueryPacket(
         srcIp: Long,

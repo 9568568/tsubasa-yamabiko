@@ -26,7 +26,8 @@ class MeshTunRouter(
     @Volatile var activeExit: MeshExitSpec? = null,
     private val enforceBlockRules: Boolean = true,
     private val deliverToTUN: (List<ByteArray>) -> Unit,
-    private val onByteCount: ((Long, Long) -> Unit)? = null
+    private val onByteCount: ((Long, Long) -> Unit)? = null,
+    private val adapterIp4: Long = 0x0A09_002AL
 ) {
     private data class UdpFlowKey(val srcIp: Long, val srcPort: Int, val dstIp: Long, val dstPort: Int)
 
@@ -62,6 +63,13 @@ class MeshTunRouter(
     )
 
     init {
+        runtime.setWholePacketSink(adapterIp4) { pkt ->
+            if (!stopped.get()) {
+                bytesDown.addAndGet(pkt.size.toLong())
+                onByteCount?.invoke(0L, pkt.size.toLong())
+                deliverToTUN(listOf(pkt))
+            }
+        }
         sweepExec.scheduleAtFixedRate({
             val cutoff = System.currentTimeMillis() - 60_000L
             val it = udpFlows.entries.iterator()
@@ -92,7 +100,16 @@ class MeshTunRouter(
         return when (proto) {
             6 -> tcpBridge.interceptOutboundSingle(pkt, allowNewStreams = true, enforceBlockRules = enforceBlockRules && route == null)
             17 -> handleOutboundUdp(pkt, dstIp4, route, exit)
-            else -> route != null // ICMP/other non-TCP/UDP inside mesh
+            else -> {
+                if (route != null) {
+                    bytesUp.addAndGet(pkt.size.toLong())
+                    onByteCount?.invoke(pkt.size.toLong(), 0L)
+                    runtime.sendWholePacket(route.peerId, pkt, route.networkKey.ifEmpty { null })
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -200,6 +217,7 @@ class MeshTunRouter(
 
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
+        runtime.setWholePacketSink(adapterIp4, null)
         tcpBridge.stop()
         for (f in udpFlows.values) {
             try { f.pipe.close() } catch (_: Exception) {}

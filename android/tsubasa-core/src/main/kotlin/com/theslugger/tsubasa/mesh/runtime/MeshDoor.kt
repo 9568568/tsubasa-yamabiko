@@ -88,6 +88,45 @@ class MeshDoor(
             } catch (_: Exception) {}
             return lanV4 to globalV6
         }
+
+        /** Discovers active non-loopback local IPv4 `(addr, prefixLen)` interface subnets (fallback `/24`). */
+        fun localIPv4Subnets(): List<Pair<MeshAddr, Int>> {
+            val out = ArrayList<Pair<MeshAddr, Int>>()
+            try {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return out
+                while (ifaces.hasMoreElements()) {
+                    val nif = ifaces.nextElement()
+                    if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+                    val name = nif.name.lowercase()
+                    if (name.startsWith("tun") || name.startsWith("utun") || name.startsWith("ppp")) continue
+                    for (ifa in nif.interfaceAddresses) {
+                        val ia = ifa.address
+                        if (ia !is Inet4Address) continue
+                        if (ia.isLoopbackAddress || ia.isLinkLocalAddress || ia.isMulticastAddress) continue
+                        val prefix = ifa.networkPrefixLength.toInt().let { if (it in 8..30) it else 24 }
+                        out.add(MeshAddr.fromInetAddress(ia) to prefix)
+                    }
+                }
+            } catch (_: Exception) {}
+            return out
+        }
+
+        /** Returns true if IPv4 [ip] belongs to any local LAN interface subnet (or `/24` of local LAN IPv4). */
+        fun isOnSameLanSubnet(ip: MeshAddr, localSubnets: List<Pair<MeshAddr, Int>> = localIPv4Subnets()): Boolean {
+            if (!ip.is4 || ip.isLoopback) return false
+            val target = ip.toIPv4Long() ?: return false
+            for ((localAddr, prefixLen) in localSubnets) {
+                val local = localAddr.toIPv4Long() ?: continue
+                val bits = prefixLen.coerceIn(8, 30)
+                val mask = (-1L shl (32 - bits)) and 0xFFFF_FFFFL
+                if ((target and mask) == (local and mask)) return true
+            }
+            if (localSubnets.isEmpty()) {
+                val lanV4 = localAddresses().first?.toIPv4Long() ?: return false
+                if ((target and 0xFFFF_FF00L) == (lanV4 and 0xFFFF_FF00L)) return true
+            }
+            return false
+        }
     }
 
     private val lock = ReentrantLock()

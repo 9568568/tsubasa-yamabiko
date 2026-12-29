@@ -43,6 +43,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -257,6 +258,40 @@ class MeshRuntime(
                 TsubasaCrypto.CAP_ANY_CUT or
                 TsubasaCrypto.CAP_PROBED
 
+        /**
+         * Rewrites IPv4 source (`offset == 12`) or destination (`offset == 16`) address in-place
+         * and updates the IPv4 header checksum incrementally per RFC 1624.
+         */
+        fun rewriteIPv4Address(pkt: ByteArray, offset: Int, newIp4: Long) {
+            if (pkt.size < 20 || (offset != 12 && offset != 16)) return
+            val b0 = ((newIp4 ushr 24) and 0xFFL).toInt()
+            val b1 = ((newIp4 ushr 16) and 0xFFL).toInt()
+            val b2 = ((newIp4 ushr 8) and 0xFFL).toInt()
+            val b3 = (newIp4 and 0xFFL).toInt()
+
+            val oldCS = ((pkt[10].toInt() and 0xFF) shl 8) or (pkt[11].toInt() and 0xFF)
+            var sum = oldCS.inv() and 0xFFFF
+
+            val oldW0 = ((pkt[offset].toInt() and 0xFF) shl 8) or (pkt[offset + 1].toInt() and 0xFF)
+            val newW0 = (b0 shl 8) or b1
+            sum += (oldW0.inv() and 0xFFFF) + newW0
+
+            val oldW1 = ((pkt[offset + 2].toInt() and 0xFF) shl 8) or (pkt[offset + 3].toInt() and 0xFF)
+            val newW1 = (b2 shl 8) or b3
+            sum += (oldW1.inv() and 0xFFFF) + newW1
+
+            while ((sum ushr 16) != 0) {
+                sum = (sum and 0xFFFF) + (sum ushr 16)
+            }
+            val finalCS = sum.inv() and 0xFFFF
+            pkt[offset] = b0.toByte()
+            pkt[offset + 1] = b1.toByte()
+            pkt[offset + 2] = b2.toByte()
+            pkt[offset + 3] = b3.toByte()
+            pkt[10] = ((finalCS ushr 8) and 0xFF).toByte()
+            pkt[11] = (finalCS and 0xFF).toByte()
+        }
+
         private val rng = SecureRandom()
     }
 
@@ -265,6 +300,8 @@ class MeshRuntime(
     private val sharedNets = LinkedHashMap<String, MeshNetworkInstance>()
     @Volatile private var findEnabled: Boolean = true
     @Volatile private var activeExit: MeshExitSpec? = null
+    @Volatile private var wholeAdapterIp4: Long = 0x0A09_002AL
+    @Volatile private var wholePacketSink: ((ByteArray) -> Unit)? = null
     private val started = AtomicBoolean(false)
 
     private val ownerDir = MeshDir(File(baseDir, "mesh"))
@@ -456,6 +493,24 @@ class MeshRuntime(
         }
     }
 
+    /** Registers or clears the TUN delivery sink & local adapter IPv4 for `"ip:"` whole packets (ICMP). */
+    fun setWholePacketSink(adapterIp4: Long, sink: ((ByteArray) -> Unit)?) {
+        lock.withLock {
+            wholeAdapterIp4 = adapterIp4
+            wholePacketSink = sink
+            ownerNet?.setWholePacketSink(adapterIp4, sink)
+            for (sh in sharedNets.values) sh.setWholePacketSink(adapterIp4, sink)
+        }
+    }
+
+    /** Sends a raw connectionless IPv4 packet (e.g. ICMP `ping`) to a mesh peer over cached `"ip:"` pipe. */
+    fun sendWholePacket(peerId: MeshID, packet: ByteArray, shareId: String? = null) {
+        val inst = lock.withLock {
+            if (!shareId.isNullOrBlank()) sharedNets[shareId] else ownerNet
+        } ?: return
+        inst.sendWholePacket(peerId, packet)
+    }
+
     /** Returns a [MeshHttpClient] wired to open `tsubasa:` and `:` streams on this runtime. */
     fun httpClient(): MeshHttpClient = MeshHttpClient(
         openKeeperStream = { peer -> openStream(peer, MeshTalkTokens.TARGET_KEEPER) },
@@ -549,7 +604,9 @@ class MeshRuntime(
             udpProtector = udpProtector,
             log = log,
             onChanged = { emitSnapshot() }
-        )
+        ).apply {
+            setWholePacketSink(wholeAdapterIp4, wholePacketSink)
+        }
     }
 
     private fun isInsideAddrTakenElsewhere(myShareId: String, addr: MeshAddr, by: MeshID): Boolean {
@@ -621,6 +678,8 @@ internal class MeshNetworkInstance(
         val obfShort: ObfuscatorShort
     ) {
         val sid: Long = link.session.id
+        val createdMs: Long = System.currentTimeMillis()
+        @Volatile var lastPqTickMs: Long = 0L
         @Volatile var lastHeardMs: Long = System.currentTimeMillis()
         @Volatile var lastKeepaliveMs: Long = System.currentTimeMillis()
         @Volatile var lastSentDigest: MeshDigest? = null
@@ -673,7 +732,18 @@ internal class MeshNetworkInstance(
         var untilMs: Long = 0L
     )
 
+    private class WholeStreamBox {
+        val lock = ReentrantLock()
+        var pipe: MeshDatagramPipe? = null
+        var opening: Boolean = false
+        var closed: Boolean = false
+        val pending = ArrayDeque<ByteArray>()
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis()
+    }
+
     val door = MeshDoor(udpProtector = udpProtector, log = log)
+    internal var localSubnetsProvider: () -> List<Pair<MeshAddr, Int>> = { MeshDoor.localIPv4Subnets() }
+    internal var useInPiecesOnDial: Boolean = true
 
     private val mu = ReentrantLock()
     private val sessionsByPeer = HashMap<MeshID, PeerSession>()
@@ -686,6 +756,9 @@ internal class MeshNetworkInstance(
     private val mainTalks = HashMap<MeshID, MeshTalk>()
     private val besideTalks = HashMap<Pair<MeshID, Long>, MeshTalk>()
     private val besideSessions = HashMap<Pair<MeshID, MeshID>, PeerSession>() // (exitId, relayId)
+    private val wholeStreams = HashMap<MeshID, WholeStreamBox>()
+    @Volatile private var adapterIp4: Long = 0x0A09_002AL
+    @Volatile private var onWholePacket: ((ByteArray) -> Unit)? = null
     internal val seenByPeer = HashMap<MeshID, MeshAddrPort>()
     @Volatile internal var dhtSeen: MeshPlace? = null
     @Volatile internal var dhtAlone: Boolean = false
@@ -697,6 +770,7 @@ internal class MeshNetworkInstance(
     private var tickExec: ScheduledExecutorService? = null
     private var tickFuture: ScheduledFuture<*>? = null
     private var dhtExec: ScheduledExecutorService? = null
+    private var wholeExec: ExecutorService? = null
     @Volatile private var dhtNode: DHTNode? = null
 
     private var lastSavedDigest: MeshDigest = MeshDigest.ZERO
@@ -717,6 +791,13 @@ internal class MeshNetworkInstance(
         mu.withLock { map.setFinds(enabled) }
     }
 
+    fun setWholePacketSink(adapterIp4: Long, sink: ((ByteArray) -> Unit)?) {
+        mu.withLock {
+            this.adapterIp4 = adapterIp4
+            this.onWholePacket = sink
+        }
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         val staticPort = mu.withLock { map.node(map.self).cert.at.firstOrNull()?.port ?: 0 }
@@ -724,6 +805,9 @@ internal class MeshNetworkInstance(
             door.ensureOpen(staticPort)
         } catch (e: Exception) {
             log?.invoke("mesh door open failed: ${e.message}")
+        }
+        wholeExec = Executors.newCachedThreadPool { r ->
+            Thread(r, "tsubasa-mesh-ip-${shareId.ifEmpty { "main" }}").apply { isDaemon = true }
         }
         tickExec = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "tsubasa-mesh-tick-${shareId.ifEmpty { "main" }}").apply { isDaemon = true }
@@ -742,9 +826,14 @@ internal class MeshNetworkInstance(
         tickFuture?.cancel(false)
         tickExec?.shutdownNow()
         dhtExec?.shutdownNow()
+        val oldWholeExec = wholeExec
+        wholeExec = null
+        val boxesToClose: List<WholeStreamBox>
         mu.withLock {
             try { dir.keep(map) } catch (_: Exception) {}
             dhtNode?.let { try { dir.keepTable(it.known()) } catch (_: Exception) {} }
+            boxesToClose = wholeStreams.values.toList()
+            wholeStreams.clear()
             mainTalks.values.forEach { it.close() }
             mainTalks.clear()
             besideTalks.values.forEach { it.close() }
@@ -754,6 +843,15 @@ internal class MeshNetworkInstance(
             besideSessions.clear()
             pendingDials.clear()
         }
+        for (b in boxesToClose) {
+            val p = b.lock.withLock {
+                b.closed = true
+                b.pending.clear()
+                b.pipe.also { b.pipe = null }
+            }
+            try { p?.close() } catch (_: Exception) {}
+        }
+        oldWholeExec?.shutdownNow()
         door.close()
     }
 
@@ -909,9 +1007,20 @@ internal class MeshNetworkInstance(
             // 1. Prune timed-out pending handshakes
             pendingDials.entries.removeIf { now - it.value.createdMs > 12_000L }
 
-            // 2. Keepalive & silent session cleanup
+            // 2. PQ retry/timeout, keepalive & silent session cleanup
             val deadPeers = ArrayList<MeshID>()
             for ((peerId, s) in sessionsByPeer) {
+                if (s.link.pqPending) {
+                    if (now - s.createdMs > 8_000L) {
+                        deadPeers.add(peerId)
+                        continue
+                    }
+                    if (s.isMine && now - s.lastPqTickMs >= 500L) {
+                        s.lastPqTickMs = now
+                        for (f in s.link.pqTick()) sendLinkPacket(s, f)
+                    }
+                    continue
+                }
                 val silentMs = now - s.lastHeardMs
                 if (s.link.isGone || silentMs > MeshRuntime.NODE_QUIET_MS) {
                     deadPeers.add(peerId)
@@ -973,6 +1082,7 @@ internal class MeshNetworkInstance(
     private fun flushMapDueLocked(nowMs: Long) {
         val outs = map.due(nowMs) { FrameCodec.MAP_ROOM }
         for ((peerId, s) in sessionsByPeer) {
+            if (s.link.pqPending) continue
             val dig = map.digestFor(peerId)
             val meta = peerMeta.getOrPut(peerId) { PeerMeta(peerId) }
             if (s.lastSentDigest != dig) {
@@ -983,6 +1093,7 @@ internal class MeshNetworkInstance(
         }
         for (o in outs) {
             val s = sessionsByPeer[o.to] ?: continue
+            if (s.link.pqPending) continue
             try {
                 val wire = s.link.encodeMap(o.messages)
                 sendLinkPacket(s, wire)
@@ -1027,7 +1138,9 @@ internal class MeshNetworkInstance(
     }
 
     private fun initiateHandshakeLocked(peerId: MeshID, psk: ByteArray, ep: MeshAddrPort, relayId: MeshID?) {
-        val init = TsubasaInitiator(psk, caps = MeshRuntime.MESH_CAPS).inPieces()
+        val init = TsubasaInitiator(psk, caps = MeshRuntime.MESH_CAPS).let {
+            if (useInPiecesOnDial) it.inPieces() else it
+        }
         val obf = Obfuscator(psk, ObfsMode.PLAIN)
         val pd = PendingDial(peerId, psk, init, obf, ep, relayId)
         val key = "${peerId.toHex()}@${ep}"
@@ -1119,11 +1232,14 @@ internal class MeshNetworkInstance(
         remoteAddr: MeshAddrPort,
         viaRelay: MeshID?
     ) {
-        val link = TsubasaLink(session)
-        link.betweenNodes()
-        if (viaRelay != null) link.setPathRelayed(0, true)
         val obfLong = Obfuscator(psk, ObfsMode.PLAIN)
         val obfShort = obfLong.short()
+        val link = TsubasaLink(session)
+        link.betweenNodes()
+        val obfsOverhead = if (viaRelay != null) 0 else if (session.shortHeaders) obfShort.overhead else obfLong.overhead
+        if (obfsOverhead > 0) link.enableObfs(obfsOverhead)
+        if (viaRelay != null) link.setPathRelayed(0, true)
+        link.wantReports(TsubasaLink.REPORT_EVERY_NANOS)
         val ps = PeerSession(peerId, psk, link, isMine, remoteAddr, viaRelay, obfLong, obfShort)
         val now = System.currentTimeMillis()
 
@@ -1141,7 +1257,12 @@ internal class MeshNetworkInstance(
                 besideSessions[peerId to viaRelay] = ps
             }
             val prev = sessionsByPeer[peerId]
-            if (prev == null || (ps.isDirect && !prev.isDirect) || ps.isMine == prev.isMine) {
+            val shouldReplace = prev == null ||
+                prev.isMine == ps.isMine ||
+                (ps.isDirect && !prev.isDirect) ||
+                (now - prev.lastHeardMs >= 3_000L) ||
+                (prev.link.pqPending && !ps.link.pqPending)
+            if (shouldReplace) {
                 if (prev != null) sessionsBySid.remove(prev.sid)
                 sessionsByPeer[peerId] = ps
                 sessionsBySid[ps.sid] = ps
@@ -1154,14 +1275,25 @@ internal class MeshNetworkInstance(
                         owedBytes = { ps.link.owedBytes() }
                     )
                 }
+                if (isMine && link.pqPending) {
+                    ps.lastPqTickMs = now
+                    val pqFrames = try {
+                        link.pqInitiate()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    for (f in pqFrames) sendLinkPacket(ps, f)
+                } else if (!link.pqPending) {
+                    for (w in link.tell()) sendLinkPacket(ps, w)
+                    sendLinkPacket(ps, link.keepalive())
+                }
             }
-            for (w in link.tell()) sendLinkPacket(ps, w)
-            sendLinkPacket(ps, link.keepalive())
         }
         onChanged()
     }
 
     private fun dispatchSessionInner(ps: PeerSession, inner: ByteArray, from: MeshAddrPort): Boolean {
+        val wasPQPending = ps.link.pqPending
         val events = try {
             ps.link.decode(inner)
         } catch (_: Exception) {
@@ -1173,6 +1305,12 @@ internal class MeshNetworkInstance(
 
         for (ev in events) {
             when (ev) {
+                is LinkEvent.Reply -> {
+                    for (f in ev.wires) sendLinkPacket(ps, f)
+                    if (!ps.link.pqPending) {
+                        for (w in ps.link.tell()) sendLinkPacket(ps, w)
+                    }
+                }
                 is LinkEvent.MapData -> {
                     mu.withLock {
                         val wasIn = map.isIn()
@@ -1225,7 +1363,9 @@ internal class MeshNetworkInstance(
                     handleStreamFrame(ps, ev.token, ev.data)
                 }
                 is LinkEvent.Answer -> {
-                    for (w in ps.link.tell()) sendLinkPacket(ps, w)
+                    if (!ps.link.pqPending) {
+                        for (w in ps.link.tell()) sendLinkPacket(ps, w)
+                    }
                 }
                 is LinkEvent.Reported -> {
                     val rttUs = (ps.link.minRTTSeconds() * 1_000_000.0).toLong()
@@ -1237,6 +1377,12 @@ internal class MeshNetworkInstance(
                 }
                 else -> {}
             }
+        }
+        if (wasPQPending && !ps.link.pqPending) {
+            stateChanged = true
+            for (w in ps.link.tell()) sendLinkPacket(ps, w)
+            sendLinkPacket(ps, ps.link.keepalive())
+            mu.withLock { flushMapDueLocked(now) }
         }
         if (stateChanged) onChanged()
         return true
@@ -1438,12 +1584,224 @@ internal class MeshNetworkInstance(
                 } catch (_: Exception) {}
                 stream.close()
             }
+            is MeshStreamTarget.WholeIP -> {
+                if (!allowed) {
+                    stream.reset(MeshTalkTokens.RESET_NOT_GIVEN)
+                } else {
+                    handleWholePacketStream(from, stream)
+                }
+            }
             else -> {
                 // Consumer-only Android VpnService resets unauthorized/unserved inbound dials with resetNotGiven = 5
                 stream.reset(MeshTalkTokens.RESET_NOT_GIVEN)
             }
         }
     }
+
+    // ---- Whole-Packet `"ip:"` Datagram Transport (ICMP / non-TCP/UDP) ----
+
+    /** Sends a raw connectionless IPv4 packet (e.g. ICMP `ping`) to [peerId] over cached `"ip:"` pipe. */
+    fun sendWholePacket(peerId: MeshID, packet: ByteArray) {
+        if (packet.size < 20 || ((packet[0].toInt() ushr 4) and 0x0F) != 4) return
+        val rewritten = packet.copyOf()
+        val (adIp, meInside) = mu.withLock { adapterIp4 to map.inside(map.self)?.toIPv4Long() }
+        val srcIp = readIPv4U32(rewritten, 12)
+        if (meInside != null && srcIp == adIp) {
+            MeshRuntime.rewriteIPv4Address(rewritten, 12, meInside)
+        }
+
+        val (box, shouldOpen) = mu.withLock {
+            val existing = wholeStreams[peerId]
+            val b = if (existing != null && !existing.closed) {
+                existing
+            } else {
+                WholeStreamBox().also { wholeStreams[peerId] = it }
+            }
+            val openNow = b.lock.withLock {
+                if (b.closed) return@withLock false
+                b.lastActiveMs = System.currentTimeMillis()
+                if (b.pipe != null) return@withLock false
+                if (b.pending.size >= 64) b.pending.removeFirst()
+                b.pending.addLast(rewritten)
+                if (b.opening) return@withLock false
+                b.opening = true
+                true
+            }
+            b to openNow
+        }
+
+        if (shouldOpen) {
+            val exec = wholeExec ?: return
+            try {
+                exec.execute {
+                    val stream = try {
+                        openStreamTo(peerId.toHex(), MeshTalkTokens.TARGET_WHOLE)
+                    } catch (_: Exception) {
+                        mu.withLock { if (wholeStreams[peerId] === box) wholeStreams.remove(peerId) }
+                        box.lock.withLock {
+                            box.opening = false
+                            box.closed = true
+                            box.pending.clear()
+                        }
+                        return@execute
+                    }
+                    attachAndRunWholeStream(peerId, box, stream)
+                }
+            } catch (_: Exception) {
+                box.lock.withLock {
+                    box.opening = false
+                    box.closed = true
+                    box.pending.clear()
+                }
+            }
+            return
+        }
+
+        val livePipe = box.lock.withLock {
+            if (box.closed) null else {
+                box.lastActiveMs = System.currentTimeMillis()
+                box.pipe
+            }
+        }
+        if (livePipe != null) {
+            try {
+                livePipe.send(rewritten)
+            } catch (_: Exception) {
+                box.lock.withLock {
+                    if (box.pipe === livePipe) {
+                        box.pipe = null
+                        box.closed = true
+                    }
+                }
+                mu.withLock { if (wholeStreams[peerId] === box) wholeStreams.remove(peerId) }
+                try { livePipe.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun handleWholePacketStream(from: MeshID, stream: TsubasaStream) {
+        val exec = wholeExec
+        if (exec == null || !running.get()) {
+            stream.close()
+            return
+        }
+        val box = mu.withLock {
+            val existing = wholeStreams[from]
+            if (existing != null && !existing.closed) {
+                existing
+            } else {
+                WholeStreamBox().also { wholeStreams[from] = it }
+            }
+        }
+        try {
+            exec.execute { attachAndRunWholeStream(from, box, stream) }
+        } catch (_: Exception) {
+            stream.close()
+        }
+    }
+
+    private fun attachAndRunWholeStream(peerId: MeshID, box: WholeStreamBox, stream: TsubasaStream) {
+        val pipe = MeshDatagramPipe(stream) { 1000 }
+        val (oldPipe, initialQueued, aborted) = box.lock.withLock {
+            if (box.closed) {
+                Triple(null, emptyList<ByteArray>(), true)
+            } else {
+                val prev = box.pipe
+                box.opening = false
+                box.pipe = pipe
+                box.lastActiveMs = System.currentTimeMillis()
+                val q = ArrayList<ByteArray>(box.pending.size).apply {
+                    while (box.pending.isNotEmpty()) add(box.pending.removeFirst())
+                }
+                Triple(prev, q, false)
+            }
+        }
+        if (aborted) {
+            try { pipe.close() } catch (_: Exception) {}
+            return
+        }
+        if (oldPipe != null) {
+            try { oldPipe.close() } catch (_: Exception) {}
+        }
+        try {
+            for (p in initialQueued) {
+                pipe.send(p)
+            }
+            while (running.get() && !box.closed) {
+                val raw = pipe.receive(timeoutSeconds = 60.0)
+                if (raw.isEmpty()) break
+                box.lastActiveMs = System.currentTimeMillis()
+                deliverWholePacket(peerId, raw)
+            }
+        } catch (_: Exception) {
+        } finally {
+            val shouldRemove = box.lock.withLock {
+                if (box.pipe === pipe) {
+                    box.pipe = null
+                    box.closed = true
+                    true
+                } else false
+            }
+            if (shouldRemove) {
+                mu.withLock { if (wholeStreams[peerId] === box) wholeStreams.remove(peerId) }
+            }
+            try { pipe.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Validates & delivers an inbound connectionless IPv4 packet received on `"ip:"`
+     * matching Go `relay/adapter.go:tookWhole` (allows `itsOwn`/`behindIt`/`outOfIt` rules or ICMP replies).
+     */
+    internal fun deliverWholePacket(fromPeer: MeshID, rawPacket: ByteArray) {
+        if (rawPacket.size < 20 || ((rawPacket[0].toInt() ushr 4) and 0x0F) != 4) return
+        val proto = rawPacket[9].toInt() and 0xFF
+        if (proto == 6 || proto == 17) return
+        val src = MeshAddr.fromBytes(rawPacket.copyOfRange(12, 16)) ?: return
+        val dst = MeshAddr.fromBytes(rawPacket.copyOfRange(16, 20)) ?: return
+
+        val isIcmpAnswer = if (proto == 1) {
+            val fragOff = ((rawPacket[6].toInt() and 0x1F) shl 8) or (rawPacket[7].toInt() and 0xFF)
+            val ihl = (rawPacket[0].toInt() and 0x0F) * 4
+            if (fragOff == 0 && ihl >= 20 && rawPacket.size > ihl) {
+                val icmpType = rawPacket[ihl].toInt() and 0xFF
+                icmpType == 0 || icmpType == 3 || icmpType == 11
+            } else false
+        } else false
+
+        val (meInside, adIp, allowed, sink) = mu.withLock {
+            val meIn = map.inside(map.self)
+            val theirs = map.inside(fromPeer)
+            val kind = when {
+                meIn != null && dst == meIn -> MeshKind.ITS_OWN
+                map.node(map.self).cert.behind.any { it.contains(dst) } -> MeshKind.BEHIND_IT
+                dst.isPublicOpen -> MeshKind.OUT_OF_IT
+                else -> null
+            }
+            val byRule = kind != null && theirs == src && map.may(fromPeer, kind, MeshTalkTokens.TARGET_WHOLE)
+            val byAnswer = meIn == dst && isIcmpAnswer && (theirs == src || map.at(src).first.isEmpty())
+            WholeDeliverySnap(meIn, adapterIp4, byRule || byAnswer, onWholePacket)
+        }
+        if (!allowed) return
+        val pkt = rawPacket.copyOf()
+        if (meInside != null && dst == meInside) {
+            MeshRuntime.rewriteIPv4Address(pkt, 16, adIp)
+        }
+        sink?.invoke(pkt)
+    }
+
+    private data class WholeDeliverySnap(
+        val meInside: MeshAddr?,
+        val adapterIp4: Long,
+        val allowed: Boolean,
+        val sink: ((ByteArray) -> Unit)?
+    )
+
+    private fun readIPv4U32(b: ByteArray, off: Int): Long =
+        ((b[off].toLong() and 0xFFL) shl 24) or
+            ((b[off + 1].toLong() and 0xFFL) shl 16) or
+            ((b[off + 2].toLong() and 0xFFL) shl 8) or
+            (b[off + 3].toLong() and 0xFFL)
 
     // ---- Read-Only BitTorrent DHT Rendezvous (`relay/find.go`) ----
 
@@ -1820,24 +2178,44 @@ internal class MeshNetworkInstance(
     private fun behindOne(at: List<MeshPlace>, mine: List<MeshAddr>): Boolean =
         at.any { p -> !p.near && mine.contains(p.addr.addr) }
 
+    internal fun isOnSameLanSubnet(ip: MeshAddr): Boolean =
+        MeshDoor.isOnSameLanSubnet(ip, localSubnetsProvider())
+
     internal fun meetTargetsLocked(peerId: MeshID): List<MeshAddrPort> {
         val n = map.node(peerId)
         val hasPublic = reachedAt(n).isNotEmpty()
         val mine = myOutsideAddrsLocked()
         val same = outsideAddrsLocked(n).any { mine.contains(it) }
-        val out = ArrayList<MeshAddrPort>()
+        val nearOut = ArrayList<MeshAddrPort>()
+        val otherOut = ArrayList<MeshAddrPort>()
+
+        fun addTarget(addr: MeshAddrPort, isNear: Boolean) {
+            if (nearOut.contains(addr) || otherOut.contains(addr)) return
+            if (isNear) nearOut.add(addr) else otherOut.add(addr)
+        }
+
         for (p in n.said.at) {
-            if ((p.seen && !hasPublic) || (p.near && (same || mine.isEmpty()))) {
-                if (!out.contains(p.addr)) out.add(p.addr)
+            val nearAllowed = p.near && (same || mine.isEmpty() || isOnSameLanSubnet(p.addr.addr))
+            if (nearAllowed) {
+                addTarget(p.addr, isNear = true)
+            } else if (p.seen && !hasPublic) {
+                addTarget(p.addr, isNear = false)
             }
         }
         val found = missed[peerId]?.at.orEmpty()
         val foundSame = behindOne(found, mine)
         for (p in found) {
-            if ((!p.near || foundSame) && !out.contains(p.addr)) {
-                out.add(p.addr)
+            val nearAllowed = p.near && (foundSame || mine.isEmpty() || isOnSameLanSubnet(p.addr.addr))
+            if (nearAllowed) {
+                addTarget(p.addr, isNear = true)
+            } else if (!p.near) {
+                addTarget(p.addr, isNear = false)
             }
         }
+        // Prioritize Near LAN addresses ahead of Seen WAN addresses so LAN peers connect directly in <1ms.
+        val out = ArrayList<MeshAddrPort>(nearOut.size + otherOut.size)
+        out.addAll(nearOut)
+        out.addAll(otherOut)
         return out
     }
 
@@ -1951,7 +2329,7 @@ internal class MeshNetworkInstance(
         return allNodes.map { n ->
             val isSelf = n.id == map.self
             val sess = sessionsByPeer[n.id]
-            val online = isSelf || sess != null
+            val online = isSelf || (sess != null && !sess.link.pqPending)
             val direct = isSelf || (sess?.isDirect == true)
             val viaName = sess?.viaRelay?.let { names[it] ?: it.toHex() }
             val rttMs = when {

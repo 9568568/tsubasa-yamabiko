@@ -349,6 +349,8 @@ public final class MeshDoor: @unchecked Sendable {
         var fd: Int32 = -1
         var boundPort: UInt16 = 0
         var isIPv6: Bool = false
+        var boundIfIndex: UInt32? = nil
+        var boundLocalIP: MeshIP? = nil
         var closed: Bool = false
         var readSource: DispatchSourceRead?
     }
@@ -414,7 +416,8 @@ public final class MeshDoor: @unchecked Sendable {
             _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
             _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
 
-            if let ifIdx = bindInterfaceIndex?(), ifIdx > 0 {
+            let chosenIfIdx = bindInterfaceIndex?()
+            if let ifIdx = chosenIfIdx, ifIdx > 0 {
                 var idx = ifIdx
                 _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
                 if isV6 {
@@ -503,24 +506,92 @@ public final class MeshDoor: @unchecked Sendable {
             st.fd = fd
             st.boundPort = actualPort
             st.isIPv6 = isV6
+            st.boundIfIndex = chosenIfIdx
+            st.boundLocalIP = Self.probeLocalIPv4(ifIndex: chosenIfIdx)
             st.readSource = src
             return actualPort
         }
     }
 
     /// Rebinds the door socket after an OS network transition (Wi-Fi <-> 5G / Ethernet).
-    public func rebindAfterNetworkChange() {
-        let port = lock.withLock { st -> UInt16? in
-            guard st.fd >= 0 && !st.closed else { return nil }
-            let p = st.boundPort
+    /// Matches upstream `lateDoor.follows()` (`isHere(here)`): when `force == false`, skips
+    /// rotating the live UDP socket & port if both the physical interface index and bound local
+    /// IPv4 address are unchanged (preventing VPN `setTunnelNetworkSettings` refreshes from
+    /// dropping active Mesh sessions).
+    @discardableResult
+    public func rebindAfterNetworkChange(force: Bool = false) -> Bool {
+        let curIfIdx = bindInterfaceIndex?()
+        let curLocalIP = Self.probeLocalIPv4(ifIndex: curIfIdx)
+        let shouldRebind = lock.withLock { st -> Bool in
+            guard st.fd >= 0 && !st.closed else { return false }
+            if !force {
+                let sameIf = (curIfIdx == st.boundIfIndex)
+                let stillHere: Bool = {
+                    guard let prev = st.boundLocalIP else { return curLocalIP == nil }
+                    if let cur = curLocalIP, cur == prev { return true }
+                    return Self.isLocalIPv4Assigned(prev)
+                }()
+                if sameIf && stillHere {
+                    return false
+                }
+            }
             st.readSource?.cancel()
             st.readSource = nil
             st.fd = -1
-            return p
+            st.boundIfIndex = nil
+            st.boundLocalIP = nil
+            return true
         }
-        if port != nil {
+        if shouldRebind {
             _ = try? ensureOpen(port: 0)
         }
+        return shouldRebind
+    }
+
+    private static func probeLocalIPv4(ifIndex: UInt32?) -> MeshIP? {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        if let ifIndex, ifIndex > 0 {
+            var idx = ifIndex
+            _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+        }
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = UInt16(9).bigEndian
+        _ = "192.0.2.1".withCString { inet_pton(AF_INET, $0, &dst.sin_addr) }
+        let rc = withUnsafePointer(to: &dst) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { return nil }
+        var local = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        guard withUnsafeMutablePointer(to: &local, {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &len) }
+        }) == 0 else { return nil }
+        let ip = MeshIP(ipv4HostOrder: UInt32(bigEndian: local.sin_addr.s_addr))
+        return (!ip.isUnspecified && !ip.isLoopback) ? ip : nil
+    }
+
+    private static func isLocalIPv4Assigned(_ target: MeshIP) -> Bool {
+        guard let targetU32 = target.ipv4HostOrder else { return false }
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return false }
+        defer { freeifaddrs(ifap) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let node = cur {
+            if let sa = node.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) {
+                let ipU32 = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                    UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+                }
+                if ipU32 == targetU32 { return true }
+            }
+            cur = node.pointee.ifa_next
+        }
+        return false
     }
 
     @discardableResult
@@ -655,6 +726,8 @@ public final class MeshRuntime: @unchecked Sendable {
         let createdAt: Date = Date()
         var lastRX: Date = Date()
         var lastTX: Date = Date()
+        var lastPQTickAt: Date = Date()
+        var sentPostPQKeepalive: Bool = false
         var peerHaveDigest: MeshDigest?
         var peerHalf: UInt32 = 0
         var peerHasSaidHave: Bool = false
@@ -933,20 +1006,22 @@ public final class MeshRuntime: @unchecked Sendable {
     public func handleNetworkPathChange() {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            self.door.rebindAfterNetworkChange()
+            let rebound = self.door.rebindAfterNetworkChange(force: false)
             let now = Date()
             self.stateLock.withLock { st in
-                st.seenReflexive.removeAll()
-                st.dhtSeen = nil
+                if rebound {
+                    st.seenReflexive.removeAll()
+                    st.dhtSeen = nil
+                }
                 for pid in Array(st.missed.keys) {
                     st.missed[pid]?.since = now
                     st.missed[pid]?.next = now
                     st.missed[pid]?.until = now
                 }
                 self.recomputePlacesLocked(&st, now: now)
-                // Mark inbound sessions stale and re-initiate outbound dials
+                // Probe existing sessions so dead sockets fail fast while live ones survive smoothly.
                 for (_, list) in st.peerSessions {
-                    for s in list {
+                    for s in list where !s.link.isPQPending {
                         for wire in s.link.ask() {
                             self.sendSealed(wire, on: s)
                         }
@@ -1476,6 +1551,10 @@ public final class MeshRuntime: @unchecked Sendable {
         for s in list.reversed() where !s.link.isSilent {
             var score = s.isDirect ? 2 : 0
             if s.mine == makes { score += 1 }
+            if !s.link.isPQPending {
+                score += 4
+                if s.peerHasSaidHave { score += 4 }
+            }
             if score > bestScore {
                 bestScore = score
                 best = s
@@ -1746,11 +1825,12 @@ public final class MeshRuntime: @unchecked Sendable {
                 recomputePlacesLocked(&st, now: now)
             }
 
-            // 1. Prune dead sessions (>30s silence or isSilent)
+            // 1. Prune dead sessions (>30s silence, isSilent, or stalled >8s in PQ handshake)
             for (pid, list) in st.peerSessions {
                 var alive: [PeerSession] = []
                 for s in list {
-                    let silent = s.link.isSilent || now.timeIntervalSince(s.lastRX) > 30.0
+                    let pqStalled = s.link.isPQPending && now.timeIntervalSince(s.createdAt) > TsubasaLink.pqTimeoutSeconds
+                    let silent = s.link.isSilent || now.timeIntervalSince(s.lastRX) > 30.0 || pqStalled
                     if silent {
                         st.sessionsBySID.removeValue(forKey: s.link.id)
                     } else {
@@ -1766,9 +1846,17 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
             }
 
-            // 2. Keepalive + due declarations + TypeMap gossip on active sessions
-            for (pid, _) in st.peerSessions {
-                guard let s = bestSessionLocked(&st, for: pid) else { continue }
+            // 2. Retransmit pending PQ KEM flights + keepalive / declarations / TypeMap gossip
+            for (pid, list) in st.peerSessions {
+                for s in list where s.link.isPQPending && s.mine {
+                    if now.timeIntervalSince(s.lastPQTickAt) >= 0.5 {
+                        s.lastPQTickAt = now
+                        for f in s.link.pqTick() {
+                            w.toSend.append((f, s))
+                        }
+                    }
+                }
+                guard let s = bestSessionLocked(&st, for: pid), !s.link.isPQPending else { continue }
                 let digest = m.digestFor(pid)
                 let half = halfLocked(&st, for: pid)
                 s.link.sayHave(digest: digest.raw, half: half)
@@ -1917,6 +2005,43 @@ public final class MeshRuntime: @unchecked Sendable {
         return mine
     }
 
+    /// Checks whether `ip` lies on the same active non-TUN LAN IPv4 subnet as this host.
+    /// Prevents dropping same-Wi-Fi `Near` peers when one side has learned a public IP via DHT
+    /// while the other side has not yet (or sits behind dual-WAN / CGNAT).
+    private func isOnSameLocalSubnet(_ ip: MeshIP) -> Bool {
+        guard ip.isIPv4, !ip.isLoopback, !ip.isPubliclyReachable,
+              let targetU32 = ip.ipv4HostOrder else { return false }
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifap) == 0, let first = ifap {
+            defer { freeifaddrs(ifap) }
+            var cur: UnsafeMutablePointer<ifaddrs>? = first
+            while let node = cur {
+                let flags = Int32(node.pointee.ifa_flags)
+                let name = String(cString: node.pointee.ifa_name)
+                let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
+                let isVirtual = name.hasPrefix("utun") || name.hasPrefix("lo") || name.hasPrefix("awdl") || name.hasPrefix("llw") || name.hasPrefix("anpi") || name.hasPrefix("gif") || name.hasPrefix("stf")
+                if isUp && !isVirtual,
+                   let sa = node.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET),
+                   let nm = node.pointee.ifa_netmask, nm.pointee.sa_family == sa_family_t(AF_INET) {
+                    let ifIP = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                        UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+                    }
+                    let mask = nm.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                        UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+                    }
+                    if mask != 0 && (ifIP & mask) == (targetU32 & mask) {
+                        return true
+                    }
+                }
+                cur = node.pointee.ifa_next
+            }
+        }
+        if let local = localDoorPlace(ipv6: false)?.addr.ip.ipv4HostOrder {
+            return (local & 0xFFFF_FF00) == (targetU32 & 0xFFFF_FF00)
+        }
+        return false
+    }
+
     /// Returns candidate NAT (`Seen`) and same-router LAN (`Near`) meeting addresses (`relay/door.go:meet`).
     /// Prefers same-router `Near` LAN addresses first so local Wi-Fi peers connect in <1ms without Hairpin NAT.
     private func meetAddrsLocked(_ st: inout State, peerID: MeshID) -> [MeshAddrPort] {
@@ -1930,7 +2055,7 @@ public final class MeshRuntime: @unchecked Sendable {
         var seenOut: [MeshAddrPort] = []
         if let n {
             for p in n.said.at {
-                if p.near && sameFromNode {
+                if p.near && (sameFromNode || isOnSameLocalSubnet(p.addr.ip)) {
                     if !nearOut.contains(p.addr) { nearOut.append(p.addr) }
                 } else if p.seen && !reached {
                     if !seenOut.contains(p.addr) { seenOut.append(p.addr) }
@@ -1941,7 +2066,7 @@ public final class MeshRuntime: @unchecked Sendable {
             let foundOutside = found.at.filter { !$0.near }.map(\.addr.ip)
             let behindOne = foundOutside.contains { mine.contains($0) } || (mine.isEmpty && foundOutside.isEmpty)
             for p in found.at {
-                if p.near && behindOne {
+                if p.near && (behindOne || isOnSameLocalSubnet(p.addr.ip)) {
                     if !nearOut.contains(p.addr) { nearOut.append(p.addr) }
                 } else if !p.near {
                     if !seenOut.contains(p.addr) { seenOut.append(p.addr) }
@@ -2192,18 +2317,11 @@ public final class MeshRuntime: @unchecked Sendable {
         guard let (path, events) = try? ps.link.decodeWithPath(inner) else { return }
         ps.lastRX = Date()
         let now = Date()
-        if wasPQPending && !ps.link.isPQPending {
-            for w in ps.link.tell() { sendSealed(w, on: ps) }
-        }
 
         for ev in events {
             switch ev {
             case .reply(let frames):
                 for f in frames { sendSealed(f, on: ps) }
-                // Once PQ finishes, emit initial FieldHave immediately.
-                if !ps.link.isPQPending {
-                    for w in ps.link.tell() { sendSealed(w, on: ps) }
-                }
 
             case .answer(let p):
                 if let rep = ps.link.tellOn(path: p) {
@@ -2217,6 +2335,25 @@ public final class MeshRuntime: @unchecked Sendable {
                     ps.peerHaveDigest = d
                     ps.peerHalf = peerHalf
                     ps.peerHasSaidHave = true
+                    // Upstream `neighbour.other()` (`relay/mesh.go:636`): if the peer just spoke
+                    // `FieldHave` on `ps`, prune any older silent/stale session so traffic switches
+                    // immediately instead of blackholing into a dead session for 30s.
+                    if let curList = st.peerSessions[ps.peerID], curList.count > 1 {
+                        var kept: [PeerSession] = []
+                        for s in curList {
+                            let staleOther = (s !== ps)
+                                && (ps.isDirect || !s.isDirect)
+                                && (now.timeIntervalSince(s.lastRX) >= 3.0 || s.link.isPQPending)
+                            if staleOther {
+                                st.sessionsBySID.removeValue(forKey: s.link.id)
+                            } else {
+                                kept.append(s)
+                            }
+                        }
+                        if kept.count != curList.count {
+                            st.peerSessions[ps.peerID] = kept
+                        }
+                    }
                     st.map.have(from: ps.peerID, digest: d, now: now)
                     let justEntered = !wasIn && st.map.isIn
                     // If an existing talk has a mismatched token (peer restarted), tear it down so it re-establishes cleanly.
@@ -2280,6 +2417,15 @@ public final class MeshRuntime: @unchecked Sendable {
 
             default:
                 break
+            }
+        }
+
+        // Emit initial FieldHave & RTT-seeding keepalive AFTER `.reply` KEM frames have been sent!
+        if wasPQPending && !ps.link.isPQPending {
+            for w in ps.link.tell() { sendSealed(w, on: ps) }
+            if !ps.sentPostPQKeepalive {
+                ps.sentPostPQKeepalive = true
+                sendSealed(ps.link.keepalive(), on: ps)
             }
         }
     }
@@ -2633,14 +2779,19 @@ public final class MeshRuntime: @unchecked Sendable {
     }
 
     private func handleWholePacketStream(from peerID: MeshID, stream: TsubasaStream) {
-        let box: WholeStreamBox = stateLock.withLock { st in
-            if let existing = st.wholeStreams[peerID] {
-                return existing
+        let (box, prevStream): (WholeStreamBox, TsubasaStream?) = stateLock.withLock { st in
+            let fresh = WholeStreamBox()
+            let prev = st.wholeStreams.updateValue(fresh, forKey: peerID)
+            let oldStream = prev?.lock.withLock { ws -> TsubasaStream? in
+                ws.closed = true
+                ws.pending.removeAll()
+                let cur = ws.stream
+                ws.stream = nil
+                return cur
             }
-            let b = WholeStreamBox()
-            st.wholeStreams[peerID] = b
-            return b
+            return (fresh, oldStream)
         }
+        prevStream?.close()
         attachAndRunWholeStream(peerID: peerID, box: box, stream: stream)
     }
 
@@ -3558,6 +3709,10 @@ public final class MeshManager: @unchecked Sendable {
         lock.withLock { $0.primary != nil || !$0.shared.isEmpty }
     }
 
+    public var primaryDoorPort: UInt16 {
+        lock.withLock { $0.primary?.doorPort ?? 0 }
+    }
+
     public func statusSnapshot() -> MeshStatusSnapshot {
         let (primary, sharedMap, activeExit, findEnabled) = lock.withLock {
             ($0.primary, $0.shared, $0.activeExit, $0.findEnabled)
@@ -3829,9 +3984,28 @@ public final class MeshManager: @unchecked Sendable {
     private func makeRuntime(dir: MeshDir, map: MeshMap, findEnabled: Bool) -> MeshRuntime {
         #if os(iOS)
         let isMobile = true
+        let systemTag = "ios/arm64"
         #else
         let isMobile = false
+        let systemTag = "darwin/arm64"
         #endif
+        let startedAt = ISO8601DateFormatter().string(from: Date())
+        let versionStr = TsubasaEngine.engineVersion
+        let defaultKeeper: @Sendable (_ method: String, _ path: String, _ body: Data) -> (Int, Data) = { method, path, _ in
+            if method == "GET" && path == "/v1/about" {
+                let about = RemoteAbout(
+                    program: "yamabiko",
+                    version: versionStr,
+                    system: systemTag,
+                    began: startedAt,
+                    onTrial: false
+                )
+                if let encoded = try? JSONEncoder().encode(about) {
+                    return (200, encoded)
+                }
+            }
+            return (404, Data("{\"error\":\"not found\"}\n".utf8))
+        }
         let rt = MeshRuntime(
             dir: dir,
             map: map,
@@ -3840,6 +4014,7 @@ public final class MeshManager: @unchecked Sendable {
             seldom: isMobile,
             bindInterfaceIndex: bindInterfaceIndex,
             canUseDHTNow: canUseDHTNow,
+            localKeeperHandler: defaultKeeper,
             onWholePacket: { [weak self] pkt in
                 let deliver = self?.lock.withLock { $0.deliverToTUN }
                 deliver?([pkt])

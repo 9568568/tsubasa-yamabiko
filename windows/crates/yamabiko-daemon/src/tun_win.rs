@@ -695,6 +695,7 @@ mod imp {
         engine: Arc<TsubasaEngine>,
         mesh: Mutex<Option<Arc<MeshManager>>>,
         installed_routes: Mutex<Vec<MIB_IPFORWARD_ROW2>>,
+        installed_mesh_routes: Mutex<Vec<MIB_IPFORWARD_ROW2>>,
         mesh_routes: Mutex<Vec<(Ipv4Addr, u8)>>,
         ipv6_sink_installed: AtomicBool,
         nrpt_installed: AtomicBool,
@@ -811,6 +812,7 @@ mod imp {
                 engine: Arc::clone(&engine),
                 mesh: Mutex::new(mesh.clone()),
                 installed_routes: Mutex::new(Vec::new()),
+                installed_mesh_routes: Mutex::new(Vec::new()),
                 mesh_routes: Mutex::new(init_mesh_routes),
                 ipv6_sink_installed: AtomicBool::new(false),
                 nrpt_installed: AtomicBool::new(false),
@@ -1030,8 +1032,9 @@ mod imp {
                 }
             };
             if changed {
-                let rm = self.rule_mode.load(Ordering::Acquire);
-                let _ = self.install_all_routes(rm);
+                // Update ONLY Mesh `/32` + `Behind` routes in-place so active WinTun default
+                // routes, CN bypass routes, and ongoing TCP streams are never disrupted.
+                self.apply_mesh_routes();
             }
         }
 
@@ -1178,12 +1181,7 @@ mod imp {
             }
 
             // 3. Mesh inside IPv4 (`10.a.b.c/32`) & `Behind` routes via WinTun (metric 1, beats 10.0.0.0/8).
-            let mroutes = self.mesh_routes.lock().clone();
-            for (ip, pref) in mroutes {
-                if let Some(row) = add_ipv4_route(ip, pref, Ipv4Addr::UNSPECIFIED, self.luid_val, 1) {
-                    added.push(row);
-                }
-            }
+            self.apply_mesh_routes();
 
             // 3b. Split default routes (0.0.0.0/1 + 128.0.0.0/1) via WinTun when an internet exit is active.
             let exit_on = self.exit_active.load(Ordering::Acquire);
@@ -1236,9 +1234,33 @@ mod imp {
             Ok(())
         }
 
+        fn apply_mesh_routes(&self) {
+            let old = std::mem::take(&mut *self.installed_mesh_routes.lock());
+            for row in old {
+                unsafe {
+                    let _ = DeleteIpForwardEntry2(&row);
+                }
+            }
+            let mroutes = self.mesh_routes.lock().clone();
+            let mut added = Vec::with_capacity(mroutes.len());
+            for (ip, pref) in mroutes {
+                if let Some(row) = add_ipv4_route(ip, pref, Ipv4Addr::UNSPECIFIED, self.luid_val, 1)
+                {
+                    added.push(row);
+                }
+            }
+            *self.installed_mesh_routes.lock() = added;
+        }
+
         fn clear_routes(&self) {
             let old = std::mem::take(&mut *self.installed_routes.lock());
             for row in old {
+                unsafe {
+                    let _ = DeleteIpForwardEntry2(&row);
+                }
+            }
+            let old_mesh = std::mem::take(&mut *self.installed_mesh_routes.lock());
+            for row in old_mesh {
                 unsafe {
                     let _ = DeleteIpForwardEntry2(&row);
                 }

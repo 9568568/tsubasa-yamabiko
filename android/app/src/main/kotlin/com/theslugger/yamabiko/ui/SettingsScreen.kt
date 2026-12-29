@@ -987,7 +987,7 @@ private fun CustomRulesEditorDialog(
                     label = { Text("规则 (domain/suffix/keyword/cidr/port,目标,direct/proxy/block)") },
                     placeholder = {
                         Text(
-                            "suffix,example.com,proxy\ncidr,1.2.3.0/24,direct\nport,853,block",
+                            "suffix,example.com,proxy\ncidr,203.0.113.0/24,direct\nport,853,block",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp
                         )
