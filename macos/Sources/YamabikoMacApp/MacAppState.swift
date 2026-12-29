@@ -183,10 +183,12 @@ final class MacAppState {
         loadConfigWithLegacyMigration()
         loadPrefs()
         loadCachedRules()
-        let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.33")
-        fallbackMesh.loadAndStart()
-        self.localMeshManager = fallbackMesh
-        self.meshStatus = fallbackMesh.statusSnapshot()
+        if !FileManager.default.isExecutableFile(atPath: Self.daemonInstallPath) {
+            let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.33")
+            fallbackMesh.loadAndStart()
+            self.localMeshManager = fallbackMesh
+            self.meshStatus = fallbackMesh.statusSnapshot()
+        }
         installWindowVisibilityObservers()
         Task { await pollOnce() }
         Task { await refreshMeshStatus() }

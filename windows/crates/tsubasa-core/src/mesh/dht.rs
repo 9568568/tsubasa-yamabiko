@@ -21,6 +21,15 @@ pub const DHT_ENTRIES: &[&str] = &[
     "dht.libtorrent.org:25401",
 ];
 
+/// Direct IPv4 fallback seeds for the 4 official BitTorrent DHT bootstrap routers.
+pub const DHT_FALLBACK_IPS: &[&str] = &[
+    "87.98.162.88:6881",
+    "212.129.33.59:6881",
+    "185.157.221.247:25401",
+    "52.72.53.129:6881",
+    "52.72.45.48:6881",
+];
+
 pub const DHT_MOST_BYTES: usize = 996;
 const COPIES: usize = 8;
 const WIDE: usize = 12;

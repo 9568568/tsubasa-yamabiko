@@ -207,10 +207,10 @@ final class DaemonController: @unchecked Sendable {
                         remaining = filtered
                     }
                     guard !remaining.isEmpty else { return }
-                    let afterMesh = self.mesh.interceptTUNOutbound(remaining)
+                    let afterMesh = self.mesh.interceptTUNOutbound(remaining, routeExit: self.mesh.hasActiveExit)
                     guard !afterMesh.isEmpty else { return }
                     let forward = interceptor?.interceptOutbound(afterMesh) ?? afterMesh
-                    if !forward.isEmpty {
+                    if !forward.isEmpty && !self.mesh.hasActiveExit {
                         self.engine.pushPackets(forward)
                     }
                 }
@@ -370,8 +370,44 @@ final class DaemonController: @unchecked Sendable {
                 let interceptor = makeDNSInterceptor(utun: utun, dnsServers: ["1.1.1.1", "8.8.8.8"])
                 stateLock.withLock { $0.dnsInterceptor = interceptor }
             }
-            mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280) { pkts in
-                utun.writeIPv4Packets(pkts)
+            mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280, virtualDNSIP: vdns) { [weak self] pkts in
+                let activeInt = self?.stateLock.withLock { $0.dnsInterceptor }
+                let delivered = activeInt?.interceptInbound(pkts) ?? pkts
+                if !delivered.isEmpty {
+                    utun.writeIPv4Packets(delivered)
+                }
+            }
+            if !running {
+                if mesh.hasActiveExit {
+                    try? utun.setGlobalTUN(
+                        enabled: true,
+                        serverHost: "",
+                        alsoHosts: mesh.peerEndpointIPs(),
+                        dnsServers: ["1.1.1.1", "8.8.8.8"],
+                        ruleMode: true
+                    )
+                    let (socks, http) = stateLock.withLock { ($0.socksPort, $0.httpPort) }
+                    try? proxy.start(
+                        ports: [socks > 0 ? socks : 1080, http > 0 ? http : 1081],
+                        binding: LocalProxyServer.TargetBinding(
+                            ifIndex: utun.ifIndex,
+                            bindIP: utun.tunIP,
+                            dnsServers: ["1.1.1.1", "8.8.8.8"],
+                            ruleMode: true,
+                            strictPrivacyDNS: false,
+                            streamsAvailable: { [weak self] in
+                                self?.mesh.hasActiveExit ?? false
+                            },
+                            openStream: { [weak self] addr in
+                                guard let self else { throw StreamError.closed }
+                                return try self.mesh.openExitStream(addr: addr)
+                            }
+                        )
+                    )
+                } else {
+                    proxy.stop()
+                    try? utun.setGlobalTUN(enabled: false, serverHost: "", alsoHosts: [], dnsServers: [], ruleMode: false)
+                }
             }
             utun.setMeshRoutes(snap.insideCIDRs)
             utun.setInternalResolver(dnsIP: vdns)
@@ -387,7 +423,7 @@ final class DaemonController: @unchecked Sendable {
             queue: utunQueue,
             onIPv4Packet: { [weak self] pkts in
                 guard let self else { return }
-                let afterMesh = self.mesh.interceptTUNOutbound(pkts)
+                let afterMesh = self.mesh.interceptTUNOutbound(pkts, routeExit: self.mesh.hasActiveExit)
                 if !afterMesh.isEmpty {
                     let interceptor = self.stateLock.withLock { $0.dnsInterceptor }
                     _ = interceptor?.interceptOutbound(afterMesh)
@@ -401,8 +437,21 @@ final class DaemonController: @unchecked Sendable {
                 st.meshOnlyUTUN = true
                 st.dnsInterceptor = interceptor
             }
-            mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280) { pkts in
-                utun.writeIPv4Packets(pkts)
+            mesh.attachTUN(adapterIP: utun.tunIP, mtu: 1280, virtualDNSIP: vdns) { [weak self] pkts in
+                let activeInt = self?.stateLock.withLock { $0.dnsInterceptor }
+                let delivered = activeInt?.interceptInbound(pkts) ?? pkts
+                if !delivered.isEmpty {
+                    utun.writeIPv4Packets(delivered)
+                }
+            }
+            if mesh.hasActiveExit {
+                try? utun.setGlobalTUN(
+                    enabled: true,
+                    serverHost: "",
+                    alsoHosts: mesh.peerEndpointIPs(),
+                    dnsServers: ["1.1.1.1", "8.8.8.8"],
+                    ruleMode: true
+                )
             }
             utun.setMeshRoutes(snap.insideCIDRs)
             utun.setInternalResolver(dnsIP: vdns)
@@ -638,7 +687,12 @@ final class DaemonController: @unchecked Sendable {
                 self?.mesh.resolveInternalIPv4(qname)
             },
             sendToTunnel: { [weak self] pkt in
-                self?.engine.pushPackets([pkt])
+                guard let self else { return }
+                if self.mesh.hasActiveExit || !self.stateLock.withLock({ $0.running }) {
+                    _ = self.mesh.routeTunnelDNSQueryOverExit(pkt)
+                } else {
+                    self.engine.pushPackets([pkt])
+                }
             },
             deliverToTUN: { pkts in
                 utun.writeIPv4Packets(pkts)

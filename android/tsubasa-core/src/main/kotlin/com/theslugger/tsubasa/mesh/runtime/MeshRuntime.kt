@@ -1356,17 +1356,18 @@ internal class MeshNetworkInstance(
             if (hasAnchor || (map.node(map.self).cert.can and MeshRights.REVOKED) != 0) {
                 return@withLock emptyList<MeshID>() to emptyList<MeshID>()
             }
+            recomputePlacesLocked(now)
             val look = ArrayList<MeshID>()
             val leave = ArrayList<MeshID>()
             for (n in map.nodes() + map.invitations(now)) {
                 if (n.id == map.self || sessionsByPeer.containsKey(n.id)) continue
                 if (map.shared(n.id) == null) continue
                 val pm = peerMeta.getOrPut(n.id) { PeerMeta(n.id) }
-                if (now - pm.lastDhtLookMs >= 15_000L) {
+                if (now - pm.lastDhtLookMs >= 10_000L) {
                     pm.lastDhtLookMs = now
                     look.add(n.id)
                 }
-                if (myPlaces.isNotEmpty() && now - pm.lastDhtLeaveMs >= MeshRuntime.DHT_REPUBLISH_MS) {
+                if (now - pm.lastDhtLeaveMs >= MeshRuntime.DHT_REPUBLISH_MS) {
                     pm.lastDhtLeaveMs = now
                     leave.add(n.id)
                 }
@@ -1397,10 +1398,31 @@ internal class MeshNetworkInstance(
             }
         }
         for (id in toLeave) {
-            val pair = mu.withLock { MeshWhereaboutsCodec.leave(map, id, myPlaces, now) } ?: continue
+            val signKey = mu.withLock { MeshWhereaboutsCodec.leave(map, id, emptyList(), now)?.first } ?: continue
+            var kept = 0
             try {
-                node.put(pair.first, { now to pair.second }) { !running.get() }
-            } catch (_: Exception) {}
+                kept = node.put(signKey, {
+                    node.seen()?.let { seen ->
+                        mu.withLock {
+                            if (seenByDht != seen) {
+                                seenByDht = seen
+                                recomputePlacesLocked(System.currentTimeMillis())
+                            }
+                        }
+                    }
+                    mu.withLock {
+                        val ts = System.currentTimeMillis()
+                        recomputePlacesLocked(ts)
+                        if (myPlaces.isEmpty()) 0L to null
+                        else MeshWhereaboutsCodec.leave(map, id, myPlaces, ts)?.let { ts to it.second } ?: (0L to null)
+                    }
+                }) { !running.get() }
+            } catch (_: Exception) {
+                kept = 0
+            }
+            if (kept <= 0) {
+                mu.withLock { peerMeta[id]?.lastDhtLeaveMs = 0L }
+            }
         }
         node.seen()?.let { seen ->
             mu.withLock {
@@ -1410,12 +1432,20 @@ internal class MeshNetworkInstance(
                 }
             }
         }
-        try { dir.keepTable(node.known()) } catch (_: Exception) {}
+        val known = node.known()
+        if (known.isNotEmpty()) {
+            try { dir.keepTable(known) } catch (_: Exception) {}
+        } else {
+            dhtNode = null
+        }
     }
 
     private fun ensureDhtNode(): DHTNode {
         dhtNode?.let { return it }
         val known = ArrayList<MeshAddrPort>(dir.readTable())
+        for (fb in DHTNode.FALLBACK_IPS) {
+            MeshAddrPort.parse(fb)?.let { if (!known.contains(it)) known.add(it) }
+        }
         for (entry in DHTNode.ENTRIES) {
             val colon = entry.lastIndexOf(':')
             if (colon <= 0) continue

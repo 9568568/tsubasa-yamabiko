@@ -58,12 +58,14 @@ final class VPNManager {
     var nodeProbeResults: [String: NodeProbeResult] = [:]
     var isProbingNodes: Bool = false
 
-    // v313.05 Mesh (`Machines`) state
+    // v313.05 Mesh (`Machines`) state (authoritative state lives strictly inside PacketTunnel Extension;
+    // `meshCacheURL` stores a read-only display snapshot so Main App & Extension never split-brain)
     var meshStatus: MeshStatusSnapshot = MeshStatusSnapshot()
     var isMeshBusy: Bool = false
     var pendingMeshJoinLine: String? = nil
     var pendingOwnerKey: String? = nil
-    @ObservationIgnored private var localMeshManager: MeshManager?
+
+    @ObservationIgnored private var meshCacheURL: URL!
 
     // Internal caches
     @ObservationIgnored private var manager: NETunnelProviderManager?
@@ -96,6 +98,7 @@ final class VPNManager {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.configURL = dir.appendingPathComponent("config.json")
         self.rulesCacheURL = dir.appendingPathComponent("rules-cache.json")
+        self.meshCacheURL = dir.appendingPathComponent("mesh-cache.json")
 
         loadConfigWithMigration()
         loadCachedRules()
@@ -103,10 +106,10 @@ final class VPNManager {
             direct: config.customDirectDomains,
             proxy: config.customProxyDomains
         )
-        let fallbackMesh = MeshManager(rootURL: dir.appendingPathComponent("YamabikoMesh", isDirectory: true), runsName: "yamabiko-ios 313.33")
-        fallbackMesh.loadAndStart()
-        self.localMeshManager = fallbackMesh
-        self.meshStatus = fallbackMesh.statusSnapshot()
+        if let raw = try? Data(contentsOf: meshCacheURL),
+           let cached = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: raw) {
+            self.meshStatus = cached
+        }
         observeVPNStatus()
         Task {
             await loadOrRefreshManager()
@@ -436,23 +439,49 @@ final class VPNManager {
         }
     }
 
+    private func saveMeshCache(_ snap: MeshStatusSnapshot) {
+        meshStatus = snap
+        if let raw = try? JSONEncoder().encode(snap) {
+            try? raw.write(to: meshCacheURL, options: .atomic)
+        }
+    }
+
+    /// Ensures the PacketTunnel Extension is connected (in Mesh-only mode if no VPN node is active)
+    /// so all Mesh state is managed authoritatively inside the Extension's single container.
+    private func ensureExtensionConnectedForMesh() async -> Bool {
+        if vpnStatus == .connected { return true }
+        if !isConnectedOrConnecting {
+            await connectMeshOnly()
+        }
+        let deadline = Date().addingTimeInterval(10.0)
+        while Date() < deadline && vpnStatus != .connected {
+            try? await Task.sleep(for: .milliseconds(120))
+            syncStatusFromCachedManager()
+            if vpnStatus == .disconnected || vpnStatus == .invalid {
+                break
+            }
+        }
+        return vpnStatus == .connected
+    }
+
     private func sendMeshIPC(_ req: MeshIPCRequest, timeoutSeconds: Double = 8.0) async -> Data? {
         guard vpnStatus == .connected,
               let session = manager?.connection as? NETunnelProviderSession,
               let payload = try? JSONEncoder().encode(req) else {
             return nil
         }
+        if let first = await sendProviderMessage(session: session, payload: payload, timeoutSeconds: timeoutSeconds) {
+            return first
+        }
+        // Single quick retry in case Extension just finished startTunnel()
+        try? await Task.sleep(for: .milliseconds(250))
         return await sendProviderMessage(session: session, payload: payload, timeoutSeconds: timeoutSeconds)
     }
 
     func refreshMeshStatus() async {
         if let data = await sendMeshIPC(MeshIPCRequest(op: "status"), timeoutSeconds: 4.0),
            let snap = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: data) {
-            meshStatus = snap
-            return
-        }
-        if let local = localMeshManager {
-            meshStatus = local.statusSnapshot()
+            saveMeshCache(snap)
         }
     }
 
@@ -461,26 +490,23 @@ final class VPNManager {
         isMeshBusy = true
         defer { isMeshBusy = false }
         let cleanName = MeshCert.sanitizeName(name.isEmpty ? MeshDir.defaultHostName() : name)
-        if !isConnectedOrConnecting {
-            await connectMeshOnly()
-        }
-        if let data = await sendMeshIPC(MeshIPCRequest(op: "new", name: cleanName), timeoutSeconds: 8.0),
-           let reply = try? JSONDecoder().decode(MeshNewResponse.self, from: data), reply.ok {
-            meshStatus = reply.status
-            pendingOwnerKey = reply.key
-            showToast("已创建组网「\(cleanName).internal」")
+        guard await ensureExtensionConnectedForMesh() else {
+            showToast("请先允许并启动 Yamabiko 隧道后再创建组网")
             return
         }
-        do {
-            if let local = localMeshManager {
-                let key = try local.createNetwork(name: cleanName)
-                meshStatus = local.statusSnapshot()
-                pendingOwnerKey = key
-                showToast("已创建本地组网「\(cleanName).internal」")
+        if let data = await sendMeshIPC(MeshIPCRequest(op: "new", name: cleanName), timeoutSeconds: 10.0) {
+            if let reply = try? JSONDecoder().decode(MeshNewResponse.self, from: data), reply.ok {
+                saveMeshCache(reply.status)
+                pendingOwnerKey = reply.key
+                showToast("已创建组网「\(cleanName).internal」")
+                return
             }
-        } catch {
-            showToast("创建组网失败：\(error.localizedDescription)")
+            if let err = try? JSONDecoder().decode(MeshErrorResponse.self, from: data) {
+                showToast("创建组网失败：\(err.error)")
+                return
+            }
         }
+        showToast("扩展通信超时，请确认隧道已连接后重试")
     }
 
     func joinMeshNetwork(line: String, name: String) async -> Bool {
@@ -491,91 +517,90 @@ final class VPNManager {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? MeshDir.defaultHostName()
             : MeshCert.sanitizeName(name)
-        if !isConnectedOrConnecting {
-            await connectMeshOnly()
-        }
-        if let data = await sendMeshIPC(MeshIPCRequest(op: "join", name: cleanName, line: cleanLine), timeoutSeconds: 10.0),
-           let snap = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: data) {
-            meshStatus = snap
-            pendingMeshJoinLine = nil
-            showToast(MeshText.isShare(cleanLine) ? "已添加共享机器" : "正在加入组网…")
-            return true
-        }
-        do {
-            if let local = localMeshManager {
-                try local.join(line: cleanLine, name: cleanName)
-                meshStatus = local.statusSnapshot()
-            }
-            pendingMeshJoinLine = nil
-            showToast(MeshText.isShare(cleanLine) ? "已添加共享机器" : "正在加入组网…")
-            return true
-        } catch {
-            showToast("加入失败：\(error.localizedDescription)")
+        guard await ensureExtensionConnectedForMesh() else {
+            showToast("请先允许并启动 Yamabiko 隧道后再加入组网")
             return false
         }
+        if let data = await sendMeshIPC(MeshIPCRequest(op: "join", name: cleanName, line: cleanLine), timeoutSeconds: 10.0) {
+            if let snap = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: data) {
+                saveMeshCache(snap)
+                pendingMeshJoinLine = nil
+                showToast(MeshText.isShare(cleanLine) ? "已添加共享机器" : "正在加入组网…")
+                return true
+            }
+            if let err = try? JSONDecoder().decode(MeshErrorResponse.self, from: data) {
+                showToast("加入失败：\(err.error)")
+                return false
+            }
+        }
+        showToast("扩展通信超时，请确认隧道已连接后重试")
+        return false
     }
 
     func leaveMeshNetwork(sharedID: String? = nil) async {
         guard !isMeshBusy else { return }
         isMeshBusy = true
         defer { isMeshBusy = false }
-        if let data = await sendMeshIPC(MeshIPCRequest(op: "leave", sharedID: sharedID), timeoutSeconds: 6.0),
+        guard await ensureExtensionConnectedForMesh() else {
+            showToast("请先启动隧道以退出组网")
+            return
+        }
+        if let data = await sendMeshIPC(MeshIPCRequest(op: "leave", sharedID: sharedID), timeoutSeconds: 8.0),
            let snap = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: data) {
-            meshStatus = snap
+            saveMeshCache(snap)
             showToast(sharedID == nil ? "已退出当前组网" : "已移除共享")
             return
         }
-        do {
-            if let local = localMeshManager {
-                try local.leave(sharedID: sharedID)
-                meshStatus = local.statusSnapshot()
-            }
-            showToast(sharedID == nil ? "已退出当前组网" : "已移除共享")
-        } catch {
-            showToast("退出失败：\(error.localizedDescription)")
-        }
+        showToast("退出组网失败：扩展未响应")
     }
 
     func performMeshAsk(_ ask: MeshAsk) async throws -> MeshAnswer {
-        if let data = await sendMeshIPC(MeshIPCRequest(op: "ask", ask: ask), timeoutSeconds: 8.0),
-           let reply = try? JSONDecoder().decode(MeshAskResponse.self, from: data), reply.ok {
-            meshStatus = reply.status
-            return reply.answer
+        guard await ensureExtensionConnectedForMesh() else {
+            throw MeshError.notInNetwork
         }
-        guard let local = localMeshManager else { throw MeshError.notInNetwork }
-        let ans = try local.doAsk(ask)
-        meshStatus = local.statusSnapshot()
-        return ans
+        if let data = await sendMeshIPC(MeshIPCRequest(op: "ask", ask: ask), timeoutSeconds: 10.0) {
+            if let reply = try? JSONDecoder().decode(MeshAskResponse.self, from: data), reply.ok {
+                saveMeshCache(reply.status)
+                return reply.answer
+            }
+            if let err = try? JSONDecoder().decode(MeshErrorResponse.self, from: data) {
+                throw MeshError.invalidAsk(err.error)
+            }
+        }
+        throw MeshError.notInNetwork
     }
 
     func selectMeshExit(_ spec: String) async {
-        if let data = await sendMeshIPC(MeshIPCRequest(op: "exit", exit: spec), timeoutSeconds: 6.0),
-           let snap = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: data) {
-            meshStatus = snap
-            showToast(spec.isEmpty ? "组网出口已切换为直连" : "组网出口已切换为 \(spec)")
+        guard await ensureExtensionConnectedForMesh() else {
+            showToast("请先启动隧道再切换组网出口")
             return
         }
-        do {
-            if let local = localMeshManager {
-                try local.selectExit(spec)
-                meshStatus = local.statusSnapshot()
+        if let data = await sendMeshIPC(MeshIPCRequest(op: "exit", exit: spec), timeoutSeconds: 8.0) {
+            if let snap = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: data) {
+                saveMeshCache(snap)
+                showToast(spec.isEmpty ? "组网出口已切换为直连" : "组网出口已切换为 \(spec)")
+                return
             }
-            showToast(spec.isEmpty ? "组网出口已切换为直连" : "组网出口已切换为 \(spec)")
-        } catch {
-            showToast("切换出口失败：\(error.localizedDescription)")
+            if let err = try? JSONDecoder().decode(MeshErrorResponse.self, from: data) {
+                showToast("切换出口失败：\(err.error)")
+                return
+            }
         }
+        showToast("切换出口失败：扩展未响应")
     }
 
     func setMeshFindEnabled(_ enabled: Bool) async {
-        if let data = await sendMeshIPC(MeshIPCRequest(op: "find", findEnabled: enabled), timeoutSeconds: 6.0),
+        guard await ensureExtensionConnectedForMesh() else {
+            showToast("请先启动隧道再调整 DHT 发现设置")
+            return
+        }
+        if let data = await sendMeshIPC(MeshIPCRequest(op: "find", findEnabled: enabled), timeoutSeconds: 8.0),
            let snap = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: data) {
-            meshStatus = snap
+            saveMeshCache(snap)
             showToast(enabled ? "已开启 DHT 节点发现" : "已关闭 DHT 节点发现")
             return
         }
-        localMeshManager?.setFindEnabled(enabled)
-        if let local = localMeshManager { meshStatus = local.statusSnapshot() }
-        showToast(enabled ? "已开启 DHT 节点发现" : "已关闭 DHT 节点发现")
+        showToast("更新 DHT 设置失败：扩展未响应")
     }
 
     func inspectMeshNode(_ nodeName: String) async -> RemoteNodeInspectSnapshot {
@@ -585,28 +610,22 @@ final class VPNManager {
            let snap = reply.inspect {
             return snap
         }
-        if let local = localMeshManager {
-            return await Task.detached(priority: .userInitiated) {
-                local.inspectRemoteNode(nameOrID: nodeName)
-            }.value
-        }
-        return RemoteNodeInspectSnapshot(error: "组网服务未就绪")
+        return RemoteNodeInspectSnapshot(error: "隧道未连接或远端控制流不可用")
     }
 
     func triggerRemoteNodeUpdate(_ nodeName: String) async throws -> RemoteTrialResult {
+        guard await ensureExtensionConnectedForMesh() else { throw MeshError.notInNetwork }
         let req = MeshIPCRequest(op: "remote", remote: MeshRemoteRequest(node: nodeName, action: "update"))
         if let data = await sendMeshIPC(req, timeoutSeconds: 90.0),
            let reply = try? JSONDecoder().decode(MeshRemoteResponse.self, from: data) {
             if let trial = reply.trial { return trial }
             throw NSError(domain: "MeshRemote", code: 1, userInfo: [NSLocalizedDescriptionKey: reply.error ?? "远端更新失败"])
         }
-        guard let local = localMeshManager else { throw MeshError.notInNetwork }
-        return try await Task.detached(priority: .userInitiated) {
-            try local.triggerRemoteUpdate(nameOrID: nodeName)
-        }.value
+        throw NSError(domain: "MeshRemote", code: 1, userInfo: [NSLocalizedDescriptionKey: "扩展未响应远端更新请求"])
     }
 
     func restartRemoteNode(_ nodeName: String) async throws {
+        guard await ensureExtensionConnectedForMesh() else { throw MeshError.notInNetwork }
         let req = MeshIPCRequest(op: "remote", remote: MeshRemoteRequest(node: nodeName, action: "restart"))
         if let data = await sendMeshIPC(req, timeoutSeconds: 12.0),
            let reply = try? JSONDecoder().decode(MeshRemoteResponse.self, from: data) {
@@ -615,10 +634,7 @@ final class VPNManager {
             }
             return
         }
-        guard let local = localMeshManager else { throw MeshError.notInNetwork }
-        try await Task.detached(priority: .userInitiated) {
-            try local.triggerRemoteRestart(nameOrID: nodeName)
-        }.value
+        throw NSError(domain: "MeshRemote", code: 2, userInfo: [NSLocalizedDescriptionKey: "扩展未响应重启请求"])
     }
 
     // MARK: - Split Rules Cache & Weekly Auto-Refresh

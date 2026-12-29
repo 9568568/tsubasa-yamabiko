@@ -73,7 +73,10 @@ struct MachinesView: View {
                 }
             }
             .task {
-                await vpn.refreshMeshStatus()
+                while !Task.isCancelled {
+                    await vpn.refreshMeshStatus()
+                    try? await Task.sleep(for: .seconds(2))
+                }
             }
             .onChange(of: vpn.pendingMeshJoinLine) { _, newLine in
                 if let l = newLine, !l.isEmpty {

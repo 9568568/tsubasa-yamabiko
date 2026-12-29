@@ -48,6 +48,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private let decoder = JSONDecoder()
 
     private let stoppingLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let activePhysicalIfIndexLock = OSAllocatedUnfairLock<UInt32?>(initialState: nil)
     private let dnsInterceptorLock = OSAllocatedUnfairLock<PacketDNSInterceptor?>(initialState: nil)
     private let dataplaneFilterLock = OSAllocatedUnfairLock<(linkOnly: LinkOnlyFilter, allowHTTP3: Bool)>(
         initialState: (LinkOnlyFilter(tunAddrCIDR: "10.9.0.42/24"), false)
@@ -111,6 +112,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let error: String
     }
 
+    private func updatePhysicalInterfaceIndex(from name: String?) {
+        guard let name, !name.isEmpty else {
+            activePhysicalIfIndexLock.withLock { $0 = nil }
+            return
+        }
+        let idx = Darwin.if_nametoindex(name)
+        activePhysicalIfIndexLock.withLock { $0 = idx > 0 ? idx : nil }
+    }
+
     private func ensureMeshManager() -> MeshManager {
         if let existing = mesh { return existing }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -119,6 +129,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let mgr = MeshManager(
             rootURL: root,
             runsName: "yamabiko-ios 313.33",
+            bindInterfaceIndex: { [weak self] in
+                self?.activePhysicalIfIndexLock.withLock { $0 }
+            },
             onChanged: { [weak self] in
                 self?.tunnelQueue.async {
                     self?.scheduleNetworkSettingsRefresh()
@@ -139,7 +152,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             if self.isMeshOnlyMode {
                 let tunAddr = self.activeConfig?.tunAddr ?? "10.9.0.42/24"
                 let mtu = self.activeConfig?.tunMTU ?? 1280
-                let settings = self.buildMeshOnlyNetworkSettings(tunAddr: tunAddr, mtu: mtu, meshCIDRs: meshCIDRs)
+                let settings = self.buildMeshOnlyNetworkSettings(
+                    tunAddr: tunAddr,
+                    mtu: mtu,
+                    meshCIDRs: meshCIDRs,
+                    hasActiveExit: meshMgr.hasActiveExit,
+                    peerEndpoints: meshMgr.peerEndpointIPs()
+                )
                 self.setTunnelNetworkSettings(settings) { _ in }
             } else if let cfg = self.activeConfig, let resolved = self.resolvedEndpoints {
                 let settings = self.buildNetworkSettings(config: cfg, resolved: resolved, meshCIDRs: meshCIDRs)
@@ -164,9 +183,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let meshCIDRs = meshMgr.statusSnapshot().insideCIDRs
 
         if meshOnly {
+            let initialPhysIf = probeInitialPhysicalInterfaceName()
+            updatePhysicalInterfaceIndex(from: initialPhysIf)
             let tunAddr = (proto.providerConfiguration?["tun_addr"] as? String) ?? "10.9.0.42/24"
             let mtu = 1280
-            let settings = buildMeshOnlyNetworkSettings(tunAddr: tunAddr, mtu: mtu, meshCIDRs: meshCIDRs)
+            let settings = buildMeshOnlyNetworkSettings(
+                tunAddr: tunAddr,
+                mtu: mtu,
+                meshCIDRs: meshCIDRs,
+                hasActiveExit: meshMgr.hasActiveExit,
+                peerEndpoints: meshMgr.peerEndpointIPs()
+            )
             self.isMeshOnlyMode = true
             self.activeConfig = TunnelConfig(name: "Mesh", server: "", pskHex: "", tunAddr: tunAddr, tunMTU: mtu)
             setTunnelNetworkSettings(settings) { [weak self] error in
@@ -185,10 +212,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         $0 = (LinkOnlyFilter(tunAddrCIDR: tunAddr), false)
                     }
                     let tunIP = tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
-                    meshMgr.attachTUN(adapterIP: tunIP, mtu: mtu) { [weak self] pkts in
-                        self?.writePacketsToFlow(pkts)
-                    }
                     let vdns = SplitRules.virtualDNSIP(for: tunAddr)
+                    meshMgr.attachTUN(adapterIP: tunIP, mtu: mtu, virtualDNSIP: vdns) { [weak self] pkts in
+                        guard let self else { return }
+                        let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                        let delivered = interceptor?.interceptInbound(pkts) ?? pkts
+                        self.writePacketsToFlow(delivered)
+                    }
                     let interceptor = PacketDNSInterceptor(
                         virtualDNS: vdns,
                         remoteDNS: "1.1.1.1",
@@ -197,7 +227,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         internalResolver: { qname in
                             meshMgr.resolveInternalIPv4(qname)
                         },
-                        sendToTunnel: { _ in },
+                        sendToTunnel: { pkt in
+                            _ = meshMgr.routeTunnelDNSQueryOverExit(pkt)
+                        },
                         deliverToTUN: { [weak self] pkts in
                             self?.writePacketsToFlow(pkts)
                         }
@@ -235,6 +267,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         SplitRules.shared.setCustomDomains(direct: config.customDirectDomains, proxy: config.customProxyDomains)
 
         let initialPhysIf = probeInitialPhysicalInterfaceName()
+        updatePhysicalInterfaceIndex(from: initialPhysIf)
         engine.setOutboundInterface(name: initialPhysIf)
 
         guard let resolved = resolveTunnelEndpoints(config: config, endpoint: endpoint) else {
@@ -276,12 +309,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     }
 
                     let tunIP = config.tunAddr.split(separator: "/").first.map(String.init) ?? "10.9.0.42"
-                    meshMgr.attachTUN(adapterIP: tunIP, mtu: config.tunMTU) { [weak self] pkts in
-                        self?.writePacketsToFlow(pkts)
+                    let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
+                    meshMgr.attachTUN(adapterIP: tunIP, mtu: resolved.engineConfig.tunMTU, virtualDNSIP: vdns) { [weak self] pkts in
+                        guard let self else { return }
+                        let interceptor = self.dnsInterceptorLock.withLock { $0 }
+                        let delivered = interceptor?.interceptInbound(pkts) ?? pkts
+                        self.writePacketsToFlow(delivered)
                     }
 
                     if config.isRuleMode || meshMgr.isActive {
-                        let vdns = SplitRules.virtualDNSIP(for: config.tunAddr)
                         let remoteDNS = config.dns.first ?? "1.1.1.1"
                         let interceptor = PacketDNSInterceptor(
                             virtualDNS: vdns,
@@ -292,7 +328,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                                 meshMgr.resolveInternalIPv4(qname)
                             },
                             sendToTunnel: { [weak self] pkt in
-                                self?.engine.pushPackets([pkt])
+                                if meshMgr.hasActiveExit {
+                                    _ = meshMgr.routeTunnelDNSQueryOverExit(pkt)
+                                } else {
+                                    self?.engine.pushPackets([pkt])
+                                }
                             },
                             deliverToTUN: { [weak self] pkts in
                                 self?.writePacketsToFlow(pkts)
@@ -501,11 +541,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     self.packetFlow.writePackets(ipv6Rejects, withProtocols: protos)
                 }
                 if !ipv4.isEmpty {
-                    let afterMesh = self.mesh?.interceptTUNOutbound(ipv4) ?? ipv4
+                    let routeMeshExit = self.mesh?.hasActiveExit ?? false
+                    let afterMesh = self.mesh?.interceptTUNOutbound(ipv4, routeExit: routeMeshExit) ?? ipv4
                     if !afterMesh.isEmpty {
                         let interceptor = self.dnsInterceptorLock.withLock { $0 }
                         let forward = interceptor?.interceptOutbound(afterMesh) ?? afterMesh
-                        if !forward.isEmpty && !self.isMeshOnlyMode {
+                        if !forward.isEmpty && !self.isMeshOnlyMode && !routeMeshExit {
                             self.engine.pushPackets(forward)
                         }
                     }
@@ -610,6 +651,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 let prev = self.lastNWPathSig
                 self.lastNWPathSig = sig
                 if path.status == .satisfied {
+                    self.updatePhysicalInterfaceIndex(from: physIf)
                     self.engine.setOutboundInterface(name: physIf)
                 }
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
@@ -656,7 +698,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     // MARK: - Virtual Interface & Routing Settings
 
-    private func buildMeshOnlyNetworkSettings(tunAddr: String, mtu: Int, meshCIDRs: [String]) -> NEPacketTunnelNetworkSettings {
+    private func buildMeshOnlyNetworkSettings(
+        tunAddr: String,
+        mtu: Int,
+        meshCIDRs: [String],
+        hasActiveExit: Bool = false,
+        peerEndpoints: [String] = []
+    ) -> NEPacketTunnelNetworkSettings {
         let parts = tunAddr.split(separator: "/")
         let tunIP = parts.first.map(String.init) ?? "10.9.0.42"
         let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
@@ -664,12 +712,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let tunNet = networkAddress(ip: tunIP, mask: tunMask)
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "10.9.0.1")
-        settings.mtu = NSNumber(value: max(1200, min(1500, mtu)))
+        settings.mtu = NSNumber(value: hasActiveExit ? Self.iosHighSpeedUtunMTU : max(1200, min(1500, mtu)))
 
         let ipv4 = NEIPv4Settings(addresses: [tunIP], subnetMasks: [tunMask])
         var included: [NEIPv4Route] = [
             NEIPv4Route(destinationAddress: tunNet, subnetMask: tunMask),
         ]
+        if hasActiveExit {
+            included.insert(NEIPv4Route.default(), at: 0)
+        }
         for cidr in meshCIDRs {
             let cp = cidr.split(separator: "/")
             if cp.count == 2, let pref = Int(cp[1]) {
@@ -677,11 +728,43 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             }
         }
         ipv4.includedRoutes = included
+
+        if hasActiveExit {
+            let tunNetU32 = ipv4HostOrder(tunNet) ?? 0x0A09_0000
+            var carveOuts: [(UInt32, Int)] = [(tunNetU32, prefixLen)]
+            for cidr in meshCIDRs {
+                let cp = cidr.split(separator: "/")
+                if cp.count == 2, let ipU32 = ipv4HostOrder(String(cp[0])), let pref = Int(cp[1]), pref >= 8, pref <= 32 {
+                    carveOuts.append((ipU32, pref))
+                }
+            }
+            var excluded: [NEIPv4Route] = [
+                NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+                NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"),
+                NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+                NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+                NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+                NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0"),
+            ]
+            for (net, pref) in Self.subtractCIDRs(baseNet: 0x0A00_0000, basePrefix: 8, remove: carveOuts) {
+                excluded.append(NEIPv4Route(destinationAddress: Self.formatIPv4(net), subnetMask: prefixToSubnetMask(pref)))
+            }
+            for peerIP in peerEndpoints where isIPv4Literal(peerIP) {
+                excluded.append(NEIPv4Route(destinationAddress: peerIP, subnetMask: "255.255.255.255"))
+            }
+            for cidr in SplitRules.shared.bypassCIDRs(maxPrefixLen: 19) {
+                excluded.append(NEIPv4Route(
+                    destinationAddress: cidr.networkString,
+                    subnetMask: prefixToSubnetMask(cidr.prefixLen)
+                ))
+            }
+            ipv4.excludedRoutes = excluded
+        }
         settings.ipv4Settings = ipv4
 
         let vdns = SplitRules.virtualDNSIP(for: tunAddr)
         let dns = NEDNSSettings(servers: [vdns])
-        dns.matchDomains = ["internal"]
+        dns.matchDomains = hasActiveExit ? [""] : ["internal"]
         dns.searchDomains = ["internal"]
         settings.dnsSettings = dns
         return settings

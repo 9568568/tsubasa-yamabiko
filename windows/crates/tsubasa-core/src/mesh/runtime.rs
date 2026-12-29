@@ -1304,7 +1304,26 @@ impl MeshRuntime {
         addrs
     }
 
+    fn local_lan_place(&self) -> Option<Place> {
+        let port = self.door.local_addr()?.port();
+        if port == 0 {
+            return None;
+        }
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        probe.connect("192.0.2.1:9").ok()?;
+        let ip = probe.local_addr().ok()?.ip();
+        if ip.is_unspecified() || ip.is_loopback() {
+            return None;
+        }
+        Some(Place {
+            addr: SocketAddr::new(ip, port),
+            seen: false,
+            near: true,
+        })
+    }
+
     async fn dial_missing_peers(&self) {
+        let now = SystemTime::now();
         let targets: Vec<(NodeId, [u8; 32], Vec<SocketAddr>)> = {
             let mut m = self.map.lock();
             let self_id = m.self_id();
@@ -1315,9 +1334,10 @@ impl MeshRuntime {
                 .filter(|(_, s)| !s.is_quiet())
                 .map(|(&id, _)| id)
                 .collect();
-            let nodes = m.nodes();
+            let mut candidates = m.nodes();
+            candidates.extend(m.invitations(now));
             let mut out = Vec::new();
-            for n in nodes {
+            for n in candidates {
                 if n.id == self_id
                     || active.contains(&n.id)
                     || n.cert.can.intersects(Rights::REVOKED)
@@ -1361,35 +1381,40 @@ impl MeshRuntime {
                     .lock()
                     .insert(peer_id, (init, psk, first_addr));
             }
-            for addr in addrs.into_iter().take(2) {
+            for addr in addrs.into_iter().take(4) {
                 let _ = self.door.send_to(&wire, addr).await;
             }
         }
     }
 
     async fn run_dht_step(&self, now: SystemTime) {
-        // Only activate DHT if a peer is completely unreachable and no static-address anchor is online.
+        // Activate DHT for missed peers AND active invitations whenever no static-address anchor is online (`relay/find.go`).
         let (need_dht, missing_peers) = {
-            let m = self.map.lock();
+            let mut m = self.map.lock();
             let sessions = self.sessions.lock();
             let self_id = m.self_id();
             let has_online_anchor = sessions.iter().any(|(&id, s)| {
                 !s.is_quiet() && !m.node(id).cert.at.is_empty()
             });
-            if has_online_anchor {
+            if has_online_anchor || m.node(self_id).cert.can.intersects(Rights::REVOKED) {
                 (false, Vec::new())
             } else {
-                let miss: Vec<NodeId> = m
-                    .nodes()
-                    .into_iter()
-                    .filter(|n| {
-                        n.id != self_id
-                            && !n.cert.can.intersects(Rights::REVOKED)
-                            && !sessions.get(&n.id).is_some_and(|s| !s.is_quiet())
-                    })
-                    .map(|n| n.id)
-                    .take(3)
-                    .collect();
+                let mut miss: Vec<NodeId> = Vec::new();
+                for n in m.nodes().into_iter().chain(m.invitations(now)) {
+                    if n.id == self_id
+                        || n.cert.can.intersects(Rights::REVOKED)
+                        || sessions.get(&n.id).is_some_and(|s| !s.is_quiet())
+                        || m.shared(n.id).is_none()
+                    {
+                        continue;
+                    }
+                    if !miss.contains(&n.id) {
+                        miss.push(n.id);
+                    }
+                    if miss.len() >= 3 {
+                        break;
+                    }
+                }
                 (!miss.is_empty(), miss)
             }
         };
@@ -1397,7 +1422,7 @@ impl MeshRuntime {
             return;
         }
         let dht = self.ensure_dht().await;
-        for peer_id in missing_peers {
+        for &peer_id in &missing_peers {
             let spots = self.map.lock().whereabouts_spots(peer_id, now);
             for pub_key in spots {
                 if let Ok((val, _seq)) = dht.get(&pub_key).await {
@@ -1408,9 +1433,50 @@ impl MeshRuntime {
                 }
             }
         }
+        let lan_place = self.local_lan_place();
+        for &peer_id in &missing_peers {
+            let seed_opt = self
+                .map
+                .lock()
+                .leave_whereabouts(peer_id, &[], now)
+                .map(|(seed, _)| seed);
+            let Some(ed_seed) = seed_opt else {
+                continue;
+            };
+            let _ = dht
+                .put(&ed_seed, || {
+                    let mut places = Vec::new();
+                    if let Some(seen) = dht.seen() {
+                        places.push(Place {
+                            addr: SocketAddr::V4(seen),
+                            seen: true,
+                            near: false,
+                        });
+                    }
+                    if let Some(lan) = lan_place {
+                        if !places.iter().any(|p| p.addr.ip() == lan.addr.ip()) {
+                            places.push(lan);
+                        }
+                    }
+                    if places.is_empty() {
+                        return None;
+                    }
+                    let mut m = self.map.lock();
+                    m.set_reached(places.clone(), now);
+                    let (_, word) = m.leave_whereabouts(peer_id, &places, now)?;
+                    let seq = now
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    Some((seq, word))
+                })
+                .await;
+        }
         let known = dht.known();
         if !known.is_empty() {
             self.dir.keep_table(&known);
+        } else {
+            *self.dht.lock() = None;
         }
     }
 
@@ -1419,8 +1485,17 @@ impl MeshRuntime {
             return existing;
         }
         let mut known = self.dir.table();
+        for fb in crate::mesh::dht::DHT_FALLBACK_IPS {
+            if let Ok(sa) = fb.parse::<SocketAddr>() {
+                if !known.contains(&sa) {
+                    known.push(sa);
+                }
+            }
+        }
         for entry in DHT_ENTRIES {
-            if let Ok(addrs) = tokio::net::lookup_host(entry).await {
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(entry)).await
+            {
                 for sa in addrs {
                     if sa.is_ipv4() && !known.contains(&sa) {
                         known.push(sa);

@@ -13,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.5.4-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.5.5-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
 
 private var failures = 0
 
@@ -55,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.5.4-swift",
-        "TsubasaEngine.engineVersion == 3.5.4-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.5.5-swift",
+        "TsubasaEngine.engineVersion == 3.5.5-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1695,7 +1695,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.5.4-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.5.5-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -4811,6 +4811,199 @@ private func runV313MeshEngineAndLiveGoInteropChecks() throws {
         )
     }
     #endif
+
+    // 7F. Live End-to-End ICMP `ping` (`ip:` whole-packet), UDP Proxy (`udp::port`), & Forced 2-Hop `BY>NAME` Relay!
+    do {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("yamabiko-mesh-l3-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Build 3 nodes: hub (relay), alpha (exit + peer), beta (client)
+        let dirH = MeshDir(url: tmp.appendingPathComponent("hub"))
+        let dirA = MeshDir(url: tmp.appendingPathComponent("alpha"))
+        let dirB = MeshDir(url: tmp.appendingPathComponent("beta"))
+        _ = try dirH.found(name: "hub", can: .own.union(.serves))
+        let mapH = try dirH.open()
+        let rtH = MeshRuntime(dir: dirH, map: mapH, runsName: "hub-test", findEnabled: false, advertiseSeen: false)
+        let hPort = try rtH.ensureDoorOpen(port: 0)
+        try rtH.withMap { m in
+            var c = m.node(m.selfID)!.cert
+            c.at = [MeshAddrPort(ip: MeshIP(v4: 127, 0, 0, 1), port: hPort)]
+            try m.change(c)
+        }
+        try rtH.start(bindPort: hPort)
+        defer { rtH.stop() }
+
+        let invA = try rtH.doAsk(MeshAsk(do: "invite", can: "open,exit,relay,admit,manage")).line!
+        let invB = try rtH.doAsk(MeshAsk(do: "invite", can: "open,admit,manage")).line!
+
+        try dirA.join(invitation: invA, name: "alpha")
+        try dirB.join(invitation: invB, name: "beta")
+
+        // Capture whole-packet ICMP delivered to alpha & beta adapters
+        let alphaEchoReqSem = DispatchSemaphore(value: 0)
+        let betaEchoRepSem = DispatchSemaphore(value: 0)
+        let betaGotReply = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let alphaRef = OSAllocatedUnfairLock<MeshRuntime?>(initialState: nil)
+
+        let rtA = MeshRuntime(
+            dir: dirA,
+            map: try dirA.open(),
+            runsName: "alpha-test",
+            findEnabled: false,
+            advertiseSeen: false,
+            localKeeperHandler: { method, path, _ in
+                if method == "GET" && path == "/v1/about" {
+                    return (200, Data("{\"program\":\"forced-2hop\",\"version\":\"313.33\",\"system\":\"darwin\",\"began\":\"a\",\"on_trial\":false}".utf8))
+                }
+                return (404, Data("{}".utf8))
+            },
+            onWholePacket: { pkt in
+                // Alpha receives ICMP Echo Request (type=8) rewritten to alpha's adapterIP (10.9.0.11);
+                // synthesize ICMP Echo Reply (type=0) back to sender's inside IP!
+                guard pkt.count >= 28, pkt[9] == 1, pkt[20] == 8 else { return }
+                alphaEchoReqSem.signal()
+                var reply = pkt
+                // Swap src (12..16) and dst (16..20)
+                for i in 0..<4 {
+                    let s = reply[12 + i]
+                    reply[12 + i] = reply[16 + i]
+                    reply[16 + i] = s
+                }
+                // Change ICMP type 8 -> 0 and recompute IPv4 + ICMP checksums
+                reply[20] = 0
+                reply[10] = 0; reply[11] = 0
+                var ipSum: UInt32 = 0
+                for i in stride(from: 0, to: 20, by: 2) {
+                    ipSum &+= (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
+                }
+                while (ipSum >> 16) != 0 { ipSum = (ipSum & 0xFFFF) &+ (ipSum >> 16) }
+                let ipCS = ~UInt16(ipSum & 0xFFFF)
+                reply[10] = UInt8(ipCS >> 8); reply[11] = UInt8(ipCS & 0xFF)
+                reply[22] = 0; reply[23] = 0
+                var icSum: UInt32 = 0
+                var idx = 20
+                while idx + 1 < reply.count {
+                    icSum &+= (UInt32(reply[idx]) << 8) | UInt32(reply[idx + 1])
+                    idx += 2
+                }
+                if idx < reply.count { icSum &+= UInt32(reply[idx]) << 8 }
+                while (icSum >> 16) != 0 { icSum = (icSum & 0xFFFF) &+ (icSum >> 16) }
+                let icCS = ~UInt16(icSum & 0xFFFF)
+                reply[22] = UInt8(icCS >> 8); reply[23] = UInt8(icCS & 0xFF)
+                if let r = alphaRef.withLock({ $0 }),
+                   let betaID = r.withMap({ $0.findNode(namedOrID: "beta")?.id }) {
+                    r.sendWholePacket(to: betaID, packet: reply)
+                }
+            }
+        )
+        alphaRef.withLock { $0 = rtA }
+        rtA.setAdapterIP(MeshIP(v4: 10, 9, 0, 11))
+
+        let rtB = MeshRuntime(
+            dir: dirB,
+            map: try dirB.open(),
+            runsName: "beta-test",
+            findEnabled: false,
+            advertiseSeen: false,
+            onWholePacket: { pkt in
+                // Beta expects ICMP Echo Reply (type=0) rewritten back to beta's adapterIP (10.9.0.22)!
+                if pkt.count >= 28 && pkt[9] == 1 && pkt[20] == 0
+                    && pkt[16] == 10 && pkt[17] == 9 && pkt[18] == 0 && pkt[19] == 22 {
+                    betaGotReply.withLock { $0 = true }
+                    betaEchoRepSem.signal()
+                }
+            }
+        )
+        rtB.setAdapterIP(MeshIP(v4: 10, 9, 0, 22))
+
+        // Give alpha a static loopback address too so alpha <-> beta has a DIRECT path,
+        // proving `viaRelay: hub` STILL forces traffic through `hub`!
+        let aPort = try rtA.ensureDoorOpen(port: 0)
+        try rtA.start(bindPort: aPort)
+        defer { rtA.stop() }
+        try rtB.start(bindPort: 0)
+        defer { rtB.stop() }
+
+        let readyDeadline = Date().addingTimeInterval(10.0)
+        var meshReady = false
+        while Date() < readyDeadline {
+            let sA = rtA.snapshot()
+            let sB = rtB.snapshot()
+            if sA.state == "in" && sB.state == "in"
+                && sB.nodes.contains(where: { $0.name == "alpha" && $0.online })
+                && sB.nodes.contains(where: { $0.name == "hub" && $0.online }) {
+                meshReady = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        // 1. Live ICMP Ping (`ip:` whole-packet bidirectional round-trip!)
+        var icmpPingOK = false
+        if meshReady, let alphaNode = rtB.withMap({ $0.findNode(namedOrID: "alpha") }),
+           let alphaInside = alphaNode.inside {
+            var req = Data(count: 28)
+            req[0] = 0x45; req[3] = 28; req[8] = 64; req[9] = 1
+            req[12] = 10; req[13] = 9; req[14] = 0; req[15] = 22 // beta adapterIP
+            let aBytes = [UInt8](alphaInside.bytes)
+            req[16] = aBytes[0]; req[17] = aBytes[1]; req[18] = aBytes[2]; req[19] = aBytes[3]
+            req[20] = 8; req[21] = 0; req[24] = 0x12; req[25] = 0x34; req[26] = 0x00; req[27] = 0x01
+            var ipSum: UInt32 = 0
+            for i in stride(from: 0, to: 20, by: 2) { ipSum &+= (UInt32(req[i]) << 8) | UInt32(req[i + 1]) }
+            while (ipSum >> 16) != 0 { ipSum = (ipSum & 0xFFFF) &+ (ipSum >> 16) }
+            let ipCS = ~UInt16(ipSum & 0xFFFF)
+            req[10] = UInt8(ipCS >> 8); req[11] = UInt8(ipCS & 0xFF)
+            var icSum: UInt32 = 0
+            for i in stride(from: 20, to: 28, by: 2) { icSum &+= (UInt32(req[i]) << 8) | UInt32(req[i + 1]) }
+            while (icSum >> 16) != 0 { icSum = (icSum & 0xFFFF) &+ (icSum >> 16) }
+            let icCS = ~UInt16(icSum & 0xFFFF)
+            req[22] = UInt8(icCS >> 8); req[23] = UInt8(icCS & 0xFF)
+
+            rtB.sendWholePacket(to: alphaNode.id, packet: req)
+            if alphaEchoReqSem.wait(timeout: .now() + 5.0) == .success &&
+               betaEchoRepSem.wait(timeout: .now() + 5.0) == .success {
+                icmpPingOK = betaGotReply.withLock { $0 }
+            }
+        }
+        check(icmpPingOK, "Live Mesh ICMP ping (`ip:` whole-packet bidirectional Echo Request/Reply with adapterIP rewrite)")
+
+        // 2. Live Forced 2-Hop `BY>NAME` (`hub>alpha.internal`) via dedicated `besideToken` + `viaRelay`!
+        var forced2HopOK = false
+        if meshReady,
+           let alphaNode = rtB.withMap({ $0.findNode(namedOrID: "alpha") }),
+           let hubNode = rtB.withMap({ $0.findNode(namedOrID: "hub") }) {
+            let beforeHanded = rtH.snapshot().handedOnBytes
+            if let s = try? rtB.openStream(to: alphaNode.id, what: "tsubasa:", viaRelay: hubNode.id, timeoutSeconds: 8.0) {
+                defer { s.close() }
+                let httpReq = Data("GET /v1/about HTTP/1.1\r\nHost: alpha.internal\r\nConnection: close\r\n\r\n".utf8)
+                try? s.write(httpReq)
+                s.closeWrite()
+                if let respData = try? s.read(maxBytes: 4096, timeoutSeconds: 5.0),
+                   let respStr = String(data: respData, encoding: .utf8),
+                   respStr.contains("forced-2hop"),
+                   rtH.snapshot().handedOnBytes > beforeHanded {
+                    forced2HopOK = true
+                }
+            }
+        }
+        check(forced2HopOK, "Live Forced 2-Hop `hub>alpha.internal` Exit/Beside stream routes strictly via `hub` (`handedOnBytes` incremented)")
+
+        // 3. Zero-public-IP DHT invitation & `MeshManager` Exit state check!
+        var meshZeroIPOK = false
+        if meshReady {
+            let mgrDir = tmp.appendingPathComponent("mgr-udp-test")
+            let mgr = MeshManager(rootURL: mgrDir, runsName: "mgr-test")
+            _ = try mgr.createNetwork(name: "mgr-self")
+            defer { mgr.stop() }
+            let invSelf = try mgr.doAsk(MeshAsk(do: "invite", can: "open,admit,manage")).line ?? ""
+            // Zero-public-IP invitation MUST succeed when `findEnabled == true` (for BitTorrent DHT rendezvous)!
+            let zeroIPInviteOK = invSelf.hasPrefix("tsubasa-join:")
+            check(zeroIPInviteOK, "Zero-public-IP `invite` succeeds with DHT enabled (`tsubasa-join:` with `addr=nil` hint)")
+            meshZeroIPOK = zeroIPInviteOK && !mgr.hasActiveExit
+        }
+        check(meshZeroIPOK, "MeshManager zero-IP DHT invitation + clean Exit state management")
+    }
 }
 
 do {

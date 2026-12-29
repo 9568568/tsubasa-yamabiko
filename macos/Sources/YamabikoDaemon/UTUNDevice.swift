@@ -244,8 +244,10 @@ final class UTUNDevice: @unchecked Sendable {
         ruleMode: Bool = true
     ) throws {
         if enabled {
-            guard ControlInputValidator.isValidHost(serverHost) else {
-                throw NSError(domain: "UTUN", code: 11, userInfo: [NSLocalizedDescriptionKey: "无效的服务器主机名"])
+            if !serverHost.isEmpty {
+                guard ControlInputValidator.isValidHost(serverHost) else {
+                    throw NSError(domain: "UTUN", code: 11, userInfo: [NSLocalizedDescriptionKey: "无效的服务器主机名"])
+                }
             }
             guard alsoHosts.allSatisfy({ ControlInputValidator.isValidHost($0) }) else {
                 throw NSError(domain: "UTUN", code: 13, userInfo: [NSLocalizedDescriptionKey: "无效的备用服务器主机名"])
@@ -287,7 +289,7 @@ final class UTUNDevice: @unchecked Sendable {
         }
 
         if enabled {
-            let allHosts = [serverHost] + alsoHosts
+            let allHosts = (serverHost.isEmpty ? [] : [serverHost]) + alsoHosts
             var serverIPs: [String] = []
             var seenV4 = Set<String>()
             var serverIPv6s: [String] = []
@@ -327,8 +329,13 @@ final class UTUNDevice: @unchecked Sendable {
                 ruleCIDRs = SplitRules.shared.bypassCIDRs(maxPrefixLen: 32)
                 Self.applyBulkRoutesViaPFRoute(cidrs: ruleCIDRs, gatewayIP: gw, add: true)
             }
-            // Ensure tunnel virtual subnet stays bound to utunX (more specific /24 overrides 10.0.0.0/8).
+            // Ensure tunnel virtual subnet and Mesh inside routes stay bound to utunX (override 10.0.0.0/8).
             _ = Self.runCmd("/sbin/route", ["-n", "change", "-net", "\(tunNetwork)/\(prefixLen)", "-interface", name])
+            let curMeshCIDRs = stateLock.withLock { $0.installedMeshCIDRs }
+            for cidr in curMeshCIDRs {
+                _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", cidr])
+                _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", cidr, "-interface", name])
+            }
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "0.0.0.0/1", "-interface", name])
             _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "128.0.0.0/1", "-interface", name])
             // Sink global IPv6 traffic into utunX so Refuser6 returns instant TCPv6 RST / ICMPv6 Unreachable

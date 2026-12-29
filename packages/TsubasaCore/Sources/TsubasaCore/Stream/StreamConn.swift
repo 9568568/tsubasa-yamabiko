@@ -1651,6 +1651,10 @@ public final class StreamConn: @unchecked Sendable {
         recvCap()
     }
 
+    public var activeStreamCount: Int {
+        sharedLock.withLock { $0.streams.count }
+    }
+
     public func ping() {
         let shouldDispatch = sharedLock.withLock { st -> Bool in
             guard !st.closed else { return false }

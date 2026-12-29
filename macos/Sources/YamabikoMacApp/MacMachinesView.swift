@@ -55,7 +55,10 @@ struct MacMachinesView: View {
             }
         }
         .task {
-            await state.refreshMeshStatus()
+            while !Task.isCancelled {
+                await state.refreshMeshStatus()
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
         .onChange(of: state.pendingMeshJoinLine) { _, newVal in
             if let line = newVal, !line.isEmpty {

@@ -10,6 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.5] - 2026-12-29
+
+### Fixed (Full Upstream `tsubasa v313.33` Mesh Alignment Across macOS, iOS, Windows & Android)
+- **Zero-Public-IP NAT / LAN / BitTorrent DHT Rendezvous (`relay/find.go` & `relay/door.go` Parity)**:
+  - Fixed Swift (`MeshRuntime.swift`), Windows Rust (`runtime.rs`), and Android Kotlin (`MeshRuntime.kt`) DHT rendezvous to track **active invitations** (`m.invitations(now)`) alongside regular peers, learn reflexive NAT addresses (`seenAddress()`) *inside* BEP 44 `put`'s `say` callback before encoding whereabouts (eliminating the 50-minute first-publish deadlock), and retry on short backoff whenever publish fails.
+  - Added local LAN `Near` IPv4 & global IPv6 address discovery (`localDoorPlace` / `atHome`) and concurrent multi-address dialing (up to 4 endpoints, preferring same-router `Near` LAN over Hairpin NAT).
+  - Hardened BitTorrent DHT bootstrap against DNS poisoning and slow VPN DNS with parallel 3s-bounded DNS lookup, direct official bootstrap IPv4 fallback seeds (`dht.transmissionbt.com`, `dht.libtorrent.org`, `router.bittorrent.com`, `router.utorrent.com`), and automatic re-bootstrap on `ErrAlone`.
+- **Full L3 Mesh Tunneling (ICMP `ping` + UDP + TCP) & Forced 2-Hop Exit (`BY>NAME.internal`)**:
+  - Implemented bidirectional `"ip:"` whole-packet streaming (`sendWholePacket` / `deliverWholePacket` with RFC 1624 `adapterIP` <-> `selfInside` rewriting & ICMP Echo Reply acceptance) and lightweight `MeshUDPProxy` (`udp::port` / `udp:host:port` over `MeshDatagramCodec`) in `MeshRuntime.swift` / `MeshManager`.
+  - Fixed forced 2-hop relay exits (`BY>NAME.internal`) so `besideToken` talks initiate and strictly route through the requested `BY` relay session instead of falling back to direct `bestSessionLocked`.
+  - Wired Mesh Exit (`NAME.internal` & `BY>NAME.internal`) end-to-end into **macOS TUN & Mesh-only modes** (`ControlServer.swift`, `UTUNDevice.swift`) and **iOS Extension TUN & Mesh-only modes** (`PacketTunnelProvider.swift`), including DNS-over-Exit through `PacketDNSInterceptor`.
+- **iOS / macOS Extension Binding, Sandbox Integrity & Live UI Polling**:
+  - Bound iOS `MeshDoor` UDP sockets to the active physical interface (`en0` / `pdp_ip0` via `IP_BOUND_IF`/`IPV6_BOUND_IF`) so Mesh & DHT never loop through VPN `utun`.
+  - Eliminated iOS Main App <-> Extension Mesh sandbox split-brain in `VPNManager.swift` (single authoritative Mesh state in Extension with read-only display cache) and stopped macOS GUI from spawning a duplicate `localMeshManager` when `YamabikoDaemon` is installed.
+  - Added 2-second live status polling while viewing `Machines` (`MacMachinesView.swift` & `MachinesView.swift`) and fixed `TalkBox` idle reaper stream-count tracking (`StreamConn.activeStreamCount`).
+
+---
+
 ## [3.5.4] - 2026-12-29
 
 ### Performance & Memory (iOS & macOS Swift 500–790+ Mbps Bidirectional Data-Plane Overhaul)

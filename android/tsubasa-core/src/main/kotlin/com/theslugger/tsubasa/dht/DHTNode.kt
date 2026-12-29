@@ -33,6 +33,14 @@ class DHTNode(
             "dht.libtorrent.org:25401"
         )
 
+        val FALLBACK_IPS = listOf(
+            "87.98.162.88:6881",
+            "212.129.33.59:6881",
+            "185.157.221.247:25401",
+            "52.72.53.129:6881",
+            "52.72.45.48:6881"
+        )
+
         const val MOST_BYTES = 996
         const val COPIES = 8
         const val WIDE = 12

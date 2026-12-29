@@ -96,6 +96,16 @@ public struct MeshRemoteResponse: Codable, Sendable {
     }
 }
 
+public struct MeshErrorResponse: Codable, Sendable {
+    public var ok: Bool
+    public var error: String
+
+    public init(ok: Bool = false, error: String) {
+        self.ok = ok
+        self.error = error
+    }
+}
+
 /// Envelope used for iOS `NEPacketTunnelProvider` `sendProviderMessage` Mesh IPC.
 public struct MeshIPCRequest: Codable, Sendable {
     public var op: String // "status" | "new" | "join" | "leave" | "ask" | "exit" | "find" | "remote"
