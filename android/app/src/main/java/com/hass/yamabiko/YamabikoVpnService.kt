@@ -495,8 +495,10 @@ class YamabikoVpnService : VpnService() {
     /** 核心 /status 的 paths 明细（paths>1 时才有）；取不到返回空表。 */
     private fun pathStats(): List<PathStat> {
         return try {
-            val body = JSONObject(Mobile.tunnelControl("GET", "/status", ""))
-                .optString("body")
+            // 313.43 起 TunnelControl 返回 Answer{status, body: ByteArray}
+            val ans = Mobile.tunnelControl("GET", "/status", "")
+            if (ans.status != 200L) return emptyList()
+            val body = String(ans.body, Charsets.UTF_8)
             val paths = JSONObject(body).optJSONArray("paths") ?: return emptyList()
             (0 until paths.length()).map { i ->
                 val o = paths.getJSONObject(i)
@@ -551,8 +553,9 @@ class YamabikoVpnService : VpnService() {
     /** 核心 /status 里 paths 是否全 dead（仅作日志参考，不单独判死）。 */
     private fun allPathsDead(): Boolean {
         return try {
-            val body = JSONObject(Mobile.tunnelControl("GET", "/status", ""))
-                .optString("body")
+            val ans = Mobile.tunnelControl("GET", "/status", "")
+            if (ans.status != 200L) return false
+            val body = String(ans.body, Charsets.UTF_8)
             val paths = JSONObject(body).optJSONArray("paths") ?: return false
             if (paths.length() == 0) return false
             (0 until paths.length()).all { paths.getJSONObject(it).optBoolean("dead") }

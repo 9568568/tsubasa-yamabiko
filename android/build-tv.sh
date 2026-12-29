@@ -1,5 +1,5 @@
 #!/bin/bash
-# yamabiko TV 版构建（tv-v13）：与手机版同源码、同核心、同签名，
+# yamabiko TV 版构建（tv-v14）：与手机版同源码、同核心、同签名，
 # 独立包名 com.hass.yamabiko.tv + leanback 清单，运行时 isTv() 分支适配。
 set -e
 export JAVA_HOME=$HOME/workspace/tools/jdk-21.0.12.1+1
@@ -16,9 +16,9 @@ $BT/aapt2 compile --dir build-tv/res-merged -o build-tv/res.zip
 $BT/aapt2 link -o build-tv/app-unsigned.apk -I $AJAR --manifest app-tv/src/main/AndroidManifest.xml --custom-package com.hass.yamabiko -A app/src/main/assets --java build-tv/gen build-tv/res.zip
 javac -cp $AJAR -d build-tv/classes $(find build-tv/gen -name "*.java")
 mkdir -p build-tv/src && cp app/src/main/java/com/hass/yamabiko/*.kt build-tv/src/
-# TV 版版本号注入（源码里是手机版 v28）
-sed -i 's|const val APP_VERSION = "v28"|const val APP_VERSION = "tv-v13"|' build-tv/src/Nodes.kt
-sed -i 's|const val APP_VERSION_NAME = "313.05-android28"|const val APP_VERSION_NAME = "313.05-android-tv13"|' build-tv/src/Nodes.kt
+# TV 版版本号注入（源码里是手机版 v29）
+sed -i 's|const val APP_VERSION = "v29"|const val APP_VERSION = "tv-v14"|' build-tv/src/Nodes.kt
+sed -i 's|const val APP_VERSION_NAME = "313.43-android29"|const val APP_VERSION_NAME = "313.43-android-tv14"|' build-tv/src/Nodes.kt
 $HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build-tv/classes -d build-tv/classes \
   build-tv/src/MainActivity.kt \
   build-tv/src/YamabikoVpnService.kt \
@@ -44,6 +44,6 @@ cd build-tv && zip -q app-unsigned.apk -j dex/classes*.dex && zip -q -r app-unsi
 $BT/zipalign -f 4 build-tv/app-unsigned.apk build-tv/app-aligned.apk
 mkdir -p $HOME/workspace/your_files/yamabiko
 $BT/apksigner sign --ks yamabiko.keystore --ks-pass pass:yamabiko123 --key-pass pass:yamabiko123 \
-  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v13.apk build-tv/app-aligned.apk
+  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v14.apk build-tv/app-aligned.apk
 echo BUILD_TV_OK
-ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v13.apk
+ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-tv-v14.apk
