@@ -199,12 +199,18 @@ class NamesView extends StatefulWidget {
 
   /// Called after a save of settings that wait for a restart.
   final VoidCallback? onSaved;
+  final bool readOnly;
+
+  /// There is no yamabiko that sorts them just now.
+  final bool atRest;
   const NamesView(
       {super.key,
       required this.report,
       required this.tryName,
       required this.getFields,
       required this.saveFields,
+      this.readOnly = false,
+      this.atRest = false,
       this.onSaved});
 
   @override
@@ -219,7 +225,8 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
   final _findFocus = FocusNode();
   String? _tried;
 
-  bool _ofRules = false; // the rules are shown, and not the recent names
+  // The rules are shown, and not the recent names: there are none at rest.
+  late bool _ofRules = widget.atRest;
   List<NameRule> _rules = [];
   List<NameRule> _found = []; // of them, those the find field finds
   Map<String, dynamic>? _fields;
@@ -231,6 +238,12 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
   void initState() {
     super.initState();
     _loadRules();
+  }
+
+  @override
+  void didUpdateWidget(NamesView old) {
+    super.didUpdateWidget(old);
+    if (old.readOnly && !widget.readOnly && !edited) _loadRules();
   }
 
   @override
@@ -369,6 +382,8 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
     final r = _report;
     if (r != null && !r.enabled) {
       return Center(
+          child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: context.side),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Text(tr('Names are not sorted'),
               style: TextStyle(
@@ -391,7 +406,7 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
                 onPressed: _saving ? null : () => _save(enabled: true),
                 child: Text(tr('Turn it on (takes a restart)'))),
         ]),
-      );
+      ));
     }
     final all = r?.recent ?? const <NameDecision>[];
     final recent = [
@@ -401,26 +416,26 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
     String count(int found, int of) => found == of ? '$of' : '$found / $of';
     return Keys(
       find: _findFocus,
-      save: _dirty && !_saving ? _save : null,
+      save: _dirty && !_saving && !widget.readOnly ? _save : null,
       child: CustomScrollView(slivers: [
         SliverPadding(
-          padding: const EdgeInsets.symmetric(horizontal: 28),
+          padding: EdgeInsets.symmetric(horizontal: context.side),
           sliver: SliverList.list(children: [
             BarHeading(tr('Names'),
                 trailing: Text(
-                    _error != null
+                    _error != null && !widget.atRest
                         ? tr('no contact')
                         : tr('sorted at the DNS question'),
                     style: TextStyle(
                         fontSize: 12,
-                        color: _error != null
+                        color: _error != null && !widget.atRest
                             ? context.stopped
                             : context.inkSoft))),
             if (r != null) _figures(r),
             const SizedBox(height: 18),
             Row(children: [
               Expanded(
-                child: TextField(
+                child: Field(
                   key: const ValueKey('try-name'),
                   controller: _find,
                   focusNode: _findFocus,
@@ -428,16 +443,20 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
                     _tried = null;
                     _sift();
                   }),
-                  onSubmitted: (_) => _ask(),
+                  onFieldSubmitted: (_) => _ask(),
                   decoration: InputDecoration(
                       isDense: true,
                       prefixIcon: const Icon(Icons.search, size: 18),
-                      hintText: tr('Find, or Enter to ask which way a name '
-                          'would go')),
+                      hintText: context.narrow
+                          ? tr('Find')
+                          : tr('Find, or Enter to ask which way a name '
+                              'would go')),
                 ),
               ),
               const SizedBox(width: 10),
-              FilledButton(onPressed: _ask, child: Text(tr('Ask'))),
+              FilledButton(
+                  onPressed: widget.atRest ? null : _ask,
+                  child: Text(tr('Ask'))),
             ]),
             if (_tried != null)
               Padding(
@@ -476,13 +495,16 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
                             child: Text(tr('Reload'))),
                       TextButton.icon(
                           key: const ValueKey('add-rule'),
-                          onPressed: _fields == null ? null : _add,
+                          onPressed:
+                              _fields == null || widget.readOnly ? null : _add,
                           icon: const Icon(Icons.add, size: 18),
                           label: Text(tr('Add a rule'))),
                       const SizedBox(width: 6),
                       FilledButton(
                           key: const ValueKey('save-rules'),
-                          onPressed: _dirty && !_saving ? _save : null,
+                          onPressed: _dirty && !_saving && !widget.readOnly
+                              ? _save
+                              : null,
                           child: Text(tr('Save rules'))),
                     ]),
                 ]),
@@ -513,11 +535,12 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
           ]),
         ),
         SliverPadding(
-          padding: const EdgeInsets.fromLTRB(28, 0, 28, 28),
+          padding: EdgeInsets.fromLTRB(context.side, 0, context.side, 28),
           sliver: _ofRules
               ? SliverList.builder(
                   itemCount: _found.length,
-                  itemBuilder: (context, i) => _ruleRow(_found[i], i))
+                  itemBuilder: (context, i) => ReadOnly(
+                      on: widget.readOnly, child: _ruleRow(_found[i], i)))
               : DecoratedSliver(
                   decoration: BoxDecoration(
                       color: context.board,
@@ -599,71 +622,76 @@ class _NamesViewState extends State<NamesView> with Editing, Follow {
       ]);
 
   Widget _ruleRow(NameRule rule, int i) {
+    final kind = DropdownButton<String>(
+      isExpanded: true,
+      value: rule.kind,
+      items: [
+        for (final k in NameRule.kinds)
+          DropdownMenuItem(value: k, child: Text(kindWord(k)))
+      ],
+      onChanged: (v) => setState(() {
+        rule.kind = v ?? rule.kind;
+        _dirty = true;
+      }),
+    );
+    final value = Field(
+      key: ValueKey('rule-value-$i'),
+      initialValue: rule.value,
+      decoration: InputDecoration(
+          isDense: true,
+          // A list is a file beside the config, or an address.
+          hintText: rule.kind == 'list' ? 'cn.txt · https://…' : 'example.com'),
+      onChanged: (v) => setState(() {
+        rule.value = v;
+        _dirty = true;
+      }),
+    );
+    final way = DropdownButton<String>(
+      isExpanded: true,
+      value: rule.verdict,
+      items: [
+        // The verdicts, then the configuration's lanes; and what the
+        // rule says now, whatever it is, so that it can be shown.
+        for (final v in {...NameRule.verdicts, ..._lanes, rule.verdict})
+          DropdownMenuItem(
+              value: v,
+              child: Text(wayWord(v), overflow: TextOverflow.ellipsis))
+      ],
+      onChanged: (v) => setState(() {
+        rule.verdict = v ?? rule.verdict;
+        _dirty = true;
+      }),
+    );
+    final away = IconButton(
+      tooltip: tr('Remove'),
+      icon: const Icon(Icons.close, size: 18),
+      onPressed: () => setState(() {
+        _rules.remove(rule);
+        _found = [..._found]..remove(rule);
+        _dirty = true;
+      }),
+    );
     return Padding(
       key: ObjectKey(rule),
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Row(children: [
-        SizedBox(
-          width: 120,
-          child: DropdownButton<String>(
-            isExpanded: true,
-            value: rule.kind,
-            items: [
-              for (final k in NameRule.kinds)
-                DropdownMenuItem(value: k, child: Text(kindWord(k)))
-            ],
-            onChanged: (v) => setState(() {
-              rule.kind = v ?? rule.kind;
-              _dirty = true;
-            }),
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: TextFormField(
-            key: ValueKey('rule-value-$i'),
-            initialValue: rule.value,
-            decoration: InputDecoration(
-                isDense: true,
-                // A list is a file beside the config, or an address.
-                hintText:
-                    rule.kind == 'list' ? 'cn.txt · https://…' : 'example.com'),
-            onChanged: (v) => setState(() {
-              rule.value = v;
-              _dirty = true;
-            }),
-          ),
-        ),
-        const SizedBox(width: 10),
-        SizedBox(
-          width: 110,
-          child: DropdownButton<String>(
-            isExpanded: true,
-            value: rule.verdict,
-            items: [
-              // The verdicts, then the configuration's lanes; and what the
-              // rule says now, whatever it is, so that it can be shown.
-              for (final v in {...NameRule.verdicts, ..._lanes, rule.verdict})
-                DropdownMenuItem(
-                    value: v,
-                    child: Text(wayWord(v), overflow: TextOverflow.ellipsis))
-            ],
-            onChanged: (v) => setState(() {
-              rule.verdict = v ?? rule.verdict;
-              _dirty = true;
-            }),
-          ),
-        ),
-        IconButton(
-          tooltip: tr('Remove'),
-          icon: const Icon(Icons.close, size: 18),
-          onPressed: () => setState(() {
-            _rules.remove(rule);
-            _found = [..._found]..remove(rule);
-            _dirty = true;
-          }),
-        ),
-      ]),
+      padding: EdgeInsets.only(bottom: context.narrow ? 16 : 6),
+      child: context.narrow
+          ? Column(children: [
+              Row(children: [Expanded(child: value), away]),
+              Row(children: [
+                Expanded(child: kind),
+                const SizedBox(width: 20),
+                Expanded(child: way),
+                const SizedBox(width: 40),
+              ]),
+            ])
+          : Row(children: [
+              SizedBox(width: 120, child: kind),
+              const SizedBox(width: 10),
+              Expanded(child: value),
+              const SizedBox(width: 10),
+              SizedBox(width: 110, child: way),
+              away,
+            ]),
     );
   }
 
