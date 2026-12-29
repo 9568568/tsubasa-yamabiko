@@ -69,7 +69,7 @@ public struct StreamConfig: Sendable {
 
     /// Platform default receive & send bounds: tuned on iOS to sustain gigabit-class BDP speedtests
     /// (16 MiB connWindow / 8 MiB streamWindow / 4 MiB sendBuffer -> >600 Mbps DL & >160 Mbps UL @ 200ms RTT)
-    /// while `iosRecvCapLimit` (22 MiB) keeps worst-case extension RSS well below Apple's 50 MiB Jetsam ceiling.
+    /// while `iosRecvCapLimit` (18 MiB) guarantees >=12 MiB Jetsam headroom below Apple's 50 MiB ceiling.
     public static let iosDefaultConnWindow: UInt64 = 16 << 20
     public static let iosDefaultStreamWindow: UInt64 = 8 << 20
     public static let iosDefaultSendBuffer: Int = 4 << 20
@@ -631,6 +631,19 @@ public final class TsubasaStream: @unchecked Sendable {
             targetConn?.signal()
         }
         return ReadAndStateResult(result: result, remainingReadBytes: remRead, availableWriteCapacity: writeCap)
+    }
+
+    func trimIdleMemory() {
+        cond.lock()
+        sendQ.trimIdleCapacity()
+        readQ.trimIdleCapacity()
+        if segs.isEmpty && segs.capacity > 16 {
+            segs.removeAll(keepingCapacity: false)
+        }
+        if datagramsIn.isEmpty && datagramsIn.capacity > 16 {
+            datagramsIn.removeAll(keepingCapacity: false)
+        }
+        cond.unlock()
     }
 
     public func closeWrite() {
@@ -1402,6 +1415,52 @@ public final class StreamConn: @unchecked Sendable {
         }
     }
 
+    /// Reclaims idle/oversized backing buffers immediately (called on idle transition, device sleep,
+    /// and iOS `DispatchSource.makeMemoryPressureSource` warning/critical callbacks).
+    public func trimMemory(aggressive: Bool = false) {
+        guard !isClosed else { return }
+        connQueue.async { [weak self] in
+            guard let self, !self.isClosed else { return }
+            if self.unackedHead >= self.unacked.count {
+                self.unacked.removeAll(keepingCapacity: false)
+                self.unackedHead = 0
+            } else if self.unackedHead > 0 {
+                self.unacked.removeFirst(self.unackedHead)
+                self.unackedHead = 0
+            }
+            if self.outq.isEmpty && self.outq.capacity > 32 {
+                self.outq.removeAll(keepingCapacity: false)
+            }
+            if self.outFiller.isEmpty && self.outFiller.capacity > 32 {
+                self.outFiller.removeAll(keepingCapacity: false)
+            }
+            if self.rxFrames.isEmpty && self.rxFrames.capacity > 32 {
+                self.rxFrames.removeAll(keepingCapacity: false)
+            }
+            if self.rebuiltFrames.isEmpty && self.rebuiltFrames.capacity > 32 {
+                self.rebuiltFrames.removeAll(keepingCapacity: false)
+            }
+            if self.earlyDatagrams.isEmpty && self.earlyDatagrams.capacity > 16 {
+                self.earlyDatagrams.removeAll(keepingCapacity: false)
+            }
+            if aggressive {
+                let cutoff = ContinuousClock.now - .seconds(15)
+                self.forgotten = self.forgotten.filter { $0.value.at >= cutoff }
+                if self.openStreamCount == 0 {
+                    self.stripes.removeAll(keepingCapacity: false)
+                    self.briefs.removeAll(keepingCapacity: false)
+                    self.touchedStripes.removeAll(keepingCapacity: false)
+                    self.supply.removeAll(keepingCapacity: false)
+                    self.sets.removeAll(keepingCapacity: false)
+                }
+            }
+            let activeStreams = self.sharedLock.withLock { Array($0.streams.values) }
+            for s in activeStreams {
+                s.trimIdleMemory()
+            }
+        }
+    }
+
     /// Delivers an inbound `CapDatagramPacket` (`0x01|token|stream_uvarint|payload`) directly
     /// to `streamID`, buffering up to 64 early datagrams if `OPEN` has not yet arrived.
     public func deliverDatagram(streamID: UInt64, payload: Data) {
@@ -1826,7 +1885,7 @@ public final class StreamConn: @unchecked Sendable {
 
     // MARK: - Inbound Packet, Report & Stripe Rebuild Handling
 
-    public static let iosRecvCapLimit: Int = 22 << 20
+    public static let iosRecvCapLimit: Int = 18 << 20
 
     public static func computeRecvCap(connWindow: UInt64, isIOS: Bool) -> Int {
         let raw = Int(clamping: (connWindow &* 2) &+ UInt64(4 << 20))

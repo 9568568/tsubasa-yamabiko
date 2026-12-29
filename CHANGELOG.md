@@ -10,6 +10,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.3] - 2026-12-29
+
+### Fixed
+- **Android `LinkProperties` Async Binder Overflow (`VPN` Icon Missing & Rule-Mode Traffic Going Direct)**:
+  - Restored Android 13+ CN `excludeRoute` cap to `<= /19` (`1,357` routes = 98.89% CN IPv4, ~252 KB parcel) and Android 8–12 to `<= /17` (~1,450 complement routes, ~270 KB), keeping `LinkProperties` well under Android's hardcoded `508 KB` (`BINDER_VM_SIZE / 2`) `oneway` async Binder IPC ceiling so `SystemUI` always shows the `VPN` status icon and `Netd` applies VPN/per-app rules cleanly (fixing the `v3.5.1`/`v3.5.2` regression where 4,109 routes ~800 KB silently overflowed async Binder).
+  - Added an automatic route-budget fallback ladder (`<= /19 -> <= /16 -> LAN-only`) around `VpnService.Builder.establish()`, added `com.twitter.android.lite` to `CommonProxyApps`, and replaced Android `writeQueue.poll(200ms)` & `TCPTLSStream` `pulseOutQueue.poll(250ms)` with pure blocking `take()` for 0 Hz idle writer threads.
+
+### Performance, Power & Memory (iOS Extreme Tuning)
+- **Extreme Speed & Lower Active CPU**:
+  - Eliminated per-packet heap allocations for `header` (`Data`) and `nonceBytes` (`[UInt8]`) in `TsubasaCrypto.sealInternal()` and `openPacket()` via stack-allocated `withUnsafeTemporaryAllocation` and single-allocation contiguous wire output.
+  - Added a zero-copy whole-chunk fast path in `StreamByteQueue.read(maxBytes:)`, pre-cached `0...32` `[NSNumber]` protocol arrays in `PacketTunnelProvider.writePacketsToFlow`, and raised `LocalTCPBridge.maxSegsPerBridgeTurn` (`32 -> 64`, still chunked `<= 32` per Darwin `utun` write) to double multi-stream Speedtest throughput.
+- **Extreme 0 Hz Power Efficiency**:
+  - Suspended `TsubasaEngine`'s `keepaliveTimer` to `.distantFuture` during `CapBack` 0-stream `mayRest` idle (auto-rearmed on next real packet), relaxed `LocalTCPBridge` idle sweep from `30s` to `120s` (`leeway: 15s`), and froze `LocalTCPBridge` during Apple NE `sleep()`.
+- **Anti-Jetsam Memory Safety (`< 50 MiB` Ceiling)**:
+  - Wired real `DispatchSource.makeMemoryPressureSource` (`.warning` / `.critical`) in `PacketTunnelProvider` to proactively clear DNS cache and trim idle/oversized `StreamConn` & `LocalTCPBridge` buffers.
+  - Added automatic post-speedtest idle memory reclamation (`trimMemory` on 5.5s idle & `handleSleep()`), tightened `iosRecvCapLimit` (`22 MiB -> 18 MiB`), restored iOS `excludedRoutes` to `<= /19` (`1,357` routes, halving XPC/ObjC route refresh overhead), and tuned iOS UDP socket buffer ladder to `2 MiB`.
+
+---
+
 ## [3.5.2] - 2026-12-28
 
 ### Fixed

@@ -538,6 +538,13 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         return Data(bytes: buf, count: n)
     }
 
+    /// Immediately drops cached DNS replies (called under iOS memory pressure).
+    public func clearCache() {
+        stateLock.withLock { st in
+            st.cache.removeAll(keepingCapacity: false)
+        }
+    }
+
     private func cacheResponse(qname: String, qtype: UInt16, resp: Data) {
         // Never cache truncated UDP responses (TC=1, bit 1 of byte 2); clients retry over TCP:53.
         guard resp.count >= 12, (resp[resp.startIndex + 2] & 0x02) == 0 else { return }

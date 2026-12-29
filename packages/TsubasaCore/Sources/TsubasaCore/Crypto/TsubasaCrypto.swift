@@ -519,41 +519,54 @@ public final class TsubasaSession: @unchecked Sendable {
         let ctr: UInt64 = phaseMask | pathBits | num
 
         let headLen = headerSize
-        var header = Data(count: headLen)
-        header.withUnsafeMutableBytes { raw in
-            let p = raw.bindMemory(to: UInt8.self)
-            p[0] = UInt8(truncatingIfNeeded: id >> 24)
-            p[1] = UInt8(truncatingIfNeeded: id >> 16)
-            p[2] = UInt8(truncatingIfNeeded: id >> 8)
-            p[3] = UInt8(truncatingIfNeeded: id)
+        let ptCount = plaintext.count
+        var out = Data(count: headLen + ptCount + TsubasaCrypto.tagSize)
+        out.withUnsafeMutableBytes { outRaw in
+            guard let outPtr = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            outPtr[0] = UInt8(truncatingIfNeeded: id >> 24)
+            outPtr[1] = UInt8(truncatingIfNeeded: id >> 16)
+            outPtr[2] = UInt8(truncatingIfNeeded: id >> 8)
+            outPtr[3] = UInt8(truncatingIfNeeded: id)
             if headLen == TsubasaCrypto.shortHeader {
-                p[4] = UInt8(truncatingIfNeeded: ctr >> TsubasaCrypto.pathShift)
-                p[5] = UInt8(truncatingIfNeeded: ctr >> 16)
-                p[6] = UInt8(truncatingIfNeeded: ctr >> 8)
-                p[7] = UInt8(truncatingIfNeeded: ctr)
+                outPtr[4] = UInt8(truncatingIfNeeded: ctr >> TsubasaCrypto.pathShift)
+                outPtr[5] = UInt8(truncatingIfNeeded: ctr >> 16)
+                outPtr[6] = UInt8(truncatingIfNeeded: ctr >> 8)
+                outPtr[7] = UInt8(truncatingIfNeeded: ctr)
             } else {
-                p[4] = UInt8(truncatingIfNeeded: ctr >> 56)
-                p[5] = UInt8(truncatingIfNeeded: ctr >> 48)
-                p[6] = UInt8(truncatingIfNeeded: ctr >> 40)
-                p[7] = UInt8(truncatingIfNeeded: ctr >> 32)
-                p[8] = UInt8(truncatingIfNeeded: ctr >> 24)
-                p[9] = UInt8(truncatingIfNeeded: ctr >> 16)
-                p[10] = UInt8(truncatingIfNeeded: ctr >> 8)
-                p[11] = UInt8(truncatingIfNeeded: ctr)
+                outPtr[4] = UInt8(truncatingIfNeeded: ctr >> 56)
+                outPtr[5] = UInt8(truncatingIfNeeded: ctr >> 48)
+                outPtr[6] = UInt8(truncatingIfNeeded: ctr >> 40)
+                outPtr[7] = UInt8(truncatingIfNeeded: ctr >> 32)
+                outPtr[8] = UInt8(truncatingIfNeeded: ctr >> 24)
+                outPtr[9] = UInt8(truncatingIfNeeded: ctr >> 16)
+                outPtr[10] = UInt8(truncatingIfNeeded: ctr >> 8)
+                outPtr[11] = UInt8(truncatingIfNeeded: ctr)
+            }
+            let aadBuf = UnsafeRawBufferPointer(start: outPtr, count: headLen)
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 12) { nonceBuf in
+                nonceBuf[0] = 0; nonceBuf[1] = 0; nonceBuf[2] = 0; nonceBuf[3] = 0
+                nonceBuf[4] = UInt8(truncatingIfNeeded: ctr >> 56)
+                nonceBuf[5] = UInt8(truncatingIfNeeded: ctr >> 48)
+                nonceBuf[6] = UInt8(truncatingIfNeeded: ctr >> 40)
+                nonceBuf[7] = UInt8(truncatingIfNeeded: ctr >> 32)
+                nonceBuf[8] = UInt8(truncatingIfNeeded: ctr >> 24)
+                nonceBuf[9] = UInt8(truncatingIfNeeded: ctr >> 16)
+                nonceBuf[10] = UInt8(truncatingIfNeeded: ctr >> 8)
+                nonceBuf[11] = UInt8(truncatingIfNeeded: ctr)
+                let nonce = try! AES.GCM.Nonce(data: UnsafeRawBufferPointer(nonceBuf))
+                let sealed = try! AES.GCM.seal(plaintext, using: sendKey, nonce: nonce, authenticating: aadBuf)
+                sealed.ciphertext.withUnsafeBytes { ctRaw in
+                    if let src = ctRaw.baseAddress, ctRaw.count > 0 {
+                        memcpy(outPtr.advanced(by: headLen), src, ctRaw.count)
+                    }
+                }
+                sealed.tag.withUnsafeBytes { tagRaw in
+                    if let src = tagRaw.baseAddress, tagRaw.count > 0 {
+                        memcpy(outPtr.advanced(by: headLen + ptCount), src, tagRaw.count)
+                    }
+                }
             }
         }
-
-        var nonceBytes = [UInt8](repeating: 0, count: 12)
-        for i in 0..<8 {
-            nonceBytes[4 + i] = UInt8(truncatingIfNeeded: ctr >> UInt64((7 - i) * 8))
-        }
-        let nonce = try! AES.GCM.Nonce(data: nonceBytes)
-        let sealed = try! AES.GCM.seal(plaintext, using: sendKey, nonce: nonce, authenticating: header)
-
-        var out = Data(capacity: headLen + sealed.ciphertext.count + 16)
-        out.append(header)
-        out.append(sealed.ciphertext)
-        out.append(sealed.tag)
         return (out, ctr)
     }
 
@@ -605,11 +618,18 @@ public final class TsubasaSession: @unchecked Sendable {
         }
         let pk = TsubasaPacketHeader.parse(counter: ctr)
 
-        var nonceBytes = [UInt8](repeating: 0, count: 12)
-        for i in 0..<8 {
-            nonceBytes[4 + i] = UInt8(truncatingIfNeeded: ctr >> UInt64((7 - i) * 8))
+        let nonce: AES.GCM.Nonce = try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 12) { nonceBuf in
+            nonceBuf[0] = 0; nonceBuf[1] = 0; nonceBuf[2] = 0; nonceBuf[3] = 0
+            nonceBuf[4] = UInt8(truncatingIfNeeded: ctr >> 56)
+            nonceBuf[5] = UInt8(truncatingIfNeeded: ctr >> 48)
+            nonceBuf[6] = UInt8(truncatingIfNeeded: ctr >> 40)
+            nonceBuf[7] = UInt8(truncatingIfNeeded: ctr >> 32)
+            nonceBuf[8] = UInt8(truncatingIfNeeded: ctr >> 24)
+            nonceBuf[9] = UInt8(truncatingIfNeeded: ctr >> 16)
+            nonceBuf[10] = UInt8(truncatingIfNeeded: ctr >> 8)
+            nonceBuf[11] = UInt8(truncatingIfNeeded: ctr)
+            return try AES.GCM.Nonce(data: UnsafeRawBufferPointer(nonceBuf))
         }
-        let nonce = try AES.GCM.Nonce(data: nonceBytes)
         let aad = wire[base..<(base + headLen)]
         let ctStart = base + headLen
         let tagStart = base + count - TsubasaCrypto.tagSize

@@ -10,7 +10,13 @@ import TsubasaCore
 /// (leaving ~40+ MiB Jetsam headroom under iOS's 50 MiB extension ceiling).
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private static let maxWriteBatch = 32
-    private static let cachedIPv4Protocols: [NSNumber] = Array(repeating: NSNumber(value: AF_INET), count: maxWriteBatch)
+    /// Pre-allocated protocol arrays for lengths `0...32` -> zero Swift Array allocations on hot packet I/O.
+    private static let cachedIPv4ProtocolsByLen: [[NSNumber]] = (0...maxWriteBatch).map {
+        Array(repeating: NSNumber(value: AF_INET), count: $0)
+    }
+    private static let cachedIPv6ProtocolsByLen: [[NSNumber]] = (0...maxWriteBatch).map {
+        Array(repeating: NSNumber(value: AF_INET6), count: $0)
+    }
 
     /// Derived dynamically from the extension's signed bundle ID (`<main>.tunnel`) so any
     /// re-signed IPA works across arbitrary Bundle IDs without hardcoded identifiers.
@@ -48,6 +54,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private var settingsRefreshWorkItem: DispatchWorkItem?
     private var pathObservation: NSKeyValueObservation?
     private var nwPathMonitor: NWPathMonitor?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var lastNWPathSig: String = ""
     private var lastNEPathSig: String = ""
 
@@ -187,6 +194,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         let old = cur; cur = interceptor; return old
                     }
                     prevInt?.stop()
+                    self.startObservingMemoryPressure()
                     self.startObservingDefaultPath()
                     self.startReadingPackets()
                     completionHandler(nil)
@@ -287,6 +295,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         let delivered = interceptor?.interceptInbound(packets) ?? packets
                         self.writePacketsToFlow(delivered)
                     }
+                    self.startObservingMemoryPressure()
                     self.startObservingDefaultPath()
                     self.startReadingPackets()
                     completionHandler(nil)
@@ -314,6 +323,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         pathObservation = nil
         nwPathMonitor?.cancel()
         nwPathMonitor = nil
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         lastNWPathSig = ""
         lastNEPathSig = ""
 
@@ -471,7 +482,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     self.writePacketsToFlow(vnReplies4)
                 }
                 if !ipv6Rejects.isEmpty {
-                    let protos = Array(repeating: NSNumber(value: AF_INET6), count: ipv6Rejects.count)
+                    let count6 = ipv6Rejects.count
+                    let protos = count6 <= Self.maxWriteBatch
+                        ? Self.cachedIPv6ProtocolsByLen[count6]
+                        : Array(repeating: NSNumber(value: AF_INET6), count: count6)
                     self.packetFlow.writePackets(ipv6Rejects, withProtocols: protos)
                 }
                 if !ipv4.isEmpty {
@@ -497,24 +511,36 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
         autoreleasepool {
             if count <= Self.maxWriteBatch {
-                let protos = count == Self.maxWriteBatch
-                    ? Self.cachedIPv4Protocols
-                    : Array(Self.cachedIPv4Protocols.prefix(count))
-                packetFlow.writePackets(packets, withProtocols: protos)
+                packetFlow.writePackets(packets, withProtocols: Self.cachedIPv4ProtocolsByLen[count])
             } else {
                 var offset = 0
                 while offset < count {
                     let end = min(offset + Self.maxWriteBatch, count)
                     let chunk = Array(packets[offset..<end])
                     let n = end - offset
-                    let protos = n == Self.maxWriteBatch
-                        ? Self.cachedIPv4Protocols
-                        : Array(Self.cachedIPv4Protocols.prefix(n))
-                    packetFlow.writePackets(chunk, withProtocols: protos)
+                    packetFlow.writePackets(chunk, withProtocols: Self.cachedIPv4ProtocolsByLen[n])
                     offset = end
                 }
             }
         }
+    }
+
+    /// Listens to iOS Jetsam memory pressure events (`.warning` / `.critical`) and proactively
+    /// sheds idle stream/TCP buffers and DNS caches before the 50 MiB extension ceiling is reached.
+    private func startObservingMemoryPressure() {
+        memoryPressureSource?.cancel()
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: tunnelQueue)
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            let stopping = self.stoppingLock.withLock { $0 }
+            guard !stopping else { return }
+            let isCritical = src.data.contains(.critical)
+            self.logger.warning("memory pressure (\(isCritical ? "critical" : "warning", privacy: .public)) -> trimming caches & idle buffers")
+            self.dnsInterceptorLock.withLock { $0 }?.clearCache()
+            self.engine.trimMemory(aggressive: isCritical)
+        }
+        src.resume()
+        memoryPressureSource = src
     }
 
     /// Performs a fast (<150ms) synchronous NWPathMonitor probe to capture the active physical
@@ -818,10 +844,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
         let excludedV6Hosts = Set(resolved.excludedV6)
         if config.isRuleMode {
-            // Zero-false-positive <= /22 prefix subset (~2,830 routes, 99.84% China IPv4 coverage,
-            // auto-guarded <= 3,000 routes) keeps transient NEIPv4Route overhead under ~0.6 MiB
-            // within iOS NEPacketTunnelProvider's 50 MiB Jetsam & XPC route ceiling.
-            let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 22, maxRoutes: 3000)
+            // Zero-false-positive <= /19 prefix subset (~1,357 routes, 98.89% China IPv4 coverage,
+            // auto-guarded <= 1,400 routes) halves transient NEIPv4Route ObjC heap & XPC refresh cost
+            // vs <= /22 while keeping iOS NEPacketTunnelProvider well below the 50 MiB Jetsam ceiling.
+            let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 19, maxRoutes: 1400)
             excluded.reserveCapacity(excluded.count + bypass.count)
             for cidr in bypass {
                 excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))

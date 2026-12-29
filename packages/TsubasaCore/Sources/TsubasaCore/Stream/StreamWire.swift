@@ -777,6 +777,14 @@ struct StreamByteQueue {
             let first = chunks[headChunk]
             let avail = first.count - headOffset
             if take <= avail {
+                // Zero-copy fast path when consuming a whole chunk (most common upload/download path).
+                if headOffset == 0 && take == first.count {
+                    chunks[headChunk] = Data()
+                    headChunk += 1
+                    count -= take
+                    compactIfNeeded()
+                    return first
+                }
                 let start = first.startIndex.advanced(by: headOffset)
                 let slice = Data(first[start..<start.advanced(by: take)])
                 headOffset += take
@@ -868,8 +876,29 @@ struct StreamByteQueue {
         count = 0
     }
 
+    mutating func trimIdleCapacity() {
+        if count == 0 {
+            if !chunks.isEmpty || chunks.capacity > 32 {
+                chunks.removeAll(keepingCapacity: false)
+            }
+            headChunk = 0
+            headOffset = 0
+        } else if headChunk > 0 {
+            chunks.removeFirst(headChunk)
+            headChunk = 0
+        }
+    }
+
     private mutating func compactIfNeeded() {
-        if headChunk > 0 && headChunk >= chunks.count - headChunk {
+        if count == 0 {
+            if chunks.capacity > 64 {
+                chunks.removeAll(keepingCapacity: false)
+            } else {
+                chunks.removeAll(keepingCapacity: true)
+            }
+            headChunk = 0
+            headOffset = 0
+        } else if headChunk > 0 && headChunk >= chunks.count - headChunk {
             chunks.removeFirst(headChunk)
             headChunk = 0
         }

@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.5.2-swift"
+    public static let engineVersion = "3.5.3-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -266,6 +266,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         var fastTimer: DispatchSourceTimer?
         var fastTimerSuspended: Bool = false
         var keepaliveTimer: DispatchSourceTimer?
+        var keepaliveTimerSuspended: Bool = false
         var lastDataActivity: ContinuousClock.Instant = .now
         var lastFecAdaptData: ContinuousClock.Instant?
         var fastTickCount: Int = 0
@@ -410,6 +411,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.reconnecting = false
             st.announcedHARQLinkID = 0
             st.fastTimerSuspended = false
+            st.keepaliveTimerSuspended = false
             st.fastTickCount = 0
         }
 
@@ -544,6 +546,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.reconnecting = false
             st.udpRecoveryProbing = false
             st.fastTimerSuspended = false
+            st.keepaliveTimerSuspended = false
             let tr = st.transport
             let ft = st.fastTimer
             let kt = st.keepaliveTimer
@@ -1047,31 +1050,35 @@ public final class TsubasaEngine: @unchecked Sendable {
         triggerReconnect(reason: "network path transition", preferStream: false, settleMs: 250)
     }
 
-    /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, and calibration to preserve battery.
+    /// Apple NE `sleep(completionHandler:)` hook: pauses periodic timers, port hopping, bridge timer, and calibration to preserve battery.
     public func handleSleep() {
-        let (fastTimer, kaTimer, transport, calibrator) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?) in
-            guard st.running, !st.sleeping else { return (nil, nil, .none, nil) }
+        let (fastTimer, kaTimer, transport, calibrator, bridge, streamConn) = stateLock.withLock { st -> (DispatchSourceTimer?, DispatchSourceTimer?, ActiveTransport, SizeWindowCalibrator?, LocalTCPBridge?, StreamConn?) in
+            guard st.running, !st.sleeping else { return (nil, nil, .none, nil, nil, nil) }
             st.sleeping = true
             st.fastTimerSuspended = false
+            st.keepaliveTimerSuspended = false
             let ft = st.fastTimer
             let kt = st.keepaliveTimer
             st.fastTimer = nil
             st.keepaliveTimer = nil
-            return (ft, kt, st.transport, st.calibrator)
+            return (ft, kt, st.transport, st.calibrator, st.tcpBridge, st.activeStream?.conn)
         }
         fastTimer?.cancel()
         kaTimer?.cancel()
         calibrator?.setPaused(true)
+        bridge?.setSleeping(true)
+        bridge?.trimIdleMemory(aggressive: false)
+        streamConn?.trimMemory(aggressive: false)
         if case .udp(let wire) = transport {
             wire.setSleeping(true)
         }
-        logger.log("device entering sleep -> paused background timers, port-hop & calibration")
+        logger.log("device entering sleep -> paused background timers, bridge, port-hop & trimmed idle memory")
     }
 
-    /// Apple NE `wake()` hook: resumes timers, port hopping, calls `StreamConn.astray()`, and sends an immediate keepalive probe.
+    /// Apple NE `wake()` hook: resumes timers, bridge, port hopping, calls `StreamConn.astray()`, and sends an immediate keepalive probe.
     public func handleWake() {
-        let (resumed, link, transport, calibrator, activeStream) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?, StreamConn?) in
-            guard st.running, st.sleeping else { return (false, nil, .none, nil, nil) }
+        let (resumed, link, transport, calibrator, activeStream, bridge) = stateLock.withLock { st -> (Bool, TsubasaLink?, ActiveTransport, SizeWindowCalibrator?, StreamConn?, LocalTCPBridge?) in
+            guard st.running, st.sleeping else { return (false, nil, .none, nil, nil, nil) }
             st.sleeping = false
             let now: ContinuousClock.Instant = .now
             st.lastRX = now
@@ -1079,10 +1086,11 @@ public final class TsubasaEngine: @unchecked Sendable {
             st.txUnansweredSince = nil
             st.lastDataActivity = now
             st.allDeadSince = nil
-            return (true, st.link, st.transport, st.calibrator, st.activeStream?.conn)
+            return (true, st.link, st.transport, st.calibrator, st.activeStream?.conn, st.tcpBridge)
         }
         guard resumed else { return }
         calibrator?.setPaused(false)
+        bridge?.setSleeping(false)
         if case .udp(let wire) = transport {
             wire.setSleeping(false)
             wire.setIdle(false)
@@ -1093,6 +1101,17 @@ public final class TsubasaEngine: @unchecked Sendable {
             sendWire(link.keepalive(), over: transport)
         }
         activeStream?.astray()
+    }
+
+    /// Reclaims idle/oversized buffers across TCP bridge and StreamConn (called automatically on idle quiet
+    /// and by iOS `PacketTunnelProvider` on `DispatchSource.makeMemoryPressureSource` warning/critical events).
+    public func trimMemory(aggressive: Bool = false) {
+        let (bridge, streamConn) = stateLock.withLock { ($0.tcpBridge, $0.activeStream?.conn) }
+        bridge?.trimIdleMemory(aggressive: aggressive)
+        streamConn?.trimMemory(aggressive: aggressive)
+        if aggressive {
+            ResolvedAddress.clearCache()
+        }
     }
 
     // MARK: - Split Telemetry & Logs Snapshots
@@ -2183,6 +2202,12 @@ public final class TsubasaEngine: @unchecked Sendable {
     private static func wakeFastTimerLocked(_ st: inout CoreState, resumePortHop: Bool) -> UDPMultiPath? {
         guard st.running && !st.sleeping else { return nil }
         guard st.transport.isDatagram else { return nil }
+        // Re-arm suspended CapBack mayRest keepalive timer when real traffic resumes.
+        if st.keepaliveTimerSuspended, st.keepaliveSec > 0, let kaTimer = st.keepaliveTimer {
+            st.keepaliveTimerSuspended = false
+            let nextMs = nextJitteredKeepaliveMs(baseSeconds: st.keepaliveSec)
+            kaTimer.schedule(deadline: .now() + .milliseconds(nextMs), leeway: .seconds(2))
+        }
         guard st.fastTimerSuspended else { return nil }
         st.fastTimerSuspended = false
         st.fastTickCount = 0
@@ -2358,15 +2383,15 @@ public final class TsubasaEngine: @unchecked Sendable {
             && !link.hasPendingFastWork()
             && (!cfg.fecEnabled || !cfg.fecHARQ || announcedID == link.id)
         {
-            let (idleWire, idleStream): (UDPMultiPath?, StreamConn?) = stateLock.withLock { st in
-                guard st.running && !st.sleeping && !st.fastTimerSuspended else { return (nil, nil) }
+            let (idleWire, idleStream, idleBridge): (UDPMultiPath?, StreamConn?, LocalTCPBridge?) = stateLock.withLock { st in
+                guard st.running && !st.sleeping && !st.fastTimerSuspended else { return (nil, nil, nil) }
                 // Re-verify under lock that no packet arrived concurrently during this tick,
                 // and keep the failover watchdog awake while outbound TX is still unanswered.
                 let checkNow: ContinuousClock.Instant = .now
                 let freshAge = durationSeconds(checkNow - st.lastDataActivity)
-                guard freshAge >= Self.idleQuietSeconds else { return (nil, nil) }
+                guard freshAge >= Self.idleQuietSeconds else { return (nil, nil, nil) }
                 if st.txUnansweredSince != nil, let tx = st.lastTX, durationSeconds(checkNow - tx) < 10.0 {
-                    return (nil, nil)
+                    return (nil, nil, nil)
                 }
                 st.txUnansweredSince = nil
                 st.fastTimerSuspended = true
@@ -2374,14 +2399,23 @@ public final class TsubasaEngine: @unchecked Sendable {
                 let w: UDPMultiPath?
                 if case .udp(let udp) = st.transport {
                     w = udp
+                    // Under CapBack + 0 open streams (mayRest), suspend keepaliveTimer to .distantFuture too
+                    // for TRUE 0 Hz local CPU wakeups (re-armed automatically by wakeFastTimerLocked on next packet).
+                    let openStreams = st.activeStream?.conn.openStreamCount ?? 0
+                    if udp.isCapBackActive && link.hasCapability(TsubasaCrypto.capStream) && openStreams == 0 {
+                        st.keepaliveTimerSuspended = true
+                        st.keepaliveTimer?.schedule(deadline: .distantFuture)
+                    }
                 } else {
                     w = nil
                 }
-                return (w, st.activeStream?.conn)
+                return (w, st.activeStream?.conn, st.tcpBridge)
             }
             idleWire?.setIdle(true)
             link.rest(now: now)
             idleStream?.rest(now: now)
+            idleStream?.trimMemory(aggressive: false)
+            idleBridge?.trimIdleMemory(aggressive: false)
         }
     }
 
@@ -2509,6 +2543,17 @@ public final class TsubasaEngine: @unchecked Sendable {
 
         let action: KeepaliveAction = stateLock.withLock { st in
             guard st.running && !st.sleeping else { return .none }
+            // Check CapBack 0-stream mayRest BEFORE rescheduling keepaliveTimer so idle timer truly parks at 0 Hz.
+            if case .udp(let wire) = st.transport,
+               let link = st.link,
+               wire.isCapBackActive && link.hasCapability(TsubasaCrypto.capStream) {
+                let openStreams = st.activeStream?.conn.openStreamCount ?? 0
+                if openStreams == 0 {
+                    st.keepaliveTimerSuspended = true
+                    st.keepaliveTimer?.schedule(deadline: .distantFuture)
+                    return .none
+                }
+            }
             if st.keepaliveSec > 0, let kaTimer = st.keepaliveTimer {
                 let targetSec = st.keepaliveSec * Double.random(
                     in: (1.0 - Self.keepaliveJitterSpread)...(1.0 + Self.keepaliveJitterSpread)

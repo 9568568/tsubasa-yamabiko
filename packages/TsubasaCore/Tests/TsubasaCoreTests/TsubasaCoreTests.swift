@@ -36,7 +36,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.2-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.3-swift")
         XCTAssertEqual(UDPSocketSlot.darwinIPBoundIf, 25)
         XCTAssertEqual(UDPSocketSlot.darwinIPv6BoundIf, 125)
         UDPSocketSlot.setOutboundInterface(name: "lo0")
@@ -2180,10 +2180,10 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(StreamConfig.iosDefaultSendBuffer, 4 << 20)
         XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSpan, 65536)
         XCTAssertEqual(StreamConfig.iosDefaultMaxRecvSets, 1024)
-        XCTAssertEqual(StreamConn.iosRecvCapLimit, 22 << 20)
+        XCTAssertEqual(StreamConn.iosRecvCapLimit, 18 << 20)
 
-        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true), 22 << 20)
-        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true), 22 << 20)
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true), 18 << 20)
+        XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true), 18 << 20)
         XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 4 << 20, isIOS: true), 12 << 20)
         XCTAssertEqual(StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: false), 68 << 20)
 

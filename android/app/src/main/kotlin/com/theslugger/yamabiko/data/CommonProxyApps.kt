@@ -57,6 +57,7 @@ object CommonProxyApps {
         "tw.nekomimi.nekogram",                      // Nekogram
         "com.radolyn.ayugram",                       // AyuGram
         "com.twitter.android",                       // X (Twitter)
+        "com.twitter.android.lite",                  // X Lite
         "com.instagram.android",                     // Instagram
         "com.instagram.barcelona",                   // Threads
         "com.facebook.katana",                       // Facebook

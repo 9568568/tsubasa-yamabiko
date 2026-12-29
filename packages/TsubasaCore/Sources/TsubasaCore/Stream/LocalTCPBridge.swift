@@ -34,7 +34,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     #endif
     private static let maxDeliverBatch = 32
     private static let maxSegsPerFlowPerTurn = 32
-    private static let maxSegsPerBridgeTurn = 32
+    private static let maxSegsPerBridgeTurn = 64
     private static let maxRetxPerBurst = 8
     private static let minSegRetxGapSec: Double = 0.004
     private static let maxOutOfOrderSegs = 32
@@ -185,6 +185,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
     private var conns: [FlowKey: TCPConn] = [:]
     private var timer: DispatchSourceTimer?
     private var timerMode: TimerMode = .off
+    private var sleeping: Bool = false
     private var stopped: Bool = false
     private var ipIDCounter: UInt16 = UInt16.random(in: 1...UInt16.max)
     private var drainCursor: Int = 0
@@ -943,8 +944,68 @@ public final class LocalTCPBridge: @unchecked Sendable {
         rescheduleTimer()
     }
 
+    /// Pauses bridge maintenance timer completely during Apple NE `sleep()` (0 Hz) and resumes on `wake()`.
+    public func setSleeping(_ sleep: Bool) {
+        bridgeQueue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            guard self.sleeping != sleep else { return }
+            self.sleeping = sleep
+            if sleep {
+                self.timerMode = .off
+                self.timer?.schedule(deadline: .distantFuture)
+            } else {
+                self.rescheduleTimer()
+            }
+        }
+    }
+
+    /// Reclaims idle/oversized TCP queue capacities (called on idle transition, device sleep, and iOS memory pressure).
+    public func trimIdleMemory(aggressive: Bool = false) {
+        bridgeQueue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            let now: ContinuousClock.Instant = .now
+            var purgeKeys: [FlowKey] = []
+            for (k, c) in self.conns {
+                if !c.hasTxPending {
+                    if c.txQueue.capacity > 32 {
+                        c.txQueue.removeAll(keepingCapacity: false)
+                    } else {
+                        c.txQueue.removeAll(keepingCapacity: true)
+                    }
+                    c.txHead = 0
+                } else if c.txHead > 0 {
+                    c.txQueue.removeFirst(c.txHead)
+                    c.txHead = 0
+                }
+                if c.ooo.isEmpty && c.ooo.capacity > 8 {
+                    c.ooo.removeAll(keepingCapacity: false)
+                }
+                c.pendingToStream.trimIdleCapacity()
+                if aggressive && (c.state == .timeWait || (!c.hasTxPending && (now - c.lastActivity) > .seconds(60))) {
+                    purgeKeys.append(k)
+                }
+            }
+            for k in purgeKeys {
+                if let c = self.conns[k] {
+                    self.tearDown(conn: c, resetStream: c.state != .timeWait)
+                }
+            }
+            if self.conns.isEmpty {
+                self.conns.removeAll(keepingCapacity: false)
+            }
+            self.rescheduleTimer()
+        }
+    }
+
     private func rescheduleTimer() {
         guard !stopped, let timer else { return }
+        if sleeping {
+            if timerMode != .off {
+                timerMode = .off
+                timer.schedule(deadline: .distantFuture)
+            }
+            return
+        }
         let targetMode: TimerMode
         if conns.isEmpty {
             targetMode = .off
@@ -967,8 +1028,8 @@ public final class LocalTCPBridge: @unchecked Sendable {
             timer.schedule(deadline: .now() + .milliseconds(80), repeating: .milliseconds(80), leeway: .milliseconds(10))
         case .idle:
             // All open connections are quietly established with 0 unacked local segments:
-            // coarse 30s sweep preserves mobile battery.
-            timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(2))
+            // coarse 120s sweep (15s leeway) lets iOS coalesce into system-wide radio/CPU wakeups.
+            timer.schedule(deadline: .now() + .seconds(120), repeating: .seconds(120), leeway: .seconds(15))
         }
     }
 

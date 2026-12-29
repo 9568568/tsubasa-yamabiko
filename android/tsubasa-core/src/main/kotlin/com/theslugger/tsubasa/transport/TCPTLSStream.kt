@@ -397,7 +397,8 @@ internal class TCPTLSStream private constructor(
         val writer = Thread({
             try {
                 while (!closed.get()) {
-                    val batch = pulseOutQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                    val batch = pulseOutQueue.take()
+                    if (closed.get()) return@Thread
                     for (w in batch) {
                         if (closed.get()) return@Thread
                         send(w)

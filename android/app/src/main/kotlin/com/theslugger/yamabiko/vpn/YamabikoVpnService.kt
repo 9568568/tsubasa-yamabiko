@@ -355,7 +355,8 @@ class YamabikoVpnService : VpnService() {
                 val batch = ArrayList<ByteArray>(64)
                 try {
                     while (!stopping.get()) {
-                        val first = writeQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        val first = writeQueue.take()
+                        if (stopping.get()) break
                         outStream.write(first)
                         batch.clear()
                         val drained = writeQueue.drainTo(batch, 64)
@@ -510,7 +511,8 @@ class YamabikoVpnService : VpnService() {
                 val batch = ArrayList<ByteArray>(64)
                 try {
                     while (!stopping.get()) {
-                        val first = writeQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        val first = writeQueue.take()
+                        if (stopping.get()) break
                         outStream.write(first)
                         batch.clear()
                         val drained = writeQueue.drainTo(batch, 64)
@@ -674,13 +676,15 @@ class YamabikoVpnService : VpnService() {
                 try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
             }
             if (ruleMode) {
-                for (c in SplitRules.bypassCIDRs(maxPrefixLen = 32, maxRoutes = 5500)) {
+                // Keep LinkProperties strictly under Android's 508 KB oneway Binder IPC limit
+                // (<= /19 = ~1,357 routes = 98.89% CN IPv4, ~252 KB parcel).
+                for (c in SplitRules.bypassCIDRs(maxPrefixLen = 19, maxRoutes = 1400)) {
                     try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
                 }
             }
         } else {
             val excl = ArrayList<IPv4CIDR>(baseExcludes)
-            if (ruleMode) excl.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 20, maxRoutes = 2200))
+            if (ruleMode) excl.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 17, maxRoutes = 950))
             for (c in SplitRules.complementCIDRs(excl)) {
                 try { b.addRoute(c.toInetAddress(), c.prefixLen) } catch (_: Exception) {}
             }
@@ -699,6 +703,42 @@ class YamabikoVpnService : VpnService() {
         serverHost: String,
         appPackages: List<String>,
         appRoutingMode: String
+    ): ParcelFileDescriptor? {
+        // Android ConnectivityService dispatches LinkProperties to SystemUI (status bar VPN icon)
+        // & Netd via `oneway` async Binder (hard kernel cap = 508 KB = BINDER_VM_SIZE/2).
+        // Keeping CN bypass <= /19 (~1,357 routes, 98.89% CN IPv4, ~252 KB parcel) on API 33+
+        // and <= /17 (~1,450 complement routes, ~270 KB) on API 26–32 prevents silent Binder
+        // drops; automatic fallback ladder protects even unusually strict OEM ROMs.
+        val budgets: List<Pair<Int, Int>> = if (!cfg.isRuleMode) {
+            listOf(0 to 0)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(19 to 1400, 16 to 850, 0 to 0)
+        } else {
+            listOf(17 to 950, 15 to 550, 0 to 0)
+        }
+        var lastError: Throwable? = null
+        for ((maxPref, maxRoutes) in budgets) {
+            try {
+                val pfd = tryBuildTunInterface(cfg, serverHost, appPackages, appRoutingMode, maxPref, maxRoutes)
+                if (pfd != null) return pfd
+            } catch (t: Throwable) {
+                lastError = t
+                Log.w(TAG, "TUN establish failed with route budget (<=/$maxPref, cap=$maxRoutes): ${t.message}")
+            }
+        }
+        if (lastError != null) {
+            Log.e(TAG, "All TUN route budgets failed: ${lastError.message}")
+        }
+        return null
+    }
+
+    private fun tryBuildTunInterface(
+        cfg: TunnelConfig,
+        serverHost: String,
+        appPackages: List<String>,
+        appRoutingMode: String,
+        cnMaxPrefixLen: Int,
+        cnMaxRoutes: Int
     ): ParcelFileDescriptor? {
         val parts = cfg.tunAddr.split("/")
         val tunIP = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "10.9.0.42"
@@ -802,24 +842,26 @@ class YamabikoVpnService : VpnService() {
             for (c in baseExcludes) {
                 try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
             }
-            if (ruleMode) {
-                // Full CN IPv4 bypass (~4,109 routes, 100% desktop parity, ~330 KB Binder parcel;
-                // auto-guarded <= 5,500 routes so future remote updates never exceed Binder limits).
-                val bypass = SplitRules.bypassCIDRs(maxPrefixLen = 32, maxRoutes = 5500)
+            if (ruleMode && cnMaxPrefixLen > 0 && cnMaxRoutes > 0) {
+                // Binder-safe <= /19 CN IPv4 subset (~1,357 routes, 98.89% CN IPv4 coverage, ~252 KB parcel,
+                // well below Android's 508 KB oneway async Binder limit for SystemUI/Netd LinkProperties).
+                val bypass = SplitRules.bypassCIDRs(maxPrefixLen = cnMaxPrefixLen, maxRoutes = cnMaxRoutes)
                 for (c in bypass) {
                     try { b.excludeRoute(IpPrefix(c.toInetAddress(), c.prefixLen)) } catch (_: Exception) {}
                 }
-                Log.i(TAG, "Rule mode established (API33+): excluded=${bypass.size} cidrs (100% CN), $appRoutingLog, vdns=${dnsList.firstOrNull()}")
+                Log.i(TAG, "Rule mode established (API33+): excluded=${bypass.size} cidrs (<=/$cnMaxPrefixLen CN), $appRoutingLog, vdns=${dnsList.firstOrNull()}")
+            } else if (ruleMode) {
+                Log.i(TAG, "Rule mode established (API33+ fallback): excluded=LAN-only, $appRoutingLog, vdns=${dnsList.firstOrNull()}")
             }
             if (tunNetAddr != null) {
                 try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
             }
-        } else if (ruleMode) {
-            // Android 8–12 (API 26–32): no excludeRoute -> compute exact complement of LAN + <= /20 CN CIDRs
-            // (~1,633 CN CIDRs -> ~3,059 complement routes, 99.29% coverage, well below 1 MiB Binder limit).
-            val allExcluded = ArrayList<IPv4CIDR>(baseExcludes.size + 1800)
+        } else if (ruleMode && cnMaxPrefixLen > 0 && cnMaxRoutes > 0) {
+            // Android 8–12 (API 26–32): no excludeRoute -> compute exact complement of LAN + <= /17 CN CIDRs
+            // (~934 CN CIDRs -> ~1,450 complement routes, 97.19% coverage, ~270 KB, safely under 508 KB async Binder cap).
+            val allExcluded = ArrayList<IPv4CIDR>(baseExcludes.size + 1000)
             allExcluded.addAll(baseExcludes)
-            allExcluded.addAll(SplitRules.bypassCIDRs(maxPrefixLen = 20, maxRoutes = 2200))
+            allExcluded.addAll(SplitRules.bypassCIDRs(maxPrefixLen = cnMaxPrefixLen, maxRoutes = cnMaxRoutes))
             val included = SplitRules.complementCIDRs(allExcluded)
             for (c in included) {
                 try { b.addRoute(c.toInetAddress(), c.prefixLen) } catch (_: Exception) {}
@@ -827,7 +869,7 @@ class YamabikoVpnService : VpnService() {
             if (tunNetAddr != null) {
                 try { b.addRoute(tunNetAddr, prefixLen) } catch (_: Exception) {}
             }
-            Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs (<= /20 CN), $appRoutingLog")
+            Log.i(TAG, "Rule mode established (API<33): included=${included.size} complement cidrs (<=/$cnMaxPrefixLen CN), $appRoutingLog")
         } else {
             // Android 8–12 (API 26–32) Global Mode: exclude RFC 1918 / loopback / link-local / CGNAT / multicast
             // via exact IPv4 CIDR complement, then re-add the TUN subnet.
