@@ -110,6 +110,8 @@ administrator rights, which creating the network adapter needs:
   have it as a service that starts with Windows. One you built yourself needs
   `wintun.dll` from <https://www.wintun.net> beside it; the archive has it.
 - **Linux, FreeBSD:** `sudo yamabiko -config yamabiko.toml`
+- **A router with OpenWrt**, for all devices behind it:
+  [deploy/yamabiko-openwrt.md](deploy/yamabiko-openwrt.md)
 - **macOS:** `sudo yamabiko -config yamabiko.toml`, or with `-install` as
   well, once, to have it as a service that starts with the Mac. The adapter
   there is new: see *Limits*.
@@ -128,7 +130,10 @@ on your ordinary connection (`route.domestic`), and names found to be
 served domestically (see *How names are sorted*). Without administrator rights,
 set `socks-listen = "127.0.0.1:1080"` and point applications at that proxy,
 which sends everything it is given through the tunnel. `mode = "adapter"`
-makes it the adapter again with that line left where it is.
+makes it the adapter again with that line left where it is. On Linux, let a UDP
+socket hold 4 to 8 MB for such a run, or one in a container, and downloads go
+faster: `sudo sysctl -w net.core.rmem_max=8388608` on the host, before it starts
+([why](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#when-it-is-slow)).
 
 [Routing](docs/routing.md) says how to write what goes where.
 [`yamabiko.example.toml`](yamabiko.example.toml) lists every setting with
@@ -222,16 +227,18 @@ Mac needs to be told before it opens `Yamabiko.app`.
   looks for the routes that lose least, each way, by itself: nothing to set
   here.
 - **A choice of how the tunnel looks.** `[obfs]` leaves no fixed bytes in any
-  packet. `look = "quic"` with `look-name = "a.site.example"`, in its place
+  packet. `look = "quic"`, in its place
   and over UDP, opens each session as Chrome opens an HTTP/3 connection to
-  that site, its first flight Chrome 158's as captured, and gives every
+  a site, its first flight Chrome 158's as captured, and gives every
   packet the form of a QUIC packet; `look = "tls"` over fake-TCP opens
-  the flow with Chrome's TLS ClientHello. To anyone who probes the server it
-  is that site; nothing is set there (one older than 312.25 needs `-look quic
-  -look-site a.site.example:443`). Keep both ends up to date: up to 312.25 a server
+  the flow with Chrome's TLS ClientHello. yamabiko chooses the site; where a network
+  cuts one off by its name it goes on in another's, at another port of the server, and does not ask
+  for that one again for a day. `look-name = "a.site.example"` is for a site of your own. To anyone
+  who probes the server it is that site; nothing is set there (one older than 312.25 needs
+  `-look quic -look-site a.site.example:443`). Keep both ends up to date: up to 312.25 a server
   answers only a hello that no browser would send, so yamabiko sends it that one, and
   to a newer server the first time it meets it. In a `tsubasa://` link:
-  `look=quic&sni=a.site.example`, and `hello=browser` for a newer server, which then
+  `look=quic`, `sni=a.site.example` with a site of your own, and `hello=browser` for a newer server, which then
   never gets that one; `tsubasa-tun -link` writes both.
   tsubasa's *How it works* says what the look does and does not imitate.
 - **TCP as streams.** Where the server runs with `-streams`, a TCP connection
@@ -242,25 +249,38 @@ Mac needs to be told before it opens `Yamabiko.app`.
   adapter, browsers are told that a site has no HTTP/3 and use TCP, by which a
   page is there about a fifth sooner; `streams.http3 = true` lets it through.
   Other UDP stays in packets, where error correction protects it, unless
-  `streams.udp = true` has the server open the way to the site for it too. It is
-  as fast and as well protected so, with a server newer than 312.25; with an
-  older one HTTP/3 crawls.
+  `streams.udp = true` has the server open the way to the site for it too, and
+  ask for names itself. It is as fast and as well protected so, with a server
+  newer than 312.25; with an older one HTTP/3 crawls. It is for a server that
+  cannot forward UDP: the server has a port for each destination then, and two
+  players or callers rarely connect straight.
   `max-rate = "30M"` gives the line's upload speed, which streams then never go
   above; the server's `-max-rate` does the same for downloads. `conn-window`
   (32M) is how far downloads may run ahead of what applications have read, all
   together; one has up to half of it. Told a memory limit, as on a phone,
   yamabiko takes a quarter of the limit instead.
-- **A local control address.** `control` serves `/status`, `/switch`,
+- **A local control address.** `control = "unix:yamabiko.sock"` is a socket file
+  beside the config, and there yamabiko is driven, over HTTP: `/status`, `/switch`,
   `/config`, `/names`, `/flows`, `/connections`, `/nodes`, `/subscription`,
-  `/logs`, `/mesh`, `/at/NAME/...` (another machine's), `/v1/update` and `/quit` over
-  HTTP, to programs on this machine only.
-  `control = "unix:yamabiko.sock"` is a socket file beside the config, which
-  takes no port and which only the config file's owner may use (on Windows:
-  whoever may write in its folder); ask it as `curl --unix-socket yamabiko.sock
-  http://localhost/status`. `control = "127.0.0.1:9301"` is an address and
-  port, as before, where a request from another address, with another `Host`,
-  or from a web page's script is refused. The panel reads `control` from the
-  config beside it. `metrics` serves JSON and Prometheus figures.
+  `/logs`, `/mesh`, `/at/NAME/...` (another machine's), `/v1/update` and `/quit`, as in
+  `curl --unix-socket yamabiko.sock http://localhost/status`.
+  The system opens it to who may write the config, its owner and its group where
+  that may, and to nobody else (on Windows: to whoever may write in its folder, and
+  to who started yamabiko).
+  `control = "127.0.0.1:9301"` is an address and port, where anybody on this machine
+  can ask. So yamabiko only tells there how it does, by `/status`, `/names`,
+  `/flows`, `/connections` and `/metrics`, and has a socket file as well, called as
+  the config is, by which the panel goes; up to 313.05 it was driven there too. It
+  refuses a request from another machine, one with another `Host`, and a web page's.
+  `metrics` serves JSON and Prometheus figures.
+- **Settings in effect as they are saved**, in the panel or by `POST /config`: which servers there
+  are and how they are spoken with, the disguise, `dns`, the networks that go direct, the gateway,
+  what is let in. What is open stays open. Where the server does not answer to what was saved,
+  everything goes on as before and yamabiko keeps trying, so the two ends can be changed one after
+  the other. What the adapter and the program are made with waits for yamabiko to start again: the
+  mode, `tun`, `tun-addr`, `tun-mtu`, `route.ipv6`, `conn-window`, `control`, `names.enabled` and
+  `names.remember`. `/status` says under `settings` what waits, and what could not be had and why. A
+  file that is edited by hand is read at the next start.
 - **A desktop panel.** The panel in `gui/` shows which exit is in use and how
   each is doing, the paths to every server in use with the round trip and the
   last two minutes' traffic of each, what every program is connected to and by
@@ -315,18 +335,30 @@ rules written for another client.
   (`names.subnet` is the network the question names: left out, a network of
   the country `route.domestic` names, and with no country nothing is
   probed). If that address is one
-  that goes direct, the name is served domestically: for the next six hours
+  that goes direct, the name is served domestically: from then on
   its questions go to domestic resolvers outside the tunnel, and its traffic
   stays outside too. Every other name stays in the tunnel and is resolved
-  there.
+  there. A name asked for again after six hours goes as before, while another
+  probe looks.
 - **A whole site at once.** A probe sorts the name's site too (example.com
   for www.example.com), so the site's other names go the same way without
   each waiting for a probe. One of them whose domestic answer has no address
   that goes direct is probed on its own before the answer goes out; one
   sorted for the tunnel by its site is probed in the background, for next
   time.
-- **No made-up answers.** Every address an application is told is one a
-  resolver gave. Where an answer's address would otherwise go the other way
+- **A new name is not waited for.** A name for the tunnel that was not asked for
+  in the last hour is answered at once, for one second, with an address that
+  stands for it (in 198.19.0.0/16), while the question goes on. A connection to
+  that address begins by the name: the server asks the same resolver and
+  connects, a round trip before the application's own answer would have been
+  here. Calls and pings wait for the answer, as they would have, and go to the
+  real address. The first visit to a site takes as long as the next then: a page
+  of 100 KB over a line of 100 ms, 218 ms where it took 318. A site that does not
+  exist shows as a connection that was reset, the first time. It takes a server
+  as new as this, and is for the machine's own programs: a device that has it for
+  its gateway waits as before. `names.at-once = false` turns it off.
+- **Every other answer is a resolver's own.** Where an answer's address would
+  otherwise go the other way
   from its name, yamabiko adds a route for that one address before the
   application has the answer.
 - **Remembered, encrypted.** What the probes found is kept across restarts
@@ -471,12 +503,22 @@ on that lane left by the new one.
   reached from there. Windows and macOS go the same way through the adapter
   and have not been run; nor has a phone, where the adapter is given the
   address the config names.
+- **What listens on this computer is not reached from the server's side.** What
+  comes out of the tunnel answers something that went out: a connection that
+  begins there is turned away, whoever has it begin, and the log says so once;
+  a UDP port is open to all once a program has sent by it, as games between
+  players need. For a server with `-client-to-client`, whose other clients are
+  to reach this one, `let-in = true` lets in what begins (in the panel:
+  Settings, The adapter); this machine's firewall is then all there is before
+  it. Your own machines on the *Machines* page need nothing.
 - **DNS.** yamabiko gives its adapter resolvers (`dns`; by default `1.1.1.1`
   and `8.8.8.8`) so that names are resolved by resolvers of your choosing,
   through the tunnel, rather than by whichever the local network hands out.
-  On Linux this goes through systemd-resolved; where resolved does not manage
-  DNS, the system's resolvers stay as they are and yamabiko says so when it
-  starts. On Windows the adapter is given the lowest interface metric so that
+  On Linux this goes through systemd-resolved. Where resolved does not manage
+  DNS and the machine has a resolver of its own, as a router has, that goes on
+  answering, and what it asks others is led into the tunnel; with neither, the
+  system's resolvers stay as they are and yamabiko says so when it starts. On
+  Windows the adapter is given the lowest interface metric so that
   its resolvers are asked first, but Windows may still ask another adapter's
   when they do not answer.
 - **Routes after a crash.** yamabiko adds a route for every network that stays
@@ -493,8 +535,9 @@ on that lane left by the new one.
   if that resolver is on the local network its questions never reach the
   adapter at all.
 - **The first question for a site no rule names waits for its probe**, about
-  one round trip to the server; later ones, for any name of the site, for six
-  hours do not. Routes for single addresses were tested on Linux, in network
+  one round trip to the server; later ones, for any name of the site, do not,
+  unless there was none in more than a day.
+  Routes for single addresses were tested on Linux, in network
   namespaces, and on Windows 11 with administrator rights: made, found in the
   system's own table, removed at stop, and removed by the next start after a
   kill.
@@ -514,7 +557,11 @@ on that lane left by the new one.
   give one, except those listed in `socks.no-key`. SOCKS5 and HTTP proxies
   send the password unencrypted, so on a network others share a key keeps
   them from using the proxy, not from reading the key.
-- **The gateway of a home network** (Linux). With `gateway.enabled`, a device
+- **Who comes from outside is answered by the way they came** (Linux, with
+  nft). A service on this machine, or on one behind it whose port is let in,
+  is reached from abroad as before, though all else goes into the tunnel.
+- **The gateway of a home network** (Linux; on the router itself,
+  [OpenWrt](deploy/yamabiko-openwrt.md)). With `gateway.enabled`, a device
   that takes the machine as its gateway -- a TV or a console that cannot be
   given a proxy -- is carried as the machine's own traffic is, into the
   tunnel or out directly, and its DNS, sent to whatever server, is sorted
@@ -565,9 +612,10 @@ on that lane left by the new one.
   on FreeBSD it is the same code, and nobody has run it there yet; no phone has either.
   It needs the adapter.
 - **iOS is a preview; Android is not there.** `mobile/vpn` is yamabiko as
-  the system's VPN service on iOS: the adapter mode over an adapter the
-  system owns. Its core is tested on a desktop; the application is in use on
-  one phone, a contributor's. A release carries it
+  the system's VPN service on iPhone and iPad: the adapter mode over an adapter
+  the system owns, with the desktop's panel for its application. The core is
+  tested on a desktop; an earlier application is in use on
+  one phone, a contributor's, and this one is on none yet. A release carries it
   unsigned, for the holder of an Apple Developer Program membership to sign,
   or for TrollStore on the versions of iOS that takes.
   `mobile/trial` is the proxy alone inside one application, which the build

@@ -51,6 +51,7 @@ type cfgFields struct {
 	TunAddr     string         `json:"tun_addr"`
 	Tun         string         `json:"tun"`
 	TunMTU      int            `json:"tun_mtu"`
+	LetIn       *bool          `json:"let_in,omitempty"` // what begins at the server's side may come in
 	MTU         int            `json:"mtu"`
 	MaxRate     string         `json:"max_rate"`    // the uplink's speed, as 30M: what the streams yamabiko sends keep under
 	ConnWindow  string         `json:"conn_window"` // as 32M: how far downloads run ahead of what is read, all together
@@ -75,7 +76,8 @@ type cfgFields struct {
 	ObfsEnabled bool           `json:"obfs_enabled"`
 	ObfsPrefix  string         `json:"obfs_prefix"`
 	Look        string         `json:"look"`      // "none", "quic" or "tls"
-	LookName    string         `json:"look_name"` // the server name the look asks for
+	LookName    string         `json:"look_name"` // the server name the look asks for; "": chosen
+	LookCut     []string       `json:"look_cut"`  // to read: the names that are cut off on the way, and not asked for
 	Domestic    string         `json:"domestic"`  // route.domestic: a country's code, or "none"
 	Direct      []string       `json:"direct"`
 	RouteRules  []string       `json:"route_rules"`
@@ -112,6 +114,7 @@ type cfgFields struct {
 	NamesEnabled  *bool    `json:"names_enabled,omitempty"`
 	NamesAuto     *bool    `json:"names_auto,omitempty"`
 	NamesRemember *bool    `json:"names_remember,omitempty"`
+	NamesAtOnce   *bool    `json:"names_at_once,omitempty"`
 	NamesDomestic []string `json:"names_domestic,omitempty"`
 	NamesProbe    []string `json:"names_probe,omitempty"`
 	NamesSubnet   string   `json:"names_subnet,omitempty"`
@@ -173,6 +176,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		},
 		Active:         d.Str("active", ""),
 		TunAddr:        d.Str("tun-addr", ""),
+		LetIn:          boolField(d, "let-in"),
 		Tun:            d.Str("tun", "yamabiko0"),
 		TunMTU:         tunMTU(d),
 		MTU:            d.Int("mtu", 1452),
@@ -221,6 +225,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		NamesEnabled:   boolField(d, "names.enabled"),
 		NamesAuto:      boolField(d, "names.auto"),
 		NamesRemember:  boolField(d, "names.remember"),
+		NamesAtOnce:    boolField(d, "names.at-once"),
 		NamesDomestic:  strsField(d, "names.domestic"),
 		NamesProbe:     strsField(d, "names.probe"),
 		NamesSubnet:    d.Str("names.subnet", ""),
@@ -373,6 +378,9 @@ func composeTOML(f cfgFields, password string) string {
 		fmt.Fprintf(&b, "active = %s\n", q(f.Active))
 	}
 	fmt.Fprintf(&b, "tun-addr = %s\n", q(f.TunAddr))
+	if f.LetIn != nil {
+		fmt.Fprintf(&b, "let-in = %v\n", *f.LetIn)
+	}
 	fmt.Fprintf(&b, "tun      = %s\n", q(f.Tun))
 	fmt.Fprintf(&b, "tun-mtu  = %d\n", f.TunMTU)
 	fmt.Fprintf(&b, "mtu      = %d\n", f.MTU)
@@ -472,7 +480,7 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	fmt.Fprintf(&b, "\n[apps]\nenabled = %v\nsmart-dns = %s\ndirect = %s\nsmart = %s\nproxy = %s\n",
 		f.AppsEnabled, q(smartDNS), arr(f.AppsDirect), arr(f.AppsSmart), arr(f.AppsProxy))
-	if f.NamesEnabled != nil || f.NamesAuto != nil || f.NamesRemember != nil || f.NamesDomestic != nil || f.NamesProbe != nil || strings.TrimSpace(f.NamesSubnet) != "" || strings.TrimSpace(f.NamesStale) != "" {
+	if f.NamesEnabled != nil || f.NamesAuto != nil || f.NamesRemember != nil || f.NamesAtOnce != nil || f.NamesDomestic != nil || f.NamesProbe != nil || strings.TrimSpace(f.NamesSubnet) != "" || strings.TrimSpace(f.NamesStale) != "" {
 		b.WriteString("\n[names]\n")
 		if f.NamesEnabled != nil {
 			fmt.Fprintf(&b, "enabled = %v\n", *f.NamesEnabled)
@@ -482,6 +490,9 @@ func composeTOML(f cfgFields, password string) string {
 		}
 		if f.NamesRemember != nil {
 			fmt.Fprintf(&b, "remember = %v\n", *f.NamesRemember)
+		}
+		if f.NamesAtOnce != nil {
+			fmt.Fprintf(&b, "at-once = %v\n", *f.NamesAtOnce)
 		}
 		if f.NamesDomestic != nil {
 			fmt.Fprintf(&b, "domestic = %s\n", arr(f.NamesDomestic))

@@ -64,9 +64,15 @@ Lang? parseLang(String text) {
   return null;
 }
 
-/// Sets [lang] to the language chosen in the panel, or to English when none
-/// was chosen yet.
-Future<void> loadLang() async {
+/// The first of the languages the system is set to that the panel speaks.
+Lang? systemLang() => PlatformDispatcher.instance.locales
+    .map((l) => parseLang(l.languageCode))
+    .nonNulls
+    .firstOrNull;
+
+/// Sets [lang] to the language chosen in the panel, or to [orElse] or English
+/// when none was chosen yet.
+Future<void> loadLang({Lang? orElse}) async {
   Lang? chosen;
   try {
     final f = File(settingsFile('lang'));
@@ -74,7 +80,7 @@ Future<void> loadLang() async {
   } catch (_) {
     /* English */
   }
-  lang.value = chosen ?? Lang.en;
+  lang.value = chosen ?? orElse ?? Lang.en;
 }
 
 /// Sets [lang] and writes it down. The file is a few bytes, written at once:
@@ -146,8 +152,9 @@ const Map<String, String> ja = {
   'Restart service': '再起動',
   'Stop service': '運行停止',
   'Line colour': 'ラインカラー',
-  'Night service': '夜間運行',
-  'dark boards': 'ダークモード',
+  'Day': 'ライト',
+  'Night': 'ダーク',
+  'As the system': 'システムに合わせる',
   'panel {version}': 'パネル {version}',
   'Language': '言語',
   'Close': '閉じる',
@@ -159,6 +166,11 @@ const Map<String, String> ja = {
   'Quit': '終了',
   'Saved. yamabiko takes its settings when it starts.':
       '保存しました。設定は yamabiko の起動時に反映されます。',
+  'Saved.': '保存しました。',
+  'Saved. Some of it takes effect when yamabiko starts again.':
+      '保存しました。一部の設定は再起動後に反映されます。',
+  'The new settings are not in effect yet, and yamabiko goes on by those before: {why}':
+      '新しい設定はまだ反映されておらず、以前の設定で動作しています：{why}',
   'Saved. Restart yamabiko for the settings to take effect.':
       '保存しました。設定を反映するには yamabiko を再起動してください。',
   'Later': '後で',
@@ -170,6 +182,9 @@ const Map<String, String> ja = {
 
   // The service page.
   'Service stopped': '運行停止中',
+  'Stopped': '停止中',
+  'The system ended the VPN, most likely for the memory it took.':
+      'システムが VPN を終了しました。メモリの使いすぎが原因と考えられます。',
   'Service suspended': '運転見合わせ',
   'yamabiko was stopped from this panel.': 'yamabiko はこのパネルから停止されました。',
   'yamabiko does not answer at\n{address}':
@@ -422,7 +437,6 @@ const Map<String, String> ja = {
   'Test': 'テスト',
   'Reload': '再読み込み',
   'Save': '保存',
-  'saved': '保存しました',
   'load failed: {error}': '読み込みに失敗しました：{error}',
   'Retry loading config': '設定を再読み込み',
   'Address': 'アドレス',
@@ -447,11 +461,11 @@ const Map<String, String> ja = {
 
   // The settings page, section by section.
   'as a visit to {site}': '{site} の閲覧に見せる',
+  'as a visit to a site': 'サイトの閲覧に見せる',
   'obfuscated': '難読化あり',
   'A server needs a name.': 'サーバーには名前が必要です。',
   'The address is host:port, as in example.org:443.':
       'アドレスは host:port の形で指定します（例：example.org:443）。',
-  'Name the site to visit.': '閲覧先のサイトを入力してください。',
   '{what} takes a whole number.': '「{what}」には整数を入力してください。',
   'An exit needs a name and an address.': '出口には名前とアドレスが必要です。',
   'A lane needs a name and a server.': '支線には名前とサーバーが必要です。',
@@ -496,8 +510,8 @@ const Map<String, String> ja = {
   'The networks registered to it are kept off the tunnel, and names are sorted as for a client there.':
       'その国に登録されたネットワークはトンネルを通さず、名前はその国のクライアントとして振り分けます。',
   'IPv6': 'IPv6',
-  'Refused, applications fall back to IPv4 and nothing goes round the tunnel; left alone, IPv6 goes out as it would without yamabiko. Through the tunnel, the adapter needs an IPv6 address after its IPv4 one, in the network the server gives its clients, and what goes direct goes by IPv4.':
-      '拒否すると、アプリは IPv4 に切り替わり、トンネルを迂回する通信はなくなります。任せると、IPv6 は yamabiko がないときと同じように出ていきます。トンネル経由にする場合は、アダプターの IPv4 アドレスの後ろに IPv6 アドレス（サーバーがクライアントに割り当てるネットワークのもの）を書きます。直結するものは IPv4 で通ります。',
+  'Refused, applications fall back to IPv4 and nothing goes round the tunnel; left alone, IPv6 goes out as it would without yamabiko. Through the tunnel, this machine needs an IPv6 address after its IPv4 one, in the network the server gives its clients, and what goes direct goes by IPv4.':
+      '拒否すると、アプリは IPv4 に切り替わり、トンネルを迂回する通信はなくなります。任せると、IPv6 は yamabiko がないときと同じように出ていきます。トンネル経由にする場合は、この端末の IPv4 アドレスの後ろに IPv6 アドレス（サーバーがクライアントに割り当てるネットワークのもの）を書きます。直結するものは IPv4 で通ります。',
   'Refused while the tunnel is up': 'トンネル稼働中は拒否',
   'Left to the network': 'ネットワークに任せる',
   'Through the tunnel': 'トンネル経由',
@@ -505,6 +519,8 @@ const Map<String, String> ja = {
   'A home network or an office, for example.': '自宅や職場のネットワークなど。',
   'Rules about addresses': 'アドレスのルール',
   'Rules about names are on the Names page.': 'ドメイン名のルールは「ドメイン」ページにあります。',
+  'A rule that ends in a lane\'s name goes by that lane\'s server.':
+      '支線の名前で終わるルールの対象は、その支線のサーバーを通ります。',
   'A rule that ends in a lane\'s name goes by that lane\'s server. Lanes need servers and the adapter.':
       '支線の名前で終わるルールの対象は、その支線のサーバーを通ります。サーバーとアダプターが必要です。',
   'a server': 'サーバーを選択',
@@ -526,6 +542,9 @@ const Map<String, String> ja = {
   'Keep what probes found': 'プローブの結果を保存',
   'Across restarts, encrypted for this user alone. Turned off, what was kept is deleted.':
       '再起動後も保持し、このユーザー専用に暗号化します。オフにすると、保存済みのものは削除されます。',
+  'Do not wait for new names': '初めての名前を待たない',
+  'One not asked for in the last hour is answered at once, by an address that stands for it until its own is here. The first visit to a site is a round trip sooner. The server has to be as new as this.':
+      'ここ 1 時間に問い合わせのなかった名前には、本当のアドレスが届くまで代わりのアドレスをすぐに返します。初めて開くサイトが 1 往復ぶん早く開きます。サーバーもこの版以降である必要があります。',
   'Who is asked': '問い合わせ先',
   'Resolvers for names that go direct': '直結するドメイン名のリゾルバー',
   'Asked outside the tunnel. An address, or an https:// address to ask over HTTPS.':
@@ -564,6 +583,9 @@ const Map<String, String> ja = {
   'This machine\'s address inside the tunnel, with its network. Each client of an exit has its own. With IPv6 through the tunnel, its IPv6 address follows after a comma: 10.9.0.2/24,fd09::2/64.':
       'トンネル内でのこのマシンのアドレスとネットワーク。同じ出口のクライアントはそれぞれ別のものを使います。IPv6 をトンネル経由にする場合は、カンマの後ろに IPv6 アドレスを書きます：10.9.0.2/24,fd09::2/64。',
   'Name': '名前',
+  'Let connections in': '着信を許可',
+  'From the other clients of a server that lets its clients reach each other. Off, nothing at the server\'s side can open a connection to this machine.':
+      '同じサーバーのほかのクライアントから、この端末への接続を許可します（サーバーがクライアント間の通信を許可している場合）。オフのとき、サーバー側からこの端末へは接続できません。',
   'Largest packet': '最大パケット',
   'The adapter\'s MTU: what an application\'s packet may measure before the tunnel wraps it.':
       'アダプターの MTU。トンネルが包む前の、アプリのパケットの最大サイズです。',
@@ -584,8 +606,8 @@ const Map<String, String> ja = {
   'A TCP connection ends here and the exit opens its own, the long way carried by the stream layer. Off, it goes as packets through the tunnel.':
       'TCP 接続はここで終端し、出口が別の接続を開きます。長い区間はストリーム層が運びます。オフにすると、パケットのままトンネルを通ります。',
   'UDP as datagrams on streams': 'UDP をストリーム上のデータグラムで送る',
-  'For games and calls: on a path that loses, more of them arrive, and sooner. Needs an exit newer than 310.34; leave it off with an older one.':
-      'ゲームや通話向けです。損失のある経路で、より多くのデータグラムが、より早く届きます。310.34 より新しい出口が必要です。古い出口ではオフのままにしてください。',
+  'For an exit that cannot forward UDP itself. As fast as without, but games and calls rarely connect straight to the other side. Needs an exit newer than 312.25.':
+      '出口が UDP を転送できない場合に使用します。速度はオフのときと同等ですが、ゲームや通話は相手と直接接続できないことが多くなります。312.25 より新しい出口が必要です。',
   'Let HTTP/3 through': 'HTTP/3 を通す',
   'Off, browsers use TCP, which is faster through the tunnel.':
       'オフのとき、ブラウザーは TCP を使います。トンネル経由ではその方が速くなります。',
@@ -604,8 +626,10 @@ const Map<String, String> ja = {
   'As a visit to a site': 'サイトの閲覧に見せる',
   'None': 'なし',
   'Site': 'サイト',
-  'A real one with HTTP/3 that opens without the tunnel.':
-      'HTTP/3 に対応し、トンネルなしでも開ける実在のサイト。',
+  'Empty: chosen, and changed where the network cuts it off.':
+      '空欄の場合は自動で選び、遮断されると切り替えます。',
+  'The network cuts this one off: another is visited.':
+      'このサイト名はネットワークに遮断されるため、別のサイトを使用しています。',
   'Paths and sessions': '経路とセッション',
   'Each has its own source port, which routers may send another way. Traffic takes all that add speed.':
       '経路ごとに送信元ポートが異なり、別のルートを通ることがあります。速くなる経路はすべて使います。',
@@ -653,6 +677,7 @@ const Map<String, String> ja = {
   'Pace at the path\'s rate': '経路のレートでペーシングする',
   'What the adapter carries as packets.': 'アダプターがパケットのまま運ぶ通信が対象です。',
   'This panel and other tools': 'このパネルとほかのツール',
+  'This application': 'このアプリ',
   'Control address': '制御アドレス',
   'unix:yamabiko.sock, a file beside this configuration that only who may change it can use, or 127.0.0.1:PORT. Now: {address}.':
       'unix:yamabiko.sock（この設定ファイルの隣に置かれ、設定を変更できる人だけが使えます）か、127.0.0.1:ポート番号。現在は {address} です。',
@@ -880,6 +905,8 @@ const Map<String, String> ja = {
       '{release} をインストールしました。パネルを開き直すと更新が完了します。',
   'Reopen': '開き直す',
   'Continue': '続ける',
+  'yamabiko is not running. Its configuration is read-only.':
+      'yamabiko は停止中です。設定は表示のみです。',
 };
 
 /// The Chinese table (Simplified), key for key what the Japanese one has.
@@ -898,8 +925,9 @@ const Map<String, String> zh = {
   'Restart service': '重新启动',
   'Stop service': '停止运行',
   'Line colour': '线路颜色',
-  'Night service': '夜间运行',
-  'dark boards': '深色模式',
+  'Day': '浅色',
+  'Night': '深色',
+  'As the system': '跟随系统',
   'panel {version}': '面板 {version}',
   'Language': '语言',
   'Close': '关闭',
@@ -911,6 +939,11 @@ const Map<String, String> zh = {
   'Quit': '退出',
   'Saved. yamabiko takes its settings when it starts.':
       '已保存。设置在 yamabiko 启动时生效。',
+  'Saved.': '已保存。',
+  'Saved. Some of it takes effect when yamabiko starts again.':
+      '已保存，部分设置需重启后生效。',
+  'The new settings are not in effect yet, and yamabiko goes on by those before: {why}':
+      '新设置尚未生效，仍按原设置运行：{why}',
   'Saved. Restart yamabiko for the settings to take effect.':
       '已保存。重新启动 yamabiko 后设置生效。',
   'Later': '稍后',
@@ -920,6 +953,9 @@ const Map<String, String> zh = {
   'yamabiko could not be started: {error}': '无法启动 yamabiko：{error}',
   // The service page.
   'Service stopped': '已停止运行',
+  'Stopped': '已停止',
+  'The system ended the VPN, most likely for the memory it took.':
+      'VPN 已被系统终止，可能是内存占用超过了系统限制。',
   'Service suspended': '运行中断',
   'yamabiko was stopped from this panel.': '已从本面板停止 yamabiko。',
   'yamabiko does not answer at\n{address}': 'yamabiko 在以下地址没有响应：\n{address}',
@@ -1166,7 +1202,6 @@ const Map<String, String> zh = {
   'Test': '测试',
   'Reload': '重新加载',
   'Save': '保存',
-  'saved': '已保存',
   'load failed: {error}': '加载失败：{error}',
   'Retry loading config': '重新加载配置',
   'Address': '地址',
@@ -1190,11 +1225,11 @@ const Map<String, String> zh = {
 
   // The settings page, section by section.
   'as a visit to {site}': '伪装为访问 {site}',
+  'as a visit to a site': '伪装为访问网站',
   'obfuscated': '已混淆',
   'A server needs a name.': '服务器需要一个名称。',
   'The address is host:port, as in example.org:443.':
       '地址格式为 主机:端口，例如 example.org:443。',
-  'Name the site to visit.': '请填写要访问的网站。',
   '{what} takes a whole number.': '“{what}”应为整数。',
   'An exit needs a name and an address.': '出口需要名称和地址。',
   'A lane needs a name and a server.': '分线需要名称和服务器。',
@@ -1238,8 +1273,8 @@ const Map<String, String> zh = {
   'The networks registered to it are kept off the tunnel, and names are sorted as for a client there.':
       '登记在该国的网段不经隧道，域名按该国客户端的解析结果分流。',
   'IPv6': 'IPv6',
-  'Refused, applications fall back to IPv4 and nothing goes round the tunnel; left alone, IPv6 goes out as it would without yamabiko. Through the tunnel, the adapter needs an IPv6 address after its IPv4 one, in the network the server gives its clients, and what goes direct goes by IPv4.':
-      '拒绝：应用改用 IPv4，没有流量绕过隧道。由本地网络处理：IPv6 直接发出，与未运行 yamabiko 时相同。经隧道：需在网卡的 IPv4 地址之后填写一个 IPv6 地址（取自服务端分配给客户端的网段），直连流量仅使用 IPv4。',
+  'Refused, applications fall back to IPv4 and nothing goes round the tunnel; left alone, IPv6 goes out as it would without yamabiko. Through the tunnel, this machine needs an IPv6 address after its IPv4 one, in the network the server gives its clients, and what goes direct goes by IPv4.':
+      '拒绝：应用改用 IPv4，没有流量绕过隧道。由本地网络处理：IPv6 直接发出，与未运行 yamabiko 时相同。经隧道：需在本机的 IPv4 地址之后填写一个 IPv6 地址（取自服务端分配给客户端的网段），直连流量仅使用 IPv4。',
   'Refused while the tunnel is up': '隧道开启时拒绝',
   'Left to the network': '由本地网络处理',
   'Through the tunnel': '经隧道',
@@ -1247,6 +1282,8 @@ const Map<String, String> zh = {
   'A home network or an office, for example.': '例如家庭或办公室的网络。',
   'Rules about addresses': '地址规则',
   'Rules about names are on the Names page.': '域名规则在“域名”页。',
+  'A rule that ends in a lane\'s name goes by that lane\'s server.':
+      '规则以分线名称结尾时，匹配的流量使用该分线的服务器。',
   'A rule that ends in a lane\'s name goes by that lane\'s server. Lanes need servers and the adapter.':
       '规则以分线名称结尾时，匹配的流量使用该分线的服务器。需要已添加服务器，并使用网卡模式。',
   'a server': '选择服务器',
@@ -1267,6 +1304,9 @@ const Map<String, String> zh = {
   'Keep what probes found': '保留探测结果',
   'Across restarts, encrypted for this user alone. Turned off, what was kept is deleted.':
       '重启后仍然保留，加密保存，仅当前用户可读。关闭后，已保留的结果将被删除。',
+  'Do not wait for new names': '新域名不等待',
+  'One not asked for in the last hour is answered at once, by an address that stands for it until its own is here. The first visit to a site is a round trip sooner. The server has to be as new as this.':
+      '一小时内没问过的域名，先给一个临时地址，真地址到了就换。第一次打开网站少等一个来回。服务端也要是这个版本。',
   'Who is asked': '解析器',
   'Resolvers for names that go direct': '直连域名使用的解析器',
   'Asked outside the tunnel. An address, or an https:// address to ask over HTTPS.':
@@ -1303,6 +1343,9 @@ const Map<String, String> zh = {
   'This machine\'s address inside the tunnel, with its network. Each client of an exit has its own. With IPv6 through the tunnel, its IPv6 address follows after a comma: 10.9.0.2/24,fd09::2/64.':
       '本机在隧道内的地址和网段，同一出口的各客户端不得相同。IPv6 经隧道时，在逗号后填写 IPv6 地址：10.9.0.2/24,fd09::2/64。',
   'Name': '名称',
+  'Let connections in': '允许连入',
+  'From the other clients of a server that lets its clients reach each other. Off, nothing at the server\'s side can open a connection to this machine.':
+      '同一服务器的其他客户端可以连接本机（服务器须允许客户端互访）。关闭时，服务器一侧无法向本机发起连接。',
   'Largest packet': '最大包长',
   'The adapter\'s MTU: what an application\'s packet may measure before the tunnel wraps it.':
       '网卡的 MTU，即应用数据包在封装前的最大长度。',
@@ -1322,8 +1365,8 @@ const Map<String, String> zh = {
   'A TCP connection ends here and the exit opens its own, the long way carried by the stream layer. Off, it goes as packets through the tunnel.':
       'TCP 连接在本机终结，由出口另行建立，中间的长途线路由流层传输。关闭后按包经隧道传输。',
   'UDP as datagrams on streams': 'UDP 以数据报经流传输',
-  'For games and calls: on a path that loses, more of them arrive, and sooner. Needs an exit newer than 310.34; leave it off with an older one.':
-      '适用于游戏和通话：在丢包的线路上，数据报的送达率更高、延迟更低。出口版本须高于 310.34，否则请保持关闭。',
+  'For an exit that cannot forward UDP itself. As fast as without, but games and calls rarely connect straight to the other side. Needs an exit newer than 312.25.':
+      '出口无法转发 UDP 时使用。速度与关闭时相当，但游戏和通话多半无法与对方直连。出口版本须高于 312.25。',
   'Let HTTP/3 through': '放行 HTTP/3',
   'Off, browsers use TCP, which is faster through the tunnel.':
       '关闭时浏览器改用 TCP，经隧道速度更快。',
@@ -1342,8 +1385,9 @@ const Map<String, String> zh = {
   'As a visit to a site': '伪装为访问网站',
   'None': '无',
   'Site': '网站',
-  'A real one with HTTP/3 that opens without the tunnel.':
-      '应为真实存在、支持 HTTP/3，并且不经隧道也能打开的网站。',
+  'Empty: chosen, and changed where the network cuts it off.':
+      '留空则自动选择，被拦截时自动更换。',
+  'The network cuts this one off: another is visited.': '该网站名被网络拦截，已改用其他网站。',
   'Paths and sessions': '路径与会话',
   'Each has its own source port, which routers may send another way. Traffic takes all that add speed.':
       '每条路径使用各自的源端口，路由可能不同。能提高速度的路径同时使用。',
@@ -1390,6 +1434,7 @@ const Map<String, String> zh = {
   'Pace at the path\'s rate': '按线路速率发送',
   'What the adapter carries as packets.': '仅适用于网卡按包传输的流量。',
   'This panel and other tools': '面板和其他工具',
+  'This application': '本应用',
   'Control address': '控制地址',
   'unix:yamabiko.sock, a file beside this configuration that only who may change it can use, or 127.0.0.1:PORT. Now: {address}.':
       'unix:yamabiko.sock（与配置文件位于同一文件夹，仅限有权修改配置的用户使用），或 127.0.0.1:端口。当前为 {address}。',
@@ -1614,4 +1659,6 @@ const Map<String, String> zh = {
       '{release} 已安装，重新打开面板后完成更新。',
   'Reopen': '重新打开',
   'Continue': '继续',
+  'yamabiko is not running. Its configuration is read-only.':
+      'yamabiko 未运行，配置只能查看。',
 };
