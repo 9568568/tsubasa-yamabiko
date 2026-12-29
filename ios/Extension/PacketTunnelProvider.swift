@@ -738,25 +738,36 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     carveOuts.append((ipU32, pref))
                 }
             }
-            var excluded: [NEIPv4Route] = [
-                NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
-                NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0"),
-                NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
-                NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
-                NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
-                NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0"),
+            let privateLANs: [(UInt32, Int)] = [
+                (0x7F00_0000, 8),  // 127.0.0.0/8
+                (0x0A00_0000, 8),  // 10.0.0.0/8
+                (0x6440_0000, 10), // 100.64.0.0/10
+                (0xA9FE_0000, 16), // 169.254.0.0/16
+                (0xAC10_0000, 12), // 172.16.0.0/12
+                (0xC0A8_0000, 16), // 192.168.0.0/16
+                (0xE000_0000, 4),  // 224.0.0.0/4
             ]
-            for (net, pref) in Self.subtractCIDRs(baseNet: 0x0A00_0000, basePrefix: 8, remove: carveOuts) {
-                excluded.append(NEIPv4Route(destinationAddress: Self.formatIPv4(net), subnetMask: prefixToSubnetMask(pref)))
+            var excluded: [NEIPv4Route] = []
+            for (lanNet, lanPrefix) in privateLANs {
+                var pieces: [(UInt32, Int)] = [(lanNet, lanPrefix)]
+                for (cNet, cPref) in carveOuts {
+                    var nextPieces: [(UInt32, Int)] = []
+                    for (pNet, pPref) in pieces {
+                        nextPieces.append(contentsOf: subtractCIDR(baseNet: pNet, basePrefix: pPref, excludeNet: cNet, excludePrefix: cPref))
+                    }
+                    pieces = nextPieces
+                }
+                for (subNet, subPrefix) in pieces {
+                    excluded.append(NEIPv4Route(destinationAddress: ipv4String(subNet), subnetMask: prefixToSubnetMask(subPrefix)))
+                }
             }
             for peerIP in peerEndpoints where isIPv4Literal(peerIP) {
                 excluded.append(NEIPv4Route(destinationAddress: peerIP, subnetMask: "255.255.255.255"))
             }
-            for cidr in SplitRules.shared.bypassCIDRs(maxPrefixLen: 19) {
-                excluded.append(NEIPv4Route(
-                    destinationAddress: cidr.networkString,
-                    subnetMask: prefixToSubnetMask(cidr.prefixLen)
-                ))
+            let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 19, maxRoutes: 1400)
+            excluded.reserveCapacity(excluded.count + bypass.count)
+            for cidr in bypass {
+                excluded.append(NEIPv4Route(destinationAddress: cidr.addressString, subnetMask: cidr.maskString))
             }
             ipv4.excludedRoutes = excluded
         }
