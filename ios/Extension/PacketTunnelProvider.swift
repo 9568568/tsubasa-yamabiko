@@ -10,6 +10,18 @@ import TsubasaCore
 /// (leaving ~40+ MiB Jetsam headroom under iOS's 50 MiB extension ceiling).
 public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private static let maxWriteBatch = 32
+    /// High-throughput iOS utun MTU (`4064 = 4096 - 32B` Darwin mbuf cluster sweet spot):
+    /// `LocalTCPBridge` terminates TCP locally into `TsubasaStream` (which packs wire UDP within `maxWire`),
+    /// giving 3.27x fewer `NEPacketTunnelFlow` XPC messages and TCP segments while `TsubasaEngine`
+    /// guards non-bridged UDP/ICMP and TCP/TLS fallback at 1280B via RFC 1191 ICMP PTB & SYN MSS clamp.
+    private static let iosHighSpeedUtunMTU = 4064
+
+    private static func effectiveIOSUtunMTU(for configMTU: Int) -> Int {
+        if configMTU == 1280 || configMTU <= 0 {
+            return iosHighSpeedUtunMTU
+        }
+        return max(1200, min(4096, configMTU))
+    }
     /// Pre-allocated protocol arrays for lengths `0...32` -> zero Swift Array allocations on hot packet I/O.
     private static let cachedIPv4ProtocolsByLen: [[NSNumber]] = (0...maxWriteBatch).map {
         Array(repeating: NSNumber(value: AF_INET), count: $0)
@@ -30,7 +42,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     private let engine = TsubasaEngine()
     private let refuser6 = Refuser6()
-    private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated)
+    private let tunnelQueue = DispatchQueue(label: "\(mainBundleID).packet-tunnel", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let logger = Logger(subsystem: extensionBundleID, category: "PacketTunnel")
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -699,6 +711,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
 
         var engineCfg = config
+        engineCfg.tunMTU = Self.effectiveIOSUtunMTU(for: config.tunMTU)
         let primaryIP: String
         if isIPv4Literal(endpoint.host) {
             appendV4(endpoint.host)
@@ -787,7 +800,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let prefixLen = parts.count == 2 ? (Int(parts[1]) ?? 24) : 24
         let tunMask = prefixToSubnetMask(prefixLen)
         let tunNet = networkAddress(ip: tunIP, mask: tunMask)
-        let mtu = (config.tunMTU >= 1200 && config.tunMTU <= 1500) ? config.tunMTU : 1280
+        let mtu = Self.effectiveIOSUtunMTU(for: config.tunMTU)
         let dnsServers = config.dns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : config.dns
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: resolved.remoteAddress)

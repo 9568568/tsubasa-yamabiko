@@ -449,8 +449,8 @@ final class UDPSocketSlot: @unchecked Sendable {
             guard let self else { return }
             autoreleasepool {
                 var batch: [Data] = []
-                batch.reserveCapacity(64)
-                for _ in 0..<128 {
+                batch.reserveCapacity(128)
+                for _ in 0..<256 {
                     let n = recvBox.bytes.withUnsafeMutableBytes { raw in
                         Darwin.recv(self.fd, raw.baseAddress, raw.count, 0)
                     }
@@ -465,11 +465,12 @@ final class UDPSocketSlot: @unchecked Sendable {
                         continue
                     }
                     if let inner = self.unwrapInbound(rawPkt) {
-                        self.stateLock.withLock { $0.lastCrossedWallSec = CFAbsoluteTimeGetCurrent() }
                         batch.append(inner)
                     }
                 }
                 if !batch.isEmpty {
+                    let wallNow = CFAbsoluteTimeGetCurrent()
+                    self.stateLock.withLock { $0.lastCrossedWallSec = wallNow }
                     onDatagramBatch(batch)
                 }
             }
@@ -641,6 +642,43 @@ final class UDPSocketSlot: @unchecked Sendable {
         case .normal:
             return sendNormal(sealed)
         }
+    }
+
+    /// Sends a batch of sealed packets on this slot with a single lock acquisition & timestamp update
+    /// instead of locking `stateLock` 3x per packet (eliminates up to 192 locks per 64-packet burst).
+    @discardableResult
+    func sendBatch(_ sealedBatch: [Data], markCrossed: Bool = true) -> Bool {
+        guard !sealedBatch.isEmpty else { return true }
+        let wallNow = markCrossed ? CFAbsoluteTimeGetCurrent() : 0
+        let fastNormal: Bool = stateLock.withLock { st in
+            guard !st.closed else { return false }
+            if markCrossed {
+                st.lastCrossedWallSec = wallNow
+            }
+            return st.pendingHandshake == nil
+        }
+        guard fastNormal else {
+            var allOK = true
+            for sealed in sealedBatch {
+                if !send(sealed, markCrossed: markCrossed) { allOK = false }
+            }
+            return allOK
+        }
+        let shaper = flowShaper
+        let sockFD = fd
+        let fam = addr.family
+        var allOK = true
+        for sealed in sealedBatch {
+            let wire = shaper?.wrap(sealed) ?? sealed
+            let sent = Self.sendWithDFRecovery(fd: sockFD, family: fam, data: wire)
+            if sent < 0 {
+                let e = errno
+                if e != ENOBUFS && e != EAGAIN && e != EWOULDBLOCK && e != EMSGSIZE {
+                    allOK = false
+                }
+            }
+        }
+        return allOK
     }
 
     func close() {
@@ -1889,6 +1927,29 @@ final class UDPMultiPath: @unchecked Sendable {
     @discardableResult
     func sendBatch(_ sealedBatch: [Data]) -> Bool {
         guard !sealedBatch.isEmpty else { return true }
+        // Fast path: StreamConn.flushOutq groups packets by path, so check if all share one path
+        // and resolve activeSlot once (1 lock instead of 64x).
+        @inline(__always)
+        func pathOf(_ sealed: Data) -> Int {
+            guard sealed.count >= TsubasaCrypto.shortHeader else { return 0 }
+            let base = sealed.startIndex
+            if (sealed[base] | sealed[base + 1] | sealed[base + 2] | sealed[base + 3]) != 0 {
+                return Int(sealed[base + 4] & 0x7F)
+            }
+            return 0
+        }
+        let firstPath = pathOf(sealedBatch[0])
+        var uniform = true
+        for i in 1..<sealedBatch.count {
+            if pathOf(sealedBatch[i]) != firstPath {
+                uniform = false
+                break
+            }
+        }
+        if uniform {
+            guard let slot = activeSlot(for: firstPath) else { return false }
+            return slot.sendBatch(sealedBatch)
+        }
         var allOK = true
         for sealed in sealedBatch {
             if !send(sealed) {

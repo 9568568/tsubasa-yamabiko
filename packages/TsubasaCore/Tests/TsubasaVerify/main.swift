@@ -13,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.5.3-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.5.4-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
 
 private var failures = 0
 
@@ -55,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.5.3-swift",
-        "TsubasaEngine.engineVersion == 3.5.3-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.5.4-swift",
+        "TsubasaEngine.engineVersion == 3.5.4-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1145,17 +1145,18 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
     )
 
     check(
-        StreamConfig.iosDefaultConnWindow == (16 << 20)
-            && StreamConfig.iosDefaultStreamWindow == (8 << 20)
+        StreamConfig.iosDefaultConnWindow == (32 << 20)
+            && StreamConfig.iosDefaultStreamWindow == (16 << 20)
             && StreamConfig.iosDefaultSendBuffer == (4 << 20)
+            && StreamConfig.iosMaxInFlightBytes == (14 << 20)
             && StreamConfig.iosDefaultMaxRecvSpan == 65536
             && StreamConfig.iosDefaultMaxRecvSets == 1024
-            && StreamConn.iosRecvCapLimit == (18 << 20)
-            && StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true) == (18 << 20)
-            && StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true) == (18 << 20)
+            && StreamConn.iosRecvCapLimit == (16 << 20)
+            && StreamConn.computeRecvCap(connWindow: StreamConfig.iosDefaultConnWindow, isIOS: true) == (16 << 20)
+            && StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: true) == (16 << 20)
             && StreamConn.computeRecvCap(connWindow: 4 << 20, isIOS: true) == (12 << 20)
             && StreamConn.computeRecvCap(connWindow: 32 << 20, isIOS: false) == (68 << 20),
-        "iOS Jetsam-safe high-throughput bounds & recvCap: connWindow=16MiB, streamWindow=8MiB, sendBuffer=4MiB, maxRecvSpan=65536, maxRecvSets=1024, recvCap<=18MiB (macOS=68MiB)"
+        "iOS Jetsam-safe high-throughput bounds & recvCap: connWindow=32MiB, streamWindow=16MiB, sendBuffer=4MiB, maxInFlight=14MiB, maxRecvSpan=65536, maxRecvSets=1024, recvCap<=16MiB (macOS=68MiB)"
     )
 
     // 2B. v3.3.2 P0 Regression Suite (fWays relative encoding + per-path batch + uncut->halve + multi-path setsBelow + prompt fWindows)
@@ -1526,7 +1527,7 @@ private func runSwiftStripeStreamsAndZeroHzChecks() throws {
                 }
             }
         }
-        check(winFirstOK, "iOS StreamConn advertises fWindows(8MiB, 16MiB) as first frame of pn=1 before fOpen")
+        check(winFirstOK, "iOS StreamConn advertises fWindows(16MiB, 32MiB) as first frame of pn=1 before fOpen")
     }
 }
 
@@ -1694,7 +1695,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.5.3-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.5.4-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()

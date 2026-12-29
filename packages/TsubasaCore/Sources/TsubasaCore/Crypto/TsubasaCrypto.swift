@@ -502,6 +502,36 @@ public final class TsubasaSession: @unchecked Sendable {
         sealInternal(path: 0, initial: true, plaintext: plaintext).wire
     }
 
+    /// Seals a batch of frames on `path` with a single `state` lock acquisition to reserve contiguous counters.
+    public func sealBatchWithCounters(path: UInt8 = 0, plaintexts: [Data]) -> [(wire: Data, counter: UInt64)] {
+        guard !plaintexts.isEmpty else { return [] }
+        precondition(Int(path) < TsubasaCrypto.maxPaths, "crypto: path out of range")
+        let count = plaintexts.count
+        let (ph, sendKey, baseNum): (Int, SymmetricKey, UInt64) = state.withLock { st in
+            let p = st.upgraded ? 1 : 0
+            guard let k = st.phase[p] else {
+                preconditionFailure("crypto: the session has no keys of phase \(p)")
+            }
+            let n = st.sendNum[p][Int(path)]
+            st.sendNum[p][Int(path)] = n + UInt64(count)
+            return (p, k.send, n)
+        }
+        precondition(baseNum + UInt64(count) - 1 <= TsubasaCrypto.numberMask, "crypto: packet numbers exhausted")
+        let phaseMask: UInt64 = (ph != 0) ? TsubasaCrypto.phaseBit : 0
+        let pathBits: UInt64 = UInt64(path) << TsubasaCrypto.pathShift
+        let prefixBits = phaseMask | pathBits
+        let headLen = headerSize
+
+        var results: [(wire: Data, counter: UInt64)] = []
+        results.reserveCapacity(count)
+        for i in 0..<count {
+            let ctr = prefixBits | (baseNum + UInt64(i))
+            let wire = sealPrepared(ctr: ctr, headLen: headLen, sendKey: sendKey, plaintext: plaintexts[i])
+            results.append((wire: wire, counter: ctr))
+        }
+        return results
+    }
+
     private func sealInternal(path: UInt8, initial: Bool, plaintext: Data) -> (wire: Data, counter: UInt64) {
         precondition(Int(path) < TsubasaCrypto.maxPaths, "crypto: path out of range")
         let (ph, sendKey, num): (Int, SymmetricKey, UInt64) = state.withLock { st in
@@ -517,8 +547,12 @@ public final class TsubasaSession: @unchecked Sendable {
         let phaseMask: UInt64 = (ph != 0) ? TsubasaCrypto.phaseBit : 0
         let pathBits: UInt64 = UInt64(path) << TsubasaCrypto.pathShift
         let ctr: UInt64 = phaseMask | pathBits | num
+        let wire = sealPrepared(ctr: ctr, headLen: headerSize, sendKey: sendKey, plaintext: plaintext)
+        return (wire, ctr)
+    }
 
-        let headLen = headerSize
+    @inline(__always)
+    private func sealPrepared(ctr: UInt64, headLen: Int, sendKey: SymmetricKey, plaintext: Data) -> Data {
         let ptCount = plaintext.count
         var out = Data(count: headLen + ptCount + TsubasaCrypto.tagSize)
         out.withUnsafeMutableBytes { outRaw in
@@ -554,7 +588,9 @@ public final class TsubasaSession: @unchecked Sendable {
                 nonceBuf[10] = UInt8(truncatingIfNeeded: ctr >> 8)
                 nonceBuf[11] = UInt8(truncatingIfNeeded: ctr)
                 let nonce = try! AES.GCM.Nonce(data: UnsafeRawBufferPointer(nonceBuf))
-                let sealed = try! AES.GCM.seal(plaintext, using: sendKey, nonce: nonce, authenticating: aadBuf)
+                let sealed = plaintext.withUnsafeBytes { ptRaw in
+                    try! AES.GCM.seal(ptRaw, using: sendKey, nonce: nonce, authenticating: aadBuf)
+                }
                 sealed.ciphertext.withUnsafeBytes { ctRaw in
                     if let src = ctRaw.baseAddress, ctRaw.count > 0 {
                         memcpy(outPtr.advanced(by: headLen), src, ctRaw.count)
@@ -567,7 +603,7 @@ public final class TsubasaSession: @unchecked Sendable {
                 }
             }
         }
-        return (out, ctr)
+        return out
     }
 
     public func openPacket(_ wire: Data) throws -> (plaintext: Data, header: TsubasaPacketHeader) {
@@ -630,18 +666,18 @@ public final class TsubasaSession: @unchecked Sendable {
             nonceBuf[11] = UInt8(truncatingIfNeeded: ctr)
             return try AES.GCM.Nonce(data: UnsafeRawBufferPointer(nonceBuf))
         }
-        let aad = wire[base..<(base + headLen)]
-        let ctStart = base + headLen
-        let tagStart = base + count - TsubasaCrypto.tagSize
-        let ct = wire[ctStart..<tagStart]
-        let tag = wire[tagStart..<(base + count)]
-
-        let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ct, tag: tag)
-        let pt: Data
-        do {
-            pt = try AES.GCM.open(box, using: recvKey, authenticating: aad)
-        } catch {
-            throw TsubasaCryptoError.authFailed
+        let pt: Data = try wire.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress else { throw TsubasaCryptoError.shortPacket }
+            let ctLen = count - headLen - TsubasaCrypto.tagSize
+            let aadBuf = UnsafeRawBufferPointer(start: ptr, count: headLen)
+            let ctBuf = UnsafeRawBufferPointer(start: ptr.advanced(by: headLen), count: ctLen)
+            let tagBuf = UnsafeRawBufferPointer(start: ptr.advanced(by: headLen + ctLen), count: TsubasaCrypto.tagSize)
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ctBuf, tag: tagBuf)
+            do {
+                return try AES.GCM.open(box, using: recvKey, authenticating: aadBuf)
+            } catch {
+                throw TsubasaCryptoError.authFailed
+            }
         }
 
         let verdict: ReplayWindow.Verdict = state.withLock { st in

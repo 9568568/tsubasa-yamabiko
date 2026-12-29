@@ -110,38 +110,68 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
 
     /// Inspects outbound IPv4 packets read from TUN.
     /// Intercepts UDP packets destined to `virtualDNSIP:53` and returns remaining packets to send into `TsubasaEngine`.
+    /// Zero-copy / zero-lock fast path when the burst contains no IPv4 UDP packets (99.9% of bulk TCP traffic).
     public func interceptOutbound(_ packets: [Data]) -> [Data] {
-        if stateLock.withLock({ $0.stopped }) { return packets }
-        var passthrough: [Data] = []
-        passthrough.reserveCapacity(packets.count)
-
+        var hasUDP = false
         for pkt in packets {
-            if isVirtualDNSQuery(pkt) {
-                handleOutboundDNS(pkt)
-            } else {
-                passthrough.append(pkt)
+            if pkt.count >= 40 && pkt[pkt.startIndex + 9] == 17 {
+                hasUDP = true
+                break
             }
         }
-        return passthrough
+        guard hasUDP else { return packets }
+        if stateLock.withLock({ $0.stopped }) { return packets }
+
+        var passthrough: [Data]? = nil
+        for i in 0..<packets.count {
+            let pkt = packets[i]
+            if isVirtualDNSQuery(pkt) {
+                if passthrough == nil {
+                    var arr: [Data] = []
+                    arr.reserveCapacity(packets.count - 1)
+                    if i > 0 { arr.append(contentsOf: packets[0..<i]) }
+                    passthrough = arr
+                }
+                handleOutboundDNS(pkt)
+            } else {
+                passthrough?.append(pkt)
+            }
+        }
+        return passthrough ?? packets
     }
 
     /// Inspects inbound IPv4 packets delivered by `TsubasaEngine` before writing to TUN.
     /// Rewrites matching in-band remote DNS replies (`remoteDNSIP:53` -> `virtualDNSIP:53`) and drops duplicates already answered by domestic Smart-DNS.
+    /// Zero-copy / zero-lock fast path when the burst contains no IPv4 UDP packets (all `LocalTCPBridge` TCP bursts).
     public func interceptInbound(_ packets: [Data]) -> [Data] {
-        if stateLock.withLock({ $0.stopped }) { return packets }
-        var out: [Data] = []
-        out.reserveCapacity(packets.count)
-
+        var hasUDP = false
         for pkt in packets {
-            if let handled = handleInboundMaybeDNS(pkt) {
-                if let rewritten = handled {
-                    out.append(rewritten)
-                }
-            } else {
-                out.append(pkt)
+            if pkt.count >= 40 && pkt[pkt.startIndex + 9] == 17 {
+                hasUDP = true
+                break
             }
         }
-        return out
+        guard hasUDP else { return packets }
+        if stateLock.withLock({ $0.stopped }) { return packets }
+
+        var out: [Data]? = nil
+        for i in 0..<packets.count {
+            let pkt = packets[i]
+            if let handled = handleInboundMaybeDNS(pkt) {
+                if out == nil {
+                    var arr: [Data] = []
+                    arr.reserveCapacity(packets.count)
+                    if i > 0 { arr.append(contentsOf: packets[0..<i]) }
+                    out = arr
+                }
+                if let rewritten = handled {
+                    out?.append(rewritten)
+                }
+            } else {
+                out?.append(pkt)
+            }
+        }
+        return out ?? packets
     }
 
     // MARK: - Outbound DNS Handling

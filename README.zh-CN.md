@@ -171,10 +171,10 @@ sudo yamabiko-node --apply --faketcp-port 443 --sni www.fastly.com --json
 
 | 平台 | 发布产物 | 系统与技术栈 | 安装与使用要点 |
 |---|---|---|---|
-| **macOS** | `Yamabiko-macOS-v3.5.3-arm64.dmg` | macOS `14.0+`（`arm64` / `x86_64`）· SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | 拖入 `/Applications`。若 Ad-Hoc 签名触发 Gatekeeper 警告，首次执行 `xattr -cr /Applications/Yamabiko.app`。支持代理、TUN、Root Fake-TCP（`SOCK_RAW` + BPF + 引用计数 `pf` 锚点）与 `/etc/resolver/internal` Mesh。 |
-| **Windows** | `Yamabiko-Windows-v3.5.3-x64-Setup.exe`<br />`Yamabiko-Windows-v3.5.3-x64-Portable.zip` | Windows `10 / 11 / Server`（`x64`）· Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | 内置官方 WHQL 签名 `wintun.dll` 0.14.1（SHA-256 校验）与 NRPT `.internal` Mesh DNS。**WinDivert 不内置说明**：可选 Fake-TCP 仅动态加载用户自备的官方 WHQL 签名 **WinDivert 2.2+**（将 `WinDivert.dll` + `WinDivert64.sys` 放在 `yamabiko-daemon.exe` 同目录；因 LGPLv3/GPLv2 许可绝不内置）。*反作弊提示：游玩 Vanguard、BattlEye、EAC、ACE 等内核反作弊游戏时请关闭 Fake-TCP。* |
-| **Android** | `Yamabiko-Android-v3.5.3.apk` | Android `8.0+`（`API 26–35`）· 纯 Kotlin/JVM + Jetpack Compose M3 + `VpnService` | 正式签名 Release APK，零 NDK/CGO，支持快捷开关磁贴、分应用绕过、`tsubasa://` 深度链接导入确认弹窗与 `addSearchDomain("internal")` Mesh。非 Root 沙盒自动使用 Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` 回落。 |
-| **iOS** | `Yamabiko-iOS-v3.5.3-unsigned.ipa` | iOS `17.0+`（`arm64`）· SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL（`<15 MiB`） | **TrollStore（巨魔）**：直接安装即可，打包已写入 `packet-tunnel-provider` 与 `TROLLTROLL` IPC 权限（实时速率、日志与控制通信开箱即用）。**付费证书自签（Feather / ESign / Sideloadly / Xcode）**：同时签名 `Yamabiko.app`（`<your.id>`）与 `PlugIns/PacketTunnel.appex`（`<your.id>.tunnel`）并启用 `Network Extensions (packet-tunnel-provider)`（运行期自动推导扩展 ID，无需硬编码 App Group）。*免费 7 天个人 Apple ID 无法签发网络扩展权限。* |
+| **macOS** | `Yamabiko-macOS-v3.5.4-arm64.dmg` | macOS `14.0+`（`arm64` / `x86_64`）· SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | 拖入 `/Applications`。若 Ad-Hoc 签名触发 Gatekeeper 警告，首次执行 `xattr -cr /Applications/Yamabiko.app`。支持代理、TUN、Root Fake-TCP（`SOCK_RAW` + BPF + 引用计数 `pf` 锚点）与 `/etc/resolver/internal` Mesh。 |
+| **Windows** | `Yamabiko-Windows-v3.5.4-x64-Setup.exe`<br />`Yamabiko-Windows-v3.5.4-x64-Portable.zip` | Windows `10 / 11 / Server`（`x64`）· Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | 内置官方 WHQL 签名 `wintun.dll` 0.14.1（SHA-256 校验）与 NRPT `.internal` Mesh DNS。**WinDivert 不内置说明**：可选 Fake-TCP 仅动态加载用户自备的官方 WHQL 签名 **WinDivert 2.2+**（将 `WinDivert.dll` + `WinDivert64.sys` 放在 `yamabiko-daemon.exe` 同目录；因 LGPLv3/GPLv2 许可绝不内置）。*反作弊提示：游玩 Vanguard、BattlEye、EAC、ACE 等内核反作弊游戏时请关闭 Fake-TCP。* |
+| **Android** | `Yamabiko-Android-v3.5.4.apk` | Android `8.0+`（`API 26–35`）· 纯 Kotlin/JVM + Jetpack Compose M3 + `VpnService` | 正式签名 Release APK，零 NDK/CGO，支持快捷开关磁贴、分应用绕过、`tsubasa://` 深度链接导入确认弹窗与 `addSearchDomain("internal")` Mesh。非 Root 沙盒自动使用 Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` 回落。 |
+| **iOS** | `Yamabiko-iOS-v3.5.4-unsigned.ipa` | iOS `17.0+`（`arm64`）· SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL（`<15 MiB`） | **TrollStore（巨魔）**：直接安装即可，打包已写入 `packet-tunnel-provider` 与 `TROLLTROLL` IPC 权限（实时速率、日志与控制通信开箱即用）。**付费证书自签（Feather / ESign / Sideloadly / Xcode）**：同时签名 `Yamabiko.app`（`<your.id>`）与 `PlugIns/PacketTunnel.appex`（`<your.id>.tunnel`）并启用 `Network Extensions (packet-tunnel-provider)`（运行期自动推导扩展 ID，无需硬编码 App Group）。*免费 7 天个人 Apple ID 无法签发网络扩展权限。* |
 
 *\*当前四端界面均为简体中文（`zh_CN`）；欢迎贡献英文及其他语言本地化 PR（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。*
 
@@ -276,7 +276,7 @@ cd yamabiko-slugger
 - **macOS（`macOS 14+`、`Swift 5.10+`、`Go 1.27.5+`）**：
   ```bash
   (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
-  ./macos/build.sh            # 生成 macos/dist/Yamabiko-macOS-v3.5.3-<arch>.dmg
+  ./macos/build.sh            # 生成 macos/dist/Yamabiko-macOS-v3.5.4-<arch>.dmg
   ```
 - **iOS（`Xcode 16+`、`xcodegen`）**：
   ```bash

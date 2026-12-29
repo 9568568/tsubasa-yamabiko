@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.5.3-swift"
+    public static let engineVersion = "3.5.4-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -294,7 +294,10 @@ public final class TsubasaEngine: @unchecked Sendable {
 
     private let stateLock = OSAllocatedUnfairLock(initialState: CoreState())
     private let reorderLock = OSAllocatedUnfairLock<ReorderBuffer?>(initialState: nil)
-    private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.theslugger.yamabiko.io", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let txQueue = DispatchQueue(label: "com.theslugger.yamabiko.tx", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let txInFlightLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+    private static let maxInFlightTxBatches = 1
     private let controlQueue = DispatchQueue(label: "com.theslugger.yamabiko.ctrl", qos: .utility)
     private let reconnectQueue = DispatchQueue(label: "com.theslugger.yamabiko.reconnect", qos: .utility)
     private let logger = RingLogger(capacity: RingLogger.defaultCapacity)
@@ -946,6 +949,40 @@ public final class TsubasaEngine: @unchecked Sendable {
             sealed = link.encodeStreamBatch(token: token, packets: pkts, fillers: fillers)
         }
         guard !sealed.isEmpty else { return false }
+        // Bounded async TX pipeline: run outer shaper (`MimicDataShaper.wrap`) + `Darwin.send` on a
+        // dedicated serial `txQueue` so `StreamConn` (`connQueue`) can build the next batch & process
+        // inbound ACKs in parallel on a 2nd ARM64 core, with strict <=4-batch RAM backpressure.
+        let offload = txInFlightLock.withLock { n -> Bool in
+            if n < Self.maxInFlightTxBatches {
+                n += 1
+                return true
+            }
+            return false
+        }
+        if offload {
+            let batchCopy = sealed
+            switch transport {
+            case .udp(let wire):
+                txQueue.async { [weak self] in
+                    autoreleasepool {
+                        _ = wire.sendBatch(batchCopy)
+                    }
+                    self?.txInFlightLock.withLock { $0 = max(0, $0 - 1) }
+                }
+                return true
+            case .faketcp(let wire):
+                txQueue.async { [weak self] in
+                    autoreleasepool {
+                        _ = wire.sendBatch(batchCopy)
+                    }
+                    self?.txInFlightLock.withLock { $0 = max(0, $0 - 1) }
+                }
+                return true
+            default:
+                txInFlightLock.withLock { $0 = max(0, $0 - 1) }
+                return false
+            }
+        }
         switch transport {
         case .udp(let wire): return wire.sendBatch(sealed)
         case .faketcp(let wire): return wire.sendBatch(sealed)
@@ -992,11 +1029,18 @@ public final class TsubasaEngine: @unchecked Sendable {
         guard isRunning, let link else { return }
 
         var totalBytes: UInt64 = 0
+        var ptbReplies: [Data] = []
+        let rawMaxIP = 1280
         if case .stream(let s) = transport {
             var batch: [Data] = []
             batch.reserveCapacity(forward.count)
-            for pkt in forward {
-                guard !pkt.isEmpty, pkt.count <= 4096, (pkt[pkt.startIndex] >> 4) == 4 else { continue }
+            for rawPkt in forward {
+                guard !rawPkt.isEmpty, rawPkt.count <= 4096, (rawPkt[rawPkt.startIndex] >> 4) == 4 else { continue }
+                let pkt = Self.clampPassthroughTCPSynMSS(rawPkt, maxMSS: rawMaxIP - 40)
+                if pkt.count > rawMaxIP, let ptb = Self.buildICMPv4FragNeeded(for: pkt, nextHopMTU: rawMaxIP) {
+                    ptbReplies.append(ptb)
+                    continue
+                }
                 totalBytes &+= UInt64(pkt.count)
                 guard let wires = try? link.encode(pkt) else { continue }
                 batch.append(contentsOf: wires)
@@ -1005,8 +1049,13 @@ public final class TsubasaEngine: @unchecked Sendable {
                 s.sendBatch(batch)
             }
         } else {
-            for pkt in forward {
-                guard !pkt.isEmpty, pkt.count <= 4096, (pkt[pkt.startIndex] >> 4) == 4 else { continue }
+            for rawPkt in forward {
+                guard !rawPkt.isEmpty, rawPkt.count <= 4096, (rawPkt[rawPkt.startIndex] >> 4) == 4 else { continue }
+                let pkt = Self.clampPassthroughTCPSynMSS(rawPkt, maxMSS: rawMaxIP - 40)
+                if pkt.count > rawMaxIP, let ptb = Self.buildICMPv4FragNeeded(for: pkt, nextHopMTU: rawMaxIP) {
+                    ptbReplies.append(ptb)
+                    continue
+                }
                 totalBytes &+= UInt64(pkt.count)
                 guard let wires = try? link.encode(pkt) else { continue }
                 for w in wires {
@@ -1014,10 +1063,127 @@ public final class TsubasaEngine: @unchecked Sendable {
                 }
             }
         }
+        if !ptbReplies.isEmpty {
+            deliverFromBridge(ptbReplies)
+        }
         if totalBytes > 0 {
             let upDelta = totalBytes
             stateLock.withLock { $0.bytesUp &+= upDelta }
         }
+    }
+
+    /// Clamps MSS option on non-bridged passthrough TCP SYN packets (e.g. during TCP/TLS fallback when
+    /// local utun MTU is 4064) so the remote peer stays <= 1280B and never exceeds server tun0 MTU.
+    private static func clampPassthroughTCPSynMSS(_ pkt: Data, maxMSS: Int) -> Data {
+        guard pkt.count >= 44 else { return pkt }
+        let base = pkt.startIndex
+        guard (pkt[base] >> 4) == 4, pkt[base + 9] == 6 else { return pkt }
+        let ihl = Int(pkt[base] & 0x0F) * 4
+        guard ihl >= 20, pkt.count >= ihl + 24 else { return pkt }
+        let flags = pkt[base + ihl + 13]
+        guard (flags & 0x02) != 0 else { return pkt } // SYN only
+        let tcpHdrLen = Int((pkt[base + ihl + 12] >> 4) & 0x0F) * 4
+        guard tcpHdrLen > 20, ihl + tcpHdrLen <= pkt.count else { return pkt }
+
+        var oi = ihl + 20
+        let optEnd = ihl + tcpHdrLen
+        var mssOff = -1
+        var curMSS = 0
+        while oi < optEnd {
+            let kind = pkt[base + oi]
+            if kind == 0 { break }
+            if kind == 1 { oi += 1; continue }
+            guard oi + 1 < optEnd else { break }
+            let len = Int(pkt[base + oi + 1])
+            guard len >= 2, oi + len <= optEnd else { break }
+            if kind == 2 && len == 4 {
+                curMSS = (Int(pkt[base + oi + 2]) << 8) | Int(pkt[base + oi + 3])
+                mssOff = oi + 2
+                break
+            }
+            oi += len
+        }
+        guard mssOff >= 0, curMSS > maxMSS else { return pkt }
+        var copy = Data(pkt)
+        let oldVal = UInt16(curMSS)
+        let newVal = UInt16(maxMSS)
+        copy[mssOff] = UInt8(newVal >> 8)
+        copy[mssOff + 1] = UInt8(newVal & 0xFF)
+        // RFC 1624 incremental TCP checksum update.
+        let csOff = ihl + 16
+        let oldCS = (UInt16(copy[csOff]) << 8) | UInt16(copy[csOff + 1])
+        var sum = UInt32(~oldCS) &+ UInt32(~oldVal) &+ UInt32(newVal)
+        sum = (sum & 0xFFFF) &+ (sum >> 16)
+        sum = (sum & 0xFFFF) &+ (sum >> 16)
+        let newCS = ~UInt16(sum & 0xFFFF)
+        copy[csOff] = UInt8(newCS >> 8)
+        copy[csOff + 1] = UInt8(newCS & 0xFF)
+        return copy
+    }
+
+    /// Synthesizes an RFC 1191 ICMPv4 Type 3 Code 4 ("Fragmentation Needed", Next-Hop MTU = `nextHopMTU`)
+    /// reply when an oversized (>1280B) DF=1 non-TCP IPv4 packet hits a 4064-MTU local utun interface.
+    private static func buildICMPv4FragNeeded(for pkt: Data, nextHopMTU: Int) -> Data? {
+        guard pkt.count >= 28 else { return nil }
+        let base = pkt.startIndex
+        guard (pkt[base] >> 4) == 4 else { return nil }
+        let proto = pkt[base + 9]
+        guard proto != 1 else { return nil } // Never send ICMP errors in response to ICMP
+        let df = (pkt[base + 6] & 0x40) != 0
+        guard df else { return nil }
+        let ihl = Int(pkt[base] & 0x0F) * 4
+        guard ihl >= 20, pkt.count >= ihl + 8 else { return nil }
+        let quoteLen = min(pkt.count, ihl + 8)
+        let icmpLen = 8 + quoteLen
+        let totalLen = 20 + icmpLen
+        var out = Data(count: totalLen)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            dst[0] = 0x45
+            dst[2] = UInt8((totalLen >> 8) & 0xFF)
+            dst[3] = UInt8(totalLen & 0xFF)
+            dst[6] = 0x40
+            dst[8] = 64
+            dst[9] = 1 // ICMPv4
+            // Src = original dst (router-like local reply), Dst = original src
+            for i in 0..<4 {
+                dst[12 + i] = pkt[base + 16 + i]
+                dst[16 + i] = pkt[base + 12 + i]
+            }
+            var ipSum: UInt32 = 0
+            for i in stride(from: 0, to: 20, by: 2) {
+                ipSum &+= (UInt32(dst[i]) << 8) | UInt32(dst[i + 1])
+            }
+            while (ipSum >> 16) != 0 { ipSum = (ipSum & 0xFFFF) &+ (ipSum >> 16) }
+            let ipCS = UInt16(~ipSum & 0xFFFF)
+            dst[10] = UInt8(ipCS >> 8)
+            dst[11] = UInt8(ipCS & 0xFF)
+
+            // ICMP Type 3 (Dest Unreachable), Code 4 (Fragmentation Needed & DF Set), Next-Hop MTU
+            dst[20] = 3
+            dst[21] = 4
+            dst[26] = UInt8((nextHopMTU >> 8) & 0xFF)
+            dst[27] = UInt8(nextHopMTU & 0xFF)
+            pkt.withUnsafeBytes { pRaw in
+                if let src = pRaw.baseAddress {
+                    memcpy(dst.advanced(by: 28), src, quoteLen)
+                }
+            }
+            var icmpSum: UInt32 = 0
+            var idx = 20
+            while idx + 1 < totalLen {
+                icmpSum &+= (UInt32(dst[idx]) << 8) | UInt32(dst[idx + 1])
+                idx += 2
+            }
+            if idx < totalLen {
+                icmpSum &+= UInt32(dst[idx]) << 8
+            }
+            while (icmpSum >> 16) != 0 { icmpSum = (icmpSum & 0xFFFF) &+ (icmpSum >> 16) }
+            let icmpCS = UInt16(~icmpSum & 0xFFFF)
+            dst[22] = UInt8(icmpCS >> 8)
+            dst[23] = UInt8(icmpCS & 0xFF)
+        }
+        return out
     }
 
     /// Binds POSIX UDP sockets to the active physical interface (e.g. `pdp_ip0` / `en0` on iOS)

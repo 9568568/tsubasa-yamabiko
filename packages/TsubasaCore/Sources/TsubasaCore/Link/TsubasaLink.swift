@@ -387,6 +387,7 @@ public final class TsubasaLink: @unchecked Sendable {
 
     struct MeshCallbacksBox {
         var callbacks = MeshCallbacks()
+        var hasAny: Bool = false
     }
 
     public let session: TsubasaSession
@@ -465,7 +466,11 @@ public final class TsubasaLink: @unchecked Sendable {
     }
 
     public func setMeshCallbacks(_ callbacks: MeshCallbacks) {
-        meshCallbacksLock.withLock { $0.callbacks = callbacks }
+        let any = callbacks.onMap != nil || callbacks.onVia != nil || callbacks.onHave != nil || callbacks.onFrom != nil
+        meshCallbacksLock.withLock {
+            $0.callbacks = callbacks
+            $0.hasAny = any
+        }
     }
 
     public func setPathByWay(_ path: UInt8, isRelay: Bool) {
@@ -901,6 +906,59 @@ public final class TsubasaLink: @unchecked Sendable {
         let shortHdr = streamHdrLen(for: token)
         let now: ContinuousClock.Instant = .now
         saidTokens.add(token)
+
+        let bit = UInt32(1) << UInt32(path)
+        let canFastBatch = !baseParams.win.isActive && !isAlongFEC
+            && (ctl.owedMask & bit) == 0 && ctl.dueMask == 0
+
+        if canFastBatch {
+            let useShort = shortHdr < FrameCodec.streamHdr
+            let maxBody = baseParams.maxWire - baseParams.overhead - (useShort ? shortHdr : FrameCodec.streamHdr)
+            var plains: [Data] = []
+            var kinds: [CCSendKind] = []
+            plains.reserveCapacity(packets.count)
+            kinds.reserveCapacity(packets.count)
+            var noted = false
+            for (i, pkt) in packets.enumerated() {
+                guard pkt.count <= maxBody else { continue }
+                let plain: Data
+                if useShort {
+                    plain = FrameCodec.buildStreamShort(token: token, data: pkt)
+                } else if let full = try? FrameCodec.buildStream(token: token, data: pkt, padTo: FrameCodec.streamHdr + pkt.count) {
+                    plain = full
+                } else {
+                    continue
+                }
+                let isFiller = (fillers != nil && i < fillers!.count) ? fillers![i] : false
+                if !isFiller && !noted {
+                    pathSet.noteDataActivity(now: now)
+                    noted = true
+                }
+                plains.append(plain)
+                kinds.append(isFiller ? .filler : .offered)
+            }
+            guard !plains.isEmpty else { return [] }
+            let sealedPairs = session.sealBatchWithCounters(path: path, plaintexts: plains)
+            var out: [Data] = []
+            out.reserveCapacity(sealedPairs.count)
+            if isTimed {
+                var ccEntries: [(ctr: UInt64, bytes: Int, kind: CCSendKind)] = []
+                ccEntries.reserveCapacity(sealedPairs.count)
+                for i in 0..<sealedPairs.count {
+                    let pair = sealedPairs[i]
+                    out.append(pair.wire)
+                    ccEntries.append((ctr: pair.counter, bytes: pair.wire.count, kind: kinds[i]))
+                }
+                estimators[Int(path)].onSendBatch(ccEntries, now: now)
+                pathSet.noteSend(path: path, now: now)
+            } else {
+                for pair in sealedPairs {
+                    out.append(pair.wire)
+                }
+            }
+            return out
+        }
+
         var noted = false
         var out: [Data] = []
         out.reserveCapacity(packets.count)
@@ -1837,25 +1895,27 @@ public final class TsubasaLink: @unchecked Sendable {
         var evs = route(frame)
         if !fields.isEmpty || want {
             let wake = frame.type != .stream
-            let (more, fresh, repeatDecl) = told(fields: fields, path: pk.path, now: .now, wake: wake)
+            let (more, fresh, repeatDecl) = told(fields: fields, path: pk.path, now: now, wake: wake)
             evs.append(contentsOf: more)
             if want || fresh || (repeatDecl && frame.type == .none) {
                 evs.append(.answer(path: pk.path))
             }
         }
-        let meshCB = meshCallbacksLock.withLock { $0.callbacks }
-        for ev in evs {
-            switch ev {
-            case .map(let msgs):
-                meshCB.onMap?(msgs)
-            case .via(let node, let how, let dgram):
-                meshCB.onVia?(node, how, dgram)
-            case .have(let digest, let half):
-                meshCB.onHave?(digest, half)
-            case .from(let ip, let port):
-                meshCB.onFrom?(ip, port)
-            default:
-                break
+        let meshCB: MeshCallbacks? = meshCallbacksLock.withLock { $0.hasAny ? $0.callbacks : nil }
+        if let meshCB {
+            for ev in evs {
+                switch ev {
+                case .map(let msgs):
+                    meshCB.onMap?(msgs)
+                case .via(let node, let how, let dgram):
+                    meshCB.onVia?(node, how, dgram)
+                case .have(let digest, let half):
+                    meshCB.onHave?(digest, half)
+                case .from(let ip, let port):
+                    meshCB.onFrom?(ip, port)
+                default:
+                    break
+                }
             }
         }
         return (pk.path, evs)

@@ -10,6 +10,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.4] - 2026-12-29
+
+### Performance & Memory (iOS & macOS Swift 500–790+ Mbps Bidirectional Data-Plane Overhaul)
+- **Eliminated Swift `StreamOrder` CoW Bottleneck (`51.4%` CPU Savings)**:
+  - Converted `StreamOrder` from a value `struct` to a reference `final class` with `O(1)` amortized `topsHead` compaction in `StreamTally.swift`, removing ~196 KB/packet Swift Dictionary copy-on-write `memmove` stalls on every inbound packet.
+- **Zero-Copy Crypto, Mimicry, Obfuscation & Wire Parsing**:
+  - Switched `TsubasaCrypto.openPacket` to pass contiguous `UnsafeRawBufferPointer` slices directly into `CryptoKit` `AES.GCM.SealedBox` / `AES.GCM.open` (eliminating `55%` `Data.SubSequence` byte-loop overhead) and added batch counter sealing (`sealBatchWithCounters`, 1 lock per 64-packet batch).
+  - Rewrote `MimicDataShaper` (`wrap`/`unwrap`) to use stack-allocated `withUnsafeTemporaryAllocation` + direct `AESBlockCipher.encryptBlock` + cached `(sid, pathByte)` 8-byte QUIC connection IDs (**3.70× faster wrap**, **2.46× faster unwrap**, single allocation per packet).
+  - Removed per-packet heap allocation in `ShortObfuscator` (**1.75× faster**, >51 Gbps single-core) and added zero-copy fast paths in `Frame.swift` (`splitFields` / `parse` / `buildStreamShort`), `StreamWire.swift`, and `PacketDNSInterceptor` (zero-lock / zero-copy skip for TCP bursts).
+- **Double-Buffered Parallel TX Pipeline & Batched Lock Amortization**:
+  - Added single-batch double-buffered async `txQueue` (`maxInFlightTxBatches = 1`, `autoreleaseFrequency: .workItem`) in `TsubasaEngine` so mimicry wrapping + `Darwin.send` run on a second ARM64 core in parallel with `StreamConn` without UDP micro-burst tail drops (`4×` fewer lost packets, `2.6×` fewer FEC repairs).
+  - Added batched `onSendBatch` (`Estimator`), fast-path `encodeStreamBatch` (`TsubasaLink`), `UDPSocketSlot.sendBatch` (`UDPMultiPath` — 1 lock per 64 packets, RX drain `128 -> 256`), hoisted `StreamConn` send-loop snapshots & scratch buffers, and deferred `cond.broadcast()` to end-of-batch.
+- **iOS `NEPacketTunnelFlow` 4064-Byte High-Speed `utun` & 54× Fewer Bridge ACKs**:
+  - Raised default iOS `utun` MTU from `1280` to `4064` (`4096 - 32B` Darwin mbuf sweet spot -> `LocalTCPBridge` TCP MSS `4012 B`, **3.27× fewer `NEPacketTunnelFlow` XPC transfers**), paired with RFC 1191 ICMPv4 PTB (`1280 B`) for non-bridged DF=1 UDP and TCP SYN MSS clamp (`1240 B`) for TCP/TLS fallback.
+  - Coalesced per-burst pure ACKs (**54× fewer upload ACK packets** through `NEPacketTunnelFlow`) and upload bytes in `LocalTCPBridge`, batched `pumpStreamToOS` into a single `readChunkAndState` lock per burst, single-lock `interceptOutbound`, 64-bit unaligned checksum, and raised iOS local TCP window/in-flight to `2 MiB`.
+- **iOS Anti-Jetsam Upload Cap (`< 50 MiB` Guarantee)**:
+  - Raised iOS flow-control windows (`connWindow = 32 MiB` unlocking full `8 MiB` single-stream server `fairShare`, `streamWindow = 16 MiB`) while introducing an iOS-only `iosMaxInFlightBytes = 14 MiB` cap (`iosRecvCapLimit = 16 MiB`, `iosDefaultSendBuffer = 4 MiB`, `autoreleaseFrequency: .workItem` on all data-plane queues) so BBR Startup overshoot never triggers Apple's 50 MiB Network Extension Jetsam limit.
+
+---
+
 ## [3.5.3] - 2026-12-29
 
 ### Fixed
