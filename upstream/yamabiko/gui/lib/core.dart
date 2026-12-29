@@ -95,6 +95,10 @@ class CoreLauncher {
     return CoreLauncher(l.core, l.config, first: !there(l.config));
   }
 
+  /// Whether the configuration is changed from here while no yamabiko runs that
+  /// would write it.
+  bool get writes => false;
+
   /// Whether it can be made a service, which it is not yet.
   bool get canBeService => (Platform.isWindows || Platform.isMacOS) && !service;
 
@@ -124,10 +128,15 @@ class CoreLauncher {
   /// Where yamabiko keeps its log on disk.
   String get log => _next(config, 'yamabiko.log');
 
+  /// The socket file by which yamabiko is driven where the configuration names
+  /// an address and port: beside that, and called as it is.
+  String get socket =>
+      '${config.replaceFirst(RegExp(r'\.[^.\\/]*$'), '')}.sock';
+
   /// Where yamabiko answers, if its configuration says. A service answers
   /// beside its configuration, whatever that says.
   String? control() {
-    if (service) return 'unix:${_next(config, 'yamabiko.sock')}';
+    if (service) return 'unix:$socket';
     try {
       return controlIn(File(config).readAsStringSync(), config);
     } catch (_) {
@@ -457,6 +466,17 @@ class CoreLauncher {
       await dir?.delete(recursive: true);
     }
   }
+
+  /// The configuration as a yamabiko that runs would have it for the forms.
+  Future<Map<String, dynamic>> fields() async {
+    final r = await Process.run(core, ['-config', config, '-fields'],
+        stdoutEncoding: utf8, stderrEncoding: utf8);
+    if (r.exitCode != 0) throw StartFailed(whyNot('${r.stderr}'));
+    return jsonDecode('${r.stdout}') as Map<String, dynamic>;
+  }
+
+  /// And as it is written.
+  Future<String> text() => File(config).readAsString();
 
   /// Has [core] put the newest release in its own place, and in the panel's.
   Future<void> update() async {

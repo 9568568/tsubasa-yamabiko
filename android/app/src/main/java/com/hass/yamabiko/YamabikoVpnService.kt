@@ -291,7 +291,7 @@ class YamabikoVpnService : VpnService() {
         if (config != rawConfig) { lastConfig = config; persistSession(config, serverLabel) }
         val gen = synchronized(lifecycleLock) { ++generation }
         try {
-            Mobile.setMemoryLimit(256)
+            Mobile.setMemoryLimit(256L) // 313.43: 参数为 long
             val stateDir = File(filesDir, "state").apply { mkdirs() }.absolutePath
             // Start the core first: it handshakes with the server over the
             // physical network and tells us how to build the adapter.
@@ -495,8 +495,8 @@ class YamabikoVpnService : VpnService() {
     /** 核心 /status 的 paths 明细（paths>1 时才有）；取不到返回空表。 */
     private fun pathStats(): List<PathStat> {
         return try {
-            val body = JSONObject(Mobile.tunnelControl("GET", "/status", ""))
-                .optString("body")
+            // 313.43：tunnelControl 返回 Answer(Status, Body)，不再是 JSON 字符串
+            val body = String(Mobile.tunnelControl("GET", "/status", "").body)
             val paths = JSONObject(body).optJSONArray("paths") ?: return emptyList()
             (0 until paths.length()).map { i ->
                 val o = paths.getJSONObject(i)
@@ -551,8 +551,8 @@ class YamabikoVpnService : VpnService() {
     /** 核心 /status 里 paths 是否全 dead（仅作日志参考，不单独判死）。 */
     private fun allPathsDead(): Boolean {
         return try {
-            val body = JSONObject(Mobile.tunnelControl("GET", "/status", ""))
-                .optString("body")
+            // 313.43：tunnelControl 返回 Answer(Status, Body)，不再是 JSON 字符串
+            val body = String(Mobile.tunnelControl("GET", "/status", "").body)
             val paths = JSONObject(body).optJSONArray("paths") ?: return false
             if (paths.length() == 0) return false
             (0 until paths.length()).all { paths.getJSONObject(it).optBoolean("dead") }

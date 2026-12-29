@@ -36,6 +36,8 @@
 
 - v22（310.34-android22）：节点增加 look 选项（节点配置区+编辑弹窗「look quic 伪装」开关与 look 域名输入，默认 quic / www.intel.com、按节点保存，旧配置迁移默认 quic 且 obfs 置关、节点密码不丢）；look 与 obfs 互斥，开 look 自动关并禁用 obfs，连接配置顶层写 `look="quic"`/`look-name` 且 `[obfs] enabled=false`，关 look 不写 look、保留 look-name、obfs 按开关；订阅导出 look=quic&sni=<域名> 不带 obfs=tls（关 look 用扩展参数 nolook/lookName，桌面端忽略后按无 look 导入），JSON look/lookName 同步；仪表盘显示 look quic 标签，改当前连接节点 look/域名自动重连。streams 保持默认开。核心仍 v310.34；服务端须改 `-look quic -look-site www.intel.com:443` 并去掉 `-obfs`。同签名覆盖安装。测评见 docs/测评-v22.md
 
+- v29（313.43-android29 / TV tv-v14 313.43-android-tv14）：核心升上游 v313.43（2026-12-28，310 世代、与 310/312/313 服务端互通；QUIC look 被网络掐 SNI 时自动换端口/域名、streams 预连接等，详见上游 CHANGELOG）。适配核心 API 变化：tunnelControl 返回 Answer(Status/Body)、setMemoryLimit 参数 long。无预置节点（同 v28）。**签名警告：旧 yamabiko.keystore 本地未找到，本版为新生成签名，与 v28 及更早版本不同，覆盖安装会被系统拒绝，须卸载旧版后重装（节点配置随卸载丢失，装前先导出订阅备份）。** 测评见 docs/测评-v29.md
+
 ## 桌面客户端（Windows/macOS/Linux）
 
 Release `desktop-310.34`：Windows amd64 为上游官方包（含 Flutter GUI 面板 yamabiko_gui.exe 与 wintun.dll，解压即用；未在 Windows 真机实测）；其余 darwin/arm64、darwin/amd64、linux/amd64、linux/arm64 为命令行客户端（无面板，交叉编译未实测，Linux amd64 已实测连通各服务端并确认 streams）。协议 v2，只连 310 服务端。GUI「订阅」对话框只接受订阅 URL；多行 tsubasa:// 在设置页节点列表粘贴（每行一条），或把 yamabiko.toml 放 exe 同目录。TUN 模式需管理员/root，SOCKS 模式免管理员。
@@ -60,7 +62,7 @@ tsubasa / yamabiko 上游为 PolyForm Noncommercial 1.0.0（源码可见、非�
 
 ## 上游源码（upstream/）
 
-`upstream/tsubasa/` 与 `upstream/yamabiko/` 为上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) 的 v313.05 源码，用 git subtree --squash 并入，保留上游 LICENSE（PolyForm Noncommercial 1.0.0）与 NOTICE。非商业使用免费，商用需向上游作者单独授权。
+`upstream/tsubasa/` 与 `upstream/yamabiko/` 为上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) 的 v313.43 源码，用 git subtree --squash 并入，保留上游 LICENSE（PolyForm Noncommercial 1.0.0）与 NOTICE。非商业使用免费，商用需向上游作者单独授权。
 
 以后同步上游新版：
 
