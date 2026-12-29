@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tsubasa_core::mesh::MeshManager;
-use tsubasa_core::{PacketDNSInterceptor, SplitRules, TsubasaEngine, TsubasaStream};
+use tsubasa_core::{PacketDNSInterceptor, RoutingAction, SplitRules, TsubasaEngine, TsubasaStream};
 
 /// Well-spaced high ports across distinct bands so Windows Hyper-V / WSL2 / WinNAT
 /// 100-port TCP exclusion ranges (which commonly block 1080/1081 with WSAEACCES 10013)
@@ -40,10 +40,23 @@ struct DirectDecisionEntry {
 }
 
 enum OutboundTarget {
+    Blocked,
     DirectV4(Ipv4Addr),
     DirectV6(Ipv6Addr),
     Stream(TsubasaStream),
     TunnelV4(Ipv4Addr),
+}
+
+enum StreamDecision {
+    Blocked,
+    Direct(Ipv4Addr),
+    Proxy,
+}
+
+enum TargetDecision {
+    Blocked,
+    Direct(Ipv4Addr),
+    Tunnel(Ipv4Addr),
 }
 
 struct ProxyState {
@@ -52,8 +65,8 @@ struct ProxyState {
     netstack: Option<Arc<UserspaceNetStack>>,
     engine: Option<Arc<TsubasaEngine>>,
     mesh: Option<Arc<MeshManager>>,
-    cache: HashMap<String, DnsCacheEntry>,
-    direct_cache: HashMap<String, DirectDecisionEntry>,
+    cache: HashMap<(String, u16), DnsCacheEntry>,
+    direct_cache: HashMap<(String, u16), DirectDecisionEntry>,
     stop_notify: Option<Arc<Notify>>,
     stop_flag: Option<Arc<AtomicBool>>,
     accept_tasks: Vec<JoinHandle<()>>,
@@ -210,6 +223,12 @@ impl LocalProxyServer {
         st.direct_cache.clear();
     }
 
+    pub fn clear_caches(&self) {
+        let mut st = self.state.lock();
+        st.cache.clear();
+        st.direct_cache.clear();
+    }
+
     async fn handle_client(self: &Arc<Self>, mut client: TcpStream) {
         let mut first = [0u8; 1];
         if client.read_exact(&mut first).await.is_err() {
@@ -297,6 +316,12 @@ impl LocalProxyServer {
 
         let stop = self.state.lock().stop_notify.clone();
         match outbound {
+            OutboundTarget::Blocked => {
+                // RFC 1928 REP=0x02: connection not allowed by ruleset.
+                let _ = client
+                    .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+            }
             OutboundTarget::DirectV4(target_ip) => {
                 let Ok(upstream) = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -424,6 +449,11 @@ impl LocalProxyServer {
                 None
             };
             match outbound {
+                OutboundTarget::Blocked => {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
                 OutboundTarget::DirectV4(target_ip) => {
                     let Ok(mut upstream) = tokio::time::timeout(
                         Duration::from_secs(10),
@@ -563,6 +593,11 @@ impl LocalProxyServer {
             }
 
             match outbound {
+                OutboundTarget::Blocked => {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
                 OutboundTarget::DirectV4(target_ip) => {
                     let Ok(mut upstream) = tokio::time::timeout(
                         Duration::from_secs(10),
@@ -626,9 +661,9 @@ impl LocalProxyServer {
         if host.is_empty() {
             return Err("empty host".into());
         }
-        let (engine, mesh) = {
+        let (engine, mesh, rule_mode) = {
             let st = self.state.lock();
-            (st.engine.clone(), st.mesh.clone())
+            (st.engine.clone(), st.mesh.clone(), st.rule_mode)
         };
         let use_streams = engine.as_ref().is_some_and(|e| e.streams_available());
 
@@ -649,6 +684,17 @@ impl LocalProxyServer {
             if is_local_or_private_ipv6(ip6) {
                 return Ok(OutboundTarget::DirectV6(ip6));
             }
+            if rule_mode && SplitRules::shared().is_blocked_ipv4(0, port) {
+                // Honor port block rules on public IPv6 literals without matching unrelated CIDRs
+                // unless the rule is specifically a port rule.
+                if SplitRules::shared()
+                    .test_target(&format!("ipv6-port-check.invalid:{port}"), None)
+                    .action
+                    == Some(RoutingAction::Block)
+                {
+                    return Ok(OutboundTarget::Blocked);
+                }
+            }
             if let Some(ref mgr) = mesh {
                 if !mgr.active_exit().is_empty() {
                     if let Ok(s) = mgr.open_active_exit_stream(&format!("[{ip6}]:{port}")) {
@@ -666,11 +712,21 @@ impl LocalProxyServer {
             return Err("IPv6 target unsupported without CAP_STREAM".into());
         }
 
+        // Rule Mode: enforce explicit unified `block` rules immediately (zero DNS leak / zero dial).
+        if rule_mode && SplitRules::shared().evaluate_host(host, port) == Some(RoutingAction::Block)
+        {
+            return Ok(OutboundTarget::Blocked);
+        }
+
         // Active Mesh Exit (`NAME.internal` or `BY>NAME.internal`) takes precedence for remote targets.
         if let Some(ref mgr) = mesh {
             if !mgr.active_exit().is_empty() {
-                if let Some(direct_ip) = self.try_resolve_direct_for_stream(host).await {
-                    return Ok(OutboundTarget::DirectV4(direct_ip));
+                match self.try_resolve_direct_for_stream(host, port).await {
+                    StreamDecision::Blocked => return Ok(OutboundTarget::Blocked),
+                    StreamDecision::Direct(direct_ip) => {
+                        return Ok(OutboundTarget::DirectV4(direct_ip));
+                    }
+                    StreamDecision::Proxy => {}
                 }
                 if let Ok(s) = mgr.open_active_exit_stream(&format!("{host}:{port}")) {
                     return Ok(OutboundTarget::Stream(s));
@@ -679,8 +735,12 @@ impl LocalProxyServer {
         }
 
         if use_streams {
-            if let Some(direct_ip) = self.try_resolve_direct_for_stream(host).await {
-                return Ok(OutboundTarget::DirectV4(direct_ip));
+            match self.try_resolve_direct_for_stream(host, port).await {
+                StreamDecision::Blocked => return Ok(OutboundTarget::Blocked),
+                StreamDecision::Direct(direct_ip) => {
+                    return Ok(OutboundTarget::DirectV4(direct_ip));
+                }
+                StreamDecision::Proxy => {}
             }
             let eng = engine.unwrap();
             let s = eng
@@ -689,151 +749,227 @@ impl LocalProxyServer {
             return Ok(OutboundTarget::Stream(s));
         }
 
-        let (ip, direct) = self.resolve_target(host).await?;
-        if direct {
-            Ok(OutboundTarget::DirectV4(ip))
-        } else {
-            Ok(OutboundTarget::TunnelV4(ip))
+        match self.resolve_target(host, port).await? {
+            TargetDecision::Blocked => Ok(OutboundTarget::Blocked),
+            TargetDecision::Direct(ip) => Ok(OutboundTarget::DirectV4(ip)),
+            TargetDecision::Tunnel(ip) => Ok(OutboundTarget::TunnelV4(ip)),
         }
     }
 
     /// Fast Rule/Global routing decision when `TsubasaStream` (server-side DNS) is active.
-    /// Returns `Some(direct_ip)` if the host should connect directly on Windows; returns `None`
-    /// if the proxy should open a `TsubasaStream` directly to `host:port` (1-RTT remote DNS!).
-    async fn try_resolve_direct_for_stream(&self, raw_host: &str) -> Option<Ipv4Addr> {
+    async fn try_resolve_direct_for_stream(&self, raw_host: &str, port: u16) -> StreamDecision {
         let host = raw_host.trim().trim_matches(|c| c == '[' || c == ']');
         if host.is_empty() {
-            return None;
+            return StreamDecision::Proxy;
         }
         let rule_mode = self.state.lock().rule_mode;
 
         // 1. Literal IPv4
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
             let u = u32::from(ip);
-            let is_direct = SplitRules::is_local_or_private_ipv4(u)
-                || (rule_mode && SplitRules::shared().is_direct_public_ipv4(u));
-            return if is_direct { Some(ip) } else { None };
+            if rule_mode {
+                return match SplitRules::shared().evaluate_ipv4(u, port).action {
+                    Some(RoutingAction::Block) => StreamDecision::Blocked,
+                    Some(RoutingAction::Direct) => StreamDecision::Direct(ip),
+                    Some(RoutingAction::Proxy) | None => {
+                        if ip.is_loopback() {
+                            StreamDecision::Direct(ip)
+                        } else {
+                            StreamDecision::Proxy
+                        }
+                    }
+                };
+            }
+            return if SplitRules::is_local_or_private_ipv4(u) {
+                StreamDecision::Direct(ip)
+            } else {
+                StreamDecision::Proxy
+            };
         }
 
         // 2. Localhost / LAN hostnames
         let lower = host.to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") {
-            return Some(Ipv4Addr::LOCALHOST);
+            return StreamDecision::Direct(Ipv4Addr::LOCALHOST);
         }
         if lower.ends_with(".local") || lower.ends_with(".lan") || !lower.contains('.') {
-            return resolve_system_ipv4(&lower).await;
+            return match resolve_system_ipv4(&lower).await {
+                Some(ip) => StreamDecision::Direct(ip),
+                None => StreamDecision::Proxy,
+            };
         }
 
         // 3. Global Mode: send domain straight to server in 1-RTT OPEN without any local DNS query!
         if !rule_mode {
-            return None;
+            return StreamDecision::Proxy;
         }
 
-        // 4. Direct-decision cache
-        {
-            let mut st = self.state.lock();
-            if let Some(entry) = st.direct_cache.get(&lower) {
-                if Instant::now() < entry.expires_at {
-                    return entry.ip;
+        // 4. Unified rule evaluation (`domain` > longest `suffix` > legacy > `keyword` > `port` > built-in)
+        let rules = SplitRules::shared();
+        match rules.evaluate_host(&lower, port) {
+            Some(RoutingAction::Block) => return StreamDecision::Blocked,
+            Some(RoutingAction::Proxy) => return StreamDecision::Proxy,
+            Some(RoutingAction::Direct) => {
+                // Check cache first
+                if let Some(ip) = self.get_direct_cache(&lower, port).flatten() {
+                    return if rules.is_blocked_ipv4(u32::from(ip), port) {
+                        StreamDecision::Blocked
+                    } else {
+                        StreamDecision::Direct(ip)
+                    };
                 }
-                st.direct_cache.remove(&lower);
-            }
-        }
-
-        // 5. Known direct domain -> domestic DNS (or local OS fallback)
-        let query = build_dns_a_query(&lower);
-        if SplitRules::shared().is_direct_domain(&lower) {
-            if let Some(resp) = query_domestic_dns(&query, Duration::from_millis(800)).await {
-                if let Some(ip) = extract_first_a(&resp) {
-                    self.put_direct_cache(lower, Some(ip));
-                    return Some(ip);
+                let query = build_dns_a_query(&lower);
+                if let Some(resp) = query_domestic_dns(&query, Duration::from_millis(800)).await {
+                    if let Some(ip) = extract_first_a(&resp) {
+                        if rules.is_blocked_ipv4(u32::from(ip), port) {
+                            return StreamDecision::Blocked;
+                        }
+                        self.put_direct_cache(lower, port, Some(ip));
+                        return StreamDecision::Direct(ip);
+                    }
                 }
+                if let Some(sys_ip) = resolve_system_ipv4(&lower).await {
+                    if rules.is_blocked_ipv4(u32::from(sys_ip), port) {
+                        return StreamDecision::Blocked;
+                    }
+                    self.put_direct_cache(lower, port, Some(sys_ip));
+                    return StreamDecision::Direct(sys_ip);
+                }
+                return StreamDecision::Proxy;
             }
-            if let Some(sys_ip) = resolve_system_ipv4(&lower).await {
-                self.put_direct_cache(lower, Some(sys_ip));
-                return Some(sys_ip);
-            }
-            return None;
+            None => {}
         }
 
-        // 5b. Curated overseas proxy domains or Strict Privacy DNS mode:
-        //     NEVER probe plaintext domestic UDP:53; open remote TsubasaStream directly!
-        if SplitRules::shared().is_proxy_domain(&lower) || SplitRules::shared().strict_privacy_dns()
-        {
-            return None;
+        // 5. Direct-decision cache for unknown smart domains
+        if let Some(cached) = self.get_direct_cache(&lower, port) {
+            return match cached {
+                Some(ip) if rules.is_blocked_ipv4(u32::from(ip), port) => StreamDecision::Blocked,
+                Some(ip) => StreamDecision::Direct(ip),
+                None => StreamDecision::Proxy,
+            };
         }
 
-        // 6. Unknown domain in Rule Mode: fast domestic Smart-DNS probe (~15ms, 300ms timeout).
+        // 6. Strict Privacy DNS mode: never probe plaintext domestic DNS.
+        if rules.strict_privacy_dns() {
+            return StreamDecision::Proxy;
+        }
+
+        // 7. Unknown domain in Rule Mode: fast domestic Smart-DNS probe (~15ms, 300ms timeout).
         // ONLY direct if domestic returns clean public CN IPv4s; otherwise open remote stream immediately!
+        let query = build_dns_a_query(&lower);
         if let Some(resp) = query_domestic_primary(&query, Duration::from_millis(300)).await {
             if PacketDNSInterceptor::is_clean_direct_a_response(&resp) {
                 if let Some(ip) = extract_first_a(&resp) {
-                    self.put_direct_cache(lower, Some(ip));
-                    return Some(ip);
+                    if rules.is_blocked_ipv4(u32::from(ip), port) {
+                        return StreamDecision::Blocked;
+                    }
+                    self.put_direct_cache(lower, port, Some(ip));
+                    return StreamDecision::Direct(ip);
                 }
             }
         }
-        self.put_direct_cache(lower, None);
-        None
+        self.put_direct_cache(lower, port, None);
+        StreamDecision::Proxy
     }
 
-    async fn resolve_target(&self, raw_host: &str) -> Result<(Ipv4Addr, bool), String> {
+    async fn resolve_target(&self, raw_host: &str, port: u16) -> Result<TargetDecision, String> {
         let host = raw_host.trim().trim_matches(|c| c == '[' || c == ']');
         let (rule_mode, remote_dns, netstack) = {
             let st = self.state.lock();
             (st.rule_mode, st.remote_dns.clone(), st.netstack.clone())
         };
+        let rules = SplitRules::shared();
 
         // 1. Literal IPv4
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
             let u = u32::from(ip);
+            if rule_mode {
+                return Ok(match rules.evaluate_ipv4(u, port).action {
+                    Some(RoutingAction::Block) => TargetDecision::Blocked,
+                    Some(RoutingAction::Direct) => TargetDecision::Direct(ip),
+                    Some(RoutingAction::Proxy) | None => {
+                        if ip.is_loopback() {
+                            TargetDecision::Direct(ip)
+                        } else {
+                            TargetDecision::Tunnel(ip)
+                        }
+                    }
+                });
+            }
             if SplitRules::is_local_or_private_ipv4(u) {
-                return Ok((ip, true));
+                return Ok(TargetDecision::Direct(ip));
             }
-            if rule_mode && SplitRules::shared().is_direct_public_ipv4(u) {
-                return Ok((ip, true));
-            }
-            return Ok((ip, false));
+            return Ok(TargetDecision::Tunnel(ip));
         }
 
         // 2. Localhost / LAN (.local, .lan, single-label)
         let lower = host.to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") {
-            return Ok((Ipv4Addr::LOCALHOST, true));
+            return Ok(TargetDecision::Direct(Ipv4Addr::LOCALHOST));
         }
         if lower.ends_with(".local") || lower.ends_with(".lan") || !lower.contains('.') {
             if let Some(ip) = resolve_system_ipv4(&lower).await {
-                return Ok((ip, true));
+                return Ok(TargetDecision::Direct(ip));
             }
             return Err(format!("本地主机解析失败: {host}"));
         }
 
-        // 3. Cache check
+        // 3. Rule Mode explicit block check
+        let host_action = if rule_mode {
+            rules.evaluate_host(&lower, port)
+        } else {
+            None
+        };
+        if host_action == Some(RoutingAction::Block) {
+            return Ok(TargetDecision::Blocked);
+        }
+
+        // 4. Cache check
         {
             let mut st = self.state.lock();
-            if let Some(entry) = st.cache.get(&lower) {
+            let key = (lower.clone(), port);
+            if let Some(entry) = st.cache.get(&key) {
                 if Instant::now() < entry.expires_at {
-                    return Ok((entry.ip, entry.direct));
+                    if rule_mode && rules.is_blocked_ipv4(u32::from(entry.ip), port) {
+                        return Ok(TargetDecision::Blocked);
+                    }
+                    return Ok(if entry.direct {
+                        TargetDecision::Direct(entry.ip)
+                    } else {
+                        TargetDecision::Tunnel(entry.ip)
+                    });
                 }
-                st.cache.remove(&lower);
+                st.cache.remove(&key);
             }
         }
 
-        // 4. Rule Mode fast-path direct domain -> domestic DNS
+        let finalize_ip = |ip: Ipv4Addr, direct: bool| -> TargetDecision {
+            if rule_mode && rules.is_blocked_ipv4(u32::from(ip), port) {
+                TargetDecision::Blocked
+            } else if direct {
+                TargetDecision::Direct(ip)
+            } else {
+                TargetDecision::Tunnel(ip)
+            }
+        };
+
+        // 5. Rule Mode fast-path direct domain -> domestic DNS
         let query = build_dns_a_query(&lower);
-        if rule_mode && SplitRules::shared().is_direct_domain(&lower) {
+        if rule_mode && host_action == Some(RoutingAction::Direct) {
             if let Some(resp) = query_domestic_dns(&query, Duration::from_millis(700)).await {
                 if let Some(ip) = extract_first_a(&resp) {
-                    self.put_cache(lower, ip, true);
-                    return Ok((ip, true));
+                    let dec = finalize_ip(ip, true);
+                    if !matches!(dec, TargetDecision::Blocked) {
+                        self.put_cache(lower, port, ip, true);
+                    }
+                    return Ok(dec);
                 }
             }
         }
 
-        // 5. Rule Mode Smart-DNS race (skipping plaintext domestic probe for curated proxy
-        //    suffixes or when Strict Privacy DNS is enabled).
-        let skip_domestic =
-            SplitRules::shared().is_proxy_domain(&lower) || SplitRules::shared().strict_privacy_dns();
+        // 6. Rule Mode Smart-DNS race (skipping plaintext domestic probe for proxy rules
+        //    or when Strict Privacy DNS is enabled).
+        let skip_domestic = host_action == Some(RoutingAction::Proxy) || rules.strict_privacy_dns();
         if rule_mode && !skip_domestic {
             let ns_clone = netstack.clone();
             let q_dom = query.clone();
@@ -855,50 +991,66 @@ impl LocalProxyServer {
                     if let Some(ref dr) = dom_resp {
                         if PacketDNSInterceptor::is_clean_direct_a_response(dr) {
                             if let Some(ip) = extract_first_a(dr) {
-                                self.put_cache(lower, ip, true);
-                                return Ok((ip, true));
+                                let dec = finalize_ip(ip, true);
+                                if !matches!(dec, TargetDecision::Blocked) {
+                                    self.put_cache(lower, port, ip, true);
+                                }
+                                return Ok(dec);
                             }
                         }
                     }
                     if let Some(ref rr) = rem_fut.await {
                         if let Some(ip) = extract_first_a(rr) {
-                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
-                            self.put_cache(lower, ip, is_dir);
-                            return Ok((ip, is_dir));
+                            let is_dir = rules.is_direct_public_ipv4(u32::from(ip));
+                            let dec = finalize_ip(ip, is_dir);
+                            if !matches!(dec, TargetDecision::Blocked) {
+                                self.put_cache(lower, port, ip, is_dir);
+                            }
+                            return Ok(dec);
                         }
                     }
                     if let Some(ref dr) = dom_resp {
                         if let Some(ip) = extract_first_a(dr) {
-                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
-                            self.put_cache(lower, ip, is_dir);
-                            return Ok((ip, is_dir));
+                            let is_dir = rules.is_direct_public_ipv4(u32::from(ip));
+                            let dec = finalize_ip(ip, is_dir);
+                            if !matches!(dec, TargetDecision::Blocked) {
+                                self.put_cache(lower, port, ip, is_dir);
+                            }
+                            return Ok(dec);
                         }
                     }
                     return Err(format!("DNS 解析失败: {host}"));
                 }
                 rem_resp = &mut rem_fut => {
-                    // Hold briefly (60ms) matching PacketDNSInterceptor so a fast clean CN
-                    // domestic answer can still win without incurring full 700ms timeout stalls.
                     if let Ok(Some(ref dr)) = tokio::time::timeout(Duration::from_millis(60), &mut dom_fut).await {
                         if PacketDNSInterceptor::is_clean_direct_a_response(dr) {
                             if let Some(ip) = extract_first_a(dr) {
-                                self.put_cache(lower, ip, true);
-                                return Ok((ip, true));
+                                let dec = finalize_ip(ip, true);
+                                if !matches!(dec, TargetDecision::Blocked) {
+                                    self.put_cache(lower, port, ip, true);
+                                }
+                                return Ok(dec);
                             }
                         }
                     }
                     if let Some(ref rr) = rem_resp {
                         if let Some(ip) = extract_first_a(rr) {
-                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
-                            self.put_cache(lower, ip, is_dir);
-                            return Ok((ip, is_dir));
+                            let is_dir = rules.is_direct_public_ipv4(u32::from(ip));
+                            let dec = finalize_ip(ip, is_dir);
+                            if !matches!(dec, TargetDecision::Blocked) {
+                                self.put_cache(lower, port, ip, is_dir);
+                            }
+                            return Ok(dec);
                         }
                     }
                     if let Some(ref dr) = dom_fut.await {
                         if let Some(ip) = extract_first_a(dr) {
-                            let is_dir = SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
-                            self.put_cache(lower, ip, is_dir);
-                            return Ok((ip, is_dir));
+                            let is_dir = rules.is_direct_public_ipv4(u32::from(ip));
+                            let dec = finalize_ip(ip, is_dir);
+                            if !matches!(dec, TargetDecision::Blocked) {
+                                self.put_cache(lower, port, ip, is_dir);
+                            }
+                            return Ok(dec);
                         }
                     }
                     return Err(format!("DNS 解析失败: {host}"));
@@ -906,16 +1058,19 @@ impl LocalProxyServer {
             }
         }
 
-        // 6. Global Mode (or proxy-suffix / strict-privacy fast path): strictly resolve over tunnel DNS.
+        // 7. Global Mode (or proxy-rule / strict-privacy fast path): strictly resolve over tunnel DNS.
         if let Some(ns) = netstack {
             for srv in remote_dns {
                 if let Some(resp) = ns.query_dns(srv, query.clone()).await {
                     if let Some(ip) = extract_first_a(&resp) {
                         let is_dir = rule_mode
-                            && !SplitRules::shared().is_proxy_domain(&lower)
-                            && SplitRules::shared().is_direct_public_ipv4(u32::from(ip));
-                        self.put_cache(lower, ip, is_dir);
-                        return Ok((ip, is_dir));
+                            && host_action != Some(RoutingAction::Proxy)
+                            && rules.is_direct_public_ipv4(u32::from(ip));
+                        let dec = finalize_ip(ip, is_dir);
+                        if !matches!(dec, TargetDecision::Blocked) {
+                            self.put_cache(lower, port, ip, is_dir);
+                        }
+                        return Ok(dec);
                     }
                 }
             }
@@ -923,7 +1078,19 @@ impl LocalProxyServer {
         Err(format!("隧道 DNS 解析失败: {host}"))
     }
 
-    fn put_cache(&self, host: String, ip: Ipv4Addr, direct: bool) {
+    fn get_direct_cache(&self, host: &str, port: u16) -> Option<Option<Ipv4Addr>> {
+        let mut st = self.state.lock();
+        let key = (host.to_string(), port);
+        if let Some(entry) = st.direct_cache.get(&key) {
+            if Instant::now() < entry.expires_at {
+                return Some(entry.ip);
+            }
+            st.direct_cache.remove(&key);
+        }
+        None
+    }
+
+    fn put_cache(&self, host: String, port: u16, ip: Ipv4Addr, direct: bool) {
         let mut st = self.state.lock();
         if st.cache.len() >= 1024 {
             let now = Instant::now();
@@ -933,7 +1100,7 @@ impl LocalProxyServer {
             }
         }
         st.cache.insert(
-            host,
+            (host, port),
             DnsCacheEntry {
                 ip,
                 direct,
@@ -942,7 +1109,7 @@ impl LocalProxyServer {
         );
     }
 
-    fn put_direct_cache(&self, host: String, ip: Option<Ipv4Addr>) {
+    fn put_direct_cache(&self, host: String, port: u16, ip: Option<Ipv4Addr>) {
         let mut st = self.state.lock();
         if st.direct_cache.len() >= 1024 {
             let now = Instant::now();
@@ -952,7 +1119,7 @@ impl LocalProxyServer {
             }
         }
         st.direct_cache.insert(
-            host,
+            (host, port),
             DirectDecisionEntry {
                 ip,
                 expires_at: Instant::now() + Duration::from_secs(120),
@@ -1391,4 +1558,117 @@ fn skip_name(dns: &[u8], mut off: usize) -> Option<usize> {
         hops += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netstack::UserspaceNetStack;
+
+    #[tokio::test]
+    async fn proxy_enforces_block_rules_on_socks5_and_http_with_port_awareness() {
+        let _rules_guard = crate::control::SHARED_RULES_TEST_LOCK.lock().await;
+        let rt = tokio::runtime::Handle::current();
+        let netstack = UserspaceNetStack::start(
+            "10.9.0.42/24",
+            1280,
+            &rt,
+            Arc::new(|_| {}),
+        );
+        let engine = TsubasaEngine::new(rt.clone());
+        let proxy = LocalProxyServer::new();
+        let bound = proxy
+            .start(
+                0,
+                0,
+                Arc::clone(&netstack),
+                Arc::clone(&engine),
+                &["1.1.1.1".into()],
+                true,
+                &rt,
+            )
+            .await
+            .expect("start proxy");
+
+        SplitRules::shared().set_custom_rules(
+            &[
+                "domain,blocked-proxy.example,block".into(),
+                "port,2525,block".into(),
+            ],
+            &[],
+            &[],
+        );
+
+        // 1. SOCKS5 blocked domain -> REP = 0x02 (not allowed by ruleset)
+        {
+            let mut c = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bound.socks_port))
+                .await
+                .unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut greet = [0u8; 2];
+            c.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x00]);
+
+            let host = b"blocked-proxy.example";
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+            req.extend_from_slice(host);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[0], 0x05);
+            assert_eq!(rep[1], 0x02, "SOCKS5 must reply 0x02 for blocked domain");
+        }
+
+        // 2. SOCKS5 blocked port (even on allowed built-in proxy domain) -> REP = 0x02
+        {
+            let mut c = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bound.socks_port))
+                .await
+                .unwrap();
+            c.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut greet = [0u8; 2];
+            c.read_exact(&mut greet).await.unwrap();
+
+            let host = b"api.openai.com";
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+            req.extend_from_slice(host);
+            req.extend_from_slice(&2525u16.to_be_bytes());
+            c.write_all(&req).await.unwrap();
+            let mut rep = [0u8; 10];
+            c.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[1], 0x02, "SOCKS5 must read port before routing and reply 0x02");
+        }
+
+        // 3. HTTP CONNECT blocked domain -> HTTP/1.1 403 Forbidden
+        {
+            let mut c = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bound.http_port))
+                .await
+                .unwrap();
+            c.write_all(b"CONNECT blocked-proxy.example:443 HTTP/1.1\r\nHost: blocked-proxy.example:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            let _ = c.read_to_end(&mut resp).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 403"), "expected 403, got: {text}");
+        }
+
+        // 4. Plain HTTP blocked port -> HTTP/1.1 403 Forbidden
+        {
+            let mut c = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bound.http_port))
+                .await
+                .unwrap();
+            c.write_all(b"GET http://example.com:2525/ HTTP/1.1\r\nHost: example.com:2525\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            let _ = c.read_to_end(&mut resp).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 403"), "expected 403, got: {text}");
+        }
+
+        SplitRules::shared().set_custom_rules(&[], &[], &[]);
+        proxy.stop().await;
+        netstack.stop();
+    }
 }

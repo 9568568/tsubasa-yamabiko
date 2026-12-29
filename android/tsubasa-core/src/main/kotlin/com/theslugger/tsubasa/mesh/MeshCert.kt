@@ -283,7 +283,7 @@ internal fun writePlaces(out: ByteArrayOutputStream, places: List<MeshPlace>) {
         val p = places[i]
         writeAddr(out, p.addr.addr)
         writeBE16(out, p.addr.port)
-        val flags = (if (p.seen) 1 else 0) or (if (p.near) 2 else 0)
+        val flags = (if (p.seen) 1 else 0) or (if (p.near) 2 else 0) or (if (p.moves) 4 else 0)
         out.write(flags)
     }
 }
@@ -355,7 +355,14 @@ internal class WireReader(
             val a = addr()
             val port = u16()
             val how = u8()
-            out.add(MeshPlace(MeshAddrPort(a, port), seen = (how and 1) != 0, near = (how and 2) != 0))
+            out.add(
+                MeshPlace(
+                    MeshAddrPort(a, port),
+                    seen = (how and 1) != 0,
+                    near = (how and 2) != 0,
+                    moves = (how and 4) != 0
+                )
+            )
         }
         return out
     }

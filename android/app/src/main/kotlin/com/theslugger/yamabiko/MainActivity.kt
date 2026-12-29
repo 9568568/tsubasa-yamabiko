@@ -188,6 +188,7 @@ class MainActivity : ComponentActivity() {
                     onSetRoutingPolicy = { policy -> setRoutingPolicy(policy) },
                     onSetStrictPrivacyDNS = { enabled -> setStrictPrivacyDNS(enabled) },
                     onSetCustomDomains = { direct, proxy -> setCustomDomains(direct, proxy) },
+                    onSetCustomRules = { rules -> setCustomRules(rules) },
                     onSetAppRoutingMode = { mode -> setAppRoutingMode(mode) },
                     onSetCommonAppsEnabled = { enabled -> setCommonAppsEnabled(enabled) },
                     onSetAppSelected = { pkg, selected -> setAppSelected(pkg, selected) },
@@ -444,6 +445,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun setCustomRules(rules: List<String>) {
+        app.store.setCustomRules(rules)
+        val cur = app.store.config.value
+        toastMessage.value = "已保存 ${cur.customRules.size} 条自定义规则"
+        if (isTunnelActive() && cur.routingPolicy == RoutingPolicy.RULE) {
+            connectWithConsentCheck()
+        }
+    }
+
     private fun probeAllNodes() {
         if (probingNodes.value) return
         val nodes = app.store.config.value.nodes
@@ -559,7 +569,8 @@ class MainActivity : ComponentActivity() {
                         strictPrivacyDNS = cfg.strictPrivacyDNS,
                         allowHTTP3 = cfg.allowHTTP3,
                         customDirectDomains = cfg.customDirectDomains,
-                        customProxyDomains = cfg.customProxyDomains
+                        customProxyDomains = cfg.customProxyDomains,
+                        customRules = cfg.customRules
                     ),
                     appPackages = appPkgs,
                     appRoutingMode = cfg.appRoutingMode.wireValue

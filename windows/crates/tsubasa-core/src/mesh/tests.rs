@@ -8,7 +8,7 @@ use crate::stream::{StreamConfig, StreamConn, StreamError, RESET_NOT_GIVEN};
 use crate::wire::{DropWindow, SizingPolicy, VIA_PASSED_ON, VIA_TO_MAKER};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -60,7 +60,7 @@ fn mesh_identity_wire_lines_and_cert_record_roundtrip() {
     let parsed = Cert::parse(&raw).unwrap();
     assert_eq!(parsed, cert);
 
-    // Record coarse/fine roundtrip + signature
+    // Record coarse/fine roundtrip + signature (including v313.70 `moves: bool` bit 2)
     let rec = Record {
         node: key_a.id(),
         version: 7,
@@ -69,11 +69,13 @@ fn mesh_identity_wire_lines_and_cert_record_roundtrip() {
                 addr: "198.51.100.5:41234".parse().unwrap(),
                 seen: true,
                 near: false,
+                moves: true,
             },
             Place {
                 addr: "192.168.1.50:41234".parse().unwrap(),
                 seen: false,
                 near: true,
+                moves: false,
             },
         ],
         links: vec![LinkStat {
@@ -84,7 +86,7 @@ fn mesh_identity_wire_lines_and_cert_record_roundtrip() {
             via: true,
         }],
         wants: vec![key_b.id()],
-        runs: "yamabiko-win 3.13.05-rust".into(),
+        runs: MESH_RUNS_LABEL.into(),
     };
     let rraw = rec.sign(owner.net(), &key_a);
     assert!(owner.net().signed(RECORD_LABEL, &rraw, &key_a.public().sign));
@@ -92,12 +94,12 @@ fn mesh_identity_wire_lines_and_cert_record_roundtrip() {
     assert_eq!(rparsed.node, key_a.id());
     assert_eq!(rparsed.version, 7);
     assert_eq!(rparsed.at.len(), 2);
-    assert!(rparsed.at[0].seen && !rparsed.at[0].near);
-    assert!(!rparsed.at[1].seen && rparsed.at[1].near);
+    assert!(rparsed.at[0].seen && !rparsed.at[0].near && rparsed.at[0].moves);
+    assert!(!rparsed.at[1].seen && rparsed.at[1].near && !rparsed.at[1].moves);
     assert_eq!(rparsed.links.len(), 1);
     assert_eq!(rparsed.links[0].rtt, Duration::from_millis(24));
     assert!(rparsed.links[0].via);
-    assert_eq!(rparsed.runs, "yamabiko-win 3.13.05-rust");
+    assert_eq!(rparsed.runs, "yamabiko 313.70");
 }
 
 #[test]
@@ -313,11 +315,20 @@ fn mesh_whereabouts_dht_bencode_bep43_bep44_and_relay_ranking() {
     let mut mb = MeshMap::new(owner.net(), kb.clone(), &[ca, cb]).unwrap();
 
     // Node A leaves whereabouts at 23:45 UTC; Node B reads at 00:30 UTC next day (2h overlap!)
-    let places = vec![Place {
-        addr: "198.51.100.77:51820".parse().unwrap(),
-        seen: true,
-        near: false,
-    }];
+    let places = vec![
+        Place {
+            addr: "198.51.100.77:51820".parse().unwrap(),
+            seen: true,
+            near: false,
+            moves: true,
+        },
+        Place {
+            addr: "192.168.1.20:51820".parse().unwrap(),
+            seen: false,
+            near: true,
+            moves: false,
+        },
+    ];
     let (ed_seed, word) = ma
         .leave_whereabouts(kb.id(), &places, t_prev_day_23_45)
         .unwrap();
@@ -754,5 +765,117 @@ fn mesh_qr_matrix_versions_1_through_13_and_internal_dns_synthesis() {
             PacketDNSInterceptor::extract_min_ttl(resp_dns),
             PacketDNSInterceptor::INTERNAL_HOST_TTL_SECS
         );
+    });
+}
+
+#[test]
+fn mesh_v31370_agreed_symmetric_nat_extract_join_and_dht_again_keepers() {
+    assert_eq!(MESH_RUNS_LABEL, "yamabiko 313.70");
+
+    // 1. `extract_join_or_share` cleanly parses bare tokens, CLI lines, quotes, and share tokens.
+    assert_eq!(
+        extract_join_or_share("tsubasa-join:abcDEF_123-456"),
+        "tsubasa-join:abcDEF_123-456"
+    );
+    assert_eq!(
+        extract_join_or_share("tsubasa-tun mesh join /etc/tsubasa/mesh tsubasa-join:xyz987"),
+        "tsubasa-join:xyz987"
+    );
+    assert_eq!(
+        extract_join_or_share("  sudo tsubasa-tun mesh join /etc/tsubasa/mesh 'tsubasa-share:tok_1'\n"),
+        "tsubasa-share:tok_1"
+    );
+
+    // 2. `agreed()` detects cone NAT vs symmetric NAT (`says > 1 && port == 1`).
+    let cone = vec![
+        "198.51.100.10:40000".parse().unwrap(),
+        "198.51.100.10:40000".parse().unwrap(),
+        "198.51.100.10:40000".parse().unwrap(),
+        "203.0.113.9:12345".parse().unwrap(),
+    ];
+    let (at_c, says_c, port_c) = agreed(&cone).unwrap();
+    assert_eq!(at_c, "198.51.100.10:40000".parse::<SocketAddr>().unwrap());
+    assert_eq!((says_c, port_c), (3, 3));
+
+    let sym = vec![
+        "198.51.100.10:40001".parse().unwrap(),
+        "198.51.100.10:40002".parse().unwrap(),
+        "198.51.100.10:40003".parse().unwrap(),
+        "198.51.100.10:40004".parse().unwrap(),
+    ];
+    let (at_s, says_s, port_s) = agreed(&sym).unwrap();
+    assert_eq!(at_s.ip(), "198.51.100.10".parse::<IpAddr>().unwrap());
+    assert_eq!((says_s, port_s), (4, 1));
+    assert!(says_s > 2 && 2 * says_s > sym.len(), "host consensus holds under symmetric NAT");
+    assert!(!(port_s > 2 && 2 * port_s > sym.len()), "port moves under symmetric NAT");
+
+    // 3. `DhtNode::seen_addresses()` returns recent-first reflected endpoints & `again()` returns Alone when unseeded.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let sent_queries: Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sq = Arc::clone(&sent_queries);
+        let dht = DhtNode::new(
+            Arc::new(move |to, pkt| {
+                sq.lock().push((to, pkt.to_vec()));
+            }),
+            &[],
+        );
+
+        // Unseeded `again()` immediately returns `DhtError::Alone` without waiting.
+        let dummy_key = [0x55u8; 32];
+        assert_eq!(dht.again(&dummy_key).await, Err(DhtError::Alone));
+
+        // Seed 6 public DHT responders across distinct /24 subnets and run a `get()` + `again()` round-robin test.
+        let keepers: Vec<SocketAddr> = (100..106u8)
+            .map(|i| format!("198.51.{i}.1:6881").parse().unwrap())
+            .collect();
+        let dht_ref: Arc<Mutex<Option<Arc<DhtNode>>>> = Arc::new(Mutex::new(None));
+        let dht_ref_cb = Arc::clone(&dht_ref);
+        let responder_seen_count = Arc::new(AtomicUsize::new(0));
+        let rsc = Arc::clone(&responder_seen_count);
+        let dht2 = DhtNode::new(
+            Arc::new(move |to, pkt| {
+                let Some(node) = dht_ref_cb.lock().clone() else { return };
+                let Some(q) = bencode_dict(pkt) else { return };
+                let Some(tx) = q.get("t").and_then(|v| bencode_text(v)) else { return };
+                let idx = rsc.fetch_add(1, Ordering::AcqRel);
+                let mut nid = [0u8; 20];
+                if let IpAddr::V4(v4) = to.ip() {
+                    nid[0] = v4.octets()[2];
+                }
+                // Reflect symmetric-NAT rotating external port (198.51.100.99 : 50000+idx)
+                let port = 50000u16 + (idx as u16);
+                let mut ip6 = vec![198, 51, 100, 99];
+                ip6.extend_from_slice(&port.to_be_bytes());
+                let mut resp = Vec::new();
+                resp.extend_from_slice(b"d2:ip6:");
+                resp.extend_from_slice(&ip6);
+                resp.extend_from_slice(b"1:rd2:id20:");
+                resp.extend_from_slice(&nid);
+                resp.extend_from_slice(b"5:token4:tok1e1:t4:");
+                resp.extend_from_slice(tx);
+                resp.extend_from_slice(b"1:y1:re");
+                node.take(to, &resp);
+            }),
+            &keepers,
+        );
+        *dht_ref.lock() = Some(Arc::clone(&dht2));
+
+        // `get()` finds the keepers and caches them, returning NoneFound (no item yet).
+        assert_eq!(dht2.get(&dummy_key).await, Err(DhtError::NoneFound));
+        let seen = dht2.seen_addresses();
+        assert!(seen.len() >= 4, "seen_addresses must capture reflected endpoints: {seen:?}");
+        // Most recent reflection is at index 0 (higher port than older reflections).
+        assert!(seen[0].port() > seen[seen.len() - 1].port());
+
+        // `again()` polls only FEW=4 keepers and succeeds with NoneFound (keepers answered!).
+        let before = responder_seen_count.load(Ordering::Acquire);
+        assert_eq!(dht2.again(&dummy_key).await, Err(DhtError::NoneFound));
+        let delta = responder_seen_count.load(Ordering::Acquire) - before;
+        assert_eq!(delta, 4, "again() must query exactly FEW=4 cached keepers");
     });
 }

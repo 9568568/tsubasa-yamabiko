@@ -45,6 +45,7 @@ data class TunnelConfig(
     @SerialName("allow_http3") val allowHTTP3: Boolean = false,
     @SerialName("custom_direct_domains") val customDirectDomains: List<String> = emptyList(),
     @SerialName("custom_proxy_domains") val customProxyDomains: List<String> = emptyList(),
+    @SerialName("custom_rules") val customRules: List<String> = emptyList(),
     val also: List<String> = emptyList()
 ) {
     val isRuleMode: Boolean get() = !routingPolicy.equals("global", ignoreCase = true)
@@ -58,7 +59,7 @@ data class TunnelConfig(
             "fecGen=$fecGen, fecMin=$fecMin, fecMax=$fecMax, fecTarget=$fecTarget, " +
             "fecHARQ=$fecHARQ, reorder=$reorder, keepalive=$keepalive, dns=$dns, " +
             "maxWire=$maxWire, routingPolicy=$routingPolicy, strictPrivacyDNS=$strictPrivacyDNS, " +
-            "allowHTTP3=$allowHTTP3, customDirect=${customDirectDomains.size}, customProxy=${customProxyDomains.size}, also=$also)"
+            "allowHTTP3=$allowHTTP3, customDirect=${customDirectDomains.size}, customProxy=${customProxyDomains.size}, customRules=${customRules.size}, also=$also)"
 }
 
 data class ServerEndpoint(val host: String, val port: Int) {

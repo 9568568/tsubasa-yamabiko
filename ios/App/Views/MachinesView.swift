@@ -126,20 +126,8 @@ struct MachinesView: View {
 
     private var onboardingList: some View {
         List {
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("端到端加密点对点组网（Mesh）", systemImage: "server.rack")
-                        .font(.headline)
-                        .foregroundStyle(accent)
-                    Text("通过 Ed25519 + X25519 构建零中心化机器网络，自动分配 10.x.y.z 地址与 *.internal 域名，支持 1-Hop 盲中继与远端运维。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-            }
-
             Section("创建新组网") {
-                TextField("本机名称（\(MeshCert.sanitizeName(newNetworkName)).internal）", text: $newNetworkName)
+                TextField("\(MeshCert.sanitizeName(newNetworkName)).internal", text: $newNetworkName)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Button {
@@ -156,12 +144,12 @@ struct MachinesView: View {
                 .disabled(vpn.isMeshBusy)
             }
 
-            Section("加入已有组网或接收共享") {
+            Section("加入或接收共享") {
                 Button {
                     joinLine = ""
                     showJoinSheet = true
                 } label: {
-                    Label("粘贴 tsubasa-join: 或 tsubasa-share:", systemImage: "link.badge.plus")
+                    Label("粘贴邀请或共享链接", systemImage: "link.badge.plus")
                 }
             }
         }
@@ -182,17 +170,23 @@ struct MachinesView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(mesh.selfName.isEmpty ? "本机" : "\(mesh.selfName).internal")
                                 .font(.headline)
-                            Text(mesh.selfInside.isEmpty ? "等待同步…" : mesh.selfInside)
+                            Text(mesh.selfInside.isEmpty ? "同步中…" : mesh.selfInside)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Text(mesh.state == "in" ? "已入网" : mesh.state)
+                        Text(meshStateLabel)
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background((mesh.state == "in" ? Color.green : Color.orange).opacity(0.15), in: Capsule())
                             .foregroundStyle(mesh.state == "in" ? .green : .orange)
+                    }
+
+                    if mesh.state == "coming", let reason = MeshDiagnosticText.lostReason(mesh.selfLost) {
+                        Label(reason, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
 
                     Picker("出站路由", selection: Binding(
@@ -204,7 +198,7 @@ struct MachinesView: View {
                         }
                     }
 
-                    Toggle("BitTorrent DHT 节点发现", isOn: Binding(
+                    Toggle("DHT 发现", isOn: Binding(
                         get: { mesh.findEnabled },
                         set: { val in Task { await vpn.setMeshFindEnabled(val) } }
                     ))
@@ -229,8 +223,13 @@ struct MachinesView: View {
                         ForEach(mesh.invitations) { inv in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(inv.guest ? "访客共享邀请" : "机器邀请（\(inv.can)）")
+                                    Text(inv.guest ? "访客共享" : "机器邀请（\(inv.can)）")
                                         .font(.subheadline.weight(.medium))
+                                    if let reason = MeshDiagnosticText.lostReason(inv.lost) {
+                                        Text(reason)
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
                                     Text("至 \(inv.until)")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
@@ -307,7 +306,7 @@ struct MachinesView: View {
                         if !peer.inside.isEmpty {
                             Text(peer.inside).font(.caption.monospaced())
                         }
-                        Text(peer.isSelf ? "本机" : (peer.online ? (peer.direct ? "直连" : "中继\(peer.viaRelay.map { " · via \($0)" } ?? "")") : "离线"))
+                        Text(peerStatusLabel(peer))
                             .font(.caption)
                     }
                     .foregroundStyle(.secondary)
@@ -336,11 +335,33 @@ struct MachinesView: View {
             .foregroundStyle(color)
     }
 
+    private var meshStateLabel: String {
+        switch mesh.state {
+        case "in": return "已入网"
+        case "coming": return "入网中"
+        case "out": return "已吊销"
+        case "late": return "已过期"
+        default: return "未启用"
+        }
+    }
+
+    private func peerStatusLabel(_ peer: MeshPeerSnapshot) -> String {
+        if peer.isSelf { return "本机" }
+        if !peer.online {
+            if let reason = MeshDiagnosticText.lostReason(peer.lost) {
+                return "离线 · \(reason)"
+            }
+            return "离线"
+        }
+        if peer.direct { return "直连" }
+        return "中继\(peer.viaRelay.map { " · \($0)" } ?? "")"
+    }
+
     private func ownerKeySheet(_ ownerKey: String) -> some View {
         NavigationStack {
             Form {
                 Section {
-                    Text("请立即将以下网络根密钥离线保存在本机之外的安全位置。它仅显示这一次，永不写入磁盘。")
+                    Text("仅显示一次，不会写入磁盘。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Text(ownerKey)
@@ -397,7 +418,7 @@ private struct IOSMeshJoinSheet: View {
                         .frame(minHeight: 88)
                     Button {
                         if let p = MeshClipboard.paste() {
-                            line = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                            line = MeshText.extractJoinOrShare(p)
                         }
                     } label: {
                         Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
@@ -423,7 +444,7 @@ private struct IOSMeshJoinSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("加入") {
                         Task {
-                            if await vpn.joinMeshNetwork(line: line, name: machineName) {
+                            if await vpn.joinMeshNetwork(line: MeshText.extractJoinOrShare(line), name: machineName) {
                                 dismiss()
                             }
                         }
@@ -461,7 +482,7 @@ private struct IOSMeshInviteSheet: View {
                         }
                         .pickerStyle(.segmented)
                         if roleChoice == "server" {
-                            TextField("可选：公网地址（IP:Port）", text: $reverseAddr)
+                            TextField("公网地址（如 203.0.113.10:15300）", text: $reverseAddr)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                         }
@@ -523,6 +544,15 @@ private struct IOSMeshInviteSheet: View {
                             vpn.showToast("已复制邀请链接")
                         } label: {
                             Label("复制链接", systemImage: "doc.on.doc")
+                        }
+
+                        if !isShareMode && roleChoice == "server" {
+                            Button {
+                                MeshClipboard.copy(MeshDiagnosticText.serverJoinCommand(line: generatedLine))
+                                vpn.showToast("已复制服务端加入命令")
+                            } label: {
+                                Label("复制服务端命令", systemImage: "terminal")
+                            }
                         }
                     }
                 }

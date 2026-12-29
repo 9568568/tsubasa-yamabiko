@@ -25,6 +25,12 @@ struct DaemonRulesRequest: Codable {
     var packedBase64: String
 }
 
+struct DaemonCustomRulesRequest: Codable {
+    var customRules: [String]
+    var customDirectDomains: [String]
+    var customProxyDomains: [String]
+}
+
 struct DaemonHTTP3Request: Codable {
     var allowHTTP3: Bool
 }
@@ -136,7 +142,7 @@ final class DaemonController: @unchecked Sendable {
         }
         self.mesh = MeshManager(
             rootURL: meshRoot,
-            runsName: "yamabiko 313.33",
+            runsName: "yamabiko 313.70",
             bindInterfaceIndex: { UTUNDevice.physicalInterfaceIndex() },
             onChanged: { [weak self] in
                 self?.opQueue.async {
@@ -173,9 +179,10 @@ final class DaemonController: @unchecked Sendable {
             let strictPrivacyDNS = req.tunnel.strictPrivacyDNS
             let allowHTTP3 = req.tunnel.allowHTTP3
             let wantGlobal = req.mode.lowercased() == "tun"
-            SplitRules.shared.setCustomDomains(
-                direct: req.tunnel.customDirectDomains,
-                proxy: req.tunnel.customProxyDomains
+            SplitRules.shared.setCustomRules(
+                req.tunnel.customRules,
+                legacyDirect: req.tunnel.customDirectDomains,
+                legacyProxy: req.tunnel.customProxyDomains
             )
 
             stateLock.withLock { $0.activeAllowHTTP3 = allowHTTP3 }
@@ -665,6 +672,33 @@ final class DaemonController: @unchecked Sendable {
         }
     }
 
+    func setCustomRules(_ req: DaemonCustomRulesRequest) {
+        opQueue.sync {
+            SplitRules.shared.setCustomRules(
+                req.customRules,
+                legacyDirect: req.customDirectDomains,
+                legacyProxy: req.customProxyDomains
+            )
+            proxy.clearDNSCache()
+            let (utun, dnsInt) = stateLock.withLock { ($0.utun, $0.dnsInterceptor) }
+            dnsInt?.clearCache()
+            utun?.refreshRuleRoutes()
+        }
+    }
+
+    func applyRulePack(_ req: DaemonRulesRequest) throws -> Int {
+        try opQueue.sync {
+            guard let applied = SplitRules.shared.applyPackedBase64(req.packedBase64, version: req.version) else {
+                throw TsubasaEngineError.invalidConfig("规则数据校验失败")
+            }
+            proxy.clearDNSCache()
+            let (utun, dnsInt) = stateLock.withLock { ($0.utun, $0.dnsInterceptor) }
+            dnsInt?.clearCache()
+            utun?.refreshRuleRoutes()
+            return applied
+        }
+    }
+
     func checkNodes(_ targets: [NodeProbeTarget]) -> [NodeProbeResult] {
         let capped = Array(targets.prefix(64))
         return TsubasaNodeProbe.probeBatchSync(capped, timeoutSeconds: 3.0, maxConcurrency: 8)
@@ -842,8 +876,10 @@ enum ControlInputValidator {
         }
         if !lookLower.isEmpty {
             let effectiveCover = lookName.isEmpty ? req.tunnel.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines) : lookName
-            guard !effectiveCover.isEmpty, isValidHost(effectiveCover) else {
-                throw TsubasaEngineError.invalidConfig("启用浏览器拟态必须提供合法的伪装域名 (SNI)")
+            if !effectiveCover.isEmpty {
+                guard isValidHost(effectiveCover) else {
+                    throw TsubasaEngineError.invalidConfig("浏览器拟态伪装域名格式无效")
+                }
             }
         }
         let trLower = req.tunnel.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1225,10 +1261,17 @@ final class ControlHTTPServer: @unchecked Sendable {
         case ("POST", "/rules"):
             do {
                 let req = try decoder.decode(DaemonRulesRequest.self, from: body)
-                guard let applied = SplitRules.shared.applyPackedBase64(req.packedBase64, version: req.version) else {
-                    throw TsubasaEngineError.invalidConfig("规则数据校验失败")
-                }
+                let applied = try controller.applyRulePack(req)
                 sendJSON(fd, status: 200, body: Data("{\"ok\":true,\"version\":\"\(SplitRules.shared.ruleVersion)\",\"count\":\(applied)}".utf8))
+            } catch {
+                sendError(fd, status: 400, message: error.localizedDescription)
+            }
+
+        case ("POST", "/custom-rules"):
+            do {
+                let req = try decoder.decode(DaemonCustomRulesRequest.self, from: body)
+                controller.setCustomRules(req)
+                sendJSON(fd, status: 200, body: Data("{\"ok\":true,\"count\":\(SplitRules.shared.customRuleCount)}".utf8))
             } catch {
                 sendError(fd, status: 400, message: error.localizedDescription)
             }

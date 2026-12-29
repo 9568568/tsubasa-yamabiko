@@ -1,12 +1,18 @@
 import SwiftUI
+import TsubasaCore
 import YamabikoShared
 
 struct MacSettingsView: View {
     @Environment(MacAppState.self) private var state
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showCustomRulesSheet = false
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.5"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.6"
+    }
+
+    private var customRuleCount: Int {
+        state.config.customRules.count + state.config.customDirectDomains.count + state.config.customProxyDomains.count
     }
 
     var body: some View {
@@ -29,6 +35,9 @@ struct MacSettingsView: View {
         }
         .task {
             await state.refreshLogs()
+        }
+        .sheet(isPresented: $showCustomRulesSheet) {
+            MacCustomRulesSheet()
         }
     }
 
@@ -111,17 +120,29 @@ struct MacSettingsView: View {
 
             Divider()
 
-            Toggle(isOn: Binding(
-                get: { state.config.allowHTTP3 },
-                set: { allow in Task { await state.setAllowHTTP3(allow) } }
-            )) {
+            HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("允许 HTTP/3 (QUIC)").font(.caption.weight(.semibold))
-                    Text("默认关闭：对 UDP:443 QUIC Initial 返回 RFC 9000 版本协商拒绝包，引导浏览器改走 BBR Streams 加速网页加载。")
+                    Text("自定义规则与试测").font(.caption.weight(.semibold))
+                    Text(customRuleCount > 0 ? "已启用 \(customRuleCount) 条规则（domain / suffix / keyword / cidr / port）" : "支持直连、代理、拦截与即时试测")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                Spacer()
+                Button("编辑与试测") {
+                    showCustomRulesSheet = true
+                }
+                .buttonStyle(.bordered)
+                .tint(.primary)
+                .controlSize(.small)
             }
+
+            Divider()
+
+            Toggle("允许 HTTP/3 (QUIC)", isOn: Binding(
+                get: { state.config.allowHTTP3 },
+                set: { allow in Task { await state.setAllowHTTP3(allow) } }
+            ))
+            .font(.caption.weight(.semibold))
 
             Divider()
 
@@ -131,13 +152,9 @@ struct MacSettingsView: View {
                     Circle()
                         .fill(needsUpdate ? Color.orange : (state.daemonOnline ? Color.green : Color.orange))
                         .frame(width: 8, height: 8)
-                    Text(
-                        needsUpdate
-                            ? "本地网络服务有新版本（点击更新或连接时自动升级）"
-                            : (state.daemonOnline ? "本地网络服务运行正常" : "尚未安装本地网络服务（首次连接将自动授权安装）")
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    Text(needsUpdate ? "后台服务待更新" : (state.daemonOnline ? "后台服务运行中" : "后台服务未安装"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button(state.isHelperOutdated ? "更新服务" : (state.daemonOnline ? "重装服务" : "安装服务")) {
@@ -193,46 +210,136 @@ struct MacSettingsView: View {
     }
 
     private var legalAttributionCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("许可与致谢").font(.subheadline.weight(.semibold))
-
-            Text("Yamabiko（theslugger/yamabiko-slugger）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 6) {
-                Text("许可证：")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("许可").font(.subheadline.weight(.semibold))
+                Spacer()
                 Link(
-                    "PolyForm Noncommercial License 1.0.0",
+                    "PolyForm Noncommercial 1.0.0",
                     destination: URL(string: "https://polyformproject.org/licenses/noncommercial/1.0.0")!
                 )
                 .font(.caption)
             }
-
             Text("Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04)))
-
-            HStack(spacing: 12) {
-                Text("中国 IPv4 路由规则：gaoyifan/china-operator-ip (MIT)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                Link(
-                    "THIRD_PARTY_NOTICES.md",
-                    destination: URL(string: "https://github.com/theslugger/yamabiko-slugger/blob/main/THIRD_PARTY_NOTICES.md")!
-                )
-                .font(.caption2)
-            }
         }
         .macCard()
+    }
+}
+
+private struct MacCustomRulesSheet: View {
+    @Environment(MacAppState.self) private var state
+    @Environment(\.dismiss) private var dismiss
+    @State private var rulesText: String = ""
+    @State private var testInput: String = ""
+
+    private var parsedPreview: (rules: [String], invalidLines: [String]) {
+        SplitRules.parseRulesText(rulesText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("分流规则与试测").font(.headline)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            // Live Rule Tester
+            VStack(alignment: .leading, spacing: 8) {
+                Text("规则试测").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("输入域名、URL 或 IP:端口（如 x.com / 114.114.114.114）", text: $testInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.footnote.monospaced())
+                }
+                if !testInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let res = SplitRules.shared.testTarget(testInput, draftRules: parsedPreview.rules)
+                    let badge = res.action?.displayTitle ?? "智能"
+                    let color: Color = {
+                        switch res.action {
+                        case .direct: return .green
+                        case .proxy: return .blue
+                        case .block: return .red
+                        case nil: return .orange
+                        }
+                    }()
+                    HStack(spacing: 8) {
+                        Text(badge)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(color)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(color.opacity(0.14)))
+                        Text(res.matchedRule)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            Divider()
+
+            // Unified Rules Editor
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("自定义规则（每行一条：类型,目标,动作）").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(parsedPreview.rules.count) 条有效")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Text("类型: domain / suffix / keyword / cidr / port · 动作: direct / proxy / block")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                TextEditor(text: $rulesText)
+                    .font(.footnote.monospaced())
+                    .frame(minHeight: 190)
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.separator))
+                if !parsedPreview.invalidLines.isEmpty {
+                    Text("忽略 \(parsedPreview.invalidLines.count) 行无效格式（例：\(parsedPreview.invalidLines[0])）")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+            }
+
+            HStack {
+                Button("清空") { rulesText = "" }
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                Button("保存生效") {
+                    let valid = parsedPreview.rules
+                    Task {
+                        await state.setCustomRules(valid, direct: [], proxy: [])
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 520)
+        .onAppear {
+            var lines = state.config.customRules
+            for d in state.config.customProxyDomains {
+                let line = "suffix,\(d),proxy"
+                if !lines.contains(line) { lines.append(line) }
+            }
+            for d in state.config.customDirectDomains {
+                let line = "suffix,\(d),direct"
+                if !lines.contains(line) { lines.append(line) }
+            }
+            rulesText = lines.joined(separator: "\n")
+        }
     }
 }

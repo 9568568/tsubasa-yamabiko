@@ -68,10 +68,10 @@ public struct MeshDir: Sendable {
         guard !isIn else { throw MeshError.alreadyInNetwork }
         let chosen = name.isEmpty ? Self.defaultHostName() : name
         guard MeshCert.isGoodName(chosen) else { throw MeshError.badName(chosen) }
+        let cleaned = MeshText.extractJoinOrShare(invitation)
         let k = try loadOrCreateKey()
-        _ = try MeshMap.invited(line: invitation, key: k)
+        _ = try MeshMap.invited(line: cleaned, key: k)
         try? FileManager.default.removeItem(at: fileURL("map"))
-        let cleaned = invitation.trimmingCharacters(in: .whitespacesAndNewlines)
         try atomicWrite(name: "network", text: "\(cleaned) \(chosen)\n")
     }
 

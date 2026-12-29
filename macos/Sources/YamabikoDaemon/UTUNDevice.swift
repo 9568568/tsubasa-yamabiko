@@ -369,6 +369,25 @@ final class UTUNDevice: @unchecked Sendable {
         }
     }
 
+    /// Reconciles installed Rule-mode kernel bypass CIDRs in place when custom rules or the CN table change.
+    func refreshRuleRoutes() {
+        let cur = stateLock.withLock { ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.installedRuleCIDRs) }
+        guard cur.0, cur.1, let gw = cur.2, !gw.isEmpty else { return }
+        let next = SplitRules.shared.bypassCIDRs(maxPrefixLen: 32)
+        guard next != cur.3 else { return }
+        let oldSet = Set(cur.3)
+        let newSet = Set(next)
+        let removed = Array(oldSet.subtracting(newSet))
+        let added = Array(newSet.subtracting(oldSet))
+        if !removed.isEmpty {
+            Self.applyBulkRoutesViaPFRoute(cidrs: removed, gatewayIP: gw, add: false)
+        }
+        if !added.isEmpty {
+            Self.applyBulkRoutesViaPFRoute(cidrs: added, gatewayIP: gw, add: true)
+        }
+        stateLock.withLock { $0.installedRuleCIDRs = next }
+    }
+
     /// Refreshes physical gateway bypass routes when macOS switches Wi-Fi <-> Hotspot / Ethernet while in TUN mode
     /// (matching v313.05 `netcfg.Routes` dynamic network recovery), preserving installed Mesh inside routes.
     func refreshPhysicalGatewayIfNeeded(serverHost: String, alsoHosts: [String] = [], dnsServers: [String]) {

@@ -13,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.5.5-swift (v313.33) + Live Go v313.33-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.5.6-swift (v313.70) + Live Go v313.70-yamabiko verification suite.
 
 private var failures = 0
 
@@ -55,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.5.5-swift",
-        "TsubasaEngine.engineVersion == 3.5.5-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.5.6-swift",
+        "TsubasaEngine.engineVersion == 3.5.6-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1695,7 +1695,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.5.5-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.33-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.5.6-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.70-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -3223,7 +3223,7 @@ private func runFakeTCPResilienceChecks() throws {
     // 5A. Exact-seq RST transitions FakeTCPEndpoint to .closed and causes seal() to return nil
     do {
         let cliIP: (UInt8, UInt8, UInt8, UInt8) = (10, 0, 0, 2)
-        let srvIP: (UInt8, UInt8, UInt8, UInt8) = (104, 251, 234, 43)
+        let srvIP: (UInt8, UInt8, UInt8, UInt8) = (203, 0, 113, 43)
         let cliEP = FakeTCPEndpoint(localIP: cliIP, localPort: 36675, remoteIP: srvIP, remotePort: 443, isn: 0x3000_0001, isServer: false)
         let srvEP = FakeTCPEndpoint(localIP: srvIP, localPort: 443, remoteIP: cliIP, remotePort: 36675, isn: 0x4000_0001, isServer: true)
         let syn = cliEP.open()!
@@ -3972,7 +3972,7 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
         sc.refuse(path0Site)
         let afterCutSite = sc.primarySite(given: "", psk: psk, server: "198.51.100.1:443")
         sc.keepSparePorts(server: "198.51.100.1:443", ports: [24443, 34443])
-        let siteChooserOK = pool1.count == 16 && pool1 == pool2 && path0Site != path1Site
+        let siteChooserOK = pool1.count == 29 && pool1 == pool2 && path0Site != path1Site
             && afterCutSite != path0Site && sc.sparePorts(server: "198.51.100.1:443") == [24443, 34443]
             && uriNoSNI.look == "quic" && uriNoSNI.lookName.isEmpty && uriNoSNI.name == "alice" && uriNoSNI.tunAddr == "10.9.0.2/24" && uriNoSNI.portHop.isEmpty
             && !uriPlain.obfsEnabled && uriPlain.portHop.isEmpty && viaRejected
@@ -4005,7 +4005,7 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
                 && siteChooserOK
                 && secretRedacted && beforeKnown && explicitBrowser && afterKnown && after20Misses
                 && segsBrowser.count == 1 && segsLegacy.count == 2,
-            "PR #45 Chrome 159 + v313.33 SiteChooser/URI: spin=0, CapTwoKeys, 16-site HMAC rotation, no-sni/no-obfs/dual-ip/-peers/via, HelloCache, TLSSegClient"
+            "PR #45 Chrome 159 + v313.70 SiteChooser/URI: spin=0, CapTwoKeys, 29-site Akamai HMAC rotation, no-sni/no-obfs/dual-ip/-peers/via, HelloCache, TLSSegClient"
         )
     }
 
@@ -4426,7 +4426,25 @@ private func runV313MeshEngineAndLiveGoInteropChecks() throws {
             "v": bv,
         ]
         let verified = MeshDHTNode.verifyItem(says: says, publicKey: pub)
+        // v313.70: Place.Moves bit-2 round-trip, symmetric NAT agreed() voting, and CLI join-line extraction
+        let movesPlaces = [
+            MeshPlace(addr: MeshAddrPort.parse("198.51.100.7:41001")!, seen: true, near: false, moves: true),
+            MeshPlace(addr: MeshAddrPort.parse("10.0.0.8:55555")!, seen: false, near: true, moves: false),
+        ]
+        let (whKey, whWord) = try MeshWhereaboutsCodec.seal(shared: Data(repeating: 0x5A, count: 32), senderID: MeshID(data: Data(repeating: 0x11, count: 8))!, places: movesPlaces, now: Date())
+        let whOpened = try MeshWhereaboutsCodec.open(shared: Data(repeating: 0x5A, count: 32), of: MeshID(data: Data(repeating: 0x11, count: 8))!, word: whWord, now: Date())
+        let symAgreed = MeshWireHelpers.agreed([
+            MeshAddrPort.parse("198.51.100.7:41001")!,
+            MeshAddrPort.parse("198.51.100.7:41002")!,
+            MeshAddrPort.parse("198.51.100.7:41003")!,
+        ])
+        let cliExtracted = MeshText.extractJoinOrShare("  tsubasa-tun mesh join /etc/tsubasa/mesh tsubasa-join:abc123  \n")
+        let v31370OK = !whKey.rawRepresentation.isEmpty
+            && whOpened.at == movesPlaces
+            && symAgreed?.says == 3 && symAgreed?.port == 1
+            && cliExtracted == "tsubasa-join:abc123"
         let dhtOK = verified?.value == val && verified?.seq == seq
+            && v31370OK
             && MeshIP.parse("8.8.8.8")!.isDHTPublicIPv4
             && !MeshIP.parse("10.0.0.1")!.isDHTPublicIPv4
             && !MeshIP.parse("100.64.0.1")!.isDHTPublicIPv4
@@ -5006,6 +5024,150 @@ private func runV313MeshEngineAndLiveGoInteropChecks() throws {
     }
 }
 
+private func runV31370RoutingRulesAndStaleTCPRSTChecks() throws {
+    print("\n=== 8. v313.70 Unified Routing Rules (domain/suffix/keyword/cidr/port + block), NXDOMAIN & Instant Stale-TCP RST ===")
+    defer { SplitRules.shared.setCustomRules([], legacyDirect: [], legacyProxy: []) }
+
+    let parsed = SplitRules.parseRulesText("""
+    # Unified 3-field rule test
+    domain,api.example.com,direct
+    suffix,sub.example.com,proxy
+    suffix,example.com,block
+    keyword,doubleclick,block
+        cidr,114.114.114.114/32,proxy
+        cidr,114.114.114.0/24,block
+        cidr,8.8.4.0/24,direct
+        cidr,8.8.4.8/32,proxy
+        port,853,block
+        port,22,direct
+        malformed_line
+    """)
+    SplitRules.shared.setCustomRules(parsed.rules)
+
+    let ip114 = SplitRules.parseIPv4HostOrder("114.114.114.114")!
+    let ip114Other = SplitRules.parseIPv4HostOrder("114.114.114.115")!
+    let ipGoogleDNS = SplitRules.parseIPv4HostOrder("8.8.4.4")!
+    let ipGoogleCarved = SplitRules.parseIPv4HostOrder("8.8.4.8")!
+    let ipCloudflare = SplitRules.parseIPv4HostOrder("1.1.1.1")!
+    let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 19, maxRoutes: 1400)
+
+    let rulesOK = parsed.rules.count == 10
+        && parsed.invalidLines == ["malformed_line"]
+        && SplitRules.shared.evaluateDomain("api.example.com").action == .direct
+        && SplitRules.shared.evaluateDomain("a.sub.example.com").action == .proxy
+        && SplitRules.shared.evaluateDomain("other.example.com").action == .block
+        && SplitRules.shared.evaluateDomain("stats.doubleclick.net").action == .block
+        && SplitRules.shared.evaluateIPv4(ip114, port: 853).action == .proxy
+        && SplitRules.shared.evaluateIPv4(ip114Other, port: 443).action == .block
+        && SplitRules.shared.evaluateIPv4(ipGoogleDNS, port: 443).action == .direct
+        && SplitRules.shared.evaluateIPv4(ipGoogleCarved, port: 443).action == .proxy
+        && SplitRules.shared.evaluateIPv4(ipCloudflare, port: 853).action == .block
+        && SplitRules.shared.evaluateIPv4(ipCloudflare, port: 22).action == .direct
+        && SplitRules.shared.testTarget("https://preview.test:8443/path", draftRules: ["domain,preview.test,block"]).action == .block
+        && SplitRules.shared.testTarget("https://preview.test:8443/path").action == nil
+        && bypass.count <= 1400
+        && !bypass.contains(where: { ip114 >= $0.network && ip114 <= $0.end })
+        && !bypass.contains(where: { ip114Other >= $0.network && ip114Other <= $0.end })
+        && bypass.contains(where: { ipGoogleDNS >= $0.network && ipGoogleDNS <= $0.end })
+        && !bypass.contains(where: { ipGoogleCarved >= $0.network && ipGoogleCarved <= $0.end })
+    check(rulesOK, "Unified routing rules: specificity (domain > longest suffix > keyword > narrowest CIDR > port), draft preview & bypassCIDRs carve-out")
+
+    // Synthetic DNS NXDOMAIN (RCODE=3) for blocked domains
+    func buildDNSQuery(txID: UInt16, domain: String, qtype: UInt16) -> Data {
+        var q: [UInt8] = [UInt8(txID >> 8), UInt8(txID & 0xFF), 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        for label in domain.split(separator: ".") {
+            let bytes = Array(label.utf8)
+            q.append(UInt8(bytes.count))
+            q.append(contentsOf: bytes)
+        }
+        q.append(0)
+        q.append(contentsOf: [UInt8(qtype >> 8), UInt8(qtype & 0xFF), 0x00, 0x01])
+        return Data(q)
+    }
+    let dnsDelivered = OSAllocatedUnfairLock<[Data]>(initialState: [])
+    let tunnelLeaked = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let dnsInt = PacketDNSInterceptor(
+        virtualDNS: "10.9.0.254",
+        sendToTunnel: { _ in tunnelLeaked.withLock { $0 = true } },
+        deliverToTUN: { pkts in dnsDelivered.withLock { $0.append(contentsOf: pkts) } }
+    )
+    defer { dnsInt.stop() }
+    let blockedQ = PacketDNSInterceptor.buildIPv4UDP(
+        srcIP: 0x0A09_002A, srcPort: 51234, dstIP: 0x0A09_00FE, dstPort: 53,
+        payload: buildDNSQuery(txID: 0xBEEF, domain: "stats.doubleclick.net", qtype: 1)
+    )
+    let passDNS = dnsInt.interceptOutbound([blockedQ])
+    let dnsReplies = dnsDelivered.withLock { $0 }
+    let (nxRcode, nxIPs) = dnsReplies.count == 1
+        ? PacketDNSInterceptor.extractARecords(from: Data(dnsReplies[0].dropFirst(28)))
+        : (-1, [])
+    check(
+        passDNS.isEmpty && !tunnelLeaked.withLock({ $0 }) && nxRcode == 3 && nxIPs.isEmpty,
+        "PacketDNSInterceptor instant synthetic NXDOMAIN (RCODE=3) for blocked domains with zero tunnel leak"
+    )
+
+    // LocalTCPBridge instant RFC 793 RST for orphan pre-reconnect TCP segments + blocked SYN RST+ACK
+    func makeIPv4TCP(srcIP: UInt32, srcPort: UInt16, dstIP: UInt32, dstPort: UInt16, seq: UInt32, ack: UInt32, flags: UInt8) -> Data {
+        var b = [UInt8](repeating: 0, count: 40)
+        b[0] = 0x45; b[2] = 0; b[3] = 40; b[8] = 64; b[9] = 6
+        b[12] = UInt8((srcIP >> 24) & 0xFF); b[13] = UInt8((srcIP >> 16) & 0xFF)
+        b[14] = UInt8((srcIP >> 8) & 0xFF); b[15] = UInt8(srcIP & 0xFF)
+        b[16] = UInt8((dstIP >> 24) & 0xFF); b[17] = UInt8((dstIP >> 16) & 0xFF)
+        b[18] = UInt8((dstIP >> 8) & 0xFF); b[19] = UInt8(dstIP & 0xFF)
+        b[20] = UInt8(srcPort >> 8); b[21] = UInt8(srcPort & 0xFF)
+        b[22] = UInt8(dstPort >> 8); b[23] = UInt8(dstPort & 0xFF)
+        b[24] = UInt8((seq >> 24) & 0xFF); b[25] = UInt8((seq >> 16) & 0xFF)
+        b[26] = UInt8((seq >> 8) & 0xFF); b[27] = UInt8(seq & 0xFF)
+        b[28] = UInt8((ack >> 24) & 0xFF); b[29] = UInt8((ack >> 16) & 0xFF)
+        b[30] = UInt8((ack >> 8) & 0xFF); b[31] = UInt8(ack & 0xFF)
+        b[32] = 0x50; b[33] = flags; b[34] = 0xFF; b[35] = 0xFF
+        return Data(b)
+    }
+    let rstDelivered = OSAllocatedUnfairLock<[Data]>(initialState: [])
+    let rstSem = DispatchSemaphore(value: 0)
+    let openedStream = OSAllocatedUnfairLock<Bool>(initialState: false)
+    let bridge = LocalTCPBridge(
+        tunMTU: 1280,
+        openStream: { _ in
+            openedStream.withLock { $0 = true }
+            throw StreamError.closed
+        },
+        deliverToTUN: { pkts in
+            rstDelivered.withLock { $0.append(contentsOf: pkts) }
+            for _ in pkts { rstSem.signal() }
+        }
+    )
+    defer { bridge.stop() }
+
+    let srcIP: UInt32 = 0x0A09_002A
+    let orphanAck = makeIPv4TCP(srcIP: srcIP, srcPort: 52001, dstIP: ipCloudflare, dstPort: 443, seq: 1000, ack: 7777, flags: 0x18)
+    let blockedSyn = makeIPv4TCP(srcIP: srcIP, srcPort: 52002, dstIP: ipCloudflare, dstPort: 853, seq: 2000, ack: 0, flags: 0x02)
+    let orphanRst = makeIPv4TCP(srcIP: srcIP, srcPort: 52003, dstIP: ipCloudflare, dstPort: 443, seq: 3000, ack: 0, flags: 0x04)
+    let passTCP = bridge.interceptOutbound([orphanAck, blockedSyn, orphanRst], allowNewStreams: true, enforceBlockRules: true)
+    _ = rstSem.wait(timeout: .now() + 2.0)
+    _ = rstSem.wait(timeout: .now() + 2.0)
+    Thread.sleep(forTimeInterval: 0.05)
+
+    let rsts = rstDelivered.withLock { $0 }
+    func parseRst(_ pkt: Data) -> (dstPort: UInt16, seq: UInt32, ack: UInt32, flags: UInt8) {
+        let b = [UInt8](pkt)
+        let ihl = Int(b[0] & 0x0F) * 4
+        let dstPort = (UInt16(b[ihl + 2]) << 8) | UInt16(b[ihl + 3])
+        let seq = (UInt32(b[ihl + 4]) << 24) | (UInt32(b[ihl + 5]) << 16) | (UInt32(b[ihl + 6]) << 8) | UInt32(b[ihl + 7])
+        let ack = (UInt32(b[ihl + 8]) << 24) | (UInt32(b[ihl + 9]) << 16) | (UInt32(b[ihl + 10]) << 8) | UInt32(b[ihl + 11])
+        return (dstPort, seq, ack, b[ihl + 13])
+    }
+    let parsedRsts = rsts.map(parseRst)
+    let orphanRep = parsedRsts.first(where: { $0.dstPort == 52001 })
+    let blockedRep = parsedRsts.first(where: { $0.dstPort == 52002 })
+    check(
+        passTCP.isEmpty && !openedStream.withLock({ $0 }) && rsts.count == 2
+            && orphanRep?.flags == 0x04 && orphanRep?.seq == 7777
+            && blockedRep?.flags == 0x14 && blockedRep?.ack == 2001,
+        "LocalTCPBridge instant RFC 793 RST for orphan pre-reconnect segments + RST+ACK for blocked SYNs (zero RST-on-RST)"
+    )
+}
+
 do {
     let onlyMesh = CommandLine.arguments.contains("--only-mesh")
     if !onlyMesh {
@@ -5017,6 +5179,7 @@ do {
         try runV313ProtocolAndMeshHooksChecks()
     }
     try runV313MeshEngineAndLiveGoInteropChecks()
+    try runV31370RoutingRulesAndStaleTCPRSTChecks()
     if failures > 0 {
         fputs("\nFAILED: \(failures) check(s) failed\n", stderr)
         exit(1)

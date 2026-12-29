@@ -24,8 +24,105 @@ public struct IPv4CIDR: Equatable, Hashable, Sendable {
     public var cidrString: String { "\(addressString)/\(prefixLen)" }
 }
 
+public enum RoutingAction: String, Codable, CaseIterable, Sendable {
+    case direct
+    case proxy
+    case block
+
+    public var displayTitle: String {
+        switch self {
+        case .direct: return "直连"
+        case .proxy: return "代理"
+        case .block: return "拦截"
+        }
+    }
+}
+
+public enum CustomRuleKind: String, Codable, CaseIterable, Sendable {
+    case domain
+    case suffix
+    case keyword
+    case cidr
+    case port
+}
+
+/// Unified 3-field routing rule (`kind,what,action`), aligned with upstream `yamabiko v313.70` `docs/routing.md`.
+public struct CustomRule: Equatable, Hashable, Sendable {
+    public let kind: CustomRuleKind
+    public let what: String
+    public let action: RoutingAction
+    public let cidr: IPv4CIDR?
+    public let portRange: ClosedRange<UInt16>?
+
+    public var canonicalLine: String {
+        "\(kind.rawValue),\(what),\(action.rawValue)"
+    }
+
+    public static func parse(_ raw: String) -> CustomRule? {
+        var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { return nil }
+        if let hashIdx = line.firstIndex(of: "#") {
+            line = String(line[..<hashIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { return nil }
+        }
+        let parts = line.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count == 3 else { return nil }
+        let rawKind = parts[0].lowercased()
+        let rawWhat = parts[1].lowercased()
+        let rawAction = parts[2].lowercased()
+        guard !rawWhat.isEmpty else { return nil }
+
+        let action: RoutingAction
+        switch rawAction {
+        case "direct": action = .direct
+        case "proxy": action = .proxy
+        case "block", "reject": action = .block
+        default: return nil
+        }
+
+        switch rawKind {
+        case "domain", "full":
+            guard let norm = SplitRules.normalizeDomainRule(rawWhat) else { return nil }
+            return CustomRule(kind: .domain, what: norm, action: action, cidr: nil, portRange: nil)
+        case "suffix", "domain-suffix":
+            guard let norm = SplitRules.normalizeDomainRule(rawWhat) else { return nil }
+            return CustomRule(kind: .suffix, what: norm, action: action, cidr: nil, portRange: nil)
+        case "keyword", "domain-keyword":
+            guard !rawWhat.contains(" "), !rawWhat.contains("/") else { return nil }
+            return CustomRule(kind: .keyword, what: rawWhat, action: action, cidr: nil, portRange: nil)
+        case "cidr", "ip-cidr", "ip":
+            guard let parsed = SplitRules.parseIPv4CIDR(rawWhat) else { return nil }
+            return CustomRule(kind: .cidr, what: parsed.cidrString, action: action, cidr: parsed, portRange: nil)
+        case "port":
+            if let dash = rawWhat.firstIndex(of: "-") {
+                let loStr = String(rawWhat[..<dash]).trimmingCharacters(in: .whitespaces)
+                let hiStr = String(rawWhat[rawWhat.index(after: dash)...]).trimmingCharacters(in: .whitespaces)
+                guard let lo = UInt16(loStr), let hi = UInt16(hiStr), lo > 0, lo <= hi else { return nil }
+                return CustomRule(kind: .port, what: "\(lo)-\(hi)", action: action, cidr: nil, portRange: lo...hi)
+            } else {
+                guard let p = UInt16(rawWhat), p > 0 else { return nil }
+                return CustomRule(kind: .port, what: "\(p)", action: action, cidr: nil, portRange: p...p)
+            }
+        default:
+            return nil
+        }
+    }
+}
+
+public struct RuleMatchResult: Equatable, Sendable {
+    public let action: RoutingAction?
+    public let matchedRule: String
+
+    public init(action: RoutingAction?, matchedRule: String) {
+        self.action = action
+        self.matchedRule = matchedRule
+    }
+}
+
 /// Pure Swift rule-mode IPv4 CIDR (gaoyifan/china-operator-ip, MIT)
-/// and direct/proxy domain matcher with hot-reload support, shared by iOS and macOS.
+/// and unified `domain`/`suffix`/`keyword`/`cidr`/`port` rule engine (`direct`/`proxy`/`block`),
+/// shared by iOS and macOS.
 public final class SplitRules: @unchecked Sendable {
     public static let shared = SplitRules()
 
@@ -61,13 +158,19 @@ public final class SplitRules: @unchecked Sendable {
         let packedBase64: String
     }
 
-    private struct CustomDomainRules {
-        var direct: Set<String> = []
-        var proxy: Set<String> = []
+    private struct CustomRuleSet {
+        var rawRules: [String] = []
+        var legacyDirect: Set<String> = []
+        var legacyProxy: Set<String> = []
+        var exactDomains: [String: (RoutingAction, String)] = [:]
+        var suffixes: [String: (RoutingAction, String)] = [:]
+        var keywords: [(String, RoutingAction, String)] = []
+        var cidrs: [(IPv4CIDR, RoutingAction, String)] = [] // sorted narrowest-first (prefixLen desc)
+        var ports: [(ClosedRange<UInt16>, RoutingAction, String)] = []
     }
 
     private let tableLock: OSAllocatedUnfairLock<TableSnapshot>
-    private let customDomainsLock = OSAllocatedUnfairLock(initialState: CustomDomainRules())
+    private let customRulesLock = OSAllocatedUnfairLock(initialState: CustomRuleSet())
     private let directDomains: Set<String>
     private let proxyDomains: Set<String>
 
@@ -77,6 +180,45 @@ public final class SplitRules: @unchecked Sendable {
     public var allCIDRs: [IPv4CIDR] { tableLock.withLock { $0.allCIDRs } }
     public var directDomainCount: Int { directDomains.count }
     public var proxyDomainCount: Int { proxyDomains.count }
+    public var customRuleCount: Int { customRulesLock.withLock { $0.rawRules.count + $0.legacyDirect.count + $0.legacyProxy.count } }
+    public var hasIPOrPortBlockRules: Bool {
+        customRulesLock.withLock { st in
+            st.cidrs.contains(where: { $0.1 == .block }) || st.ports.contains(where: { $0.1 == .block })
+        }
+    }
+
+    /// Parses an IPv4 CIDR (`a.b.c.d/p`) or plain IPv4 (`a.b.c.d` -> `/32`).
+    public static func parseIPv4CIDR(_ raw: String) -> IPv4CIDR? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let slash = trimmed.firstIndex(of: "/") {
+            let ipStr = String(trimmed[..<slash])
+            let prefStr = String(trimmed[trimmed.index(after: slash)...])
+            guard let ip = parseIPv4HostOrder(ipStr), let pref = UInt8(prefStr), pref <= 32 else { return nil }
+            return IPv4CIDR(network: ip, prefixLen: pref)
+        }
+        guard let ip = parseIPv4HostOrder(trimmed) else { return nil }
+        return IPv4CIDR(network: ip, prefixLen: 32)
+    }
+
+    /// Parses newline-delimited unified rules (`kind,what,action`) and reports any invalid lines.
+    public static func parseRulesText(_ raw: String) -> (rules: [String], invalidLines: [String]) {
+        var seen = Set<String>()
+        var valid: [String] = []
+        var invalid: [String] = []
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") { continue }
+            if let rule = CustomRule.parse(trimmed) {
+                let canon = rule.canonicalLine
+                if seen.insert(canon).inserted {
+                    valid.append(canon)
+                }
+            } else {
+                invalid.append(trimmed)
+            }
+        }
+        return (valid, invalid)
+    }
 
     /// Normalizes a user-entered domain pattern (e.g. `" *.Example.COM. "` -> `"example.com"`).
     public static func normalizeDomainRule(_ raw: String) -> String? {
@@ -100,14 +242,59 @@ public final class SplitRules: @unchecked Sendable {
         return out
     }
 
-    /// Installs user-defined direct/proxy domain overrides (custom proxy > custom direct > built-in).
-    public func setCustomDomains(direct: [String], proxy: [String]) {
-        let normDirect = Set(direct.compactMap(Self.normalizeDomainRule))
-        let normProxy = Set(proxy.compactMap(Self.normalizeDomainRule))
-        customDomainsLock.withLock {
-            $0.direct = normDirect
-            $0.proxy = normProxy
+    /// Installs user-defined unified rules (`kind,what,action`) alongside legacy direct/proxy domain lists.
+    public func setCustomRules(_ lines: [String], legacyDirect: [String] = [], legacyProxy: [String] = []) {
+        let normDirect = Set(legacyDirect.compactMap(Self.normalizeDomainRule))
+        let normProxy = Set(legacyProxy.compactMap(Self.normalizeDomainRule))
+        let set = Self.compileCustomRuleSet(lines, legacyDirect: normDirect, legacyProxy: normProxy)
+        customRulesLock.withLock { $0 = set }
+    }
+
+    private static func compileCustomRuleSet(
+        _ lines: [String],
+        legacyDirect: Set<String>,
+        legacyProxy: Set<String>
+    ) -> CustomRuleSet {
+        var set = CustomRuleSet()
+        set.legacyDirect = legacyDirect
+        set.legacyProxy = legacyProxy
+
+        var seen = Set<String>()
+        for line in lines {
+            guard let r = CustomRule.parse(line) else { continue }
+            let canon = r.canonicalLine
+            guard seen.insert(canon).inserted else { continue }
+            set.rawRules.append(canon)
+            switch r.kind {
+            case .domain:
+                if set.exactDomains[r.what] == nil {
+                    set.exactDomains[r.what] = (r.action, canon)
+                }
+            case .suffix:
+                if set.suffixes[r.what] == nil {
+                    set.suffixes[r.what] = (r.action, canon)
+                }
+            case .keyword:
+                set.keywords.append((r.what, r.action, canon))
+            case .cidr:
+                if let cidr = r.cidr {
+                    set.cidrs.append((cidr, r.action, canon))
+                }
+            case .port:
+                if let pr = r.portRange {
+                    set.ports.append((pr, r.action, canon))
+                }
+            }
         }
+        // Narrowest CIDR wins first (matching upstream v313.70 `docs/routing.md`).
+        set.cidrs.sort { $0.0.prefixLen > $1.0.prefixLen }
+        return set
+    }
+
+    /// Installs legacy user-defined direct/proxy domain overrides while preserving any unified `customRules`.
+    public func setCustomDomains(direct: [String], proxy: [String]) {
+        let existingRules = customRulesLock.withLock { $0.rawRules }
+        setCustomRules(existingRules, legacyDirect: direct, legacyProxy: proxy)
     }
 
     private init() {
@@ -217,9 +404,168 @@ public final class SplitRules: @unchecked Sendable {
         throw lastError ?? NSError(domain: "SplitRules", code: 1, userInfo: [NSLocalizedDescriptionKey: "规则拉取失败，请检查网络"])
     }
 
-    /// O(log n) binary search against all merged IPv4 CIDRs (~50 ns).
-    /// Explicitly rejects loopback/private/unspecified/multicast so Smart-DNS never accepts poisoned answers.
-    public func isDirectPublicIPv4(_ hostIP: UInt32) -> Bool {
+    /// Evaluates a hostname against unified rules + built-in suffix sets using upstream v313.70 specificity:
+    /// `domain` (exact) > longest `suffix` (custom) > legacy custom overrides > `keyword` > built-in proxy/direct.
+    public func evaluateDomain(_ rawHost: String) -> RuleMatchResult {
+        evaluateDomain(rawHost, using: customRulesLock.withLock { $0 })
+    }
+
+    private func evaluateDomain(_ rawHost: String, using custom: CustomRuleSet) -> RuleMatchResult {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty else { return RuleMatchResult(action: nil, matchedRule: "无效域名") }
+
+        // 1. Exact domain rule
+        if let hit = custom.exactDomains[host] {
+            return RuleMatchResult(action: hit.0, matchedRule: hit.1)
+        }
+
+        // 2. Longest suffix rule in unified customRules (walking full host -> shortest parent)
+        if !custom.suffixes.isEmpty {
+            if let hit = custom.suffixes[host] {
+                return RuleMatchResult(action: hit.0, matchedRule: hit.1)
+            }
+            var idx = host.startIndex
+            while let dot = host[idx...].firstIndex(of: ".") {
+                let next = host.index(after: dot)
+                if next >= host.endIndex { break }
+                if let hit = custom.suffixes[String(host[next...])] {
+                    return RuleMatchResult(action: hit.0, matchedRule: hit.1)
+                }
+                idx = next
+            }
+        }
+
+        // 3. Legacy custom domain overrides (proxy > direct)
+        if !custom.legacyProxy.isEmpty, let matched = Self.matchedDomainSuffix(host, in: custom.legacyProxy) {
+            return RuleMatchResult(action: .proxy, matchedRule: "suffix,\(matched),proxy")
+        }
+        if !custom.legacyDirect.isEmpty, let matched = Self.matchedDomainSuffix(host, in: custom.legacyDirect) {
+            return RuleMatchResult(action: .direct, matchedRule: "suffix,\(matched),direct")
+        }
+
+        // 4. First matching keyword rule in written order
+        for (kw, act, canon) in custom.keywords {
+            if host.contains(kw) {
+                return RuleMatchResult(action: act, matchedRule: canon)
+            }
+        }
+
+        // 5. Built-in curated proxy / direct suffix lists
+        if let matched = Self.matchedDomainSuffix(host, in: proxyDomains) {
+            return RuleMatchResult(action: .proxy, matchedRule: "内置代理后缀 (\(matched))")
+        }
+        if let matched = Self.matchedDomainSuffix(host, in: directDomains) {
+            return RuleMatchResult(action: .direct, matchedRule: "内置直连后缀 (\(matched))")
+        }
+
+        return RuleMatchResult(action: nil, matchedRule: "默认智能分流")
+    }
+
+    /// Evaluates an IPv4 address + optional port against custom CIDR (narrowest first), custom port, and built-in CN CIDRs.
+    public func evaluateIPv4(_ hostIP: UInt32, port: UInt16 = 0) -> RuleMatchResult {
+        evaluateIPv4(hostIP, port: port, using: customRulesLock.withLock { $0 })
+    }
+
+    private func evaluateIPv4(_ hostIP: UInt32, port: UInt16, using custom: CustomRuleSet) -> RuleMatchResult {
+        for (cidr, act, canon) in custom.cidrs {
+            if hostIP >= cidr.network && hostIP <= cidr.end {
+                return RuleMatchResult(action: act, matchedRule: canon)
+            }
+        }
+        if port > 0 {
+            for (pr, act, canon) in custom.ports {
+                if pr.contains(port) {
+                    return RuleMatchResult(action: act, matchedRule: canon)
+                }
+            }
+        }
+        if Self.isLocalOrPrivateIPv4(hostIP) {
+            return RuleMatchResult(action: .direct, matchedRule: "本地/私有网段")
+        }
+        if isBuiltInCNIPv4(hostIP) {
+            return RuleMatchResult(action: .direct, matchedRule: "内置中国 IP 段")
+        }
+        return RuleMatchResult(action: .proxy, matchedRule: "默认走代理")
+    }
+
+    /// Evaluates a host (domain or IPv4 literal) + optional port; returns `.block`, `.direct`, `.proxy`, or `nil` (smart).
+    public func evaluateHost(_ rawHost: String, port: UInt16 = 0) -> RoutingAction? {
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n")).lowercased()
+        if let ip = Self.parseIPv4HostOrder(host) {
+            return evaluateIPv4(ip, port: port).action
+        }
+        let dom = evaluateDomain(host)
+        if let act = dom.action {
+            return act
+        }
+        if port > 0 {
+            let customPorts = customRulesLock.withLock { $0.ports }
+            for (pr, act, _) in customPorts where pr.contains(port) {
+                return act
+            }
+        }
+        return nil
+    }
+
+    /// Interactive rule tester (`Settings -> Rules`): accepts URL, `host:port`, `ipv4:port`, domain, or IPv4.
+    /// Pass `draftRules` to preview unsaved editor lines live before saving.
+    public func testTarget(_ rawInput: String, draftRules: [String]? = nil) -> RuleMatchResult {
+        var s = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return RuleMatchResult(action: nil, matchedRule: "请输入域名或 IP") }
+        if s.contains("://"), let url = URL(string: s), let h = url.host {
+            let p = UInt16(url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443))
+            s = "\(h):\(p)"
+        }
+        var host = s
+        var port: UInt16 = 0
+        if let colon = s.lastIndex(of: ":"), !s.contains("]"),
+           let p = UInt16(s[s.index(after: colon)...]) {
+            host = String(s[..<colon])
+            port = p
+        }
+        let custom: CustomRuleSet
+        if let draftRules {
+            custom = Self.compileCustomRuleSet(draftRules, legacyDirect: [], legacyProxy: [])
+        } else {
+            custom = customRulesLock.withLock { $0 }
+        }
+        if let ip = Self.parseIPv4HostOrder(host) {
+            return evaluateIPv4(ip, port: port, using: custom)
+        }
+        let dom = evaluateDomain(host, using: custom)
+        if dom.action != nil { return dom }
+        if port > 0 {
+            for (pr, act, canon) in custom.ports where pr.contains(port) {
+                return RuleMatchResult(action: act, matchedRule: canon)
+            }
+        }
+        return dom
+    }
+
+    public func isBlockedDomain(_ rawHost: String) -> Bool {
+        evaluateDomain(rawHost).action == .block
+    }
+
+    public func isBlockedIPv4(_ hostIP: UInt32, port: UInt16 = 0) -> Bool {
+        let custom = customRulesLock.withLock { $0 }
+        if custom.cidrs.isEmpty && custom.ports.isEmpty { return false }
+        for (cidr, act, _) in custom.cidrs {
+            if hostIP >= cidr.network && hostIP <= cidr.end {
+                return act == .block
+            }
+        }
+        if port > 0 {
+            for (pr, act, _) in custom.ports {
+                if pr.contains(port) {
+                    return act == .block
+                }
+            }
+        }
+        return false
+    }
+
+    private func isBuiltInCNIPv4(_ hostIP: UInt32) -> Bool {
         if Self.isLocalOrPrivateIPv4(hostIP) { return false }
         return tableLock.withLock { st in
             let n = st.starts.count
@@ -241,72 +587,121 @@ public final class SplitRules: @unchecked Sendable {
         }
     }
 
+    /// O(log n) binary search against all merged IPv4 CIDRs (~50 ns), honoring custom `cidr` overrides.
+    /// Explicitly rejects loopback/private/unspecified/multicast so Smart-DNS never accepts poisoned answers.
+    public func isDirectPublicIPv4(_ hostIP: UInt32) -> Bool {
+        if Self.isLocalOrPrivateIPv4(hostIP) { return false }
+        let customCIDRs = customRulesLock.withLock { $0.cidrs }
+        for (cidr, act, _) in customCIDRs {
+            if hostIP >= cidr.network && hostIP <= cidr.end {
+                return act == .direct
+            }
+        }
+        return isBuiltInCNIPv4(hostIP)
+    }
+
     public func isDirectPublicIPv4(networkOrder addr: in_addr) -> Bool {
         isDirectPublicIPv4(UInt32(bigEndian: addr.s_addr))
     }
 
-    /// Matches exact domain or any parent suffix (e.g. `sub.taobao.com` -> `taobao.com`, `foo.cn` -> `cn`).
-    /// Precedence: custom proxy overrides built-in direct; custom direct overrides built-in proxy.
+    /// Matches exact domain or any parent suffix, honoring unified custom rules (`block` returns `false`).
     public func isDirectDomain(_ rawHost: String) -> Bool {
-        let custom = customDomainsLock.withLock { $0 }
-        if !custom.proxy.isEmpty && Self.matchesDomainSuffix(rawHost, in: custom.proxy) {
-            return false
-        }
-        if !custom.direct.isEmpty && Self.matchesDomainSuffix(rawHost, in: custom.direct) {
-            return true
-        }
-        return Self.matchesDomainSuffix(rawHost, in: directDomains)
+        evaluateDomain(rawHost).action == .direct
     }
 
-    /// Matches exact domain or any parent suffix in the canonical overseas/proxy list
-    /// (e.g. `api.openai.com` -> `openai.com`), honoring user custom domain overrides.
+    /// Matches exact domain or any parent suffix in proxy rules, honoring unified custom rules (`block` returns `false`).
     public func matchesProxyDomain(_ rawHost: String) -> Bool {
-        let custom = customDomainsLock.withLock { $0 }
-        if !custom.proxy.isEmpty && Self.matchesDomainSuffix(rawHost, in: custom.proxy) {
-            return true
-        }
-        if !custom.direct.isEmpty && Self.matchesDomainSuffix(rawHost, in: custom.direct) {
-            return false
-        }
-        return Self.matchesDomainSuffix(rawHost, in: proxyDomains)
+        evaluateDomain(rawHost).action == .proxy
     }
 
-    private static func matchesDomainSuffix(_ rawHost: String, in set: Set<String>) -> Bool {
-        var s = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        while s.hasSuffix(".") { s.removeLast() }
-        guard !s.isEmpty else { return false }
-        if set.contains(s) { return true }
-        var idx = s.startIndex
-        while let dot = s[idx...].firstIndex(of: ".") {
-            let next = s.index(after: dot)
-            if next >= s.endIndex { break }
-            let suffix = String(s[next...])
-            if set.contains(suffix) { return true }
+    private static func matchedDomainSuffix(_ host: String, in set: Set<String>) -> String? {
+        if set.contains(host) { return host }
+        var idx = host.startIndex
+        while let dot = host[idx...].firstIndex(of: ".") {
+            let next = host.index(after: dot)
+            if next >= host.endIndex { break }
+            let suffix = String(host[next...])
+            if set.contains(suffix) { return suffix }
             idx = next
         }
-        return false
+        return nil
+    }
+
+    /// Subtracts `exclude` from `base` via binary prefix splitting (returns 0..32 non-overlapping CIDRs).
+    public static func subtractCIDR(_ base: IPv4CIDR, excluding exclude: IPv4CIDR) -> [IPv4CIDR] {
+        if base.end < exclude.network || exclude.end < base.network { return [base] }
+        if exclude.network <= base.network && exclude.end >= base.end { return [] }
+        guard base.prefixLen < 32 else { return [] }
+        let nextPrefix = base.prefixLen + 1
+        let halfSize: UInt32 = 1 << UInt32(32 - nextPrefix)
+        let left = IPv4CIDR(network: base.network, prefixLen: nextPrefix)
+        let right = IPv4CIDR(network: base.network &+ halfSize, prefixLen: nextPrefix)
+        return subtractCIDR(left, excluding: exclude) + subtractCIDR(right, excluding: exclude)
     }
 
     /// Returns zero-false-positive subset of bypass CIDRs with `prefixLen <= maxPrefixLen`,
-    /// stepping `prefixLen` down automatically if `maxRoutes` is set and exceeded, and always
-    /// guaranteeing domestic DNS resolvers (`223.5.5.5/32`, `119.29.29.29/32`) are bypassed.
+    /// stepping `prefixLen` down automatically if `maxRoutes` is set and exceeded, applying custom
+    /// `cidr` direct/proxy/block overrides broad-to-narrow, and always guaranteeing domestic DNS resolvers are bypassed.
     public func bypassCIDRs(maxPrefixLen: UInt8 = 32, maxRoutes: Int? = nil) -> [IPv4CIDR] {
         let base = tableLock.withLock { $0.allCIDRs }
-        var effectivePrefix = maxPrefixLen
-        var out = effectivePrefix >= 32 ? base : base.filter { $0.prefixLen <= effectivePrefix }
-        if let limit = maxRoutes, limit > Self.domesticDNSServers.count {
-            let maxBase = limit - Self.domesticDNSServers.count
-            while out.count > maxBase && effectivePrefix > 16 {
-                effectivePrefix = effectivePrefix >= 24 ? 23 : (effectivePrefix - 1)
-                out = base.filter { $0.prefixLen <= effectivePrefix }
+        let customBroadToNarrow = Array(customRulesLock.withLock { $0.cidrs }.reversed())
+        let dnsIPs = Self.domesticDNSServers.compactMap(Self.parseIPv4HostOrder)
+
+        func buildWithPrefix(_ effPrefix: UInt8) -> [IPv4CIDR] {
+            var out: [IPv4CIDR]
+            if effPrefix == 0 {
+                out = []
+            } else if effPrefix >= 32 {
+                out = base
+            } else {
+                out = base.filter { $0.prefixLen <= effPrefix }
             }
-        }
-        for dns in Self.domesticDNSServers {
-            if let ip = Self.parseIPv4HostOrder(dns) {
+            if !customBroadToNarrow.isEmpty {
+                for (cidr, act, _) in customBroadToNarrow {
+                    if act != .direct {
+                        out = out.flatMap { Self.subtractCIDR($0, excluding: cidr) }
+                    } else if Self.isValidPublicBypassCIDR(cidr) {
+                        let covered = out.contains { cidr.network >= $0.network && cidr.end <= $0.end }
+                        if !covered {
+                            out.append(cidr)
+                        }
+                    }
+                }
+            }
+            for ip in dnsIPs {
                 let alreadyCovered = out.contains { ip >= $0.network && ip <= $0.end }
                 if !alreadyCovered {
                     out.append(IPv4CIDR(network: ip, prefixLen: 32))
                 }
+            }
+            return out
+        }
+
+        var effectivePrefix = maxPrefixLen
+        var out = buildWithPrefix(effectivePrefix)
+        if let limit = maxRoutes, limit > 0 {
+            while out.count > limit && effectivePrefix > 8 {
+                effectivePrefix = effectivePrefix >= 24 ? 23 : (effectivePrefix - 1)
+                out = buildWithPrefix(effectivePrefix)
+            }
+            if out.count > limit && effectivePrefix > 0 {
+                out = buildWithPrefix(0)
+            }
+            if out.count > limit {
+                let dnsCidrs = dnsIPs.map { IPv4CIDR(network: $0, prefixLen: 32) }
+                let keepCount = max(0, limit - dnsCidrs.count)
+                var trimmed: [IPv4CIDR] = []
+                trimmed.reserveCapacity(limit)
+                for c in out {
+                    if trimmed.count >= keepCount { break }
+                    if !dnsCidrs.contains(c) {
+                        trimmed.append(c)
+                    }
+                }
+                for d in dnsCidrs where !trimmed.contains(d) {
+                    trimmed.append(d)
+                }
+                out = trimmed
             }
         }
         return out

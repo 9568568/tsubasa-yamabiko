@@ -29,7 +29,7 @@ class YamabikoApp : Application() {
         store = NodeStore(this)
         mesh = MeshRuntime(
             baseDir = File(filesDir, "mesh-data"),
-            runsVersion = "yamabiko 313.33",
+            runsVersion = "yamabiko 313.70",
             udpProtector = { sock -> YamabikoVpnService.activeInstance?.protect(sock) ?: true },
             log = { msg -> Log.i("YamabikoMesh", msg) },
             onStateChanged = { snap -> TunnelRuntime.onMeshSnapshot(snap) }

@@ -82,7 +82,8 @@ data class MeshPeerSnapshot(
     val behind: List<String>,
     val at: List<String>,
     val only: List<MeshGiven>,
-    val shareId: String? = null
+    val shareId: String? = null,
+    val lost: String? = null
 )
 
 data class MeshInviteSnapshot(
@@ -90,8 +91,11 @@ data class MeshInviteSnapshot(
     val rights: String,
     val untilMs: Long,
     val isGuest: Boolean,
-    val only: List<MeshGiven>
+    val only: List<MeshGiven>,
+    val lost: String? = null
 )
+
+typealias MeshInvitationSnapshot = MeshInviteSnapshot
 
 data class MeshShareSummary(
     val shareId: String,
@@ -114,7 +118,8 @@ data class MeshSnapshot(
     val findEnabled: Boolean = true,
     val handedBytes: Long = 0L,
     val mapFramesSent: Long = 0L,
-    val localDoorPort: Int = 0
+    val localDoorPort: Int = 0,
+    val selfLost: String? = null
 ) {
     val hasAnyNetwork: Boolean get() = state != MeshNetworkState.OFF || shares.isNotEmpty()
 
@@ -184,11 +189,15 @@ data class MeshRouteTarget(
  */
 class MeshRuntime(
     private val baseDir: File,
-    private val runsVersion: String = "yamabiko 313.05",
+    private val runsVersion: String = "yamabiko 313.70",
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
     private val log: ((String) -> Unit)? = null,
-    private val onStateChanged: ((MeshSnapshot) -> Unit)? = null
+    private val onStateChanged: ((MeshSnapshot) -> Unit)? = null,
+    val seldom: Boolean = true
 ) {
+    /** Consensus result from [agreed]: winning `(addr:port)`, host vote count `says`, and exact `addr:port` vote count `port`. */
+    data class AgreedAddress(val at: MeshAddrPort, val says: Int, val port: Int)
+
     companion object {
         const val NODE_KEEPALIVE_MS = 10_000L
         const val NODE_QUIET_MS = 25_000L
@@ -198,6 +207,43 @@ class MeshRuntime(
         const val DIAL_BACKOFF_MAX_MS = 30_000L
         const val DHT_TICK_MS = 5_000L
         const val DHT_REPUBLISH_MS = 50L * 60L * 1000L
+
+        const val LOST_NET = "network"
+        const val LOST_OTHER = "other"
+        const val LOST_ROUTERS = "routers"
+        const val LOST_AFTER_MS = 15_000L
+        const val MISSED_FOR_MS = 3_000L
+        const val LOOK_LEAST_MS = 5_000L
+        const val LOOK_MOST_MS = 10L * 60L * 1000L
+        const val LOOK_SOON_MS = 10_000L
+        const val LOOK_AGAIN_MS = 30_000L
+
+        /**
+         * Host-first reflexive NAT consensus matching upstream `v313.70` `relay/door.go:agreed`.
+         * Counts votes per IP host (`says`) and per exact IP:port (`port`) so symmetric NATs that
+         * assign a different port per observer still yield the shared public host IP with `port == 1`.
+         */
+        fun agreed(all: List<MeshAddrPort>): AgreedAddress? {
+            if (all.isEmpty()) return null
+            val hosts = HashMap<MeshAddr, Int>()
+            val ports = HashMap<MeshAddrPort, Int>()
+            for (a in all) {
+                hosts[a.addr] = (hosts[a.addr] ?: 0) + 1
+                ports[a] = (ports[a] ?: 0) + 1
+            }
+            var bestAt: MeshAddrPort? = null
+            var bestSays = 0
+            var bestPort = 0
+            for ((a, n) in ports) {
+                val h = hosts[a.addr] ?: 0
+                if (h > bestSays || (h == bestSays && (n > bestPort || (n == bestPort && bestAt != null && a < bestAt)))) {
+                    bestAt = a
+                    bestSays = h
+                    bestPort = n
+                }
+            }
+            return bestAt?.let { AgreedAddress(it, bestSays, bestPort) }
+        }
 
         /** Mesh sessions are always StreamsOnly + Cap312 + CapPQ + CapWaits + CapDatagramPacket. */
         const val MESH_CAPS: Long =
@@ -300,7 +346,7 @@ class MeshRuntime(
 
     /** Joins an existing owner network (`tsubasa-join:`) or adds an isolated guest share (`tsubasa-share:`). */
     fun join(line: String, machineName: String, nowMs: Long = System.currentTimeMillis()) {
-        val trimmed = line.trim()
+        val trimmed = MeshText.extractJoinOrShare(line)
         val clean = MeshCert.sanitizeName(machineName.ifBlank { "android" })
         lock.withLock {
             if (MeshText.isShare(trimmed)) {
@@ -311,7 +357,7 @@ class MeshRuntime(
                 val inst = createInstance(id, dir, map)
                 sharedNets[id] = inst
                 if (started.get()) inst.start()
-            } else if (MeshText.isJoin(trimmed)) {
+            } else if (MeshText.isInvite(trimmed)) {
                 if (ownerDir.isIn()) throw IllegalStateException("本机已加入主网格，请先退出当前网格")
                 ownerDir.join(trimmed, clean)
                 val map = ownerDir.open(nowMs) ?: throw IllegalStateException("无法解析邀请凭据")
@@ -499,6 +545,7 @@ class MeshRuntime(
             map = map,
             runsVersion = runsVersion,
             initialFindEnabled = findEnabled,
+            seldom = seldom,
             udpProtector = udpProtector,
             log = log,
             onChanged = { emitSnapshot() }
@@ -558,6 +605,7 @@ internal class MeshNetworkInstance(
     val map: MeshMap,
     private val runsVersion: String,
     initialFindEnabled: Boolean,
+    internal val seldom: Boolean = true,
     udpProtector: ((DatagramSocket) -> Boolean)?,
     private val log: ((String) -> Unit)?,
     private val onChanged: () -> Unit
@@ -612,11 +660,18 @@ internal class MeshNetworkInstance(
         var myHalf: Long = MeshTalkTokens.drawHalf()
         var lastDialMs: Long = 0L
         var dialTries: Int = 0
-        var lastDhtLookMs: Long = 0L
-        var lastDhtLeaveMs: Long = 0L
-        var dhtPlaces: List<MeshPlace> = emptyList()
-        var dhtWhenMs: Long = 0L
     }
+
+    internal class MissedEntry(
+        var sinceMs: Long,
+        var nextMs: Long,
+        var againMs: Long = 0L,
+        var near: Boolean = false,
+        var at: List<MeshPlace> = emptyList(),
+        var whenMs: Long = 0L,
+        var left: List<MeshPlace> = emptyList(),
+        var untilMs: Long = 0L
+    )
 
     val door = MeshDoor(udpProtector = udpProtector, log = log)
 
@@ -627,13 +682,16 @@ internal class MeshNetworkInstance(
     private val responders = HashMap<MeshID, Pair<ByteArray, TsubasaResponder>>()
     private val responderObfs = HashMap<MeshID, Obfuscator>()
     private val peerMeta = HashMap<MeshID, PeerMeta>()
+    internal val missed = HashMap<MeshID, MissedEntry>()
     private val mainTalks = HashMap<MeshID, MeshTalk>()
     private val besideTalks = HashMap<Pair<MeshID, Long>, MeshTalk>()
     private val besideSessions = HashMap<Pair<MeshID, MeshID>, PeerSession>() // (exitId, relayId)
-    private val seenByPeer = HashMap<MeshID, MeshAddrPort>()
-    @Volatile private var seenByDht: MeshAddrPort? = null
-    @Volatile private var myPlaces: List<MeshPlace> = emptyList()
+    internal val seenByPeer = HashMap<MeshID, MeshAddrPort>()
+    @Volatile internal var dhtSeen: MeshPlace? = null
+    @Volatile internal var dhtAlone: Boolean = false
+    @Volatile internal var myPlaces: List<MeshPlace> = emptyList()
     @Volatile private var findEnabled: Boolean = initialFindEnabled
+    private var lastLosses: Map<MeshID, String> = emptyMap()
 
     private val running = AtomicBoolean(false)
     private var tickExec: ScheduledExecutorService? = null
@@ -702,13 +760,19 @@ internal class MeshNetworkInstance(
     fun onNetworkChanged() {
         val staticPort = mu.withLock { map.node(map.self).cert.at.firstOrNull()?.port ?: 0 }
         door.rebind(staticPort)
+        val now = System.currentTimeMillis()
         mu.withLock {
             seenByPeer.clear()
-            seenByDht = null
-            recomputePlacesLocked(System.currentTimeMillis())
+            dhtSeen = null
+            recomputePlacesLocked(now)
             for (pm in peerMeta.values) {
                 pm.lastDialMs = 0L
                 pm.dialTries = 0
+            }
+            for (m in missed.values) {
+                m.sinceMs = now
+                m.nextMs = now
+                m.untilMs = now
             }
         }
     }
@@ -769,7 +833,7 @@ internal class MeshNetworkInstance(
                 val n = map.findNode(peerNameOrId)
                     ?: throw IllegalStateException("mesh: 未知节点 $peerNameOrId")
                 val sess = sessionsByPeer[n.id]
-                if (sess != null && sess.hasHave && map.isIn() && map.knows(n.id)) {
+                if (sess != null && sess.hasHave && canTalkOnSessionLocked(n.id, sess)) {
                     ensureMainTalkLocked(n.id, sess)
                 } else null
             }
@@ -780,6 +844,9 @@ internal class MeshNetworkInstance(
                         ?: throw IllegalStateException("mesh: 未知节点 $peerNameOrId")
                     val sess = sessionsByPeer[n.id]
                         ?: throw IllegalStateException("mesh: 节点 ${n.cert.name} 当前离线")
+                    if (!canTalkOnSessionLocked(n.id, sess)) {
+                        throw IllegalStateException("mesh: 节点 ${n.cert.name} 尚未完成正式密钥握手")
+                    }
                     ensureMainTalkLocked(n.id, sess)
                 }
                 return talkFallback.open(target)
@@ -814,6 +881,9 @@ internal class MeshNetworkInstance(
                     initiateHandshakeLocked(exitNode.id, psk, MeshVia.byWay(relayNode.id), relayNode.id)
                     throw IllegalStateException("mesh: 正在经 $relayName 建立到 $exitName 的盲中继会话，请稍候重试")
                 }
+            if (!canTalkOnSessionLocked(exitNode.id, sess)) {
+                throw IllegalStateException("mesh: 出口节点 $exitName 尚未完成正式密钥握手")
+            }
             val meta = peerMeta.getOrPut(exitNode.id) { PeerMeta(exitNode.id) }
             val existing = besideTalks.entries.firstOrNull { (k, t) ->
                 k.first == exitNode.id && t.isClient && !t.conn.isClosed
@@ -873,6 +943,14 @@ internal class MeshNetworkInstance(
 
             // 4. Dial offline peers (direct + reflexive + top 2 relays)
             planDialsLocked(now)
+
+            // 4b. Track missed peers & surface 15s loss diagnostics promptly
+            syncMissedLocked(now)
+            val curLosses = lossesLocked(now)
+            if (curLosses != lastLosses) {
+                lastLosses = curLosses
+                changed = true
+            }
 
             // 5. Persist map when certs changed or debounce elapsed
             val curDigest = map.digest()
@@ -1067,12 +1145,15 @@ internal class MeshNetworkInstance(
                 if (prev != null) sessionsBySid.remove(prev.sid)
                 sessionsByPeer[peerId] = ps
                 sessionsBySid[ps.sid] = ps
+                missed.remove(peerId)
                 map.up(peerId, now)
-                mainTalks[peerId]?.migrateSession(
-                    sendPacket = { pkt, filler -> sendStreamOnSession(ps, mainTalks[peerId]!!.token, pkt, filler) },
-                    maxPacket = { ps.link.maxStreamPayload(mainTalks[peerId]!!.token) },
-                    owedBytes = { ps.link.owedBytes() }
-                )
+                if (canTalkOnSessionLocked(peerId, ps)) {
+                    mainTalks[peerId]?.migrateSession(
+                        sendPacket = { pkt, filler -> sendStreamOnSession(ps, mainTalks[peerId]!!.token, pkt, filler) },
+                        maxPacket = { ps.link.maxStreamPayload(mainTalks[peerId]!!.token) },
+                        owedBytes = { ps.link.owedBytes() }
+                    )
+                }
             }
             for (w in link.tell()) sendLinkPacket(ps, w)
             sendLinkPacket(ps, link.keepalive())
@@ -1118,7 +1199,7 @@ internal class MeshNetworkInstance(
                             onEnteredNetworkLocked(now)
                             stateChanged = true
                         } else {
-                            if (map.isIn() && map.knows(ps.peerId)) {
+                            if (canTalkOnSessionLocked(ps.peerId, ps)) {
                                 ensureMainTalkLocked(ps.peerId, ps)
                             }
                             flushMapDueLocked(now)
@@ -1249,6 +1330,23 @@ internal class MeshNetworkInstance(
 
     // ---- Talk & Inbound Stream Handling ----
 
+    /**
+     * `v313.43` invitation-PSK isolation guard (`relay/mesh.go:433`):
+     * never open, migrate, or accept Talk streams until this node is permanently in the network
+     * AND the session's negotiated PSK matches the permanent pairwise key `map.shared(peerId)`.
+     */
+    internal fun canTalkOnSession(peerId: MeshID, sessionPsk: ByteArray): Boolean = mu.withLock {
+        if (!map.isIn() || !map.knows(peerId)) return@withLock false
+        val wantPsk = map.shared(peerId) ?: return@withLock false
+        sessionPsk.contentEquals(wantPsk)
+    }
+
+    private fun canTalkOnSessionLocked(peerId: MeshID, ps: PeerSession): Boolean {
+        if (!map.isIn() || !map.knows(peerId)) return false
+        val wantPsk = map.shared(peerId) ?: return false
+        return ps.psk.contentEquals(wantPsk)
+    }
+
     private fun ensureMainTalkLocked(peerId: MeshID, ps: PeerSession): MeshTalk {
         val meta = peerMeta.getOrPut(peerId) { PeerMeta(peerId) }
         val peerHalf = if (ps.hasHave) ps.peerHalf else 0L
@@ -1296,15 +1394,16 @@ internal class MeshNetworkInstance(
 
     private fun handleStreamFrame(ps: PeerSession, token: Long, data: ByteArray) {
         val talk = mu.withLock {
+            if (!canTalkOnSessionLocked(ps.peerId, ps)) return@withLock null
             val main = mainTalks[ps.peerId]
             if (main != null && main.token == token) return@withLock main
             besideTalks[ps.peerId to token]?.let { return@withLock it }
-            if (MeshTalkTokens.isBeside(token) && StreamConn.begins(data) && map.knows(ps.peerId)) {
+            if (MeshTalkTokens.isBeside(token) && StreamConn.begins(data)) {
                 val t = createTalkLocked(ps.peerId, token, isClient = false, peerHalf = ps.peerHalf, sess = ps, isExit = false)
                 besideTalks[ps.peerId to token] = t
                 return@withLock t
             }
-            if (!MeshTalkTokens.isBeside(token) && map.knows(ps.peerId)) {
+            if (!MeshTalkTokens.isBeside(token)) {
                 return@withLock ensureMainTalkLocked(ps.peerId, ps)
             }
             null
@@ -1328,7 +1427,8 @@ internal class MeshNetworkInstance(
                 val resp = if (!allowed) {
                     "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 55\r\nConnection: close\r\n\r\nthe machine that asks is not one that may see to this one"
                 } else {
-                    val body = """{"program":"yamabiko","version":"313.05","system":"android/arm64","began":"android","on_trial":false}"""
+                    val ver = runsVersion.substringAfter(' ', "313.70")
+                    val body = """{"program":"yamabiko","version":"$ver","system":"android/arm64","began":"android","on_trial":false}"""
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
                 }
                 try {
@@ -1347,97 +1447,198 @@ internal class MeshNetworkInstance(
 
     // ---- Read-Only BitTorrent DHT Rendezvous (`relay/find.go`) ----
 
+    private fun syncMissedLocked(nowMs: Long) {
+        val me = map.node(map.self)
+        fun meets(id: MeshID): Boolean = map.node(id).cert.at.isNotEmpty()
+        val there = !findEnabled ||
+            map.late(nowMs) ||
+            (me.cert.can and MeshRights.REVOKED) != 0 ||
+            (sessionsByPeer.isNotEmpty() && meets(map.self)) ||
+            sessionsByPeer.keys.any { meets(it) }
+        val may = map.nodes().any { meets(it.id) }
+        val gone = LinkedHashSet<MeshID>()
+        if (!there) {
+            for (n in map.nodes()) {
+                if (n.id == map.self || sessionsByPeer.containsKey(n.id)) continue
+                if (map.shared(n.id) != null) gone.add(n.id)
+            }
+            for (inv in map.invitations(nowMs)) {
+                if (sessionsByPeer.containsKey(inv.id)) continue
+                if (inv.cert.by == map.self || inv.cert.by.isZero || (inv.cert.isGuest && map.deal(map.self, inv.id))) {
+                    gone.add(inv.id)
+                }
+            }
+            val reachableViaOther = ArrayList<MeshID>()
+            for (id in gone) {
+                for (other in sessionsByPeer.keys) {
+                    if (map.way(other, id) != null) {
+                        reachableViaOther.add(id)
+                        break
+                    }
+                }
+            }
+            gone.removeAll(reachableViaOther.toSet())
+        }
+        missed.keys.retainAll(gone)
+        for (id in gone) {
+            if (!missed.containsKey(id)) {
+                val next = if (may || meetTargetsLocked(id).isNotEmpty()) nowMs + MeshRuntime.MISSED_FOR_MS else nowMs
+                missed[id] = MissedEntry(sinceMs = nowMs, nextMs = next)
+            }
+        }
+    }
+
+    internal fun missesLocked(nowMs: Long): Triple<List<MeshID>, List<MeshID>, List<MeshID>> {
+        syncMissedLocked(nowMs)
+        val look = ArrayList<MeshID>()
+        val again = ArrayList<MeshID>()
+        val leave = ArrayList<MeshID>()
+        for ((id, m) in missed) {
+            if (m.nextMs - nowMs > MeshRuntime.LOOK_MOST_MS ||
+                m.againMs - nowMs > MeshRuntime.LOOK_MOST_MS ||
+                m.untilMs - nowMs > MeshRuntime.DHT_REPUBLISH_MS
+            ) {
+                m.sinceMs = nowMs
+                m.nextMs = nowMs
+                m.againMs = nowMs
+                m.untilMs = nowMs
+            }
+            val between = m.near && !seldom
+            val due = nowMs >= m.nextMs
+            if (due || (between && nowMs >= m.againMs)) {
+                val interval = minOf(maxOf((nowMs - m.sinceMs) / 1000L, MeshRuntime.LOOK_AGAIN_MS), MeshRuntime.LOOK_MOST_MS)
+                m.againMs = nowMs + interval
+                if (!due) {
+                    again.add(id)
+                }
+            }
+            if (due) {
+                val isInvited = (map.node(id).cert.can and MeshRights.INVITED) != 0
+                val most = if (isInvited && (nowMs - m.sinceMs) < MeshRuntime.LOOK_MOST_MS) {
+                    MeshRuntime.LOOK_SOON_MS
+                } else {
+                    MeshRuntime.LOOK_MOST_MS
+                }
+                look.add(id)
+                m.nextMs = nowMs + minOf(maxOf((nowMs - m.sinceMs) / 4L, MeshRuntime.LOOK_LEAST_MS), most)
+            }
+            if ((due || m.untilMs != 0L) && (nowMs >= m.untilMs || m.left != myPlaces)) {
+                leave.add(id)
+                m.left = ArrayList(myPlaces)
+                m.untilMs = nowMs + MeshRuntime.DHT_REPUBLISH_MS
+            }
+        }
+        return Triple(look, again, leave)
+    }
+
     private fun safeDhtTick() {
         if (!running.get() || !findEnabled) return
         val now = System.currentTimeMillis()
-        val (toLook, toLeave) = mu.withLock {
-            // Never use DHT while connected to a static-IP anchor node
-            val hasAnchor = sessionsByPeer.keys.any { id -> map.node(id).cert.at.isNotEmpty() }
-            if (hasAnchor || (map.node(map.self).cert.can and MeshRights.REVOKED) != 0) {
-                return@withLock emptyList<MeshID>() to emptyList<MeshID>()
-            }
+        val (toLook, toAgain, toLeave) = mu.withLock {
             recomputePlacesLocked(now)
-            val look = ArrayList<MeshID>()
-            val leave = ArrayList<MeshID>()
-            for (n in map.nodes() + map.invitations(now)) {
-                if (n.id == map.self || sessionsByPeer.containsKey(n.id)) continue
-                if (map.shared(n.id) == null) continue
-                val pm = peerMeta.getOrPut(n.id) { PeerMeta(n.id) }
-                if (now - pm.lastDhtLookMs >= 10_000L) {
-                    pm.lastDhtLookMs = now
-                    look.add(n.id)
-                }
-                if (now - pm.lastDhtLeaveMs >= MeshRuntime.DHT_REPUBLISH_MS) {
-                    pm.lastDhtLeaveMs = now
-                    leave.add(n.id)
-                }
-            }
-            look.take(3) to leave.take(3)
+            val (l, a, lv) = missesLocked(now)
+            Triple(l.take(3), a.take(3), lv.take(3))
         }
-        if (toLook.isEmpty() && toLeave.isEmpty()) return
+        if (toLook.isEmpty() && toAgain.isEmpty() && toLeave.isEmpty()) return
 
         val node = ensureDhtNode()
-        for (id in toLook) {
-            val spots = mu.withLock { MeshWhereaboutsCodec.spots(map, id, now) }
-            for (pub in spots) {
-                try {
-                    val (word, _) = node.get(pub) { !running.get() }
-                    val found = mu.withLock { MeshWhereaboutsCodec.found(map, id, word, now) }
-                    if (found != null) {
-                        mu.withLock {
-                            val pm = peerMeta.getOrPut(id) { PeerMeta(id) }
-                            if (found.whenMs > pm.dhtWhenMs) {
-                                pm.dhtWhenMs = found.whenMs
-                                pm.dhtPlaces = found.at
-                                pm.lastDialMs = 0L
+        var anyAlone = false
+        var anyChanged = false
+
+        fun looks(id: MeshID, getFn: (ByteArray) -> Pair<ByteArray, Long>): Exception? {
+            var err: Exception? = null
+            try {
+                val spots = mu.withLock { MeshWhereaboutsCodec.spots(map, id, System.currentTimeMillis()) }
+                for (pub in spots) {
+                    try {
+                        val (word, _) = getFn(pub)
+                        val ts = System.currentTimeMillis()
+                        val found = mu.withLock { MeshWhereaboutsCodec.found(map, id, word, ts) }
+                        if (found != null) {
+                            mu.withLock {
+                                val m = missed[id]
+                                if (m != null && found.whenMs > m.whenMs) {
+                                    m.whenMs = found.whenMs
+                                    m.at = found.at
+                                    peerMeta[id]?.lastDialMs = 0L
+                                    anyChanged = true
+                                }
                             }
+                            break
                         }
-                        break
+                    } catch (_: DHTNode.DHTException.None) {
+                        continue
+                    } catch (e: Exception) {
+                        err = e
+                        return err
                     }
-                } catch (_: Exception) {}
+                }
+                return null
+            } finally {
+                mu.withLock {
+                    missed[id]?.near = err !is DHTNode.DHTException.Alone
+                }
             }
+        }
+
+        for (id in toLook) {
+            val err = looks(id) { pub -> node.get(pub) { !running.get() } }
+            if (err is DHTNode.DHTException.Alone) anyAlone = true
+        }
+        for (id in toAgain) {
+            var err = looks(id) { pub -> node.again(pub) { !running.get() } }
+            if (err is DHTNode.DHTException.Alone) {
+                err = looks(id) { pub -> node.get(pub) { !running.get() } }
+            }
+            if (err is DHTNode.DHTException.Alone) anyAlone = true
         }
         for (id in toLeave) {
             val signKey = mu.withLock { MeshWhereaboutsCodec.leave(map, id, emptyList(), now)?.first } ?: continue
-            var kept = 0
+            var err: Exception? = null
             try {
-                kept = node.put(signKey, {
-                    node.seen()?.let { seen ->
-                        mu.withLock {
-                            if (seenByDht != seen) {
-                                seenByDht = seen
-                                recomputePlacesLocked(System.currentTimeMillis())
-                            }
+                node.put(signKey, {
+                    val ts = System.currentTimeMillis()
+                    mu.withLock {
+                        seesLocked(node.seenAddresses(), ts)
+                        recomputePlacesLocked(ts)
+                        val m = missed[id]
+                        if (m == null || myPlaces.isEmpty()) {
+                            0L to null
+                        } else {
+                            m.left = ArrayList(myPlaces)
+                            MeshWhereaboutsCodec.leave(map, id, m.left, ts)?.let { ts to it.second } ?: (0L to null)
                         }
                     }
-                    mu.withLock {
-                        val ts = System.currentTimeMillis()
-                        recomputePlacesLocked(ts)
-                        if (myPlaces.isEmpty()) 0L to null
-                        else MeshWhereaboutsCodec.leave(map, id, myPlaces, ts)?.let { ts to it.second } ?: (0L to null)
-                    }
                 }) { !running.get() }
-            } catch (_: Exception) {
-                kept = 0
+            } catch (e: Exception) {
+                err = e
+                if (e is DHTNode.DHTException.Alone) anyAlone = true
             }
-            if (kept <= 0) {
-                mu.withLock { peerMeta[id]?.lastDhtLeaveMs = 0L }
-            }
-        }
-        node.seen()?.let { seen ->
-            mu.withLock {
-                if (seenByDht != seen) {
-                    seenByDht = seen
-                    recomputePlacesLocked(System.currentTimeMillis())
+            if (err != null && running.get()) {
+                mu.withLock {
+                    missed[id]?.let { it.untilMs = it.nextMs }
                 }
             }
         }
+
+        val endNow = System.currentTimeMillis()
+        mu.withLock {
+            seesLocked(node.seenAddresses(), endNow)
+            dhtAlone = anyAlone
+            val curLosses = lossesLocked(endNow)
+            if (curLosses != lastLosses) {
+                lastLosses = curLosses
+                anyChanged = true
+            }
+        }
         val known = node.known()
-        if (known.isNotEmpty()) {
+        if (known.isNotEmpty() && !anyAlone) {
             try { dir.keepTable(known) } catch (_: Exception) {}
-        } else {
+        }
+        if (anyAlone || known.isEmpty()) {
             dhtNode = null
         }
+        if (anyChanged) onChanged()
     }
 
     private fun ensureDhtNode(): DHTNode {
@@ -1504,21 +1705,95 @@ internal class MeshNetworkInstance(
         return out
     }
 
+    /**
+     * Resolves where other peers (or the DHT table fallback) observe our UDP door (`relay/door.go:doorAt`),
+     * flagging `moves = true` when observers agree on the public IPv4 address but disagree on port (symmetric NAT).
+     */
+    internal fun doorAt(): MeshPlace? = mu.withLock { doorAtLocked() }
+
+    private fun doorAtLocked(): MeshPlace? {
+        val raw = seenByPeer.values.toList()
+        val hasPublic = raw.any { it.addr.isPublicOpen }
+        val all = if (hasPublic) raw.filter { it.addr.isPublicOpen } else raw
+        if (all.isEmpty()) return dhtSeen
+        val ag = MeshRuntime.agreed(all) ?: return null
+        return if (ag.says > 1 || ag.says == all.size) {
+            MeshPlace(addr = ag.at, seen = true, moves = ag.says > 1 && ag.port == 1)
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Updates [dhtSeen] from BitTorrent DHT BEP 5 reflexive observations (`relay/find.go:sees`).
+     * Under symmetric NAT (`most(says) && !most(port)`), publishes `MeshPlace(seen=true, moves=true)`
+     * and stays pinned to the first port for that host IP so peers behind the same NAT match over LAN.
+     */
+    internal fun sees(all: List<MeshAddrPort>, nowMs: Long = System.currentTimeMillis()) = mu.withLock {
+        seesLocked(all, nowMs)
+    }
+
+    private fun seesLocked(all: List<MeshAddrPort>, nowMs: Long) {
+        val ag = MeshRuntime.agreed(all) ?: return
+        fun most(n: Int): Boolean = n > 2 && 2 * n > all.size
+        if (!most(ag.says)) return
+        val isPlace = MeshPlace(addr = ag.at, seen = true, moves = !most(ag.port))
+        val cur = dhtSeen
+        if (isPlace == cur || (isPlace.moves && cur != null && cur.moves && ag.at.addr == cur.addr.addr)) {
+            return
+        }
+        dhtSeen = isPlace
+        recomputePlacesLocked(nowMs)
+    }
+
+    /**
+     * Diagnostic reason each missed peer or invitation has not connected after 15s (`relay/find.go:losses`):
+     * - `"network"`: nobody in DHT answers (`dhtAlone`)
+     * - `"routers"`: symmetric NAT (`moves == true`) on either side without mutual IPv6
+     * - `"other"`: peer is offline / unreachable
+     */
+    internal fun losses(nowMs: Long = System.currentTimeMillis()): Map<MeshID, String> = mu.withLock {
+        lossesLocked(nowMs)
+    }
+
+    internal fun lossesLocked(nowMs: Long): Map<MeshID, String> {
+        val all = HashMap<MeshID, String>()
+        fun isSix(p: MeshPlace): Boolean = p.addr.addr.is6
+        fun isMoves(p: MeshPlace): Boolean = p.moves
+        for ((id, m) in missed) {
+            if (nowMs - m.sinceMs < MeshRuntime.LOST_AFTER_MS) continue
+            val why = when {
+                dhtAlone -> MeshRuntime.LOST_NET
+                (myPlaces.any(::isMoves) || m.at.any(::isMoves)) &&
+                    !(myPlaces.any(::isSix) && m.at.any(::isSix)) &&
+                    m.at.isNotEmpty() -> MeshRuntime.LOST_ROUTERS
+                else -> MeshRuntime.LOST_OTHER
+            }
+            all[id] = why
+        }
+        return all
+    }
+
     private fun recomputePlacesLocked(nowMs: Long) {
         val places = ArrayList<MeshPlace>()
+        val me = map.node(map.self)
         val port = door.localPort
         val (lanV4, globalV6) = MeshDoor.localAddresses()
-        val seen = MeshDoor.agreed(seenByPeer) ?: seenByDht
-        if (seen != null) {
-            places.add(MeshPlace(seen, seen = true))
-            if (lanV4 != null && port > 0 && lanV4 != seen.addr) {
+        if (me.cert.at.isEmpty()) {
+            val seen = doorAtLocked()
+            if (seen != null) {
+                places.add(seen)
+                if (lanV4 != null && port > 0 && lanV4 != seen.addr.addr) {
+                    places.add(MeshPlace(MeshAddrPort(lanV4, port), near = true))
+                }
+            } else if (lanV4 != null && port > 0 && !lanV4.isLoopback) {
                 places.add(MeshPlace(MeshAddrPort(lanV4, port), near = true))
             }
-        } else if (lanV4 != null && port > 0 && !lanV4.isLoopback) {
+            if (globalV6 != null && port > 0) {
+                places.add(MeshPlace(MeshAddrPort(globalV6, port), seen = true))
+            }
+        } else if (lanV4 != null && port > 0 && !lanV4.isPublicOpen && !lanV4.isLoopback) {
             places.add(MeshPlace(MeshAddrPort(lanV4, port), near = true))
-        }
-        if (globalV6 != null && port > 0) {
-            places.add(MeshPlace(MeshAddrPort(globalV6, port), seen = true))
         }
         if (places != myPlaces) {
             myPlaces = places
@@ -1526,17 +1801,42 @@ internal class MeshNetworkInstance(
         }
     }
 
-    private fun meetTargetsLocked(peerId: MeshID): List<MeshAddrPort> {
+    private fun outsideAddrsLocked(n: MeshNode): List<MeshAddr> {
+        val out = ArrayList<MeshAddr>()
+        for (a in n.cert.at) out.add(a.addr)
+        for (p in n.said.at) {
+            if (!p.near) out.add(p.addr.addr)
+        }
+        return out
+    }
+
+    private fun myOutsideAddrsLocked(): List<MeshAddr> {
+        val mine = ArrayList(outsideAddrsLocked(map.node(map.self)))
+        for (ap in seenByPeer.values) mine.add(ap.addr)
+        dhtSeen?.let { mine.add(it.addr.addr) }
+        return mine
+    }
+
+    private fun behindOne(at: List<MeshPlace>, mine: List<MeshAddr>): Boolean =
+        at.any { p -> !p.near && mine.contains(p.addr.addr) }
+
+    internal fun meetTargetsLocked(peerId: MeshID): List<MeshAddrPort> {
         val n = map.node(peerId)
         val hasPublic = reachedAt(n).isNotEmpty()
+        val mine = myOutsideAddrsLocked()
+        val same = outsideAddrsLocked(n).any { mine.contains(it) }
         val out = ArrayList<MeshAddrPort>()
         for (p in n.said.at) {
-            if ((p.seen && !hasPublic) || p.near) {
+            if ((p.seen && !hasPublic) || (p.near && (same || mine.isEmpty()))) {
                 if (!out.contains(p.addr)) out.add(p.addr)
             }
         }
-        peerMeta[peerId]?.dhtPlaces?.forEach { p ->
-            if (!out.contains(p.addr)) out.add(p.addr)
+        val found = missed[peerId]?.at.orEmpty()
+        val foundSame = behindOne(found, mine)
+        for (p in found) {
+            if ((!p.near || foundSame) && !out.contains(p.addr)) {
+                out.add(p.addr)
+            }
         }
         return out
     }
@@ -1586,7 +1886,8 @@ internal class MeshNetworkInstance(
         val now = System.currentTimeMillis()
         val me = map.node(map.self)
         val state = computeStateLocked(me, now)
-        val peers = buildPeerSnapshotsLocked(shareIdOverride = null)
+        val lossMap = lossesLocked(now)
+        val peers = buildPeerSnapshotsLocked(shareIdOverride = null, lossMap = lossMap)
         val names = map.nodes().associate { it.id to it.cert.name }
         val invs = map.invitations(now).map { inv ->
             MeshInviteSnapshot(
@@ -1594,8 +1895,15 @@ internal class MeshNetworkInstance(
                 rights = MeshRights.format(inv.cert.can and MeshRights.INVITED.inv()),
                 untilMs = inv.cert.untilMs(),
                 isGuest = inv.cert.isGuest,
-                only = inv.cert.only.map { MeshGiven(names[it.of] ?: it.of.toHex(), it.what) }
+                only = inv.cert.only.map { MeshGiven(names[it.of] ?: it.of.toHex(), it.what) },
+                lost = lossMap[inv.id]
             )
+        }
+        val selfLost = when {
+            lossMap.values.any { it == MeshRuntime.LOST_NET } -> MeshRuntime.LOST_NET
+            !map.isIn() && lossMap.values.any { it == MeshRuntime.LOST_ROUTERS } -> MeshRuntime.LOST_ROUTERS
+            !map.isIn() && lossMap.values.any { it == MeshRuntime.LOST_OTHER } -> MeshRuntime.LOST_OTHER
+            else -> lossMap[map.self]
         }
         MeshSnapshot(
             state = state,
@@ -1608,18 +1916,20 @@ internal class MeshNetworkInstance(
             invitations = invs,
             handedBytes = handedBytes.get(),
             mapFramesSent = mapFramesSent.get(),
-            localDoorPort = door.localPort
+            localDoorPort = door.localPort,
+            selfLost = selfLost
         )
     }
 
     fun snapshotShare(): MeshShareSummary = mu.withLock {
         val now = System.currentTimeMillis()
         val me = map.node(map.self)
+        val lossMap = lossesLocked(now)
         MeshShareSummary(
             shareId = shareId,
             selfName = me.cert.name,
             state = computeStateLocked(me, now),
-            peers = buildPeerSnapshotsLocked(shareIdOverride = shareId).filter { !it.isSelf }
+            peers = buildPeerSnapshotsLocked(shareIdOverride = shareId, lossMap = lossMap).filter { !it.isSelf }
         )
     }
 
@@ -1630,7 +1940,10 @@ internal class MeshNetworkInstance(
         else -> MeshNetworkState.ACTIVE
     }
 
-    private fun buildPeerSnapshotsLocked(shareIdOverride: String?): List<MeshPeerSnapshot> {
+    private fun buildPeerSnapshotsLocked(
+        shareIdOverride: String?,
+        lossMap: Map<MeshID, String> = emptyMap()
+    ): List<MeshPeerSnapshot> {
         val allNodes = map.nodes().filter { (it.cert.can and MeshRights.REVOKED) == 0 }
         val names = allNodes.associate { it.id to it.cert.name }
         val me = map.node(map.self)
@@ -1673,7 +1986,8 @@ internal class MeshNetworkInstance(
                 behind = n.cert.behind.map { it.toString() },
                 at = allAt,
                 only = n.cert.only.map { MeshGiven(names[it.of] ?: it.of.toHex(), it.what) },
-                shareId = shareIdOverride
+                shareId = shareIdOverride,
+                lost = if (online) null else lossMap[n.id]
             )
         }.sortedWith(compareByDescending<MeshPeerSnapshot> { it.isSelf }.thenByDescending { it.online }.thenBy { it.rttMs }.thenBy { it.name })
     }

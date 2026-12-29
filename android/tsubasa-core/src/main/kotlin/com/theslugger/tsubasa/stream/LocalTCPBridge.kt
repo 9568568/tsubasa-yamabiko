@@ -2,6 +2,7 @@
 
 package com.theslugger.tsubasa.stream
 
+import com.theslugger.tsubasa.routing.SplitRules
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
@@ -82,10 +83,19 @@ class LocalTCPBridge(
         private fun ipv4String(ip: Long): String =
             "${(ip ushr 24) and 0xFF}.${(ip ushr 16) and 0xFF}.${(ip ushr 8) and 0xFF}.${ip and 0xFF}"
 
-        private fun onesComplementChecksum(buf: ByteArray, offset: Int, length: Int, initialSum: Long): Int {
+        internal fun onesComplementChecksum(buf: ByteArray, offset: Int, length: Int, initialSum: Long): Int {
             var sum = initialSum
             var i = offset
             val end = offset + length
+            val limit8 = end - 7
+            while (i < limit8) {
+                val w0 = ((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)
+                val w1 = ((buf[i + 2].toInt() and 0xFF) shl 8) or (buf[i + 3].toInt() and 0xFF)
+                val w2 = ((buf[i + 4].toInt() and 0xFF) shl 8) or (buf[i + 5].toInt() and 0xFF)
+                val w3 = ((buf[i + 6].toInt() and 0xFF) shl 8) or (buf[i + 7].toInt() and 0xFF)
+                sum += (w0 + w1 + w2 + w3).toLong()
+                i += 8
+            }
             while (i + 1 < end) {
                 sum += (((buf[i].toInt() and 0xFF) shl 8) or (buf[i + 1].toInt() and 0xFF)).toLong()
                 i += 2
@@ -313,8 +323,9 @@ class LocalTCPBridge(
         var closedAtNanos: Long? = null
     }
 
-    private val clampedMTU = tunMTU.coerceIn(576, 1500)
+    private val clampedMTU = tunMTU.coerceIn(576, 4096)
     private val ourMSS = maxOf(536, clampedMTU - 40)
+    internal val mssForTest: Int get() = ourMSS
     private val tsEpochNanos = System.nanoTime()
 
     private val bridgeExec: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -334,16 +345,40 @@ class LocalTCPBridge(
     // batched `bridgeExec` turns instead of submitting one Runnable + SingletonList per packet.
     private val pendingInboundLock = ReentrantLock()
     private var pendingInbound = ArrayList<ByteArray>(64)
+    private var pendingOrphans = ArrayList<ByteArray>(16)
     private var pendingInboundScheduled = false
+
+    @Volatile
+    private var enforceBlockRulesFlag: Boolean = true
 
     // Owned strictly by `bridgeExec`
     private val conns = HashMap<FlowKey, TCPConn>()
     private var timerFuture: ScheduledFuture<*>? = null
     private var timerGen: Long = 0L
     @Volatile
+    private var sleeping: Boolean = false
+    @Volatile
     private var stopped: Boolean = false
     private var ipIDCounter: Int = Random.nextInt(1, 0x10000)
     private var drainCursor: Int = 0
+
+    /** Pauses/resumes the bridge maintenance timer during Android Doze sleep (strict 0 Hz). */
+    fun setSleeping(nowSleeping: Boolean) {
+        if (stopped) return
+        sleeping = nowSleeping
+        try {
+            bridgeExec.execute {
+                if (stopped) return@execute
+                if (sleeping) {
+                    timerFuture?.cancel(false)
+                    timerFuture = null
+                    timerGen += 1L
+                } else {
+                    rescheduleTimer()
+                }
+            }
+        } catch (_: RejectedExecutionException) {}
+    }
 
     fun stop() {
         stopped = true
@@ -354,6 +389,7 @@ class LocalTCPBridge(
         }
         pendingInboundLock.withLock {
             pendingInbound.clear()
+            pendingOrphans.clear()
             pendingInboundScheduled = false
         }
         try {
@@ -375,34 +411,61 @@ class LocalTCPBridge(
 
     /**
      * Zero-list-allocation fast path for single-packet TUN readers (e.g., Android `YamabikoVpnService`).
-     * Coalesces rapid outbound TCP packets (ACKs / upload segments) into batched `bridgeExec` turns
-     * instead of allocating a Runnable + List per packet.
+     * Coalesces rapid outbound TCP packets (ACKs / upload segments / orphaned pre-reconnect segments)
+     * into batched `bridgeExec` turns instead of allocating a Runnable + List per packet.
      */
-    fun interceptOutboundSingle(pkt: ByteArray, allowNewStreams: Boolean): Boolean {
+    fun interceptOutboundSingle(
+        pkt: ByteArray,
+        allowNewStreams: Boolean,
+        enforceBlockRules: Boolean = true
+    ): Boolean {
         if (stopped) return false
         val hdr = quickParseIPv4TCPHeader(pkt) ?: return false
+        enforceBlockRulesFlag = enforceBlockRules
         val key = FlowKey(hdr.srcIP, hdr.srcPort, hdr.dstIP, hdr.dstPort)
         val isSynOnly = (hdr.flags and (FLAG_SYN or FLAG_ACK or FLAG_RST)) == FLAG_SYN
-        val capture = activeKeysLock.withLock {
-            if (activeKeys.contains(key)) {
-                true
-            } else if (isSynOnly && allowNewStreams && activeKeys.size < MAX_CONNECTIONS) {
-                activeKeys.add(key)
-                true
-            } else {
-                false
+        // 0 = passthrough, 1 = capture normal, 2 = orphan RST reply, 3 = silent drop (orphan RST)
+        val decision = activeKeysLock.withLock {
+            when {
+                activeKeys.contains(key) -> 1
+                allowNewStreams -> when {
+                    isSynOnly -> if (activeKeys.size < MAX_CONNECTIONS) {
+                        activeKeys.add(key)
+                        1
+                    } else {
+                        2
+                    }
+                    (hdr.flags and FLAG_RST) == 0 -> 2
+                    else -> 3 // silently drop orphan RST (never send RST-on-RST)
+                }
+                else -> 0
             }
         }
-        if (!capture) return false
-        enqueueInboundSingle(pkt)
-        return true
+        return when (decision) {
+            1 -> {
+                enqueueInboundSingle(pkt, orphan = false)
+                true
+            }
+            2 -> {
+                enqueueInboundSingle(pkt, orphan = true)
+                true
+            }
+            3 -> true
+            else -> false
+        }
     }
 
-    private fun enqueueInboundSingle(pkt: ByteArray) {
+    private fun enqueueInboundSingle(pkt: ByteArray, orphan: Boolean) {
         val shouldDispatch = pendingInboundLock.withLock {
             if (stopped) return@withLock false
-            if (pendingInbound.size < MAX_INBOUND_QUEUE_PKTS) {
-                pendingInbound.add(pkt)
+            if (orphan) {
+                if (pendingOrphans.size < MAX_INBOUND_QUEUE_PKTS) {
+                    pendingOrphans.add(pkt)
+                }
+            } else {
+                if (pendingInbound.size < MAX_INBOUND_QUEUE_PKTS) {
+                    pendingInbound.add(pkt)
+                }
             }
             if (pendingInboundScheduled) {
                 false
@@ -422,14 +485,23 @@ class LocalTCPBridge(
         }
     }
 
-    private fun enqueueInboundBatch(batch: List<ByteArray>) {
-        if (batch.isEmpty()) return
+    private fun enqueueInboundBatch(batch: List<ByteArray>, orphans: List<ByteArray>) {
+        if (batch.isEmpty() && orphans.isEmpty()) return
         val shouldDispatch = pendingInboundLock.withLock {
             if (stopped) return@withLock false
-            val room = MAX_INBOUND_QUEUE_PKTS - pendingInbound.size
-            if (room > 0) {
-                val n = minOf(room, batch.size)
-                for (i in 0 until n) pendingInbound.add(batch[i])
+            if (batch.isNotEmpty()) {
+                val room = MAX_INBOUND_QUEUE_PKTS - pendingInbound.size
+                if (room > 0) {
+                    val n = minOf(room, batch.size)
+                    for (i in 0 until n) pendingInbound.add(batch[i])
+                }
+            }
+            if (orphans.isNotEmpty()) {
+                val room = MAX_INBOUND_QUEUE_PKTS - pendingOrphans.size
+                if (room > 0) {
+                    val n = minOf(room, orphans.size)
+                    for (i in 0 until n) pendingOrphans.add(orphans[i])
+                }
             }
             if (pendingInboundScheduled) {
                 false
@@ -451,62 +523,122 @@ class LocalTCPBridge(
 
     private fun drainInboundFromOS() {
         while (!stopped) {
-            val batch = pendingInboundLock.withLock {
-                if (pendingInbound.isEmpty()) {
+            val (batch, orphans) = pendingInboundLock.withLock {
+                if (pendingInbound.isEmpty() && pendingOrphans.isEmpty()) {
                     pendingInboundScheduled = false
                     return
                 }
-                val taken = pendingInbound
-                pendingInbound = ArrayList(64)
-                taken
+                val takenIn = if (pendingInbound.isNotEmpty()) {
+                    pendingInbound.also { pendingInbound = ArrayList(64) }
+                } else emptyList()
+                val takenOrph = if (pendingOrphans.isNotEmpty()) {
+                    pendingOrphans.also { pendingOrphans = ArrayList(16) }
+                } else emptyList()
+                takenIn to takenOrph
             }
-            safeProcessInbound(batch)
+            if (batch.isNotEmpty()) safeProcessInbound(batch)
+            if (orphans.isNotEmpty()) safeReplyOrphanRSTs(orphans)
         }
     }
 
     /**
      * Synchronously filters a burst of outbound IPv4 packets from TUN.
      * Returns packets that should continue through the classic FEC datagram tunnel
-     * (UDP/ICMP/non-intercepted TCP). Intercepted TCP packets are dispatched asynchronously
-     * to `bridgeExec` without blocking the TUN read loop.
+     * (UDP/ICMP/non-intercepted TCP). Intercepted TCP packets and orphaned pre-reconnect
+     * segments are dispatched asynchronously to `bridgeExec` without blocking the TUN read loop.
      */
-    fun interceptOutbound(packets: List<ByteArray>, allowNewStreams: Boolean): List<ByteArray> {
+    fun interceptOutbound(
+        packets: List<ByteArray>,
+        allowNewStreams: Boolean,
+        enforceBlockRules: Boolean = true
+    ): List<ByteArray> {
         if (stopped || packets.isEmpty()) return packets
+        enforceBlockRulesFlag = enforceBlockRules
         val passthrough = ArrayList<ByteArray>(packets.size)
         var captured: ArrayList<ByteArray>? = null
+        var orphans: ArrayList<ByteArray>? = null
 
-        for (i in packets.indices) {
-            val pkt = packets[i]
-            val hdr = quickParseIPv4TCPHeader(pkt)
-            if (hdr == null) {
-                passthrough.add(pkt)
-                continue
-            }
-            val key = FlowKey(hdr.srcIP, hdr.srcPort, hdr.dstIP, hdr.dstPort)
-            val isSynOnly = (hdr.flags and (FLAG_SYN or FLAG_ACK or FLAG_RST)) == FLAG_SYN
-            val capture = activeKeysLock.withLock {
+        activeKeysLock.withLock {
+            for (i in packets.indices) {
+                val pkt = packets[i]
+                val hdr = quickParseIPv4TCPHeader(pkt)
+                if (hdr == null) {
+                    passthrough.add(pkt)
+                    continue
+                }
+                val key = FlowKey(hdr.srcIP, hdr.srcPort, hdr.dstIP, hdr.dstPort)
                 if (activeKeys.contains(key)) {
-                    true
-                } else if (isSynOnly && allowNewStreams && activeKeys.size < MAX_CONNECTIONS) {
-                    activeKeys.add(key)
-                    true
+                    (captured ?: ArrayList<ByteArray>().also { captured = it }).add(pkt)
+                } else if (allowNewStreams) {
+                    val isSynOnly = (hdr.flags and (FLAG_SYN or FLAG_ACK or FLAG_RST)) == FLAG_SYN
+                    if (isSynOnly) {
+                        if (activeKeys.size < MAX_CONNECTIONS) {
+                            activeKeys.add(key)
+                            (captured ?: ArrayList<ByteArray>().also { captured = it }).add(pkt)
+                        } else {
+                            (orphans ?: ArrayList<ByteArray>().also { orphans = it }).add(pkt)
+                        }
+                    } else if ((hdr.flags and FLAG_RST) == 0) {
+                        // Upstream v313.70: stale pre-reconnect TCP segment -> instant RFC 793 RST
+                        (orphans ?: ArrayList<ByteArray>().also { orphans = it }).add(pkt)
+                    }
+                    // Silently drop orphan RSTs (never send RST-on-RST)
                 } else {
-                    false
+                    passthrough.add(pkt)
                 }
             }
-            if (capture) {
-                val list = captured ?: ArrayList<ByteArray>().also { captured = it }
-                list.add(pkt)
-            } else {
-                passthrough.add(pkt)
-            }
         }
 
-        val batch = captured
-        if (batch != null && batch.isNotEmpty()) {
-            enqueueInboundBatch(batch)
+        val capList = captured ?: emptyList()
+        val orphList = orphans ?: emptyList()
+        if (capList.isNotEmpty() || orphList.isNotEmpty()) {
+            enqueueInboundBatch(capList, orphList)
         }
         return passthrough
+    }
+
+    private fun safeReplyOrphanRSTs(packets: List<ByteArray>) {
+        try {
+            replyOrphanRSTs(packets)
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Emits immediate RFC 793 TCP RST packets for orphaned pre-reconnect segments so apps
+     * (X, Telegram, WebSockets) recover in <1 ms instead of stalling after network handoff/reconnect.
+     */
+    private fun replyOrphanRSTs(packets: List<ByteArray>) {
+        if (stopped || packets.isEmpty()) return
+        val rsts = ArrayList<ByteArray>(packets.size)
+        for (pkt in packets) {
+            val seg = parseIPv4TCP(pkt) ?: continue
+            if ((seg.flags and FLAG_RST) != 0) continue
+            val key = FlowKey(seg.srcIP, seg.srcPort, seg.dstIP, seg.dstPort)
+            if (conns.containsKey(key)) continue
+            if ((seg.flags and FLAG_ACK) != 0) {
+                rsts.add(
+                    buildRawRST(
+                        srcIP = seg.dstIP, srcPort = seg.dstPort,
+                        dstIP = seg.srcIP, dstPort = seg.srcPort,
+                        seq = seg.ack, ack = 0, ackFlag = false
+                    )
+                )
+            } else {
+                var segLen = seg.payload.size
+                if ((seg.flags and FLAG_SYN) != 0) segLen += 1
+                if ((seg.flags and FLAG_FIN) != 0) segLen += 1
+                rsts.add(
+                    buildRawRST(
+                        srcIP = seg.dstIP, srcPort = seg.dstPort,
+                        dstIP = seg.srcIP, dstPort = seg.srcPort,
+                        seq = 0, ack = seg.seq + segLen, ackFlag = true
+                    )
+                )
+            }
+        }
+        if (rsts.isNotEmpty()) {
+            deliverBatched(rsts)
+        }
     }
 
     // MARK: - Event Loop (Runs strictly on `bridgeExec`)
@@ -582,6 +714,17 @@ class LocalTCPBridge(
             remoteDNSIP
         } else {
             key.dstIP
+        }
+        if (enforceBlockRulesFlag && SplitRules.isBlockedIPv4(targetIP, key.dstPort)) {
+            activeKeysLock.withLock { activeKeys.remove(key) }
+            out.add(
+                buildRawRST(
+                    srcIP = key.dstIP, srcPort = key.dstPort,
+                    dstIP = key.srcIP, dstPort = key.srcPort,
+                    seq = 0, ack = seg.seq + 1, ackFlag = true
+                )
+            )
+            return
         }
         val targetAddr = "${ipv4String(targetIP)}:${key.dstPort}"
         val stream = try {
@@ -1172,7 +1315,7 @@ class LocalTCPBridge(
         timerFuture?.cancel(false)
         timerFuture = null
         timerGen += 1L
-        if (stopped || conns.isEmpty()) return // Truly 0 Hz when empty
+        if (stopped || sleeping || conns.isEmpty()) return // Truly 0 Hz when empty or sleeping
 
         var needFast = false
         for (c in conns.values) {

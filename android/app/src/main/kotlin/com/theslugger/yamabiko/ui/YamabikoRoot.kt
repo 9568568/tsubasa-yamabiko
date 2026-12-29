@@ -81,6 +81,7 @@ fun YamabikoRoot(
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSetStrictPrivacyDNS: (Boolean) -> Unit = {},
     onSetCustomDomains: (List<String>, List<String>) -> Unit = { _, _ -> },
+    onSetCustomRules: (List<String>) -> Unit = {},
     onSetAppRoutingMode: (AppRoutingMode) -> Unit = {},
     onSetCommonAppsEnabled: (Boolean) -> Unit,
     onSetAppSelected: (String, Boolean) -> Unit,
@@ -253,6 +254,7 @@ fun YamabikoRoot(
                     onManualRefreshAppList = onManualRefreshAppList,
                     onSetStrictPrivacyDNS = onSetStrictPrivacyDNS,
                     onSetCustomDomains = onSetCustomDomains,
+                    onSetCustomRules = onSetCustomRules,
                     onSetAllowHTTP3 = onSetAllowHTTP3,
                     onRefreshRules = onRefreshRules,
                     onSetThemeLine = onSetThemeLine,
@@ -339,12 +341,6 @@ private fun DeepLinkImportConfirmDialog(
         title = { Text("确认导入外部节点", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "收到来自外部 tsubasa:// 链接的节点导入请求。请核对以下信息后确认：",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -359,7 +355,7 @@ private fun DeepLinkImportConfirmDialog(
                         ImportDetailRow("端口", endpoint?.port?.toString() ?: "未知", monospace = true)
                         ImportDetailRow(
                             if (node.isMimicMode) "伪装域名" else "TLS SNI",
-                            sni.ifEmpty { if (node.isMimicMode) "自动选站 (16站池)" else "未设置" },
+                            sni.ifEmpty { if (node.isMimicMode) "自动选站" else "未设置" },
                             monospace = sni.isNotEmpty()
                         )
                         ImportDetailRow("传输 / 伪装", "${node.transport} · ${node.obfsShortName}")
@@ -380,7 +376,7 @@ private fun DeepLinkImportConfirmDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "提示：链接包含 Fake-TCP 配置。非 Root Android VpnService 不支持原始套接字 Fake-TCP，连接时将自动回落至 TCP/TLS 拟态或标准 TLS。",
+                            text = "非 Root 下 Fake-TCP 将自动回落至 TCP/TLS。",
                             modifier = Modifier.padding(10.dp),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -395,7 +391,7 @@ private fun DeepLinkImportConfirmDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "安全提示：该节点未配置 TLS SNI（或启用了跳过校验），外层 TLS 证书主机名将无法校验。请仅在确认链接来自可信来源时导入。",
+                            text = "未配置 TLS SNI 或已跳过校验，无法验证证书主机名，请确认来源可信。",
                             modifier = Modifier.padding(10.dp),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer

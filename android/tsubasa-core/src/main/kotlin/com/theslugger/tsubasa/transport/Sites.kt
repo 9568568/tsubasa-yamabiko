@@ -10,10 +10,10 @@ import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.withLock
 
 /**
- * 16-Site SNI pool & blocked-SNI rotation state machine matching upstream `tsubasa/relay/sites.go`
- * and `tsubasa/relay/dialports.go` (`v313.33`, `CapElsewhere` bit 22).
+ * 29-Site Akamai HTTP/3 SNI pool & blocked-SNI rotation state machine matching upstream
+ * `tsubasa/relay/sites.go` and `tsubasa/relay/dialports.go` (`v313.70`, `CapElsewhere` bit 22).
  *
- * - Deterministically orders the 16 HTTP/3 cover sites per `(psk, server)` via
+ * - Deterministically orders the 29 Akamai HTTP/3 cover sites per `(psk, server)` via
  *   `HMAC-SHA256(key=psk, msg="site " + server + " " + name)` sorted by unsigned byte order.
  * - Supports `-look quic` / `-look tls` with empty `lookName` (automatic selection) and distinct
  *   per-path cover sites when the server announced `CAP_ELSEWHERE`.
@@ -24,24 +24,37 @@ class Sites(
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     companion object {
-        /** Exact upstream 16-site HTTP/3 SNI pool (`relay/sites.go:33-38`). */
+        /** Exact upstream v313.70 29-site Akamai HTTP/3 SNI pool (`relay/sites.go:34-43`). */
         val SITE_NAMES: List<String> = listOf(
-            "developer.mozilla.org",
-            "getbootstrap.com",
-            "www.canva.com",
-            "www.decathlon.com",
-            "www.deepl.com",
+            "www.balenciaga.com",
+            "www.beneteau.com",
+            "www.bottegaveneta.com",
+            "www.choicehotels.com",
+            "www.concur.com",
             "www.dell.com",
-            "www.evernote.com",
-            "www.fastly.com",
-            "www.hubspot.com",
-            "www.jsdelivr.com",
-            "www.kayak.com",
-            "www.mozilla.org",
-            "www.shopify.com",
-            "www.w3.org",
-            "www.wireshark.org",
-            "www.wix.com"
+            "www.etam.com",
+            "www.frenchbee.com",
+            "www.fullertonhotels.com",
+            "www.hansgrohe.com",
+            "www.hitachi-hightech.com",
+            "www.intervalworld.com",
+            "www.keurigdrpepper.com",
+            "www.lacoste.com",
+            "www.loewe.com",
+            "www.maersk.com",
+            "www.maxongroup.com",
+            "www.moet.com",
+            "www.parkhotelgroup.com",
+            "www.repsol.com",
+            "www.scalemates.com",
+            "www.sephora.fr",
+            "www.siriusxm.com",
+            "www.statsperform.com",
+            "www.swarovski.com",
+            "www.trivago.com",
+            "www.trivago.hk",
+            "www.trivago.jp",
+            "www.weatherford.com"
         )
 
         const val SITE_CUT_FOR_MS = 24L * 3600_000L // 24h (`siteCutFor`)

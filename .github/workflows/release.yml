@@ -1,9 +1,6 @@
 name: Release (macOS DMG + Windows x64 + Android APK + iOS Unsigned IPA)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:

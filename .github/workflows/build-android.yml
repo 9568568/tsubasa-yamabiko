@@ -83,13 +83,18 @@ jobs:
             chmod 600 "$RUNNER_TEMP/yamabiko-release.jks"
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/yamabiko-release.jks"
             export ANDROID_REQUIRE_RELEASE_SIGNING=true
+            export ANDROID_REQUIRE_NATIVE=true
             YAMABIKO_BUILD="$BUILD_NUM" ./gradlew :app:assembleRelease --no-daemon --console=plain
             cp app/build/outputs/apk/release/app-release.apk "dist/Yamabiko-Android-v${APP_VERSION}-b${BUILD_NUM}.apk"
           else
             echo "INFO: ANDROID_KEYSTORE_BASE64 not configured; building Debug APK (release builds require signing secrets)."
+            export ANDROID_REQUIRE_NATIVE=true
             YAMABIKO_BUILD="$BUILD_NUM" ./gradlew :app:assembleDebug --no-daemon --console=plain
             cp app/build/outputs/apk/debug/app-debug.apk "dist/Yamabiko-Android-v${APP_VERSION}-debug-b${BUILD_NUM}.apk"
           fi
+          APK_FILE="$(ls dist/Yamabiko-Android-*.apk | head -n 1)"
+          unzip -l "$APK_FILE" | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86_64)/libtsubasa_gf\.so'
+          unzip -l "$APK_FILE" | grep -q 'lib/arm64-v8a/libtsubasa_gf\.so'
           ls -lh dist/
 
       - name: Clean up temporary Android keystore

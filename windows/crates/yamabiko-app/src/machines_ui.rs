@@ -14,7 +14,16 @@ use crate::ui::{Palette, YamabikoRoot};
 use gpui::{
     div, prelude::*, px, rgb, rgba, ClipboardItem, Context, CursorStyle, FontWeight, SharedString,
 };
-use tsubasa_core::mesh::{MeshPeerView, QrMatrix};
+use tsubasa_core::mesh::{extract_join_or_share, MeshPeerView, QrMatrix};
+
+fn mesh_lost_label(lost: &str) -> &'static str {
+    match lost {
+        "network" => "网络或 UDP 受阻",
+        "routers" => "对称 NAT，需 IPv6 或服务器中继",
+        "other" => "对方未在线",
+        _ => "连接受阻",
+    }
+}
 
 impl YamabikoRoot {
     pub(crate) fn render_machines(
@@ -113,7 +122,7 @@ impl YamabikoRoot {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(pal.text_secondary)
-                                    .child("丢失此密钥后若所有管理员设备均失联，将无法恢复网络管理权。"),
+                                    .child("仅显示一次，请妥善保存。"),
                             ),
                     ),
             );
@@ -188,13 +197,7 @@ impl YamabikoRoot {
                             .text_size(px(16.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text_primary)
-                            .child("Tsubasa Mesh 私有组网 (v313.33)"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(pal.text_secondary)
-                            .child("无中心控制服务器：端到端加密直连、1 跳盲中继、*.internal 自动域名与跨节点出口切换。所有既有单节点代理/TUN 功能均完整保留。"),
+                            .child("Mesh 私有组网"),
                     )
                     .child(
                         div()
@@ -214,7 +217,7 @@ impl YamabikoRoot {
                                     .bg(pal.subcard_bg)
                                     .text_size(px(12.0))
                                     .text_color(pal.accent)
-                                    .child(format!("域名预览：{name_preview}")),
+                                    .child(name_preview),
                             ),
                     ),
             )
@@ -241,12 +244,6 @@ impl YamabikoRoot {
                                     .text_color(pal.text_primary)
                                     .child("加入网络 / 接收共享"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_secondary)
-                                    .child("粘贴来自其他设备或服务器的 tsubasa-join: 或 tsubasa-share: 邀请行。"),
-                            )
                             .child(self.mesh_join_field.clone())
                             .child(
                                 div()
@@ -263,10 +260,11 @@ impl YamabikoRoot {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xFFFFFF))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let line = this.mesh_join_field.read(cx).text();
+                                        let raw = this.mesh_join_field.read(cx).text();
+                                        let line = extract_join_or_share(&raw);
                                         let name = this.mesh_name_field.read(cx).text();
-                                        if line.trim().is_empty() {
-                                            this.backend.show_toast("请先粘贴 tsubasa-join: 或 tsubasa-share: 链接");
+                                        if line.is_empty() {
+                                            this.backend.show_toast("请粘贴 tsubasa-join: 或 tsubasa-share: 链接");
                                         } else {
                                             this.backend.trigger_mesh_join(line, name);
                                             this.mesh_join_field.update(cx, |f, cx| f.set_text("", cx));
@@ -293,13 +291,7 @@ impl YamabikoRoot {
                                     .text_size(px(14.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(pal.text_primary)
-                                    .child("创建新的 Mesh 网络"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text_secondary)
-                                    .child("以本机作为 Rank 1 初始节点生成 Ed25519 根密钥，随后可邀请个人电脑、手机或 VPS 服务器加入。"),
+                                    .child("创建新网络"),
                             )
                             .child(div().flex_1())
                             .child(
@@ -340,7 +332,9 @@ impl YamabikoRoot {
         };
         let find_on = mesh.find_enabled;
         let self_fqdn = format!("{}.internal", mesh.self_name);
-        let digest_short: String = mesh.digest.chars().take(10).collect();
+        let total_nodes = mesh.nodes.len();
+        let online_nodes = mesh.nodes.iter().filter(|n| n.is_self || n.online).count();
+        let self_lost = mesh.self_lost.clone();
 
         div()
             .p(px(16.0))
@@ -350,7 +344,7 @@ impl YamabikoRoot {
             .border_color(pal.border)
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
@@ -361,7 +355,8 @@ impl YamabikoRoot {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .flex_wrap()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .text_size(px(17.0))
@@ -387,19 +382,40 @@ impl YamabikoRoot {
                                     .rounded(px(6.0))
                                     .bg(pal.subcard_bg)
                                     .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_secondary)
-                                    .child(mesh.self_inside_ip.clone()),
+                                    .child(format!("在线 {online_nodes} / {total_nodes}")),
                             )
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .bg(pal.subcard_bg)
-                                    .text_size(px(11.0))
-                                    .text_color(pal.text_tertiary)
-                                    .child(format!("digest {digest_short}")),
-                            ),
+                            .when(!mesh.self_inside_ip.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(pal.subcard_bg)
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text_secondary)
+                                        .child(mesh.self_inside_ip.clone()),
+                                )
+                            })
+                            .when_some(self_lost, |el, lost| {
+                                let (bg, fg) = if lost == "network" {
+                                    (pal.danger_soft, pal.danger)
+                                } else {
+                                    (rgba(0xF5A52424), pal.warn)
+                                };
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(bg)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(format!("⚠ {}", mesh_lost_label(&lost))),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -527,7 +543,7 @@ impl YamabikoRoot {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
-                            .child("Mesh 出口路由 (Exit & 2-Hop Beside Relay)"),
+                            .child("出口路由"),
                     )
                     .child(
                         div()
@@ -657,7 +673,7 @@ impl YamabikoRoot {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(pal.text_secondary)
-                                .child("生成 24 小时有效的单机邀请码（权限：open, leave, manage, admit），自动附带二维码。"),
+                                .child("24 小时单机有效，附带二维码"),
                         )
                         .child(
                             div()
@@ -682,26 +698,39 @@ impl YamabikoRoot {
                 card = card.child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(div().flex_1().child(self.mesh_invite_at_field.clone()))
+                        .flex_col()
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .id("mesh-gen-server")
-                                .cursor(CursorStyle::PointingHand)
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .bg(pal.accent)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xFFFFFF))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let at = this.mesh_invite_at_field.read(cx).text();
-                                    this.backend.trigger_mesh_invite(true, at);
-                                    this.refresh_snapshot(cx);
-                                }))
-                                .child("生成服务器邀请"),
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text_secondary)
+                                .child("公网地址 (IP:Port)"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(div().flex_1().child(self.mesh_invite_at_field.clone()))
+                                .child(
+                                    div()
+                                        .id("mesh-gen-server")
+                                        .cursor(CursorStyle::PointingHand)
+                                        .px(px(14.0))
+                                        .py(px(7.0))
+                                        .rounded(px(8.0))
+                                        .bg(pal.accent)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let at = this.mesh_invite_at_field.read(cx).text();
+                                            this.backend.trigger_mesh_invite(true, at);
+                                            this.refresh_snapshot(cx);
+                                        }))
+                                        .child("生成服务器邀请"),
+                                ),
                         ),
                 );
             }
@@ -765,9 +794,10 @@ impl YamabikoRoot {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xFFFFFF))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let line = this.mesh_join_field.read(cx).text();
+                                    let raw = this.mesh_join_field.read(cx).text();
+                                    let line = extract_join_or_share(&raw);
                                     let name = this.snap.mesh.self_name.clone();
-                                    if !line.trim().is_empty() {
+                                    if !line.is_empty() {
                                         this.backend.trigger_mesh_join(line, name);
                                         this.mesh_join_field.update(cx, |f, cx| f.set_text("", cx));
                                     }
@@ -793,13 +823,17 @@ impl YamabikoRoot {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let line_copy = ticket.line.clone();
-        let cmd_copy = ticket.server_cmd.clone();
-        let title = if ticket.is_share {
-            "访客共享凭据 (tsubasa-share: · 24h 单机有效)"
-        } else if ticket.is_server {
-            "服务器加入指令 (tsubasa-join: · 24h 单机有效)"
+        let cmd_copy = if !ticket.server_cmd.is_empty() {
+            ticket.server_cmd.clone()
         } else {
-            "设备邀请凭据 (tsubasa-join: · 24h 单机有效)"
+            format!("tsubasa-tun mesh join /etc/tsubasa/mesh {}", ticket.line)
+        };
+        let title = if ticket.is_share {
+            "访客共享 · 24h 有效"
+        } else if ticket.is_server {
+            "服务器邀请 · 24h 有效"
+        } else {
+            "设备邀请 · 24h 有效"
         };
 
         div()
@@ -834,15 +868,25 @@ impl YamabikoRoot {
                             .border_color(pal.border)
                             .text_size(px(11.0))
                             .text_color(pal.text_primary)
-                            .child(if ticket.is_server {
-                                ticket.server_cmd.clone()
-                            } else {
-                                ticket.line.clone()
-                            }),
+                            .child(ticket.line.clone()),
                     )
+                    .when(ticket.is_server, |el| {
+                        el.child(
+                            div()
+                                .p(px(9.0))
+                                .rounded(px(8.0))
+                                .bg(pal.card_bg)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(11.0))
+                                .text_color(pal.text_secondary)
+                                .child(cmd_copy.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(8.0))
                             .child(
                                 div()
@@ -856,21 +900,38 @@ impl YamabikoRoot {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xFFFFFF))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let payload = if !cmd_copy.is_empty() {
-                                            cmd_copy.clone()
-                                        } else {
-                                            line_copy.clone()
-                                        };
-                                        cx.write_to_clipboard(ClipboardItem::new_string(payload));
-                                        this.backend.show_toast("已复制到剪贴板");
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            line_copy.clone(),
+                                        ));
+                                        this.backend.show_toast("已复制邀请链接");
                                         this.refresh_snapshot(cx);
                                     }))
-                                    .child(if ticket.is_server {
-                                        "复制服务器命令"
-                                    } else {
-                                        "复制邀请行"
-                                    }),
-                            ),
+                                    .child("复制邀请链接"),
+                            )
+                            .when(ticket.is_server, |el| {
+                                el.child(
+                                    div()
+                                        .id("mesh-ticket-copy-cli")
+                                        .cursor(CursorStyle::PointingHand)
+                                        .px(px(12.0))
+                                        .py(px(5.5))
+                                        .rounded(px(7.0))
+                                        .bg(pal.card_bg)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_primary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                cmd_copy.clone(),
+                                            ));
+                                            this.backend.show_toast("已复制 CLI 加入命令");
+                                            this.refresh_snapshot(cx);
+                                        }))
+                                        .child("复制 CLI 命令"),
+                                )
+                            }),
                     ),
             )
             .when_some(ticket.qr.clone(), |el, qr| {
@@ -880,6 +941,7 @@ impl YamabikoRoot {
 
     fn render_mesh_peer_list(&self, pal: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let nodes = &self.snap.mesh.nodes;
+        let online_count = nodes.iter().filter(|n| n.is_self || n.online).count();
         let active_exit = &self.snap.mesh.active_exit;
 
         div()
@@ -901,7 +963,7 @@ impl YamabikoRoot {
                             .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text_primary)
-                            .child(format!("网络成员 ({})", nodes.len())),
+                            .child(format!("网络成员 · 在线 {online_count} / {}", nodes.len())),
                     )
                     .child(
                         div()
@@ -925,6 +987,10 @@ impl YamabikoRoot {
                     pal.ok
                 } else if node.online {
                     pal.warn
+                } else if node.lost.as_deref() == Some("network") {
+                    pal.danger
+                } else if node.lost.as_deref() == Some("routers") {
+                    pal.warn
                 } else {
                     pal.text_tertiary
                 };
@@ -941,8 +1007,19 @@ impl YamabikoRoot {
                         Some(ms) => format!("经 {via} 中继 · {ms} ms"),
                         None => format!("经 {via} 中继"),
                     }
+                } else if let Some(ref lost) = node.lost {
+                    format!("离线 · {}", mesh_lost_label(lost))
                 } else {
                     "离线".to_string()
+                };
+                let sub_color = if !node.is_self && !node.online {
+                    match node.lost.as_deref() {
+                        Some("network") => pal.danger,
+                        Some("routers") => pal.warn,
+                        _ => pal.text_secondary,
+                    }
+                } else {
+                    pal.text_secondary
                 };
 
                 let is_active_exit = active_exit.eq_ignore_ascii_case(&node.fqdn);
@@ -1031,7 +1108,7 @@ impl YamabikoRoot {
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(pal.text_secondary)
+                                            .text_color(sub_color)
                                             .child(if node.runs.is_empty() {
                                                 conn_sub
                                             } else {
@@ -1167,8 +1244,9 @@ impl YamabikoRoot {
                 let desc = if inv.is_guest {
                     format!("访客共享 · {}", inv.grants.join(", "))
                 } else {
-                    format!("成员邀请 · 权限 {}", inv.rights)
+                    format!("成员邀请 · {}", inv.rights)
                 };
+                let inv_lost = inv.lost.clone();
                 div()
                     .px(px(10.0))
                     .py(px(8.0))
@@ -1177,11 +1255,39 @@ impl YamabikoRoot {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .text_color(pal.text_primary)
-                            .child(format!("{} · {}", &inv.id[..inv.id.len().min(8)], desc)),
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text_primary)
+                                    .child(format!("{} · {}", &inv.id[..inv.id.len().min(8)], desc)),
+                            )
+                            .when_some(inv_lost, |el, lost| {
+                                let (bg, fg) = if lost == "network" {
+                                    (pal.danger_soft, pal.danger)
+                                } else if lost == "routers" {
+                                    (rgba(0xF5A52424), pal.warn)
+                                } else {
+                                    (pal.card_bg, pal.text_secondary)
+                                };
+                                el.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(bg)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(mesh_lost_label(&lost)),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1225,7 +1331,7 @@ impl YamabikoRoot {
                     .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(pal.text_primary)
-                    .child("他人共享给本机的服务 (Shared by Others)"),
+                    .child("他人共享"),
             )
             .children(self.snap.mesh.shared.iter().enumerate().map(|(i, sh)| {
                 let sid_rm = sh.id.clone();
@@ -1322,9 +1428,7 @@ impl YamabikoRoot {
                     div()
                         .text_size(px(12.0))
                         .text_color(pal.text_secondary)
-                        .child(format!(
-                            "以下由其签发准入的下级节点将自动由本机重新签发保留：{downstream_names}"
-                        )),
+                        .child(format!("下级节点将自动保留：{downstream_names}")),
                 )
             })
             .child(self.mesh_owner_override_field.clone())
@@ -1415,11 +1519,11 @@ impl YamabikoRoot {
             _ => &remote.about_json,
         };
         let display_text = if remote.busy {
-            "正在通过 tsubasa: 加密流查询远端节点…".to_string()
+            "查询中…".to_string()
         } else if let Some(ref err) = remote.last_error {
-            format!("远端查询失败：{err}")
+            format!("查询失败：{err}")
         } else if content.is_empty() {
-            "暂无数据（点击上方标签刷新）".to_string()
+            "暂无数据".to_string()
         } else {
             content.clone()
         };

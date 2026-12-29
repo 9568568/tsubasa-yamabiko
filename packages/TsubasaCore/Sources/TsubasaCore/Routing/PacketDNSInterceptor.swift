@@ -242,6 +242,19 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             }
         }
 
+        // Unified rule `block`: return immediate NXDOMAIN (RCODE=3) without leaking any DNS query.
+        if SplitRules.shared.isBlockedDomain(question.qname) {
+            if let nx = Self.buildNXDomainResponse(for: dns) {
+                let ipPkt = Self.buildIPv4UDP(
+                    srcIP: virtualDNSIP, srcPort: 53,
+                    dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                    payload: nx
+                )
+                deliverToTUN([ipPkt])
+            }
+            return
+        }
+
         // Fast synthetic empty NOERROR for AAAA (28), and SVCB (64) / HTTPS (65) when suppressHTTPSSVCB is enabled:
         // - Prevents iOS/macOS Safari & URLSession from following `ipv6hint` records onto blackholed
         //   dual-stack campus/CERNET IPv6 networks (`2001:da8:...`) outside our IPv4 tunnel;
@@ -728,6 +741,25 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         resp[a + 13] = UInt8((ip >> 16) & 0xFF)
         resp[a + 14] = UInt8((ip >> 8) & 0xFF)
         resp[a + 15] = UInt8(ip & 0xFF)
+        return Data(resp)
+    }
+
+    /// Builds a valid RFC 1035 NXDOMAIN response (RCODE = 3, ANCOUNT = 0) for blocked domains.
+    public static func buildNXDomainResponse(for req: Data) -> Data? {
+        let b = [UInt8](req)
+        guard b.count >= 17 else { return nil }
+        guard let qEnd = skipDNSName(b, from: 12), qEnd + 4 <= b.count else { return nil }
+        let questionEnd = qEnd + 4
+        var resp = [UInt8](repeating: 0, count: questionEnd)
+        resp[0] = b[0]
+        resp[1] = b[1]
+        resp[2] = 0x81 // QR=1, RD=1
+        resp[3] = 0x83 // RA=1, RCODE=3 (NXDOMAIN)
+        resp[4] = 0x00
+        resp[5] = 0x01 // QDCOUNT=1
+        for i in 12..<questionEnd {
+            resp[i] = b[i]
+        }
         return Data(resp)
     }
 

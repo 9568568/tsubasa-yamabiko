@@ -882,7 +882,7 @@ public final class PathEstimator: @unchecked Sendable {
             }
             n &+= 1
         }
-        let bytesDelta = a.bytes >= st.last.bytes ? Int(min(a.bytes - st.last.bytes, UInt64(Int.max))) : 0
+        let bytesDelta = a.bytes >= st.last.bytes ? Int(min(a.bytes - st.last.bytes, 1 << 30)) : 0
         let lostBytes = totalBytes - bytesDelta
         var lenLost = -1
         if known == sent && owed == 0 {

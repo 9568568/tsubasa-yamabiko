@@ -831,7 +831,7 @@ func TestStreamServerAcceptsV313InPiecesHandshake(t *testing.T) {
 	defer raw.Close()
 	_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
 	sc := streamconn.New(raw, maxDatagram)
-	init, err := cfg.newInitiator()
+	init, err := cfg.newInitiator(false)
 	if err != nil {
 		t.Fatal(err)
 	}

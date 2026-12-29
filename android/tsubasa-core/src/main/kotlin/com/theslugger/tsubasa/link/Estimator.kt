@@ -640,7 +640,7 @@ class PathEstimator(
         val share = if (sentN > 0L) arrived.toDouble() / sentN.toDouble() else 1.0
 
         var lostInSpan = -1
-        val lostBytes = totalBytes - (a.bytes - prevBytes).toInt()
+        val lostBytes = totalBytes - minOf(a.bytes - prevBytes, 1L shl 30).toInt()
         when {
             known != sentN || owed != 0L -> {}
             got <= sentN -> lostInSpan = (sentN - got).toInt()

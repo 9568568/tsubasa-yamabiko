@@ -67,6 +67,12 @@ private struct DaemonRulesDTO: Encodable {
     let packedBase64: String
 }
 
+private struct DaemonCustomRulesDTO: Encodable {
+    let customRules: [String]
+    let customDirectDomains: [String]
+    let customProxyDomains: [String]
+}
+
 private struct DaemonRulesReplyDTO: Decodable {
     let ok: Bool
     let version: String
@@ -183,8 +189,13 @@ final class MacAppState {
         loadConfigWithLegacyMigration()
         loadPrefs()
         loadCachedRules()
+        SplitRules.shared.setCustomRules(
+            config.customRules,
+            legacyDirect: config.customDirectDomains,
+            legacyProxy: config.customProxyDomains
+        )
         if !FileManager.default.isExecutableFile(atPath: Self.daemonInstallPath) {
-            let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.33")
+            let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.70")
             fallbackMesh.loadAndStart()
             self.localMeshManager = fallbackMesh
             self.meshStatus = fallbackMesh.statusSnapshot()
@@ -271,7 +282,10 @@ final class MacAppState {
             deviceTunAddr: config.deviceTunAddr,
             routingPolicy: config.routingPolicy,
             strictPrivacyDNS: config.strictPrivacyDNS,
-            allowHTTP3: config.allowHTTP3
+            allowHTTP3: config.allowHTTP3,
+            customDirectDomains: config.customDirectDomains,
+            customProxyDomains: config.customProxyDomains,
+            customRules: config.customRules
         )
         let reqBody = DaemonConnectDTO(
             tunnel: tunnelCfg,
@@ -370,7 +384,27 @@ final class MacAppState {
         if isConnected && daemonOnline {
             _ = try? await postRawJSON(path: "/http3", body: DaemonHTTP3DTO(allowHTTP3: allow))
         }
-        showToast(allow ? "已允许 HTTP/3 (QUIC)" : "已关闭 HTTP/3（浏览器改走 BBR Streams 加速）")
+        showToast(allow ? "已允许 HTTP/3 (QUIC)" : "已关闭 HTTP/3（改走 BBR Streams）")
+    }
+
+    func setCustomRules(_ rules: [String], direct: [String] = [], proxy: [String] = []) async {
+        let parsed = SplitRules.parseRulesText(rules.joined(separator: "\n")).rules
+        let normDirect = SplitRules.parseDomainRuleList(direct.joined(separator: "\n"))
+        let normProxy = SplitRules.parseDomainRuleList(proxy.joined(separator: "\n"))
+        config.customRules = parsed
+        config.customDirectDomains = normDirect
+        config.customProxyDomains = normProxy
+        SplitRules.shared.setCustomRules(parsed, legacyDirect: normDirect, legacyProxy: normProxy)
+        saveConfig()
+        if daemonOnline {
+            let dto = DaemonCustomRulesDTO(
+                customRules: parsed,
+                customDirectDomains: normDirect,
+                customProxyDomains: normProxy
+            )
+            _ = try? await postRawJSON(path: "/custom-rules", body: dto)
+        }
+        showToast("已保存 \(parsed.count + normDirect.count + normProxy.count) 条自定义规则")
     }
 
     /// One-click non-root-safe UDP/TCP batch RTT probe across all saved nodes.
@@ -671,6 +705,12 @@ final class MacAppState {
         guard await pingDaemon() else { return }
         let dto = DaemonRulesDTO(version: SplitRules.shared.ruleVersion, packedBase64: SplitRules.shared.currentPackedBase64)
         let _: DaemonRulesReplyDTO? = try? await postJSON(path: "/rules", body: dto)
+        let customDto = DaemonCustomRulesDTO(
+            customRules: config.customRules,
+            customDirectDomains: config.customDirectDomains,
+            customProxyDomains: config.customProxyDomains
+        )
+        _ = try? await postRawJSON(path: "/custom-rules", body: customDto)
     }
 
     // MARK: - Privileged Helper Daemon Installer (One-Time macOS Touch ID / Admin Prompt)

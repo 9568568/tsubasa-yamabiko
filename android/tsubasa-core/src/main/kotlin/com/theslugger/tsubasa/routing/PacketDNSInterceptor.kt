@@ -22,6 +22,7 @@ class PacketDNSInterceptor(
     domesticDNS: List<String> = SplitRules.domesticDNSServers,
     private val suppressHTTPSSVCB: Boolean = true,
     private val strictPrivacyDNS: Boolean = false,
+    private val enforceBlockRules: Boolean = true,
     private val meshHostResolver: ((String) -> Long?)? = null,
     private val meshOnlyMode: Boolean = false,
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
@@ -143,6 +144,13 @@ class PacketDNSInterceptor(
                 else -> buildEmptyNoErrorResponse(dns)
             } ?: return
             deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, reply)))
+            return
+        }
+
+        // Unified rule `block`: return immediate RFC 1035 NXDOMAIN (RCODE=3) with zero tunnel or domestic leak.
+        if (enforceBlockRules && SplitRules.isBlockedDomain(qname)) {
+            val nx = buildNXDomainResponse(dns) ?: return
+            deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, nx)))
             return
         }
 
@@ -545,6 +553,23 @@ class PacketDNSInterceptor(
                 if (jumps > 128) return null
             }
             return null
+        }
+
+        /** Builds a valid RFC 1035 NXDOMAIN response (`RCODE = 3`, `ANCOUNT = 0`) for blocked domains. */
+        fun buildNXDomainResponse(req: ByteArray): ByteArray? {
+            if (req.size < 17) return null
+            val qEnd = skipDNSName(req, 12) ?: return null
+            val total = qEnd + 4
+            if (total > req.size) return null
+            val resp = ByteArray(total)
+            resp[0] = req[0]
+            resp[1] = req[1]
+            resp[2] = 0x81.toByte() // QR=1, RD=1
+            resp[3] = 0x83.toByte() // RA=1, RCODE=3 (NXDOMAIN)
+            resp[4] = 0x00
+            resp[5] = 0x01 // QDCOUNT=1
+            System.arraycopy(req, 12, resp, 12, total - 12)
+            return resp
         }
 
         private fun buildEmptyNoErrorResponse(req: ByteArray): ByteArray? {

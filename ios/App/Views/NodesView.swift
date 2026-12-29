@@ -113,9 +113,7 @@ struct NodesView: View {
                     }
                 }
             } header: {
-                Text("已保存节点（\(vpn.config.nodes.count)）")
-            } footer: {
-                Text("轻点选择节点，左滑可删除，或点击操作按钮复制分享链接与编辑参数。")
+                Text("节点（\(vpn.config.nodes.count)）")
             }
         }
         .listStyle(.insetGrouped)
@@ -250,7 +248,7 @@ private struct ImportNodeSheet: View {
                         .font(.caption.weight(.semibold))
                     }
                 } footer: {
-                    Text("支持 tsubasa://密钥@主机:端口?look=quic&sni=域名 或 obfs=quic&hop=15000-15999#名称")
+                    Text("支持 tsubasa:// 链接")
                 }
 
                 Section("备注名称（可选）") {
@@ -412,15 +410,11 @@ private struct NodeEditorSheet: View {
                             Text("无混淆（直连）").tag("off")
                         }
 
-                        Text("v312.25+ 服务端会自动识别客户端伪装，无需单独配置服务端参数。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
                         if isMimicSelected {
                             HStack {
                                 Text("伪装域名 (SNI)")
                                 Spacer()
-                                TextField("留空自动轮换，如 www.fastly.com", text: coverDomainBinding)
+                                TextField("可选", text: coverDomainBinding)
                                     .multilineTextAlignment(.trailing)
                                     .keyboardType(.URL)
                                     .textInputAutocapitalization(.never)

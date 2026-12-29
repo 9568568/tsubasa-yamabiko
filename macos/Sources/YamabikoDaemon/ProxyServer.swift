@@ -115,6 +115,10 @@ final class LocalProxyServer: @unchecked Sendable {
         resolver.clearCache()
     }
 
+    func clearDNSCache() {
+        resolver.clearCache()
+    }
+
     private func listenLoopback(port: UInt16) throws -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else {
@@ -213,6 +217,41 @@ final class LocalProxyServer: @unchecked Sendable {
             return
         }
 
+        enum ParsedAddr {
+            case ipv4(UInt32, in_addr, String)
+            case domain(String)
+            case ipv6(in6_addr)
+        }
+
+        let parsedAddr: ParsedAddr
+        switch atyp {
+        case 0x01: // IPv4
+            guard let ipBytes = readExact(clientFD, count: 4) else { return }
+            let raw = (UInt32(ipBytes[0]) << 24) | (UInt32(ipBytes[1]) << 16)
+                | (UInt32(ipBytes[2]) << 8) | UInt32(ipBytes[3])
+            let addr = in_addr(s_addr: raw.bigEndian)
+            let ipStr = "\(ipBytes[0]).\(ipBytes[1]).\(ipBytes[2]).\(ipBytes[3])"
+            parsedAddr = .ipv4(raw, addr, ipStr)
+        case 0x03: // DomainName
+            guard let lenByte = readExact(clientFD, count: 1),
+                  let domainBytes = readExact(clientFD, count: Int(lenByte[0])),
+                  let host = String(bytes: domainBytes, encoding: .utf8) else { return }
+            parsedAddr = .domain(host)
+        case 0x04: // IPv6
+            guard let ip6Bytes = readExact(clientFD, count: 16) else { return }
+            var addr6 = in6_addr()
+            withUnsafeMutableBytes(of: &addr6) { dst in
+                for i in 0..<16 { dst[i] = ip6Bytes[i] }
+            }
+            parsedAddr = .ipv6(addr6)
+        default:
+            _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            return
+        }
+
+        guard let portBytes = readExact(clientFD, count: 2) else { return }
+        let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
+
         enum ResolvedTarget {
             case ipv4(in_addr, direct: Bool)
             case ipv6Direct(in6_addr)
@@ -221,25 +260,60 @@ final class LocalProxyServer: @unchecked Sendable {
 
         let useStreams = binding.streamsAvailable()
         let target: ResolvedTarget
-        switch atyp {
-        case 0x01: // IPv4
-            guard let ipBytes = readExact(clientFD, count: 4) else { return }
-            let raw = (UInt32(ipBytes[0]) << 24) | (UInt32(ipBytes[1]) << 16)
-                | (UInt32(ipBytes[2]) << 8) | UInt32(ipBytes[3])
-            let addr = in_addr(s_addr: raw.bigEndian)
-            let direct = TunnelDNSResolver.isLocalOrPrivateIPv4(addr)
-                || (binding.ruleMode && SplitRules.shared.isDirectPublicIPv4(raw))
-            if !direct && useStreams {
-                let ipStr = "\(ipBytes[0]).\(ipBytes[1]).\(ipBytes[2]).\(ipBytes[3])"
-                target = .remoteStream(ipStr)
+        switch parsedAddr {
+        case .ipv4(let raw, let addr, let ipStr):
+            if binding.ruleMode, let act = SplitRules.shared.evaluateIPv4(raw, port: port).action {
+                switch act {
+                case .block:
+                    _ = writeAll(clientFD, bytes: [0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    return
+                case .direct:
+                    target = .ipv4(addr, direct: true)
+                case .proxy:
+                    if TunnelDNSResolver.isLocalOrPrivateIPv4(addr) {
+                        target = .ipv4(addr, direct: true)
+                    } else if useStreams {
+                        target = .remoteStream(ipStr)
+                    } else {
+                        target = .ipv4(addr, direct: false)
+                    }
+                }
             } else {
-                target = .ipv4(addr, direct: direct)
+                let direct = TunnelDNSResolver.isLocalOrPrivateIPv4(addr)
+                if !direct && useStreams {
+                    target = .remoteStream(ipStr)
+                } else {
+                    target = .ipv4(addr, direct: direct)
+                }
             }
-        case 0x03: // DomainName
-            guard let lenByte = readExact(clientFD, count: 1),
-                  let domainBytes = readExact(clientFD, count: Int(lenByte[0])),
-                  let host = String(bytes: domainBytes, encoding: .utf8) else { return }
-            if useStreams {
+        case .domain(let host):
+            let ruleAct: RoutingAction? = binding.ruleMode ? SplitRules.shared.evaluateHost(host, port: port) : nil
+            if ruleAct == .block {
+                _ = writeAll(clientFD, bytes: [0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                return
+            }
+            if ruleAct == .direct {
+                guard let ip = resolver.resolveDirectOnly(host: host) else {
+                    _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    return
+                }
+                target = .ipv4(ip, direct: true)
+            } else if ruleAct == .proxy {
+                if useStreams {
+                    target = .remoteStream(host)
+                } else {
+                    guard let ip = resolver.resolveIPv4(
+                        host: host,
+                        ifIndex: binding.ifIndex,
+                        bindIP: binding.bindIP,
+                        dnsServers: binding.dnsServers
+                    ) else {
+                        _ = writeAll(clientFD, bytes: [0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        return
+                    }
+                    target = .ipv4(ip, direct: TunnelDNSResolver.isLocalOrPrivateIPv4(ip))
+                }
+            } else if useStreams {
                 if let directIP = resolver.tryResolveDirectForStream(host: host, ruleMode: binding.ruleMode, strictPrivacyDNS: binding.strictPrivacyDNS) {
                     target = .ipv4(directIP, direct: true)
                 } else {
@@ -259,11 +333,10 @@ final class LocalProxyServer: @unchecked Sendable {
                 }
                 target = .ipv4(resolved.ip, direct: resolved.direct)
             }
-        case 0x04: // IPv6 (allow direct loopback/LAN; over Streams let server dial IPv6 too)
-            guard let ip6Bytes = readExact(clientFD, count: 16) else { return }
-            var addr6 = in6_addr()
-            withUnsafeMutableBytes(of: &addr6) { dst in
-                for i in 0..<16 { dst[i] = ip6Bytes[i] }
+        case .ipv6(let addr6):
+            if binding.ruleMode && SplitRules.shared.isBlockedIPv4(0, port: port) {
+                _ = writeAll(clientFD, bytes: [0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                return
             }
             if TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) {
                 target = .ipv6Direct(addr6)
@@ -280,13 +353,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 return
             }
-        default:
-            _ = writeAll(clientFD, bytes: [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            return
         }
-
-        guard let portBytes = readExact(clientFD, count: 2) else { return }
-        let port = (UInt16(portBytes[0]) << 8) | UInt16(portBytes[1])
 
         let outbound: OutboundConn?
         switch target {
@@ -330,6 +397,10 @@ final class LocalProxyServer: @unchecked Sendable {
 
         if method == "CONNECT" {
             let (host, port) = splitHostPort(target, defaultPort: 443)
+            if binding.ruleMode && SplitRules.shared.evaluateHost(host, port: port) == .block {
+                _ = writeAll(clientFD, bytes: Array("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8))
+                return
+            }
             guard !host.isEmpty,
                   let outbound = dialOutbound(host: host, port: port, binding: binding) else {
                 _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
@@ -352,6 +423,10 @@ final class LocalProxyServer: @unchecked Sendable {
             return
         }
         let port = UInt16(url.port ?? 80)
+        if binding.ruleMode && SplitRules.shared.evaluateHost(host, port: port) == .block {
+            _ = writeAll(clientFD, bytes: Array("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8))
+            return
+        }
         guard let outbound = dialOutbound(host: host, port: port, binding: binding) else {
             _ = writeAll(clientFD, bytes: Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8))
             return
@@ -390,6 +465,9 @@ final class LocalProxyServer: @unchecked Sendable {
 
         var addr6 = in6_addr()
         if host.contains(":"), host.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
+            if binding.ruleMode && SplitRules.shared.isBlockedIPv4(0, port: port) {
+                return nil
+            }
             if TunnelDNSResolver.isLocalOrPrivateIPv6(addr6) {
                 return dialDirectIPv6TCP(target: addr6, port: port).map { .fd($0) }
             }
@@ -397,6 +475,31 @@ final class LocalProxyServer: @unchecked Sendable {
                 return .stream(s)
             }
             return nil
+        }
+
+        if binding.ruleMode, let ruleAct = SplitRules.shared.evaluateHost(host, port: port) {
+            switch ruleAct {
+            case .block:
+                return nil
+            case .direct:
+                guard let ip = resolver.resolveDirectOnly(host: host) else { return nil }
+                return dialTCP(target: ip, port: port, binding: binding, forceDirect: true).map { .fd($0) }
+            case .proxy:
+                var lit = in_addr()
+                if host.withCString({ inet_pton(AF_INET, $0, &lit) == 1 }), TunnelDNSResolver.isLocalOrPrivateIPv4(lit) {
+                    return dialTCP(target: lit, port: port, binding: binding, forceDirect: true).map { .fd($0) }
+                }
+                if useStreams {
+                    return (try? binding.openStream("\(host):\(port)")).map { .stream($0) }
+                }
+                guard let ip = resolver.resolveIPv4(
+                    host: host,
+                    ifIndex: binding.ifIndex,
+                    bindIP: binding.bindIP,
+                    dnsServers: binding.dnsServers
+                ) else { return nil }
+                return dialTCP(target: ip, port: port, binding: binding, forceDirect: TunnelDNSResolver.isLocalOrPrivateIPv4(ip)).map { .fd($0) }
+            }
         }
 
         if useStreams {

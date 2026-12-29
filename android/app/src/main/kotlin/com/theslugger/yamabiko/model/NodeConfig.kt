@@ -151,7 +151,8 @@ data class NodeConfig(
         strictPrivacyDNS: Boolean = false,
         allowHTTP3: Boolean = false,
         customDirectDomains: List<String> = emptyList(),
-        customProxyDomains: List<String> = emptyList()
+        customProxyDomains: List<String> = emptyList(),
+        customRules: List<String> = emptyList()
     ): TunnelConfig {
         val rawTun = tunAddr.trim()
         val effTun = if (rawTun.isEmpty()) {
@@ -203,6 +204,7 @@ data class NodeConfig(
             allowHTTP3 = allowHTTP3,
             customDirectDomains = customDirectDomains,
             customProxyDomains = customProxyDomains,
+            customRules = customRules,
             also = also.map { it.trim() }.filter { it.isNotEmpty() }
         )
     }
@@ -421,7 +423,7 @@ data class NodeConfig(
                     }
                 }
 
-                // v313.33: look=quic and look=tls do NOT require sni=; empty lookName activates the 16-site SNI pool.
+                // v313.70: look=quic and look=tls do NOT require sni=; empty lookName activates the 29-site SNI pool.
                 val resolvedLookName = lookName.ifEmpty { sni }
                 if (look.isNotEmpty()) {
                     obfsEnabled = false
@@ -590,6 +592,7 @@ data class AppConfig(
     @SerialName("excluded_common_apps") val excludedCommonApps: List<String> = emptyList(),
     @SerialName("custom_direct_domains") val customDirectDomains: List<String> = emptyList(),
     @SerialName("custom_proxy_domains") val customProxyDomains: List<String> = emptyList(),
+    @SerialName("custom_rules") val customRules: List<String> = emptyList(),
     @SerialName("allow_http3") val allowHTTP3: Boolean = false,
     val nodes: List<NodeConfig> = emptyList(),
     val look: LookTheme = LookTheme()

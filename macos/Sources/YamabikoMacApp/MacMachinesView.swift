@@ -98,7 +98,7 @@ struct MacMachinesView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("退出后本机将归档本地组网目录，不再连接该组网内的其他机器。")
+            Text("将移除本机当前组网配置。")
         }
     }
 
@@ -120,8 +120,8 @@ struct MacMachinesView: View {
                     }
                 }
             } else {
-                Text("端到端加密点对点组网（Mesh）")
-                    .font(.subheadline)
+                Text("组网")
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
 
@@ -136,7 +136,6 @@ struct MacMachinesView: View {
             }
             .toggleStyle(.switch)
             .controlSize(.small)
-            .help("开启只读 BEP 5/44 BitTorrent DHT 节点发现，无公网服务器时穿透双端 NAT")
 
             Button {
                 Task { await state.refreshMeshStatus() }
@@ -189,41 +188,24 @@ struct MacMachinesView: View {
     private var onboardingView: some View {
         ScrollView {
             VStack(spacing: 18) {
-                VStack(spacing: 6) {
-                    Image(systemName: "server.rack")
-                        .font(.system(size: 38))
-                        .foregroundStyle(accent)
-                    Text("组建您的专属加密机器网络")
-                        .font(.title2.weight(.bold))
-                    Text("自动分配 10.x.y.z 内网地址与 *.internal 域名，支持直连打洞、1-Hop 盲中继、访客精细共享与远端运维。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 520)
-                }
-                .padding(.top, 20)
-
                 HStack(alignment: .top, spacing: 16) {
                     // Card 1: Create new network
                     VStack(alignment: .leading, spacing: 12) {
                         Label("创建新组网", systemImage: "plus.circle.fill")
                             .font(.headline)
                             .foregroundStyle(accent)
-                        Text("以本机作为首台设备创建全新的 Ed25519 信任链，生成一次性网络根密钥（tsubasa-owner:）。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("本机名称（\(MeshCert.sanitizeName(newNetworkName)).internal）")
-                                .font(.caption.weight(.medium))
+                            Text("\(MeshCert.sanitizeName(newNetworkName)).internal")
+                                .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
-                            TextField("例如 macbook", text: $newNetworkName)
+                            TextField("本机名称", text: $newNetworkName)
                                 .textFieldStyle(.roundedBorder)
                         }
                         Spacer(minLength: 8)
                         Button {
                             Task { await state.createMeshNetwork(name: newNetworkName) }
                         } label: {
-                            Text("创建新组网")
+                            Text("创建")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -231,36 +213,42 @@ struct MacMachinesView: View {
                         .disabled(state.isMeshBusy)
                     }
                     .padding(18)
-                    .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, minHeight: 196, alignment: .topLeading)
                     .background(cardBackground)
 
                     // Card 2: Join or accept share
                     VStack(alignment: .leading, spacing: 12) {
-                        Label("加入已有组网或接收共享", systemImage: "qrcode.viewfinder")
+                        Label("加入或接收共享", systemImage: "qrcode.viewfinder")
                             .font(.headline)
-                        Text("粘贴其他机器生成的 tsubasa-join: 邀请码或 tsubasa-share: 访客共享链接。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         TextField("tsubasa-join:... 或 tsubasa-share:...", text: $joinLineInput, axis: .vertical)
                             .lineLimit(2...4)
                             .textFieldStyle(.roundedBorder)
                             .font(.caption.monospaced())
                         TextField("本机名称", text: $joinMachineName)
                             .textFieldStyle(.roundedBorder)
-                        Button {
-                            Task {
-                                let ok = await state.joinMeshNetwork(line: joinLineInput, name: joinMachineName)
-                                if ok { joinLineInput = "" }
+                        HStack(spacing: 8) {
+                            Button("粘贴") {
+                                if let p = MeshClipboard.paste() {
+                                    joinLineInput = MeshText.extractJoinOrShare(p)
+                                }
                             }
-                        } label: {
-                            Text("加入组网")
-                                .frame(maxWidth: .infinity)
+                            .buttonStyle(.bordered)
+                            Button {
+                                Task {
+                                    let ok = await state.joinMeshNetwork(line: MeshText.extractJoinOrShare(joinLineInput), name: joinMachineName)
+                                    if ok { joinLineInput = "" }
+                                }
+                            } label: {
+                                Text(MeshText.isShare(joinLineInput) ? "接收共享" : "加入")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(accent)
+                            .disabled(state.isMeshBusy || !MeshText.isJoinOrShare(joinLineInput))
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(state.isMeshBusy || !MeshText.isJoinOrShare(joinLineInput))
                     }
                     .padding(18)
-                    .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, minHeight: 196, alignment: .topLeading)
                     .background(cardBackground)
                 }
                 .frame(maxWidth: 760)
@@ -273,36 +261,46 @@ struct MacMachinesView: View {
     // MARK: - Active Mesh Cards
 
     private var networkSummaryCard: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(mesh.selfName.isEmpty ? "本机" : "\(mesh.selfName).internal")
-                        .font(.headline)
-                    Text(stateBadgeText)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(statusColor.opacity(0.15), in: Capsule())
-                        .foregroundStyle(statusColor)
-                }
-                HStack(spacing: 12) {
-                    if !mesh.selfInside.isEmpty {
-                        Label(mesh.selfInside, systemImage: "network")
+        let activeNodes = mesh.nodes.filter { !$0.isRevoked }
+        let onlinePeers = activeNodes.filter { !$0.isSelf && $0.online }.count
+        let totalPeers = activeNodes.filter { !$0.isSelf }.count
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(mesh.selfName.isEmpty ? "本机" : "\(mesh.selfName).internal")
+                            .font(.headline)
+                        Text(stateBadgeText)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(statusColor.opacity(0.15), in: Capsule())
+                            .foregroundStyle(statusColor)
                     }
-                    Label("\(mesh.nodes.filter { !$0.isRevoked }.count) 台机器", systemImage: "desktopcomputer")
-                    if mesh.handedOnBytes > 0 {
-                        Label("已盲中继 \(Formatters.bytes(mesh.handedOnBytes))", systemImage: "arrow.triangle.branch")
+                    HStack(spacing: 12) {
+                        if !mesh.selfInside.isEmpty {
+                            Label(mesh.selfInside, systemImage: "network")
+                        }
+                        Label("在线 \(onlinePeers) / \(totalPeers)", systemImage: "desktopcomputer")
+                        if mesh.handedOnBytes > 0 {
+                            Label("中继 \(Formatters.bytes(mesh.handedOnBytes))", systemImage: "arrow.triangle.branch")
+                        }
                     }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Spacer()
+                Button("退出组网", role: .destructive) {
+                    showLeaveConfirm = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            Spacer()
-            Button("退出组网", role: .destructive) {
-                showLeaveConfirm = true
+            if mesh.state == "coming", let reason = MeshDiagnosticText.lostReason(mesh.selfLost) {
+                Label(reason, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .padding(14)
         .background(cardBackground)
@@ -322,10 +320,10 @@ struct MacMachinesView: View {
         let options = MeshExitOption.buildOptions(from: mesh)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("组网出站路由（Exit / 盲中继）", systemImage: "arrow.up.right.circle")
+                Label("出站路由", systemImage: "arrow.up.right.circle")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(mesh.activeExit.isEmpty ? "Direct（直连）" : mesh.activeExit)
+                Text(mesh.activeExit.isEmpty ? "Direct" : mesh.activeExit)
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(accent)
             }
@@ -453,24 +451,36 @@ struct MacMachinesView: View {
     }
 
     private func peerStatusSummary(_ peer: MeshPeerSnapshot) -> String {
-        if peer.isSelf { return "本机在线" }
-        guard peer.online else { return "离线" }
+        if peer.isSelf { return "本机" }
+        guard peer.online else {
+            if let reason = MeshDiagnosticText.lostReason(peer.lost) {
+                return "离线 · \(reason)"
+            }
+            return "离线"
+        }
         if peer.direct { return "直连" }
         if let via = peer.viaRelay { return "经 \(via) 中继" }
-        return "中继连接"
+        return "中继"
     }
 
     private var invitationsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("待使用的邀请（\(mesh.invitations.count)）")
+            Text("待使用邀请（\(mesh.invitations.count)）")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
             ForEach(mesh.invitations) { inv in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(inv.guest ? "访客共享邀请（24h 有效）" : "机器邀请（\(inv.can)）")
-                            .font(.subheadline.weight(.medium))
-                        Text("ID: \(inv.id) · 有效期至 \(inv.until)")
+                        HStack(spacing: 6) {
+                            Text(inv.guest ? "访客共享" : "机器邀请（\(inv.can)）")
+                                .font(.subheadline.weight(.medium))
+                            if let reason = MeshDiagnosticText.lostReason(inv.lost) {
+                                Text(reason)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Text("\(inv.id) · 有效期至 \(inv.until)")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
@@ -518,10 +528,10 @@ struct MacMachinesView: View {
 
     private func ownerKeySheet(_ ownerKey: String) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("请立即妥善保存网络根密钥", systemImage: "key.fill")
+            Label("保存网络根密钥", systemImage: "key.fill")
                 .font(.title3.weight(.bold))
                 .foregroundStyle(.orange)
-            Text("该密钥仅此展示一次，绝不会保存到磁盘。当需要恢复高权限机器或接管信任链时必须使用。")
+            Text("仅显示一次，不会写入磁盘。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -595,11 +605,8 @@ private struct MacMeshJoinSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(MeshText.isShare(line) ? "接收访客共享" : "加入组网")
+            Text(MeshText.isShare(line) ? "接收共享" : "加入组网")
                 .font(.title3.weight(.bold))
-            Text("粘贴 tsubasa-join: 邀请链接或 tsubasa-share: 共享链接（24 小时单机有效）。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
             TextEditor(text: $line)
                 .font(.caption.monospaced())
                 .frame(height: 84)
@@ -611,8 +618,8 @@ private struct MacMeshJoinSheet: View {
                     .textFieldStyle(.roundedBorder)
             }
             HStack {
-                Button("粘贴剪贴板") {
-                    if let p = MeshClipboard.paste() { line = p.trimmingCharacters(in: .whitespacesAndNewlines) }
+                Button("粘贴") {
+                    if let p = MeshClipboard.paste() { line = MeshText.extractJoinOrShare(p) }
                 }
                 .buttonStyle(.bordered)
                 Spacer()
@@ -620,7 +627,7 @@ private struct MacMeshJoinSheet: View {
                     .buttonStyle(.bordered)
                 Button("加入") {
                     Task {
-                        if await state.joinMeshNetwork(line: line, name: machineName) {
+                        if await state.joinMeshNetwork(line: MeshText.extractJoinOrShare(line), name: machineName) {
                             dismiss()
                         }
                     }
@@ -655,19 +662,19 @@ private struct MacMeshInviteSheet: View {
                 .font(.title3.weight(.bold))
 
             if !isShareMode {
-                Picker("机器类型", selection: $roleChoice) {
-                    Text("个人设备（own：访问/出站/管理/邀请）").tag("own")
-                    Text("服务器（server：中继/出站，隔离管理权限）").tag("server")
+                Picker("类型", selection: $roleChoice) {
+                    Text("个人设备 (own)").tag("own")
+                    Text("服务器 (server)").tag("server")
                 }
-                .pickerStyle(.radioGroup)
+                .pickerStyle(.segmented)
 
                 if roleChoice == "server" {
-                    TextField("可选：服务器公网地址（如 203.0.113.7:15300，反向呼叫用）", text: $reverseAddr)
+                    TextField("服务器公网地址（如 203.0.113.10:15300）", text: $reverseAddr)
                         .textFieldStyle(.roundedBorder)
                 }
             } else {
                 let candidates = state.meshStatus.nodes.filter { !$0.isRevoked && !$0.guest }
-                Picker("共享哪台机器的服务", selection: $shareTargetNode) {
+                Picker("目标机器", selection: $shareTargetNode) {
                     ForEach(candidates) { n in
                         Text("\(n.name).internal").tag(n.name)
                     }
@@ -677,7 +684,7 @@ private struct MacMeshInviteSheet: View {
                         shareTargetNode = first.name
                     }
                 }
-                TextField("授权目标（如 :8096、udp::53、192.168.1.5:445 或 * 表示出口）", text: $shareWhat)
+                TextField("目标（:8096 / udp::53 / 192.168.1.5:445 / *）", text: $shareWhat)
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -713,11 +720,10 @@ private struct MacMeshInviteSheet: View {
 
                             if !isShareMode && roleChoice == "server" {
                                 Button {
-                                    let cmd = "tsubasa-tun mesh join /etc/tsubasa/mesh \(generatedLine)"
-                                    MeshClipboard.copy(cmd)
+                                    MeshClipboard.copy(MeshDiagnosticText.serverJoinCommand(line: generatedLine))
                                     state.showToast("已复制服务端加入命令")
                                 } label: {
-                                    Label("复制 CLI 命令", systemImage: "terminal")
+                                    Label("复制服务端命令", systemImage: "terminal")
                                 }
                                 .buttonStyle(.bordered)
                             }

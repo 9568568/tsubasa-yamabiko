@@ -117,6 +117,7 @@ object TsubasaCrypto {
 
     private val rng = SecureRandom()
     internal val gcmCipherTL = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
+    internal val nonceTL = ThreadLocal.withInitial { ByteArray(12) }
 
     /** Matches Go's `hkdf.Expand(sha256.New, prk, info, length)` directly (NO Extract step). */
     fun hkdfExpandSHA256(prk: ByteArray, info: ByteArray, length: Int = 32): ByteArray {
@@ -610,10 +611,19 @@ class TsubasaSession internal constructor(
             }
         }
 
-        val nonce = ByteArray(12)
-        for (i in 0 until 8) {
-            nonce[4 + i] = (ctr ushr ((7 - i) * 8)).toByte()
-        }
+        val nonce = TsubasaCrypto.nonceTL.get()
+        nonce[0] = 0
+        nonce[1] = 0
+        nonce[2] = 0
+        nonce[3] = 0
+        nonce[4] = (ctr ushr 56).toByte()
+        nonce[5] = (ctr ushr 48).toByte()
+        nonce[6] = (ctr ushr 40).toByte()
+        nonce[7] = (ctr ushr 32).toByte()
+        nonce[8] = (ctr ushr 24).toByte()
+        nonce[9] = (ctr ushr 16).toByte()
+        nonce[10] = (ctr ushr 8).toByte()
+        nonce[11] = ctr.toByte()
 
         val cipher = TsubasaCrypto.gcmCipherTL.get()
         cipher.init(Cipher.ENCRYPT_MODE, k.sendKey, GCMParameterSpec(128, nonce))
@@ -677,10 +687,19 @@ class TsubasaSession internal constructor(
             throw TsubasaCryptoException.AuthFailed()
         }
 
-        val nonce = ByteArray(12)
-        for (i in 0 until 8) {
-            nonce[4 + i] = (ctr ushr ((7 - i) * 8)).toByte()
-        }
+        val nonce = TsubasaCrypto.nonceTL.get()
+        nonce[0] = 0
+        nonce[1] = 0
+        nonce[2] = 0
+        nonce[3] = 0
+        nonce[4] = (ctr ushr 56).toByte()
+        nonce[5] = (ctr ushr 48).toByte()
+        nonce[6] = (ctr ushr 40).toByte()
+        nonce[7] = (ctr ushr 32).toByte()
+        nonce[8] = (ctr ushr 24).toByte()
+        nonce[9] = (ctr ushr 16).toByte()
+        nonce[10] = (ctr ushr 8).toByte()
+        nonce[11] = ctr.toByte()
 
         val pt = try {
             val cipher = TsubasaCrypto.gcmCipherTL.get()

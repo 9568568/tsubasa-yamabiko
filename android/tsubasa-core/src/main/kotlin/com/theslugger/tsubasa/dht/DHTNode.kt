@@ -49,6 +49,8 @@ class DHTNode(
         const val MOST_QUERIES = 100 - COPIES // 92
         const val WITHIN_MS = 8_000L
         const val KEEPS = 100
+        const val FEW = 4
+        const val MUTE = 3
 
         /** Canonical BEP 44 signed payload: `3:seqi<seq>e1:v<encodedV>`. */
         fun bep44SignedBytes(seq: Long, encodedV: ByteArray): ByteArray {
@@ -92,6 +94,7 @@ class DHTNode(
     }
 
     private data class Host(val at: MeshAddrPort, var id: NodeId20 = NodeId20.ZERO)
+    private data class Keeper(val at: MeshAddrPort, var silent: Int = 0)
     private data class QuestionKey(val to: MeshAddrPort, val tidHex: String)
     private data class Answer(val from: MeshAddrPort, val says: Map<String, ByteArray>?)
     private class Asked(val atMs: Long, val queue: LinkedBlockingQueue<Answer>)
@@ -113,6 +116,7 @@ class DHTNode(
     private val out = HashMap<QuestionKey, Asked>()
     private val known = ArrayList<Host>()
     private val seen = ArrayList<MeshAddrPort>()
+    private val near = HashMap<NodeId20, MutableList<Keeper>>()
 
     init {
         for (a in initialKnown) {
@@ -123,6 +127,9 @@ class DHTNode(
     }
 
     fun known(): List<MeshAddrPort> = lock.withLock { known.map { it.at } }
+
+    /** Reflexive addresses reported by responding DHT nodes, most recent first (`dht.Node.Seen`). */
+    fun seenAddresses(): List<MeshAddrPort> = lock.withLock { ArrayList(seen) }
 
     /**
      * Reflexive NAT address observed by responding DHT nodes (`votes > 2 && 2*votes > total`).
@@ -193,11 +200,82 @@ class DHTNode(
         send(to, buf.toByteArray())
     }
 
-    /** Fetches latest verified BEP 44 mutable item stored under 32-byte Ed25519 [pubKey]. */
+    /** Fetches latest verified BEP 44 mutable item stored under 32-byte Ed25519 [pubKey], caching nearest keepers for [again]. */
     fun get(pubKey: ByteArray, isCancelled: () -> Boolean = { false }): Pair<ByteArray, Long> {
         val p = look(pubKey, isCancelled)
+        val keepers = ArrayList<Keeper>(p.near.size)
+        for (s in p.near) {
+            keepers.add(Keeper(s.host.at))
+        }
+        val target = NodeId20(sha1(pubKey))
+        lock.withLock {
+            if (near.size > KEEPS) {
+                near.clear()
+            }
+            near[target] = keepers
+        }
         val v = p.v ?: throw DHTException.None()
         return v to p.seq
+    }
+
+    /**
+     * Round-robin lightweight refresh querying [FEW] (4) cached nearest keepers from the last [get],
+     * dropping keepers after [MUTE] (3) consecutive silences (`internal/dht/dht.go:Again`).
+     * Throws [DHTException.Alone] if no keepers are cached or none answered, prompting a full [get].
+     */
+    fun again(publicKey: ByteArray, isCancelled: () -> Boolean = { false }): Pair<ByteArray, Long> {
+        val target = NodeId20(sha1(publicKey))
+        val askList = lock.withLock {
+            val list = near[target] ?: return@withLock emptyList<Keeper>()
+            val count = minOf(FEW, list.size)
+            val picked = ArrayList<Keeper>(count)
+            for (i in 0 until count) picked.add(list[i])
+            val remaining = ArrayList<Keeper>(list.size - count)
+            for (i in count until list.size) remaining.add(list[i])
+            near[target] = remaining
+            picked
+        }
+        val answers = LinkedBlockingQueue<Answer>()
+        val told = HashSet<MeshAddrPort>()
+        val rest = ByteArrayOutputStream(30).apply {
+            Bencode.writeAscii(this, "6:target20:")
+            write(target.bytes)
+        }.toByteArray()
+        for (k in askList) {
+            ask(k.at, answers, "get", rest)
+        }
+        val deadline = System.currentTimeMillis() + LATE_MS
+        var bestV: ByteArray? = null
+        var bestSeq = 0L
+        for (i in askList.indices) {
+            if (isCancelled()) break
+            val rem = deadline - System.currentTimeMillis()
+            if (rem <= 0L) break
+            val a = answers.poll(rem, TimeUnit.MILLISECONDS) ?: break
+            told.add(a.from)
+            val says = a.says
+            if (says != null) {
+                verifyItem(says, publicKey)?.let { (w, at) ->
+                    if (bestV == null || at > bestSeq) {
+                        bestV = w
+                        bestSeq = at
+                    }
+                }
+            }
+        }
+        lock.withLock {
+            val list = near.getOrPut(target) { ArrayList() }
+            for (k in askList) {
+                val nextSilent = if (told.contains(k.at)) 0 else k.silent + 1
+                if (nextSilent < MUTE) {
+                    list.add(Keeper(k.at, nextSilent))
+                }
+            }
+        }
+        val v = bestV
+        if (v != null) return v to bestSeq
+        if (told.isEmpty()) throw DHTException.Alone()
+        throw DHTException.None()
     }
 
     /** Stores a BEP 44 mutable item signed by [ed25519Key] (32B seed or 64B privkey). Returns count kept. */

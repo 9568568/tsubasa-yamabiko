@@ -147,11 +147,6 @@ private fun RoutingPolicyCard(
                     )
                 }
             }
-            Text(
-                text = policy.subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
@@ -457,7 +452,7 @@ private fun ThroughputCard(runtime: RuntimeUiState) {
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "连接后绘制实时吞吐曲线",
+                        text = "暂无数据",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -624,7 +619,7 @@ private fun MultiPathTracksCard(runtime: RuntimeUiState) {
 
             if (paths.isEmpty()) {
                 Text(
-                    text = "连接后实时展示各路径 RTT 与探测状态",
+                    text = "未连接",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

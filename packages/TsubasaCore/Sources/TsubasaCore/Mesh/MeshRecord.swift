@@ -6,13 +6,15 @@ import Foundation
 
 public struct MeshPlace: Equatable, Hashable, Sendable {
     public var addr: MeshAddrPort
-    public var seen: Bool // reflexive NAT address as seen by peers
-    public var near: Bool // LAN address behind the same router
+    public var seen: Bool  // reflexive NAT address as seen by peers
+    public var near: Bool  // LAN address behind the same router
+    public var moves: Bool // symmetric NAT: router maps a different port per destination (v313.70, bit 2)
 
-    public init(addr: MeshAddrPort, seen: Bool = false, near: Bool = false) {
+    public init(addr: MeshAddrPort, seen: Bool = false, near: Bool = false, moves: Bool = false) {
         self.addr = addr
         self.seen = seen
         self.near = near
+        self.moves = moves
     }
 }
 

@@ -318,6 +318,7 @@ class TsubasaLink(
     private val paramsLock = ReentrantLock()
     private var params: SizingParams
     private var baseMaxWire = maxWire
+    private var shortCap = 0
     private var fecOn = false
     private var obfsOverhead = 0
 
@@ -803,6 +804,26 @@ class TsubasaLink(
         }
     }
 
+    /** Caps outgoing datagram size to [maxBytes] permanently (`link.Short`, e.g. 1250B for `look == "quic"`). */
+    fun short(maxBytes: Int) {
+        if (maxBytes < ReachProber.REACH_MIN) return
+        paramsLock.withLock {
+            shortCap = if (shortCap > 0) minOf(shortCap, maxBytes) else maxBytes
+            if (baseMaxWire > shortCap) {
+                val reserve = if (!fecOn) 0 else if (session.hasCapability(TsubasaCrypto.CAP_ALONG)) ALONG_FEC_MTU_RESERVE else FEC_MTU_RESERVE
+                val np = params.copy(maxWire = shortCap - reserve)
+                np.validate()
+                baseMaxWire = shortCap
+                params = np
+                for (est in estimators) est.sizes(shortCap)
+            }
+        }
+    }
+
+    /** Current outgoing wire payload ceiling (reflects [short], [fits], [setWindow], and [betweenNodes]). */
+    val outgoingMaxWire: Int
+        get() = paramsLock.withLock { baseMaxWire }
+
     /** Caps link `maxWire` to discovered path MTU `maxWireNew`, updating estimators & `FieldShape` (`link.Fits`). */
     fun fits(maxWireNew: Int): Boolean {
         if (maxWireNew < ReachProber.REACH_MIN) return false
@@ -1081,7 +1102,8 @@ class TsubasaLink(
 
     fun setWindow(win: DropWindow, maxWireNew: Int) {
         paramsLock.withLock {
-            val base = if (maxWireNew > 0) maxWireNew else baseMaxWire
+            var base = if (maxWireNew > 0) maxWireNew else baseMaxWire
+            if (shortCap > 0 && base > shortCap) base = shortCap
             val reserve = if (!fecOn) 0 else if (session.hasCapability(TsubasaCrypto.CAP_ALONG)) ALONG_FEC_MTU_RESERVE else FEC_MTU_RESERVE
             val np = params.copy(win = win, maxWire = base - reserve)
             np.validate()

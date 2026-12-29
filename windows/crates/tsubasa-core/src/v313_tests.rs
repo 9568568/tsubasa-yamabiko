@@ -260,7 +260,7 @@ fn v313_udp_4port_racing_and_runner_up_promotion() {
             "winning host runner-up sockets must be promoted into extra_socks"
         );
 
-        stop.notify_waiters();
+        stop.notify_one();
         let _ = srv.await;
     });
 }
@@ -1212,54 +1212,80 @@ fn v31333_cap_elsewhere_field_spare_hybrid_handshake() {
 }
 
 #[test]
-fn v31333_16_site_pool_exact_go_hmac_vectors_rotation_and_24h_cutoff() {
-    assert_eq!(SITE_NAMES.len(), 16);
+fn v31370_29_site_pool_exact_go_hmac_vectors_rotation_and_24h_cutoff() {
+    assert_eq!(SITE_NAMES.len(), 29);
     assert_eq!(SITE_TRIES, 3);
     assert_eq!(SITE_CUT_FOR, Duration::from_secs(24 * 3600));
 
-    // Exact Go `relay/sites.go` HMAC-SHA256 deterministic ordering vectors (`psk = [0x42; 32]`).
+    // Exact Go `relay/sites.go` (v313.70 29 Akamai HTTP/3 sites) HMAC-SHA256 deterministic ordering (`psk = [0x42; 32]`).
     let psk = [0x42u8; PSK_SIZE];
     let want_v4 = vec![
-        "www.wireshark.org",
-        "www.evernote.com",
-        "www.kayak.com",
-        "www.w3.org",
+        "www.choicehotels.com",
+        "www.keurigdrpepper.com",
+        "www.fullertonhotels.com",
+        "www.statsperform.com",
+        "www.loewe.com",
+        "www.lacoste.com",
+        "www.intervalworld.com",
+        "www.balenciaga.com",
+        "www.scalemates.com",
+        "www.trivago.hk",
         "www.dell.com",
-        "www.mozilla.org",
-        "www.decathlon.com",
-        "getbootstrap.com",
-        "www.canva.com",
-        "www.shopify.com",
-        "www.jsdelivr.com",
-        "www.wix.com",
-        "www.fastly.com",
-        "developer.mozilla.org",
-        "www.hubspot.com",
-        "www.deepl.com",
+        "www.parkhotelgroup.com",
+        "www.sephora.fr",
+        "www.etam.com",
+        "www.siriusxm.com",
+        "www.moet.com",
+        "www.repsol.com",
+        "www.concur.com",
+        "www.hitachi-hightech.com",
+        "www.trivago.com",
+        "www.weatherford.com",
+        "www.frenchbee.com",
+        "www.maxongroup.com",
+        "www.beneteau.com",
+        "www.hansgrohe.com",
+        "www.bottegaveneta.com",
+        "www.trivago.jp",
+        "www.swarovski.com",
+        "www.maersk.com",
     ];
     let got_v4 = ordered_site_names("", &psk, "198.51.100.4:443");
-    assert_eq!(got_v4, want_v4, "IPv4 16-site HMAC ordering must match Go byte-for-byte");
+    assert_eq!(got_v4, want_v4, "IPv4 29-site HMAC ordering must match Go byte-for-byte");
 
     let want_v6 = vec![
-        "www.shopify.com",
-        "www.kayak.com",
-        "www.deepl.com",
-        "getbootstrap.com",
-        "www.fastly.com",
-        "www.decathlon.com",
-        "www.wix.com",
-        "www.wireshark.org",
-        "www.canva.com",
-        "www.hubspot.com",
-        "www.mozilla.org",
+        "www.statsperform.com",
+        "www.bottegaveneta.com",
+        "www.maxongroup.com",
+        "www.parkhotelgroup.com",
+        "www.keurigdrpepper.com",
+        "www.siriusxm.com",
+        "www.repsol.com",
+        "www.sephora.fr",
+        "www.lacoste.com",
+        "www.fullertonhotels.com",
+        "www.frenchbee.com",
+        "www.maersk.com",
+        "www.concur.com",
+        "www.beneteau.com",
+        "www.hitachi-hightech.com",
+        "www.intervalworld.com",
+        "www.trivago.com",
+        "www.etam.com",
+        "www.swarovski.com",
+        "www.trivago.jp",
+        "www.scalemates.com",
+        "www.moet.com",
+        "www.trivago.hk",
         "www.dell.com",
-        "www.evernote.com",
-        "developer.mozilla.org",
-        "www.w3.org",
-        "www.jsdelivr.com",
+        "www.choicehotels.com",
+        "www.weatherford.com",
+        "www.loewe.com",
+        "www.hansgrohe.com",
+        "www.balenciaga.com",
     ];
     let got_v6 = ordered_site_names("", &psk, "[2001:db8::1]:443");
-    assert_eq!(got_v6, want_v6, "IPv6 16-site HMAC ordering must match Go byte-for-byte");
+    assert_eq!(got_v6, want_v6, "IPv6 29-site HMAC ordering must match Go byte-for-byte");
 
     // Prepending user-given look_name + siteTries = 3 threshold + 24h cut-off expiry.
     let pool = SitePool::new();
@@ -1273,17 +1299,17 @@ fn v31333_16_site_pool_exact_go_hmac_vectors_rotation_and_24h_cutoff() {
         vec!["custom.example.org"]
     );
     let after_tries = pool.names_at("custom.example.org", &psk, "198.51.100.4:443", 3, t0);
-    assert_eq!(after_tries.len(), 17);
+    assert_eq!(after_tries.len(), 30);
     assert_eq!(after_tries[0], "custom.example.org");
-    assert_eq!(after_tries[1], "www.wireshark.org");
+    assert_eq!(after_tries[1], "www.choicehotels.com");
 
     // Cut off first automatic site for 24h -> skipped until 24h + 1s passes.
-    pool.refuse_at("www.wireshark.org", t0);
-    assert!(pool.is_cut_at("www.wireshark.org", t0 + Duration::from_secs(3600)));
+    pool.refuse_at("www.choicehotels.com", t0);
+    assert!(pool.is_cut_at("www.choicehotels.com", t0 + Duration::from_secs(3600)));
     let during_cut = pool.names_at("", &psk, "198.51.100.4:443", 0, t0 + Duration::from_secs(3600));
-    assert_eq!(during_cut.len(), 15);
-    assert_eq!(during_cut[0], "www.evernote.com");
-    assert!(!during_cut.contains(&"www.wireshark.org".to_string()));
+    assert_eq!(during_cut.len(), 28);
+    assert_eq!(during_cut[0], "www.keurigdrpepper.com");
+    assert!(!during_cut.contains(&"www.choicehotels.com".to_string()));
 
     let after_24h = pool.names_at(
         "",
@@ -1292,8 +1318,8 @@ fn v31333_16_site_pool_exact_go_hmac_vectors_rotation_and_24h_cutoff() {
         0,
         t0 + SITE_CUT_FOR + Duration::from_secs(1),
     );
-    assert_eq!(after_24h.len(), 16);
-    assert_eq!(after_24h[0], "www.wireshark.org");
+    assert_eq!(after_24h.len(), 29);
+    assert_eq!(after_24h[0], "www.choicehotels.com");
 
     // Per-path distinct SNI selection when peer announced CAP_ELSEWHERE vs shared when not.
     let p0_else = pool.site_for_path("", &psk, "198.51.100.4:443", "", 0, 0, true);
@@ -1577,4 +1603,80 @@ fn v31333_bbr_unheard_back_path_delay_separation() {
     );
     // Offer with waiting < bdp + unheard marks app-limited cleanly.
     assert!(est.offer(0, now));
+}
+
+#[test]
+fn v31370_cc_ack_bytes_clamp_and_quic_look_1250_max_wire_ceiling() {
+    // 1. CC anti-DoS clamp (`internal/cc/cc.go:651`): peer claiming u64::MAX ack bytes must not overflow/panic.
+    let base = Instant::now();
+    let est = PathEstimator::new_at(base);
+    est.on_send(1, 1000, base, false);
+    est.on_send(2, 1000, base + Duration::from_millis(1), false);
+    est.on_ack(
+        AckReport {
+            ctr: 1,
+            number: 1,
+            packets: 1,
+            bytes: 1000,
+            recv_at_micros: 1000,
+            hold_micros: 0,
+        },
+        base + Duration::from_millis(10),
+    );
+    // Malicious peer reports u64::MAX bytes and got == sent + 1 (late packet path):
+    // clamped delta (1 << 30) avoids signed overflow and panic.
+    let s = est.on_ack(
+        AckReport {
+            ctr: 2,
+            number: 2,
+            packets: 3,
+            bytes: u64::MAX,
+            recv_at_micros: 2000,
+            hold_micros: 0,
+        },
+        base + Duration::from_millis(20),
+    );
+    assert_eq!(s.vanished, 0);
+
+    // 2. QUIC look client outgoing `max_wire` ceiling = 1250B (`link.short(DEFAULT_SHAPE.datagram)`),
+    //    while non-QUIC UDP/FakeTCP/TCP links remain uncapped (1360B).
+    assert_eq!(DEFAULT_SHAPE.datagram, 1250);
+    let psk = [0xABu8; PSK_SIZE];
+    let no_pq = CAPABILITIES & !CAP_PQ;
+
+    let init_q = TsubasaInitiator::new(&psk, no_pq).unwrap();
+    let resp_q = TsubasaResponder::new(&psk, no_pq).unwrap();
+    let (rw_q, _) = resp_q.accept(&init_q.make_hello().unwrap()).unwrap();
+    let cl_q = TsubasaLink::new(init_q.finish(&rw_q).unwrap(), DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+    let shaper_q = MimicDataShaper::new(&psk, true).short();
+    cl_q.enable_obfs(shaper_q.overhead());
+    cl_q.short(DEFAULT_SHAPE.datagram).unwrap();
+    assert_eq!(cl_q.base_max_wire(), 1250);
+    assert!(cl_q.current_params().max_wire <= 1250);
+
+    // Calibration / fits updates must never raise outgoing max_wire above 1250B.
+    cl_q.set_window(DropWindow::default(), 1420).unwrap();
+    assert_eq!(cl_q.base_max_wire(), 1250);
+    cl_q.fits(1450).unwrap();
+    assert_eq!(cl_q.base_max_wire(), 1250);
+
+    // Every wrapped outgoing packet stays <= 1250B on the wire.
+    let big_payload = vec![0x5Au8; 1400];
+    for bare in cl_q.encode(&big_payload).unwrap() {
+        let wrapped = shaper_q.wrap(&bare);
+        assert!(
+            wrapped.len() <= 1250,
+            "look=quic outgoing wire datagram {} exceeds 1250B ceiling",
+            wrapped.len()
+        );
+    }
+
+    // Non-QUIC link is NOT capped at 1250B.
+    let init_u = TsubasaInitiator::new(&psk, no_pq).unwrap();
+    let resp_u = TsubasaResponder::new(&psk, no_pq).unwrap();
+    let (rw_u, _) = resp_u.accept(&init_u.make_hello().unwrap()).unwrap();
+    let cl_u = TsubasaLink::new(init_u.finish(&rw_u).unwrap(), DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+    assert_eq!(cl_u.base_max_wire(), 1360);
+    cl_u.set_window(DropWindow::default(), 1400).unwrap();
+    assert_eq!(cl_u.base_max_wire(), 1400);
 }

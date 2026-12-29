@@ -5,7 +5,7 @@ use crate::stream::wire::StreamByteQueue;
 use parking_lot::Mutex;
 use rand::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -146,6 +146,9 @@ type ByteCountFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 pub struct LocalTCPBridge {
     active_keys: Arc<Mutex<HashSet<FlowKey>>>,
     virtual_dns_ip: Arc<AtomicU32>,
+    rule_mode: Arc<AtomicBool>,
+    deliver_to_tun: DeliverTunFn,
+    rst_ip_id: AtomicU16,
     cmd_tx: mpsc::UnboundedSender<BridgeCmd>,
     stopped: Arc<AtomicBool>,
 }
@@ -164,6 +167,7 @@ impl LocalTCPBridge {
         let our_mss = clamped_mtu.saturating_sub(40).max(536);
         let active_keys = Arc::new(Mutex::new(HashSet::new()));
         let vdns = Arc::new(AtomicU32::new(virtual_dns_ip));
+        let rule_mode = Arc::new(AtomicBool::new(virtual_dns_ip != 0));
         let stopped = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
@@ -172,7 +176,7 @@ impl LocalTCPBridge {
             virtual_dns_ip: Arc::clone(&vdns),
             remote_dns_ip,
             open_stream,
-            deliver_to_tun,
+            deliver_to_tun: Arc::clone(&deliver_to_tun),
             on_byte_count,
             active_keys: Arc::clone(&active_keys),
             cmd_tx: cmd_tx.clone(),
@@ -187,9 +191,21 @@ impl LocalTCPBridge {
         Arc::new(Self {
             active_keys,
             virtual_dns_ip: vdns,
+            rule_mode,
+            deliver_to_tun,
+            rst_ip_id: AtomicU16::new(rand::thread_rng().gen_range(1..=u16::MAX)),
             cmd_tx,
             stopped,
         })
+    }
+
+    /// Live-updates whether Rule Mode is active (controls CIDR/port block SYN RST enforcement).
+    pub fn set_rule_mode(&self, enabled: bool) {
+        self.rule_mode.store(enabled, Ordering::Release);
+    }
+
+    pub fn is_rule_mode(&self) -> bool {
+        self.rule_mode.load(Ordering::Acquire)
     }
 
     /// Live-updates the intercepted virtual DNS IPv4 address (0 disables TCP:53 DNAT in Global Mode).
@@ -222,6 +238,7 @@ impl LocalTCPBridge {
         }
         let mut passthrough = Vec::with_capacity(packets.len());
         let mut captured = Vec::new();
+        let mut rst_replies = Vec::new();
 
         for pkt in packets {
             let Some(hdr) = quick_parse_ipv4_tcp_header(pkt) else {
@@ -240,6 +257,31 @@ impl LocalTCPBridge {
             if known {
                 captured.push(pkt.clone());
             } else if is_syn_only && allow_new_streams {
+                // Rule Mode: reject SYNs to blocked CIDR or port with an immediate RFC 793 RST+ACK.
+                let vdns = self.virtual_dns_ip.load(Ordering::Acquire);
+                let is_vdns = vdns != 0 && hdr.dst_ip == vdns && hdr.dst_port == 53;
+                if !is_vdns
+                    && self.rule_mode.load(Ordering::Acquire)
+                    && crate::routing::SplitRules::shared().is_blocked_ipv4(hdr.dst_ip, hdr.dst_port)
+                {
+                    if let Some(seg) = parse_ipv4_tcp(pkt) {
+                        let ip_id = self.rst_ip_id.fetch_add(1, Ordering::Relaxed);
+                        rst_replies.push(build_ipv4_tcp_segment(
+                            ip_id,
+                            seg.dst_ip,
+                            seg.dst_port,
+                            seg.src_ip,
+                            seg.src_port,
+                            0,
+                            seg.seq.wrapping_add(1),
+                            FLAG_RST | FLAG_ACK,
+                            0,
+                            &[],
+                            &[],
+                        ));
+                    }
+                    continue;
+                }
                 let under_cap = {
                     let mut keys = self.active_keys.lock();
                     if keys.len() < MAX_CONNECTIONS {
@@ -254,11 +296,56 @@ impl LocalTCPBridge {
                 } else {
                     passthrough.push(pkt.clone());
                 }
+            } else if allow_new_streams {
+                // Unknown FlowKey + non-SYN segment while streams are active (e.g., stale pre-reconnect
+                // socket from before a sleep/network switch): reply immediately with RFC 793 TCP RST
+                // so apps recover in <1 ms instead of stalling for 10-15 min. Silently drop orphan RSTs.
+                if (hdr.flags & FLAG_RST) != 0 {
+                    continue;
+                }
+                if let Some(seg) = parse_ipv4_tcp(pkt) {
+                    let ip_id = self.rst_ip_id.fetch_add(1, Ordering::Relaxed);
+                    if (seg.flags & FLAG_ACK) != 0 {
+                        rst_replies.push(build_ipv4_tcp_segment(
+                            ip_id,
+                            seg.dst_ip,
+                            seg.dst_port,
+                            seg.src_ip,
+                            seg.src_port,
+                            seg.ack,
+                            0,
+                            FLAG_RST,
+                            0,
+                            &[],
+                            &[],
+                        ));
+                    } else {
+                        let seg_len = (seg.payload.len() as u32)
+                            .wrapping_add(u32::from((seg.flags & FLAG_SYN) != 0))
+                            .wrapping_add(u32::from((seg.flags & FLAG_FIN) != 0));
+                        rst_replies.push(build_ipv4_tcp_segment(
+                            ip_id,
+                            seg.dst_ip,
+                            seg.dst_port,
+                            seg.src_ip,
+                            seg.src_port,
+                            0,
+                            seg.seq.wrapping_add(seg_len),
+                            FLAG_RST | FLAG_ACK,
+                            0,
+                            &[],
+                            &[],
+                        ));
+                    }
+                }
             } else {
                 passthrough.push(pkt.clone());
             }
         }
 
+        if !rst_replies.is_empty() {
+            (self.deliver_to_tun)(rst_replies);
+        }
         if !captured.is_empty() {
             let _ = self.cmd_tx.send(BridgeCmd::FromOs(captured));
         }
@@ -1039,51 +1126,80 @@ impl BridgeDriver {
         options: &[u8],
         payload: &[u8],
     ) -> Vec<u8> {
-        let opt_padded_len = (options.len() + 3) & !3;
-        let tcp_hdr_len = 20 + opt_padded_len;
-        let tcp_len = tcp_hdr_len + payload.len();
-        let total_len = 20 + tcp_len;
-        let mut buf = vec![0u8; total_len];
-
-        // IPv4 Header (20 B)
-        buf[0] = 0x45;
-        buf[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
         self.ip_id_counter = self.ip_id_counter.wrapping_add(1);
-        buf[4..6].copy_from_slice(&self.ip_id_counter.to_be_bytes());
-        buf[6] = 0x40; // DF
-        buf[8] = 64; // TTL
-        buf[9] = 6; // TCP
-        buf[12..16].copy_from_slice(&src_ip.to_be_bytes());
-        buf[16..20].copy_from_slice(&dst_ip.to_be_bytes());
-        let ip_cs = ones_complement_checksum(&buf[0..20], 0);
-        buf[10..12].copy_from_slice(&ip_cs.to_be_bytes());
-
-        // TCP Header
-        buf[20..22].copy_from_slice(&src_port.to_be_bytes());
-        buf[22..24].copy_from_slice(&dst_port.to_be_bytes());
-        buf[24..28].copy_from_slice(&seq.to_be_bytes());
-        buf[28..32].copy_from_slice(&ack.to_be_bytes());
-        buf[32] = ((tcp_hdr_len / 4) as u8) << 4;
-        buf[33] = flags;
-        buf[34..36].copy_from_slice(&window.to_be_bytes());
-        if !options.is_empty() {
-            buf[40..40 + options.len()].copy_from_slice(options);
-        }
-        if !payload.is_empty() {
-            buf[20 + tcp_hdr_len..20 + tcp_hdr_len + payload.len()].copy_from_slice(payload);
-        }
-
-        let mut pseudo = 0u32;
-        pseudo = pseudo.wrapping_add((src_ip >> 16) & 0xFFFF);
-        pseudo = pseudo.wrapping_add(src_ip & 0xFFFF);
-        pseudo = pseudo.wrapping_add((dst_ip >> 16) & 0xFFFF);
-        pseudo = pseudo.wrapping_add(dst_ip & 0xFFFF);
-        pseudo = pseudo.wrapping_add(6);
-        pseudo = pseudo.wrapping_add(tcp_len as u32);
-        let tcp_cs = ones_complement_checksum(&buf[20..20 + tcp_len], pseudo);
-        buf[36..38].copy_from_slice(&tcp_cs.to_be_bytes());
-        buf
+        build_ipv4_tcp_segment(
+            self.ip_id_counter,
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            seq,
+            ack,
+            flags,
+            window,
+            options,
+            payload,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ipv4_tcp_segment(
+    ip_id: u16,
+    src_ip: u32,
+    src_port: u16,
+    dst_ip: u32,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let opt_padded_len = (options.len() + 3) & !3;
+    let tcp_hdr_len = 20 + opt_padded_len;
+    let tcp_len = tcp_hdr_len + payload.len();
+    let total_len = 20 + tcp_len;
+    let mut buf = vec![0u8; total_len];
+
+    // IPv4 Header (20 B)
+    buf[0] = 0x45;
+    buf[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    buf[4..6].copy_from_slice(&ip_id.to_be_bytes());
+    buf[6] = 0x40; // DF
+    buf[8] = 64; // TTL
+    buf[9] = 6; // TCP
+    buf[12..16].copy_from_slice(&src_ip.to_be_bytes());
+    buf[16..20].copy_from_slice(&dst_ip.to_be_bytes());
+    let ip_cs = ones_complement_checksum(&buf[0..20], 0);
+    buf[10..12].copy_from_slice(&ip_cs.to_be_bytes());
+
+    // TCP Header
+    buf[20..22].copy_from_slice(&src_port.to_be_bytes());
+    buf[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    buf[24..28].copy_from_slice(&seq.to_be_bytes());
+    buf[28..32].copy_from_slice(&ack.to_be_bytes());
+    buf[32] = ((tcp_hdr_len / 4) as u8) << 4;
+    buf[33] = flags;
+    buf[34..36].copy_from_slice(&window.to_be_bytes());
+    if !options.is_empty() {
+        buf[40..40 + options.len()].copy_from_slice(options);
+    }
+    if !payload.is_empty() {
+        buf[20 + tcp_hdr_len..20 + tcp_hdr_len + payload.len()].copy_from_slice(payload);
+    }
+
+    let mut pseudo = 0u32;
+    pseudo = pseudo.wrapping_add((src_ip >> 16) & 0xFFFF);
+    pseudo = pseudo.wrapping_add(src_ip & 0xFFFF);
+    pseudo = pseudo.wrapping_add((dst_ip >> 16) & 0xFFFF);
+    pseudo = pseudo.wrapping_add(dst_ip & 0xFFFF);
+    pseudo = pseudo.wrapping_add(6);
+    pseudo = pseudo.wrapping_add(tcp_len as u32);
+    let tcp_cs = ones_complement_checksum(&buf[20..20 + tcp_len], pseudo);
+    buf[36..38].copy_from_slice(&tcp_cs.to_be_bytes());
+    buf
 }
 
 struct QuickTcpHeader {
@@ -1251,4 +1367,172 @@ fn ipv4_string(ip: u32) -> String {
         (ip >> 8) & 0xFF,
         ip & 0xFF
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn tcp_bridge_orphan_rfc793_rst_and_rule_mode_blocked_syn_rst() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let delivered = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let del_cb = Arc::clone(&delivered);
+            let open_calls = Arc::new(AtomicU32::new(0));
+            let open_cb = Arc::clone(&open_calls);
+
+            let vdns = u32::from(Ipv4Addr::new(10, 9, 0, 254));
+            let rdns = u32::from(Ipv4Addr::new(1, 1, 1, 1));
+            let bridge = LocalTCPBridge::new(
+                1280,
+                vdns,
+                rdns,
+                Arc::new(move |_| {
+                    open_cb.fetch_add(1, Ordering::Relaxed);
+                    Err(StreamError::Closed)
+                }),
+                Arc::new(move |pkts| del_cb.lock().extend(pkts)),
+                None,
+                &tokio::runtime::Handle::current(),
+            );
+
+            let src_ip = u32::from(Ipv4Addr::new(10, 9, 0, 42));
+            let dst_ip = u32::from(Ipv4Addr::new(93, 184, 216, 34));
+
+            // 1. Orphan ACK segment (ACK bit set) -> RFC 793 RST (no ACK) with seq = seg.ack, ack = 0.
+            let orphan_ack = build_ipv4_tcp_segment(
+                1,
+                src_ip,
+                50001,
+                dst_ip,
+                443,
+                1000,
+                7777,
+                FLAG_ACK | FLAG_PSH,
+                65535,
+                &[],
+                b"stale",
+            );
+            let pass = bridge.intercept_outbound(&[orphan_ack], true);
+            assert!(pass.is_empty(), "orphan ACK must not pass through");
+            {
+                let mut rsts = delivered.lock();
+                assert_eq!(rsts.len(), 1);
+                let parsed = parse_ipv4_tcp(&rsts[0]).unwrap();
+                assert_eq!(parsed.src_ip, dst_ip);
+                assert_eq!(parsed.src_port, 443);
+                assert_eq!(parsed.dst_ip, src_ip);
+                assert_eq!(parsed.dst_port, 50001);
+                assert_eq!(parsed.flags, FLAG_RST);
+                assert_eq!(parsed.seq, 7777);
+                assert_eq!(parsed.ack, 0);
+                rsts.clear();
+            }
+
+            // 2. Orphan non-ACK segment (e.g. FIN with 4-byte payload) -> RFC 793 RST+ACK with seq=0, ack=seq+len+1.
+            let orphan_fin = build_ipv4_tcp_segment(
+                2,
+                src_ip,
+                50002,
+                dst_ip,
+                443,
+                2000,
+                0,
+                FLAG_FIN,
+                65535,
+                &[],
+                b"abcd",
+            );
+            let pass = bridge.intercept_outbound(&[orphan_fin], true);
+            assert!(pass.is_empty());
+            {
+                let mut rsts = delivered.lock();
+                assert_eq!(rsts.len(), 1);
+                let parsed = parse_ipv4_tcp(&rsts[0]).unwrap();
+                assert_eq!(parsed.flags, FLAG_RST | FLAG_ACK);
+                assert_eq!(parsed.seq, 0);
+                assert_eq!(parsed.ack, 2005);
+                rsts.clear();
+            }
+
+            // 3. Orphan RST segment -> silently dropped (NEVER send RST-on-RST!).
+            let orphan_rst = build_ipv4_tcp_segment(
+                3, src_ip, 50003, dst_ip, 443, 3000, 0, FLAG_RST, 0, &[], &[],
+            );
+            let pass = bridge.intercept_outbound(&[orphan_rst], true);
+            assert!(pass.is_empty());
+            assert!(delivered.lock().is_empty(), "must never send RST in reply to RST");
+
+            // 4. Blocked CIDR / port SYN in Rule Mode -> instant RFC 793 RST+ACK without opening stream.
+            {
+                let _rules_guard = crate::routing::shared_rules_test_lock();
+                let blocked_ip = u32::from(Ipv4Addr::new(198, 51, 100, 99));
+                crate::routing::SplitRules::shared().set_custom_rules(
+                    &[
+                        "cidr,198.51.100.99/32,block".into(),
+                        "port,2525,block".into(),
+                    ],
+                    &[],
+                    &[],
+                );
+                let blocked_syn_cidr = build_ipv4_tcp_segment(
+                    4, src_ip, 50004, blocked_ip, 443, 4000, 0, FLAG_SYN, 65535, &[], &[],
+                );
+                let blocked_syn_port = build_ipv4_tcp_segment(
+                    5, src_ip, 50005, dst_ip, 2525, 5000, 0, FLAG_SYN, 65535, &[], &[],
+                );
+                let pass = bridge.intercept_outbound(&[blocked_syn_cidr, blocked_syn_port], true);
+                assert!(pass.is_empty());
+                {
+                    let mut rsts = delivered.lock();
+                    assert_eq!(rsts.len(), 2);
+                    let p1 = parse_ipv4_tcp(&rsts[0]).unwrap();
+                    assert_eq!(p1.flags, FLAG_RST | FLAG_ACK);
+                    assert_eq!(p1.seq, 0);
+                    assert_eq!(p1.ack, 4001);
+                    let p2 = parse_ipv4_tcp(&rsts[1]).unwrap();
+                    assert_eq!(p2.flags, FLAG_RST | FLAG_ACK);
+                    assert_eq!(p2.seq, 0);
+                    assert_eq!(p2.ack, 5001);
+                    rsts.clear();
+                }
+                assert_eq!(
+                    open_calls.load(Ordering::Relaxed),
+                    0,
+                    "blocked SYNs must never open a stream"
+                );
+
+                // 5. Same blocked SYN in Global Mode (rule_mode=false) MUST NOT be blocked by rules.
+                bridge.set_rule_mode(false);
+                let global_syn = build_ipv4_tcp_segment(
+                    6, src_ip, 50006, blocked_ip, 443, 6000, 0, FLAG_SYN, 65535, &[], &[],
+                );
+                let pass = bridge.intercept_outbound(&[global_syn], true);
+                assert!(pass.is_empty());
+                assert!(
+                    delivered.lock().is_empty(),
+                    "Global Mode must not immediately block SYNs via custom rule"
+                );
+                assert!(
+                    bridge.active_keys.lock().contains(&FlowKey {
+                        src_ip,
+                        src_port: 50006,
+                        dst_ip: blocked_ip,
+                        dst_port: 443,
+                    }),
+                    "Global Mode SYN should enter normal stream handling"
+                );
+
+                crate::routing::SplitRules::shared().set_custom_rules(&[], &[], &[]);
+            }
+            bridge.stop();
+        });
+    }
 }

@@ -35,7 +35,7 @@ class FatesEstimator {
         val rawLoss: Double = loss,
         val samples: Double = 0.0
     ) {
-        val lone: Double get() = if (clump > 0.0) loss / clump else loss
+        val lone: Double get() = if (clump.isFinite() && clump > 0.0) loss / clump else loss
     }
 
     private class Tally {
@@ -70,8 +70,15 @@ class FatesEstimator {
             inHole = false
         }
 
-        val loss: Double get() = if (n > 0.0) (lost / n).coerceIn(0.0, 1.0) else 0.0
-        val clump: Double get() = if (holes > 0.0) maxOf(1.0, lost / holes) else 1.0
+        val loss: Double get() = if (n > 0.0 && n.isFinite()) (lost / n).coerceIn(0.0, 1.0) else 0.0
+        val clump: Double
+            get() {
+                if (lost < 0.01 || n <= 0.0 || !n.isFinite()) return 1.0
+                val p = lost / n
+                if (!p.isFinite() || p >= 1.0 || holes <= 0.0) return 1.0
+                val raw = lost / holes
+                return if (raw.isFinite() && raw > 1.0) raw else 1.0
+            }
     }
 
     private class PathFates {
@@ -238,18 +245,26 @@ class FatesEstimator {
             totalHoles += chosen.holes
         }
 
-        if (totalN <= 0.0) {
+        if (totalN <= 0.0 || !totalN.isFinite()) {
             return Weather(loss = 0.0, clump = 1.0, full = full, rawLoss = 0.0, samples = 0.0)
         }
-        val rawLoss = (totalLost / totalN).coerceIn(0.0, 1.0)
-        val clump = if (totalHoles > 0.0) maxOf(1.0, totalLost / totalHoles) else 1.0
+        val rawLoss = (totalLost / totalN).let { if (it.isFinite()) it.coerceIn(0.0, 1.0) else 1.0 }
+        val clump = if (totalLost < 0.01 || rawLoss >= 1.0 || totalHoles <= 0.0) {
+            1.0
+        } else {
+            val raw = totalLost / totalHoles
+            if (raw.isFinite() && raw > 1.0) raw else 1.0
+        }
 
         // One-sided 95% Wilson upper bound (effective sample count n / clump)
         val nEff = maxOf(1.0, totalN / clump)
         val z2 = WILSON_Z * WILSON_Z
         val centre = rawLoss + z2 / (2.0 * nEff)
-        val margin = WILSON_Z * sqrt(rawLoss * (1.0 - rawLoss) / nEff + z2 / (4.0 * nEff * nEff))
-        val wilson = ((centre + margin) / (1.0 + z2 / nEff)).coerceIn(0.0, 1.0)
+        val variance = maxOf(0.0, rawLoss * (1.0 - rawLoss) / nEff + z2 / (4.0 * nEff * nEff))
+        val margin = WILSON_Z * sqrt(variance)
+        val wilson = ((centre + margin) / (1.0 + z2 / nEff)).let {
+            if (it.isFinite()) it.coerceIn(0.0, 1.0) else rawLoss
+        }
 
         // Clamp to `min(p, max(0.1, 1.5 * rawLoss), 0.6)`
         val upper = minOf(wilson, maxOf(0.1, 1.5 * rawLoss), 0.6)

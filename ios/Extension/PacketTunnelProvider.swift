@@ -128,7 +128,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let root = appSupport.appendingPathComponent("YamabikoMesh", isDirectory: true)
         let mgr = MeshManager(
             rootURL: root,
-            runsName: "yamabiko-ios 313.33",
+            runsName: "yamabiko-ios 313.70",
             bindInterfaceIndex: { [weak self] in
                 self?.activePhysicalIfIndexLock.withLock { $0 }
             },
@@ -264,7 +264,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             let rulesVer = (proto.providerConfiguration?["rules_ver"] as? String) ?? ""
             _ = SplitRules.shared.applyPackedBase64(rulesB64, version: rulesVer)
         }
-        SplitRules.shared.setCustomDomains(direct: config.customDirectDomains, proxy: config.customProxyDomains)
+        SplitRules.shared.setCustomRules(
+            config.customRules,
+            legacyDirect: config.customDirectDomains,
+            legacyProxy: config.customProxyDomains
+        )
 
         let initialPhysIf = probeInitialPhysicalInterfaceName()
         updatePhysicalInterfaceIndex(from: initialPhysIf)

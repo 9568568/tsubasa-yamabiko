@@ -64,14 +64,18 @@ class V31333ParityAndImportTest {
         assertEquals(0, sessPath.sparePorts.size)
         hiPath.destroy()
 
-        // Exact 16-site HMAC-SHA256 ordering matching Go `relay/sites.go`
-        assertEquals(16, Sites.SITE_NAMES.size)
+        // Exact 29-site Akamai HTTP/3 HMAC-SHA256 ordering matching Go v313.70 `relay/sites.go`
+        assertEquals(29, Sites.SITE_NAMES.size)
         assertEquals(
             listOf(
-                "www.deepl.com", "www.jsdelivr.com", "www.shopify.com", "getbootstrap.com",
-                "www.wix.com", "www.mozilla.org", "www.kayak.com", "www.decathlon.com",
-                "www.w3.org", "www.dell.com", "developer.mozilla.org", "www.hubspot.com",
-                "www.canva.com", "www.evernote.com", "www.wireshark.org", "www.fastly.com"
+                "www.bottegaveneta.com", "www.trivago.com", "www.keurigdrpepper.com", "www.siriusxm.com",
+                "www.intervalworld.com", "www.hitachi-hightech.com", "www.statsperform.com", "www.choicehotels.com",
+                "www.hansgrohe.com", "www.trivago.jp", "www.concur.com", "www.beneteau.com",
+                "www.fullertonhotels.com", "www.trivago.hk", "www.balenciaga.com", "www.scalemates.com",
+                "www.moet.com", "www.parkhotelgroup.com", "www.dell.com", "www.loewe.com",
+                "www.repsol.com", "www.maersk.com", "www.lacoste.com", "www.etam.com",
+                "www.sephora.fr", "www.swarovski.com", "www.frenchbee.com", "www.weatherford.com",
+                "www.maxongroup.com"
             ),
             Sites.orderedNames("", psk, "198.51.100.4:443")
         )
@@ -80,11 +84,11 @@ class V31333ParityAndImportTest {
         var clock = 1_000_000_000L
         val sites = Sites(clockMs = { clock })
         assertEquals(listOf("custom.example"), sites.names("custom.example", psk, "198.51.100.4:443", unanswered = 2))
-        assertEquals(17, sites.names("custom.example", psk, "198.51.100.4:443", unanswered = 3).size)
-        sites.refuse("www.deepl.com")
-        assertEquals("www.jsdelivr.com", sites.names("", psk, "198.51.100.4:443").first())
+        assertEquals(30, sites.names("custom.example", psk, "198.51.100.4:443", unanswered = 3).size)
+        sites.refuse("www.bottegaveneta.com")
+        assertEquals("www.trivago.com", sites.names("", psk, "198.51.100.4:443").first())
         clock += Sites.SITE_CUT_FOR_MS + 1L
-        assertEquals("www.deepl.com", sites.names("", psk, "198.51.100.4:443").first())
+        assertEquals("www.bottegaveneta.com", sites.names("", psk, "198.51.100.4:443").first())
     }
 
     @Test
@@ -428,6 +432,19 @@ class V31333ParityAndImportTest {
         assertEquals(com.theslugger.yamabiko.model.AppRoutingMode.PROXY_SELECTED, decoded.appRoutingMode)
         assertTrue(decoded.proxyCommonApps)
         assertEquals(listOf("com.local.app"), decoded.customBypassApps)
+        assertTrue(decoded.customRules.isEmpty(), "Legacy JSON without custom_rules must default to empty list")
+
+        // v3.5.6 custom_rules serialization round-trip into TunnelConfig
+        val rulesJson = """{"routing_policy":"rule","custom_rules":["suffix,example.com,proxy","port,853,block"]}"""
+        val decodedRules = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            .decodeFromString<com.theslugger.yamabiko.model.AppConfig>(rulesJson)
+        assertEquals(listOf("suffix,example.com,proxy", "port,853,block"), decodedRules.customRules)
+        val tunWithRules = NodeConfig(server = "198.51.100.1:443").toTunnelConfig(
+            pskHex = "00".repeat(32),
+            deviceTunAddr = "10.9.0.42/24",
+            customRules = decodedRules.customRules
+        )
+        assertEquals(listOf("suffix,example.com,proxy", "port,853,block"), tunWithRules.customRules)
 
         // OEM app-list permission & MIUI blank-pass classification
         assertEquals(

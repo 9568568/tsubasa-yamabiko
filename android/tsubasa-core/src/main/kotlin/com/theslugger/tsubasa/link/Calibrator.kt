@@ -48,6 +48,7 @@ internal class SizeWindowCalibrator(
     private val lock = ReentrantLock()
     private val wakeCond = lock.newCondition()
     private var stopped = false
+    private var paused = false
     private var lookRequested = false
     private var gen = 0L
     private val pending = HashMap<Long, MutableMap<Int, Int>>()
@@ -70,6 +71,15 @@ internal class SizeWindowCalibrator(
             if (stopped) return
             lookRequested = true
             wakeCond.signalAll()
+        }
+    }
+
+    /** Suspends/resumes background calibration rounds during Android Doze sleep (strict 0 Hz). */
+    fun setPaused(nowPaused: Boolean) {
+        lock.withLock {
+            if (stopped || paused == nowPaused) return
+            paused = nowPaused
+            if (!paused) wakeCond.signalAll()
         }
     }
 
@@ -110,13 +120,29 @@ internal class SizeWindowCalibrator(
     private fun awaitNextWake(ms: Long): Boolean {
         lock.withLock {
             if (stopped) return false
-            if (lookRequested) return true
-            var remNanos = ms * 1_000_000L
-            while (!stopped && !lookRequested && remNanos > 0L) {
-                remNanos = try {
-                    wakeCond.awaitNanos(remNanos)
+            while (!stopped && paused) {
+                try {
+                    wakeCond.await()
                 } catch (_: InterruptedException) {
                     return false
+                }
+            }
+            if (stopped) return false
+            if (lookRequested) return true
+            var remNanos = ms * 1_000_000L
+            while (!stopped && !lookRequested && (paused || remNanos > 0L)) {
+                if (paused) {
+                    try {
+                        wakeCond.await()
+                    } catch (_: InterruptedException) {
+                        return false
+                    }
+                } else {
+                    remNanos = try {
+                        wakeCond.awaitNanos(remNanos)
+                    } catch (_: InterruptedException) {
+                        return false
+                    }
                 }
             }
             return !stopped
@@ -133,6 +159,16 @@ internal class SizeWindowCalibrator(
         var retry = RETRY_AFTER_MS
         var completedInitial = false
         while (!isStopped()) {
+            lock.withLock {
+                while (!stopped && paused) {
+                    try {
+                        wakeCond.await()
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+                if (stopped) return
+            }
             val forced = lock.withLock {
                 val f = lookRequested
                 lookRequested = false

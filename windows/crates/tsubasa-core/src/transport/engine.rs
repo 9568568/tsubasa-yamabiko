@@ -374,10 +374,11 @@ pub struct TsubasaEngine {
     idle_wake: Arc<tokio::sync::Notify>,
     timers_disarmed: Arc<AtomicBool>,
     idle_timer_turns: Arc<AtomicU64>,
+    rule_mode: AtomicBool,
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.5.5-rust";
+    pub const ENGINE_VERSION: &'static str = "3.5.6-rust";
 
     /// Matches upstream `third_party/tsubasa/relay/warn.go` (`FakeTCPWarning`):
     /// warns when Fake-TCP flows to a non-loopback address open with non-TLS/random-looking bytes.
@@ -489,6 +490,7 @@ impl TsubasaEngine {
             idle_wake: Arc::new(tokio::sync::Notify::new()),
             timers_disarmed: Arc::new(AtomicBool::new(false)),
             idle_timer_turns: Arc::new(AtomicU64::new(0)),
+            rule_mode: AtomicBool::new(true),
         })
     }
 
@@ -507,6 +509,7 @@ impl TsubasaEngine {
     /// Synchronizes live Rule <-> Global policy changes into `LocalTCPBridge` (TCP:53 virtual DNS DNAT)
     /// and cached `TunnelConfig` so reconnects preserve the latest policy.
     pub fn set_routing_policy(&self, rule_mode: bool) {
+        self.rule_mode.store(rule_mode, Ordering::Release);
         let mut st = self.state.lock();
         let tun_addr = if let Some(ref mut cfg) = st.config {
             cfg.routing_policy = if rule_mode {
@@ -525,6 +528,7 @@ impl TsubasaEngine {
                 0
             };
             br.set_virtual_dns_ip(vdns);
+            br.set_rule_mode(rule_mode);
         }
     }
 
@@ -536,6 +540,7 @@ impl TsubasaEngine {
         self.stop();
 
         let cfg = raw_config.normalized();
+        self.rule_mode.store(cfg.is_rule_mode(), Ordering::Release);
         let endpoint = ServerEndpoint::parse(&cfg.server)
             .ok_or_else(|| TsubasaEngineError::InvalidConfig(format!("服务器地址无效: {}", cfg.server)))?;
         let psk = decode_hex(&cfg.psk_hex)
@@ -629,7 +634,7 @@ impl TsubasaEngine {
         let look_desc = if cfg.look.trim().is_empty() {
             "none".to_string()
         } else if cfg.effective_look_name().is_empty() {
-            format!("{}(auto-16)", cfg.look.trim())
+            format!("{}(auto-29)", cfg.look.trim())
         } else {
             format!("{}({})", cfg.look.trim(), cfg.effective_look_name())
         };
@@ -1370,11 +1375,16 @@ impl TsubasaEngine {
         };
         let Some(link) = link else { return };
 
+        let check_block = self.rule_mode.load(Ordering::Acquire)
+            && SplitRules::shared().has_ip_or_port_block_rules();
         let mut total_bytes = 0u64;
         if let ActiveTransport::FakeTcp(ref w) = transport {
             let mut batch = Vec::with_capacity(forward.len());
             for pkt in forward {
                 if pkt.is_empty() || pkt.len() > 4096 || (pkt[0] >> 4) != 4 {
+                    continue;
+                }
+                if check_block && Self::is_blocked_ipv4_packet(pkt) {
                     continue;
                 }
                 total_bytes = total_bytes.wrapping_add(pkt.len() as u64);
@@ -1388,6 +1398,9 @@ impl TsubasaEngine {
         } else {
             for pkt in forward {
                 if pkt.is_empty() || pkt.len() > 4096 || (pkt[0] >> 4) != 4 {
+                    continue;
+                }
+                if check_block && Self::is_blocked_ipv4_packet(pkt) {
                     continue;
                 }
                 total_bytes = total_bytes.wrapping_add(pkt.len() as u64);
@@ -1407,6 +1420,25 @@ impl TsubasaEngine {
                 self.arm_active_timers();
             }
         }
+    }
+
+    #[inline]
+    fn is_blocked_ipv4_packet(pkt: &[u8]) -> bool {
+        if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+            return false;
+        }
+        let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl {
+            return false;
+        }
+        let dst_ip = u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+        let proto = pkt[9];
+        let dst_port = if (proto == 6 || proto == 17) && pkt.len() >= ihl + 4 {
+            u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]])
+        } else {
+            0
+        };
+        SplitRules::shared().is_blocked_ipv4(dst_ip, dst_port)
     }
 
     pub fn handle_network_path_change(self: &Arc<Self>) {
@@ -1731,6 +1763,11 @@ impl TsubasaEngine {
         if let Some(ref sh) = active_shaper {
             link.enable_obfs(sh.overhead());
         }
+        // v313.70 browser QUIC ceiling (`relay/relay.go:3191`): cap client outgoing UDP wire
+        // datagrams at 1250B under `look == "quic"` ONLY (never cap non-QUIC UDP/FakeTCP/TCP).
+        if look_quic {
+            let _ = link.short(DEFAULT_SHAPE.datagram);
+        }
         if let Some(mtu) = p0_route_mtu {
             let hdr = if p0_is_v6 { 48 } else { 28 };
             if mtu > hdr {
@@ -1850,10 +1887,11 @@ impl TsubasaEngine {
             if has_streams {
                 if let Some(ref br) = st.tcp_bridge {
                     br.set_virtual_dns_ip(vdns_ip);
+                    br.set_rule_mode(cfg.is_rule_mode());
                 } else {
                     let weak_open = self.self_weak.clone();
                     let weak_del = self.self_weak.clone();
-                    st.tcp_bridge = Some(LocalTCPBridge::new(
+                    let br = LocalTCPBridge::new(
                         cfg.tun_mtu,
                         vdns_ip,
                         remote_dns_ip,
@@ -1870,7 +1908,9 @@ impl TsubasaEngine {
                         }),
                         None,
                         &self.rt,
-                    ));
+                    );
+                    br.set_rule_mode(cfg.is_rule_mode());
+                    st.tcp_bridge = Some(br);
                 }
             }
 
@@ -1920,7 +1960,7 @@ impl TsubasaEngine {
             if link.along_active() { "on" } else { "off" },
             if is_back { "on" } else { "off" },
             if link.secured() { "ml-kem-768" } else { "off" },
-            saved_max_wire,
+            link.base_max_wire(),
             if has_streams { "on" } else { "off" }
         ));
         if !has_streams {
@@ -2189,10 +2229,11 @@ impl TsubasaEngine {
             if has_streams {
                 if let Some(ref br) = st.tcp_bridge {
                     br.set_virtual_dns_ip(vdns_ip);
+                    br.set_rule_mode(cfg.is_rule_mode());
                 } else {
                     let weak_open = self.self_weak.clone();
                     let weak_del = self.self_weak.clone();
-                    st.tcp_bridge = Some(LocalTCPBridge::new(
+                    let br = LocalTCPBridge::new(
                         cfg.tun_mtu,
                         vdns_ip,
                         remote_dns_ip,
@@ -2209,7 +2250,9 @@ impl TsubasaEngine {
                         }),
                         None,
                         &self.rt,
-                    ));
+                    );
+                    br.set_rule_mode(cfg.is_rule_mode());
+                    st.tcp_bridge = Some(br);
                 }
             }
 
@@ -4056,6 +4099,9 @@ mod tests {
             fake_tcp_port: 0,
             also: String::new(),
             allow_http3: false,
+            custom_rules: Vec::new(),
+            custom_direct_domains: Vec::new(),
+            custom_proxy_domains: Vec::new(),
         }
     }
 

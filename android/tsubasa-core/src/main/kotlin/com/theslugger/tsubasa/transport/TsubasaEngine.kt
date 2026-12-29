@@ -35,10 +35,13 @@ import com.theslugger.tsubasa.wire.SizingParams
 import com.theslugger.tsubasa.wire.SizingPolicy
 import java.net.DatagramSocket
 import java.net.Socket
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -63,7 +66,10 @@ class TsubasaEngine(
     private val sites: Sites = Sites.default
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.5.5-kotlin"
+        const val ENGINE_VERSION = "3.5.6-kotlin"
+        const val LOOK_QUIC_MAX_WIRE = 1250
+        internal const val PASSTHROUGH_RAW_MAX_IP = 1280
+        private const val MAX_IN_FLIGHT_TX_BATCHES = 4
         private const val IDLE_QUIET_SECONDS = 5.5
         private const val STREAM_IDLE_SECONDS = 120.0
         private const val STREAM_IDLE_WAITS_SECONDS = 24.0 * 3600.0 // 24h under CapWaits (bit 18)
@@ -76,6 +82,146 @@ class TsubasaEngine(
         internal const val ANDROID_STREAM_WINDOW: Long = 8L shl 20   // 8 MiB (streamTop = 16 MiB)
         internal const val ANDROID_CONN_WINDOW: Long = 32L shl 20    // 32 MiB
         internal const val ANDROID_SEND_BUFFER: Int = 8 shl 20       // 8 MiB
+
+        internal fun isIPv4PacketBlockedByCustomRules(pkt: ByteArray): Boolean {
+            if (pkt.size < 20 || ((pkt[0].toInt() ushr 4) and 0x0F) != 4) return false
+            val ihl = (pkt[0].toInt() and 0x0F) * 4
+            if (ihl < 20 || pkt.size < ihl) return false
+            val dstIP = ((pkt[16].toLong() and 0xFFL) shl 24) or
+                ((pkt[17].toLong() and 0xFFL) shl 16) or
+                ((pkt[18].toLong() and 0xFFL) shl 8) or
+                (pkt[19].toLong() and 0xFFL)
+            val proto = pkt[9].toInt() and 0xFF
+            val dstPort = if ((proto == 6 || proto == 17) && pkt.size >= ihl + 4) {
+                ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
+            } else {
+                0
+            }
+            return SplitRules.isBlockedIPv4(dstIP, dstPort)
+        }
+
+        /**
+         * Clamps the MSS option on non-bridged passthrough TCP SYN packets (e.g. during TCP/TLS
+         * fallback when local TUN MTU is 4064) so the remote peer stays `<= 1280B` and never
+         * exceeds server `tun0` MTU. Uses RFC 1624 incremental TCP checksum update.
+         */
+        internal fun clampPassthroughTCPSynMSS(pkt: ByteArray, maxMSS: Int = PASSTHROUGH_RAW_MAX_IP - 40): ByteArray {
+            if (pkt.size < 44) return pkt
+            if (((pkt[0].toInt() ushr 4) and 0x0F) != 4 || (pkt[9].toInt() and 0xFF) != 6) return pkt
+            val ihl = (pkt[0].toInt() and 0x0F) * 4
+            if (ihl < 20 || pkt.size < ihl + 24) return pkt
+            val flags = pkt[ihl + 13].toInt() and 0xFF
+            if ((flags and 0x02) == 0) return pkt // SYN only
+            val tcpHdrLen = ((pkt[ihl + 12].toInt() ushr 4) and 0x0F) * 4
+            if (tcpHdrLen <= 20 || ihl + tcpHdrLen > pkt.size) return pkt
+
+            var oi = ihl + 20
+            val optEnd = ihl + tcpHdrLen
+            var mssOff = -1
+            var curMSS = 0
+            while (oi < optEnd) {
+                val kind = pkt[oi].toInt() and 0xFF
+                if (kind == 0) break
+                if (kind == 1) {
+                    oi += 1
+                    continue
+                }
+                if (oi + 1 >= optEnd) break
+                val len = pkt[oi + 1].toInt() and 0xFF
+                if (len < 2 || oi + len > optEnd) break
+                if (kind == 2 && len == 4) {
+                    curMSS = ((pkt[oi + 2].toInt() and 0xFF) shl 8) or (pkt[oi + 3].toInt() and 0xFF)
+                    mssOff = oi + 2
+                    break
+                }
+                oi += len
+            }
+            if (mssOff < 0 || curMSS <= maxMSS) return pkt
+            val copy = pkt.copyOf()
+            val oldVal = curMSS and 0xFFFF
+            val newVal = maxMSS and 0xFFFF
+            copy[mssOff] = ((newVal ushr 8) and 0xFF).toByte()
+            copy[mssOff + 1] = (newVal and 0xFF).toByte()
+
+            // RFC 1624 incremental 1's-complement TCP checksum update.
+            val csOff = ihl + 16
+            val oldCS = ((copy[csOff].toInt() and 0xFF) shl 8) or (copy[csOff + 1].toInt() and 0xFF)
+            var sum = (oldCS.inv() and 0xFFFF) + (oldVal.inv() and 0xFFFF) + newVal
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+            val newCS = sum.inv() and 0xFFFF
+            copy[csOff] = ((newCS ushr 8) and 0xFF).toByte()
+            copy[csOff + 1] = (newCS and 0xFF).toByte()
+            return copy
+        }
+
+        /**
+         * Synthesizes an RFC 1191 ICMPv4 Type 3 Code 4 ("Fragmentation Needed", Next-Hop MTU = [nextHopMTU])
+         * reply when an oversized (`> 1280B`) DF=1 non-ICMP IPv4 packet hits a 4064-MTU local TUN interface.
+         */
+        internal fun buildICMPv4FragNeeded(pkt: ByteArray, nextHopMTU: Int = PASSTHROUGH_RAW_MAX_IP): ByteArray? {
+            if (pkt.size < 28) return null
+            if (((pkt[0].toInt() ushr 4) and 0x0F) != 4) return null
+            val proto = pkt[9].toInt() and 0xFF
+            if (proto == 1) return null // Never send ICMP errors in response to ICMP
+            val df = (pkt[6].toInt() and 0x40) != 0
+            if (!df) return null
+            val ihl = (pkt[0].toInt() and 0x0F) * 4
+            if (ihl < 20 || pkt.size < ihl + 8) return null
+            val quoteLen = minOf(pkt.size, ihl + 8)
+            val icmpLen = 8 + quoteLen
+            val totalLen = 20 + icmpLen
+            val out = ByteArray(totalLen)
+
+            // IPv4 header (20 B)
+            out[0] = 0x45
+            out[2] = ((totalLen ushr 8) and 0xFF).toByte()
+            out[3] = (totalLen and 0xFF).toByte()
+            out[6] = 0x40 // DF
+            out[8] = 64   // TTL
+            out[9] = 1    // ICMPv4
+            // Src = original dst (router-like local reply), Dst = original src
+            for (i in 0 until 4) {
+                out[12 + i] = pkt[16 + i]
+                out[16 + i] = pkt[12 + i]
+            }
+            var ipSum = 0
+            var i = 0
+            while (i < 20) {
+                ipSum += ((out[i].toInt() and 0xFF) shl 8) or (out[i + 1].toInt() and 0xFF)
+                i += 2
+            }
+            while ((ipSum ushr 16) != 0) {
+                ipSum = (ipSum and 0xFFFF) + (ipSum ushr 16)
+            }
+            val ipCS = ipSum.inv() and 0xFFFF
+            out[10] = ((ipCS ushr 8) and 0xFF).toByte()
+            out[11] = (ipCS and 0xFF).toByte()
+
+            // ICMP Type 3 (Dest Unreachable), Code 4 (Fragmentation Needed & DF Set), Next-Hop MTU
+            out[20] = 3
+            out[21] = 4
+            out[26] = ((nextHopMTU ushr 8) and 0xFF).toByte()
+            out[27] = (nextHopMTU and 0xFF).toByte()
+            System.arraycopy(pkt, 0, out, 28, quoteLen)
+
+            var icmpSum = 0
+            var idx = 20
+            while (idx + 1 < totalLen) {
+                icmpSum += ((out[idx].toInt() and 0xFF) shl 8) or (out[idx + 1].toInt() and 0xFF)
+                idx += 2
+            }
+            if (idx < totalLen) {
+                icmpSum += (out[idx].toInt() and 0xFF) shl 8
+            }
+            while ((icmpSum ushr 16) != 0) {
+                icmpSum = (icmpSum and 0xFFFF) + (icmpSum ushr 16)
+            }
+            val icmpCS = icmpSum.inv() and 0xFFFF
+            out[22] = ((icmpCS ushr 8) and 0xFF).toByte()
+            out[23] = (icmpCS and 0xFF).toByte()
+            return out
+        }
 
         internal fun findUnsupportedVersion(t: Throwable?): TsubasaCryptoException.UnsupportedVersion? {
             var cur = t
@@ -102,6 +248,8 @@ class TsubasaEngine(
     private val fallbackEstimator = PathEstimator()
 
     private var scheduler: ScheduledExecutorService? = null
+    private var txExec: ExecutorService? = null
+    private val txInFlight = AtomicInteger(0)
     private val reconnectExec = Executors.newSingleThreadExecutor { r ->
         Thread(r, "yamabiko-reconnect").apply { isDaemon = true }
     }
@@ -110,6 +258,7 @@ class TsubasaEngine(
     // Core mutable state guarded by stateLock
     private var running = false
     private var stopping = false
+    private var sleeping = false
     private var config: TunnelConfig? = null
     private var endpoint: ServerEndpoint? = null
     private var psk: ByteArray? = null
@@ -169,6 +318,7 @@ class TsubasaEngine(
 
     private var fastFuture: ScheduledFuture<*>? = null
     private var keepaliveFuture: ScheduledFuture<*>? = null
+    private var keepaliveGen: Long = 0L
     private var fastTickCount = 0
     private var lastDataActivityNanos = 0L
     private var lastDataActivityReason = "init"
@@ -244,10 +394,18 @@ class TsubasaEngine(
         val sched = Executors.newScheduledThreadPool(2) { r ->
             Thread(r, "yamabiko-timer").apply { isDaemon = true }
         }
+        val txPool = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "yamabiko-tx").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY - 1
+            }
+        }
         deliverRef.set(deliverPackets)
         val nowNanos = System.nanoTime()
+        txInFlight.set(0)
         stateLock.withLock {
             scheduler = sched
+            txExec = txPool
             config = cfg
             endpoint = ep
             psk = key
@@ -261,6 +419,8 @@ class TsubasaEngine(
             lastRawPacketNanos = 0L
             running = true
             stopping = false
+            sleeping = false
+            keepaliveGen = 0L
             bytesUp = 0L
             bytesDown = 0L
             startedAtMs = System.currentTimeMillis()
@@ -298,7 +458,7 @@ class TsubasaEngine(
             throw TsubasaEngineException("look=tls 仅适用于 TCP 流传输；UDP 请使用 look=quic")
         }
         val disguiseDesc = if (lookMode.isNotEmpty()) {
-            "look=$lookMode(${effectiveLookName.ifEmpty { "auto-16" }})"
+            "look=$lookMode(${effectiveLookName.ifEmpty { "auto-29" }})"
         } else {
             "obfs=${if (cfg.obfsEnabled) cfg.obfsPrefix.ifEmpty { "auto" } else "off"}"
         }
@@ -335,17 +495,21 @@ class TsubasaEngine(
         val oldStreamConn: StreamConn?
         val oldBridge: LocalTCPBridge?
         val oldSched: ScheduledExecutorService?
+        val oldTxExec: ExecutorService?
         val oldFast: ScheduledFuture<*>?
         val oldKA: ScheduledFuture<*>?
         stateLock.withLock {
             stopping = true
             running = false
+            sleeping = false
             reconnecting = false
+            keepaliveGen += 1L
             oldTransport = transport
             oldCalib = calibrator
             oldStreamConn = streamConn
             oldBridge = tcpBridge
             oldSched = scheduler
+            oldTxExec = txExec
             oldFast = fastFuture
             oldKA = keepaliveFuture
             transport = ActiveTransport.None
@@ -356,6 +520,7 @@ class TsubasaEngine(
             streamServer = ""
             tcpBridge = null
             scheduler = null
+            txExec = null
             fastFuture = null
             keepaliveFuture = null
         }
@@ -366,6 +531,8 @@ class TsubasaEngine(
         deliverRef.set(null)
         oldFast?.cancel(false)
         oldKA?.cancel(false)
+        oldTxExec?.shutdownNow()
+        txInFlight.set(0)
         oldSched?.shutdownNow()
         when (oldTransport) {
             is ActiveTransport.Udp -> oldTransport.wire.close()
@@ -466,6 +633,12 @@ class TsubasaEngine(
 
     internal val isFastTimerArmed: Boolean
         get() = stateLock.withLock { fastFuture != null }
+
+    internal val isKeepaliveTimerArmed: Boolean
+        get() = stateLock.withLock { keepaliveFuture != null }
+
+    internal val isSleepingForTest: Boolean
+        get() = stateLock.withLock { sleeping }
 
     internal fun fastTimerDebugState(): String {
         val now = System.nanoTime()
@@ -692,6 +865,14 @@ class TsubasaEngine(
         return snap.second.wire.send(sealed)
     }
 
+    private fun tryAcquireTxSlot(): Boolean {
+        while (true) {
+            val cur = txInFlight.get()
+            if (cur >= MAX_IN_FLIGHT_TX_BATCHES) return false
+            if (txInFlight.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
     private fun sendStreamBatch(token: Long, pathId: Int, pkts: List<ByteArray>, fillers: BooleanArray): Boolean {
         if (pkts.isEmpty()) return true
         var totalPayload = 0L
@@ -712,23 +893,44 @@ class TsubasaEngine(
             } else {
                 noteOutboundTXLocked(now, totalPayload)
             }
-            Triple(lk, transport as ActiveTransport.Udp, wakeWire)
+            Quad(lk, transport as ActiveTransport.Udp, wakeWire, txExec)
         } ?: return false
         snap.third?.setIdle(false)
         val lk = snap.first
         val wire = snap.second.wire
-        var sent = 0
+        val exec = snap.fourth
+        val sealed = ArrayList<ByteArray>(pkts.size)
         for (i in pkts.indices) {
             val f = if (i < fillers.size) fillers[i] else false
-            val sealed = try {
+            val pkt = try {
                 lk.encodeStream(token, pkts[i], filler = f, path = pathId)
             } catch (_: Exception) {
                 break
             }
-            if (!wire.send(sealed)) break
-            sent += 1
+            sealed.add(pkt)
         }
-        return sent == pkts.size
+        if (sealed.isEmpty()) return false
+        val encodedAll = sealed.size == pkts.size
+        // Bounded 2-core async TX pipeline (matching iOS `txQueue`, <= 4 batches in flight):
+        // runs outer WireShaper.wrap + DatagramSocket.send off the StreamConn thread so
+        // batch assembly and ACK processing run concurrently on another ARM64 core.
+        if (exec != null && tryAcquireTxSlot()) {
+            try {
+                exec.execute {
+                    try {
+                        wire.sendBatch(sealed)
+                    } catch (_: Exception) {
+                    } finally {
+                        txInFlight.decrementAndGet()
+                    }
+                }
+                return encodedAll
+            } catch (_: RejectedExecutionException) {
+                txInFlight.decrementAndGet()
+                return false
+            }
+        }
+        return wire.sendBatch(sealed) && encodedAll
     }
 
     /**
@@ -765,21 +967,33 @@ class TsubasaEngine(
 
     fun pushPacket(pkt: ByteArray) {
         if (pkt.isEmpty() || pkt.size > 4096 || ((pkt[0].toInt() ushr 4) and 0x0F) != 4) return
-        val (bridge, streamsAvail, filter, h3Allowed) = stateLock.withLock {
+        val (bridge, streamsAvail, filter, h3Allowed, isRuleMode) = stateLock.withLock {
             if (!running || stopping) return
             val lk = link
             val avail = transport is ActiveTransport.Udp && lk != null && lk.hasCapability(TsubasaCrypto.CAP_STREAM)
-            PushSnap(tcpBridge, avail, linkOnlyFilter, allowHTTP3)
+            PushSnap(tcpBridge, avail, linkOnlyFilter, allowHTTP3, config?.isRuleMode ?: true)
         }
         if (filter != null && !filter.allowOutbound(pkt)) {
             return
         }
-        if (bridge != null && bridge.interceptOutboundSingle(pkt, allowNewStreams = streamsAvail)) {
+        if (bridge != null && bridge.interceptOutboundSingle(pkt, allowNewStreams = streamsAvail, enforceBlockRules = isRuleMode)) {
             return
         }
         if (streamsAvail && !h3Allowed) {
             NoHTTP3.refuse(pkt)?.let { reply ->
                 deliverFromBridge(listOf(reply))
+                return
+            }
+        }
+        if (isRuleMode && SplitRules.hasIPOrPortBlockRules && isIPv4PacketBlockedByCustomRules(pkt)) {
+            return
+        }
+
+        val clamped = clampPassthroughTCPSynMSS(pkt, PASSTHROUGH_RAW_MAX_IP - 40)
+        if (clamped.size > PASSTHROUGH_RAW_MAX_IP) {
+            val ptb = buildICMPv4FragNeeded(clamped, PASSTHROUGH_RAW_MAX_IP)
+            if (ptb != null) {
+                deliverFromBridge(listOf(ptb))
                 return
             }
         }
@@ -793,11 +1007,11 @@ class TsubasaEngine(
             lk = link ?: return
             tr = transport
             lastRawPacketNanos = now
-            wakeWire = noteOutboundTXLocked(now, pkt.size.toLong())
+            wakeWire = noteOutboundTXLocked(now, clamped.size.toLong())
         }
         wakeWire?.setIdle(false)
         val wires = try {
-            lk.encode(pkt)
+            lk.encode(clamped)
         } catch (_: Exception) {
             return
         }
@@ -806,11 +1020,11 @@ class TsubasaEngine(
 
     fun pushPackets(packets: List<ByteArray>) {
         if (packets.isEmpty()) return
-        val (bridge, streamsAvail, filter, h3Allowed) = stateLock.withLock {
+        val (bridge, streamsAvail, filter, h3Allowed, isRuleMode) = stateLock.withLock {
             if (!running || stopping) return
             val lk = link
             val avail = transport is ActiveTransport.Udp && lk != null && lk.hasCapability(TsubasaCrypto.CAP_STREAM)
-            PushSnap(tcpBridge, avail, linkOnlyFilter, allowHTTP3)
+            PushSnap(tcpBridge, avail, linkOnlyFilter, allowHTTP3, config?.isRuleMode ?: true)
         }
         val filtered = if (filter != null) {
             val kept = ArrayList<ByteArray>(packets.size)
@@ -823,13 +1037,13 @@ class TsubasaEngine(
             packets
         }
         val afterBridge = if (bridge != null) {
-            val rest = bridge.interceptOutbound(filtered, allowNewStreams = streamsAvail)
+            val rest = bridge.interceptOutbound(filtered, allowNewStreams = streamsAvail, enforceBlockRules = isRuleMode)
             if (rest.isEmpty()) return
             rest
         } else {
             filtered
         }
-        val forward = if (streamsAvail && !h3Allowed) {
+        val afterH3 = if (streamsAvail && !h3Allowed) {
             val kept = ArrayList<ByteArray>(afterBridge.size)
             var h3Replies: ArrayList<ByteArray>? = null
             for (p in afterBridge) {
@@ -847,6 +1061,16 @@ class TsubasaEngine(
         } else {
             afterBridge
         }
+        val forward = if (isRuleMode && SplitRules.hasIPOrPortBlockRules) {
+            val kept = ArrayList<ByteArray>(afterH3.size)
+            for (p in afterH3) {
+                if (!isIPv4PacketBlockedByCustomRules(p)) kept.add(p)
+            }
+            if (kept.isEmpty()) return
+            kept
+        } else {
+            afterH3
+        }
 
         val now = System.nanoTime()
         val lk: TsubasaLink
@@ -861,8 +1085,18 @@ class TsubasaEngine(
         }
         wakeWire?.setIdle(false)
         var totalBytes = 0L
-        for (pkt in forward) {
-            if (pkt.isEmpty() || pkt.size > 4096 || ((pkt[0].toInt() ushr 4) and 0x0F) != 4) continue
+        var ptbReplies: ArrayList<ByteArray>? = null
+        for (rawPkt in forward) {
+            if (rawPkt.isEmpty() || rawPkt.size > 4096 || ((rawPkt[0].toInt() ushr 4) and 0x0F) != 4) continue
+            val pkt = clampPassthroughTCPSynMSS(rawPkt, PASSTHROUGH_RAW_MAX_IP - 40)
+            if (pkt.size > PASSTHROUGH_RAW_MAX_IP) {
+                val ptb = buildICMPv4FragNeeded(pkt, PASSTHROUGH_RAW_MAX_IP)
+                if (ptb != null) {
+                    val list = ptbReplies ?: ArrayList<ByteArray>(2).also { ptbReplies = it }
+                    list.add(ptb)
+                    continue
+                }
+            }
             totalBytes += pkt.size.toLong()
             val wires = try {
                 lk.encode(pkt)
@@ -871,6 +1105,7 @@ class TsubasaEngine(
             }
             for (w in wires) sendWire(w, tr)
         }
+        ptbReplies?.let { deliverFromBridge(it) }
         if (totalBytes > 0L) {
             stateLock.withLock { bytesUp += totalBytes }
         }
@@ -879,7 +1114,7 @@ class TsubasaEngine(
     /** Called by Android `ConnectivityManager` on Wi-Fi <-> 5G transition. */
     fun handleNetworkPathChange() {
         val shouldStart = stateLock.withLock {
-            if (!running || stopping) return@withLock false
+            if (!running || stopping || sleeping) return@withLock false
             pathGeneration += 1L
             if (reconnecting) {
                 pendingPathChange = true
@@ -893,6 +1128,81 @@ class TsubasaEngine(
         }
         logger.log("network path changed -> make-before-break reconnect")
         triggerReconnect("network path transition", preferStream = false, settleMs = 250L)
+    }
+
+    /**
+     * Android Doze sleep hook (iOS `NEPacketTunnelProvider.sleep` parity):
+     * cancels fast & keepalive timers, pauses calibrator, TCP bridge, and UDP port-hop/resend
+     * timers so background CPU wakeups drop strictly to **0.00 Hz**.
+     */
+    fun handleSleep() {
+        val oldFast: ScheduledFuture<*>?
+        val oldKA: ScheduledFuture<*>?
+        val tr: ActiveTransport
+        val cal: SizeWindowCalibrator?
+        val bridge: LocalTCPBridge?
+        stateLock.withLock {
+            if (!running || stopping || sleeping) return
+            sleeping = true
+            keepaliveGen += 1L
+            oldFast = fastFuture
+            oldKA = keepaliveFuture
+            fastFuture = null
+            keepaliveFuture = null
+            tr = transport
+            cal = calibrator
+            bridge = tcpBridge
+        }
+        oldFast?.cancel(false)
+        oldKA?.cancel(false)
+        cal?.setPaused(true)
+        bridge?.setSleeping(true)
+        if (tr is ActiveTransport.Udp) {
+            tr.wire.setSleeping(true)
+        }
+        logger.log("device entering Doze sleep -> paused timers, bridge, calibrator & port-hop (0 Hz)")
+    }
+
+    /**
+     * Android Doze wake hook (iOS `NEPacketTunnelProvider.wake` parity):
+     * resets silence clocks, resumes calibrator, TCP bridge, and UDP wire, re-installs timers,
+     * calls `streamConn.astray()`, and emits 1 immediate keepalive probe.
+     */
+    fun handleWake() {
+        val sched: ScheduledExecutorService?
+        val lk: TsubasaLink?
+        val tr: ActiveTransport
+        val cal: SizeWindowCalibrator?
+        val bridge: LocalTCPBridge?
+        val sc: StreamConn?
+        stateLock.withLock {
+            if (!running || stopping || !sleeping) return
+            sleeping = false
+            val now = System.nanoTime()
+            lastRXNanos = now
+            lastProgressRXNanos = now
+            lastDataActivityNanos = now
+            txUnansweredSinceNanos = null
+            allDeadSinceNanos = null
+            sched = scheduler
+            lk = link
+            tr = transport
+            cal = calibrator
+            bridge = tcpBridge
+            sc = streamConn
+        }
+        cal?.setPaused(false)
+        bridge?.setSleeping(false)
+        if (tr is ActiveTransport.Udp) {
+            tr.wire.setSleeping(false)
+            tr.wire.setIdle(false)
+        }
+        logger.log("device woke from Doze -> resuming timers")
+        sched?.let { installTimers(it) }
+        sc?.astray()
+        if (lk != null) {
+            sendWire(lk.keepalive(), tr)
+        }
     }
 
     fun telemetrySnapshot(): TelemetrySnapshot {
@@ -1014,6 +1324,7 @@ class TsubasaEngine(
                     TsubasaLink(sess, savedWin, savedMaxWire, SizingPolicy.AUTO).apply {
                         setHandshakeRTT(rttNanos)
                         if (activeShaper != null) enableObfs(activeShaper.overhead)
+                        if (cfg.look.equals("quic", ignoreCase = true)) short(LOOK_QUIC_MAX_WIRE)
                     }
                 },
                 onDatagram = { wire -> handleInboundDatagram(wire, isStream = false) },
@@ -1134,7 +1445,7 @@ class TsubasaEngine(
             allDeadSinceNanos = null
             announcedHARQLinkID = -1L
             fastTickCount = 0
-            wakeFastTimerLocked(resumePortHop = false)
+            wakeFastTimerLocked(resumePortHop = true)
 
             if (hasStreams) {
                 if (tcpBridge == null) {
@@ -1189,7 +1500,7 @@ class TsubasaEngine(
         } else {
             "obfs=${if (wireShaper != null) "${cfg.obfsPrefix.ifEmpty { "auto" }}(ov=${activeShaper?.overhead ?: 0}B)" else "off"}"
         }
-        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack capAlong=$cAlong capWaits=$cWaits capProbed=$cProbed capElsewhere=$cElsewhere maxWire=$savedMaxWire streams=$streamDesc")
+        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack capAlong=$cAlong capWaits=$cWaits capProbed=$cProbed capElsewhere=$cElsewhere maxWire=${lk.outgoingMaxWire} streams=$streamDesc")
         lk.encodeShapeCfg(savedWin, savedMaxWire)?.let { res.wire.send(it) }
         if (cfg.fecEnabled && cfg.fecHARQ && !lk.usesAlong) {
             val initFecCfg = if (prevLink != null) {
@@ -1297,7 +1608,7 @@ class TsubasaEngine(
         res.stream.startPulse(lk, TCPTLSStream.STREAM_BEAT_MS)
         res.stream.signalPulse()
         val pqDesc = if (lk.secured) "mlkem768" else "off"
-        val modeLabel = if (cfg.look.isNotBlank()) "look=${cfg.look}(${effectiveLookName.ifEmpty { "auto-16" }})" else "sni=${cfg.tcpSNI.ifEmpty { "none" }}"
+        val modeLabel = if (cfg.look.isNotBlank()) "look=${cfg.look}(${effectiveLookName.ifEmpty { "auto-29" }})" else "sni=${cfg.tcpSNI.ifEmpty { "none" }}"
         logger.log("TCP/TLS connected v${res.session.version} session=${lk.id} $modeLabel pq=$pqDesc")
     }
 
@@ -1627,8 +1938,12 @@ class TsubasaEngine(
     }
 
     private fun wakeFastTimerLocked(resumePortHop: Boolean): UDPMultiPath? {
-        if (!running || stopping) return null
+        if (!running || stopping || sleeping) return null
         val sched = scheduler ?: return null
+        // Re-arm disarmed CapBack keepalive timer when real traffic resumes.
+        if (resumePortHop && keepaliveFuture == null && keepaliveSec > 0.0) {
+            keepaliveFuture = scheduleNextKeepaliveLocked(sched, keepaliveSec)
+        }
         if (fastFuture != null) return null
         fastFuture = try {
             sched.scheduleAtFixedRate({ safeRun { onConsolidatedFastTick() } }, 25, 25, TimeUnit.MILLISECONDS)
@@ -1643,29 +1958,21 @@ class TsubasaEngine(
     private fun isActiveForPeriodicWork(): Boolean {
         val now = System.nanoTime()
         return stateLock.withLock {
-            running && fastFuture != null && (now - lastDataActivityNanos) * 1e-9 < 30.0
+            running && !sleeping && fastFuture != null && (now - lastDataActivityNanos) * 1e-9 < 30.0
         }
     }
 
     internal fun jitteredKeepaliveDelayMs(baseSec: Double): Long =
         maxOf(1000L, (baseSec * 1000.0 * Random.nextDouble(0.7, 1.3)).toLong())
 
-    private fun scheduleNextKeepalive(sched: ScheduledExecutorService, kaSec: Double): ScheduledFuture<*>? {
-        if (kaSec <= 0.0) return null
+    private fun scheduleNextKeepaliveLocked(sched: ScheduledExecutorService, kaSec: Double): ScheduledFuture<*>? {
+        if (kaSec <= 0.0 || !running || stopping || sleeping) return null
         val delayMs = jitteredKeepaliveDelayMs(kaSec)
+        keepaliveGen += 1L
+        val myGen = keepaliveGen
         return try {
             sched.schedule({
-                safeRun { onKeepaliveTick() }
-                var cancelNew: ScheduledFuture<*>? = null
-                stateLock.withLock {
-                    if (running && scheduler === sched && keepaliveSec > 0.0) {
-                        keepaliveFuture = scheduleNextKeepalive(sched, keepaliveSec)
-                    } else {
-                        cancelNew = keepaliveFuture
-                        keepaliveFuture = null
-                    }
-                }
-                cancelNew?.cancel(false)
+                safeRun { onKeepaliveTick(sched, myGen) }
             }, delayMs, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
             null
@@ -1673,29 +1980,22 @@ class TsubasaEngine(
     }
 
     private fun installTimers(sched: ScheduledExecutorService) {
-        val (cfg, kaSec) = stateLock.withLock { config to keepaliveSec }
-        if (cfg == null) return
-
-        val fast = sched.scheduleAtFixedRate({ safeRun { onConsolidatedFastTick() } }, 25, 25, TimeUnit.MILLISECONDS)
-        val ka = scheduleNextKeepalive(sched, kaSec)
-
         var oldFast: ScheduledFuture<*>? = null
         var oldKA: ScheduledFuture<*>? = null
-        val installed = stateLock.withLock {
-            if (!running) return@withLock false
+        stateLock.withLock {
+            if (!running || stopping || sleeping || config == null) return@withLock
             oldFast = fastFuture
             oldKA = keepaliveFuture
-            fastFuture = fast
-            keepaliveFuture = ka
+            fastFuture = try {
+                sched.scheduleAtFixedRate({ safeRun { onConsolidatedFastTick() } }, 25, 25, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                null
+            }
+            keepaliveFuture = scheduleNextKeepaliveLocked(sched, keepaliveSec)
             fastTickCount = 0
-            true
         }
         oldFast?.cancel(false)
         oldKA?.cancel(false)
-        if (!installed) {
-            fast.cancel(false)
-            ka?.cancel(false)
-        }
     }
 
     private fun safeRun(block: () -> Unit) {
@@ -1707,7 +2007,7 @@ class TsubasaEngine(
     private fun onConsolidatedFastTick() {
         val now = System.nanoTime()
         val snap = stateLock.withLock {
-            if (!running) return
+            if (!running || sleeping) return
             fastTickCount += 1
             FastTickSnap(link, transport, config, announcedHARQLinkID, fastTickCount, lastDataActivityNanos, lastHSNanos)
         }
@@ -1790,18 +2090,29 @@ class TsubasaEngine(
             (!cfg.fecEnabled || !cfg.fecHARQ || snap.announcedID == lk.id)
         ) {
             var toCancel: ScheduledFuture<*>? = null
+            var kaToCancel: ScheduledFuture<*>? = null
             var idleWire: UDPMultiPath? = null
             stateLock.withLock {
-                if (!running || fastFuture == null) return@withLock
-                val freshAge = (System.nanoTime() - lastDataActivityNanos) * 1e-9
+                if (!running || sleeping || fastFuture == null) return@withLock
+                val checkNow = System.nanoTime()
+                val freshAge = (checkNow - lastDataActivityNanos) * 1e-9
                 if (freshAge < IDLE_QUIET_SECONDS || lk.isDue || lk.isAsking) return@withLock
                 toCancel = fastFuture
                 fastFuture = null
                 if (transport is ActiveTransport.Udp) {
-                    idleWire = (transport as ActiveTransport.Udp).wire
+                    val udp = (transport as ActiveTransport.Udp).wire
+                    idleWire = udp
+                    // Under CapBack + 0 open streams (mayRest), disarm keepaliveFuture too for
+                    // true 0.00 Hz local CPU wakeups (re-armed by wakeFastTimerLocked on next packet).
+                    if (mayRestLocked(checkNow, lk, udp)) {
+                        keepaliveGen += 1L
+                        kaToCancel = keepaliveFuture
+                        keepaliveFuture = null
+                    }
                 }
             }
             toCancel?.cancel(false)
+            kaToCancel?.cancel(false)
             idleWire?.setIdle(true)
             if (toCancel != null) {
                 lk.rest(now)
@@ -1883,17 +2194,27 @@ class TsubasaEngine(
         stateLock.withLock { streamConn }?.astray()
     }
 
-    private fun onKeepaliveTick() {
+    private fun onKeepaliveTick(sched: ScheduledExecutorService, myGen: Long) {
         val now = System.nanoTime()
         val pair = stateLock.withLock {
-            if (!running) return@withLock null
-            val lk = link ?: return@withLock null
-            val tr = transport as? ActiveTransport.Udp ?: return@withLock null
-            // Under CapBack, when nothing is open (0 open streams & no recent raw packets),
-            // let the QUIC flow retire silently at 29s (strict 0 Hz idle, zero keepalive packets!).
-            if (mayRestLocked(now, lk, tr.wire)) {
+            if (!running || stopping || sleeping || scheduler !== sched || keepaliveGen != myGen) {
                 return@withLock null
             }
+            val lk = link ?: run {
+                keepaliveFuture = null
+                return@withLock null
+            }
+            val tr = transport as? ActiveTransport.Udp ?: run {
+                keepaliveFuture = if (keepaliveSec > 0.0) scheduleNextKeepaliveLocked(sched, keepaliveSec) else null
+                return@withLock null
+            }
+            // Under CapBack, when nothing is open (0 open streams & no recent raw packets),
+            // disarm keepaliveFuture completely (strict 0.00 Hz idle; re-armed on next outbound traffic).
+            if (mayRestLocked(now, lk, tr.wire)) {
+                keepaliveFuture = null
+                return@withLock null
+            }
+            keepaliveFuture = if (keepaliveSec > 0.0) scheduleNextKeepaliveLocked(sched, keepaliveSec) else null
             if (keepaliveSec > 0.0 && (now - lastDataActivityNanos) * 1e-9 < keepaliveSec * 0.6) {
                 return@withLock null
             }
@@ -1902,9 +2223,10 @@ class TsubasaEngine(
         val lk = pair.first
         val tr = pair.second
         tr.wire.send(lk.keepalive())
-        // Wake fast timer briefly so late-answer follow-up runs; once FieldReport arrives it disarms back to 0 Hz.
+        // Do NOT blindly wake the 40 Hz fast timer on every idle keepalive (prevents 220 CPU wakeups
+        // per 25s while idle); only wake if outbound TX is unanswered or a TLV report is owed.
         stateLock.withLock {
-            if (running && !stopping) {
+            if (running && !stopping && !sleeping && (txUnansweredSinceNanos != null || lk.isDue)) {
                 wakeFastTimerLocked(resumePortHop = false)
             }
         }
@@ -1921,7 +2243,7 @@ class TsubasaEngine(
     private fun onFailoverTick() {
         val now = System.nanoTime()
         val action: FailoverAction? = stateLock.withLock {
-            if (!running || reconnecting) return@withLock null
+            if (!running || sleeping || reconnecting) return@withLock null
             val tr = transport as? ActiveTransport.Udp ?: return@withLock null
             val lk = link ?: return@withLock null
             val cfg = config ?: return@withLock null
@@ -2199,7 +2521,8 @@ class TsubasaEngine(
         val bridge: LocalTCPBridge?,
         val streamsAvail: Boolean,
         val filter: LinkOnlyFilter?,
-        val allowHTTP3: Boolean
+        val allowHTTP3: Boolean,
+        val isRuleMode: Boolean
     )
 
     private class TelemetryStateSnap(

@@ -265,6 +265,28 @@ final class TunnelDNSResolver: @unchecked Sendable {
         directCacheLock.withLock { $0.removeAll() }
     }
 
+    /// Resolves a domain directly using domestic or OS DNS (used when a custom rule forces `.direct`).
+    func resolveDirectOnly(host rawHost: String) -> in_addr? {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return nil }
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+        }
+        var literal = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &literal) == 1 }) {
+            return literal
+        }
+        if host.hasSuffix(".local") || !host.contains(".") {
+            return resolveSystemIPv4(host: host)
+        }
+        for domDNS in SplitRules.domesticDNSServers {
+            if let (ip, _, _) = queryADirect(host: host, dnsServer: domDNS, timeoutMs: 800) {
+                return ip
+            }
+        }
+        return resolveSystemIPv4(host: host)
+    }
+
     private func queryA(host: String, dnsServer: String, ifIndex: UInt32, bindIP: String) -> (in_addr, Int, Bool)? {
         let txID = UInt16.random(in: 1...UInt16.max)
         guard let query = buildQuery(txID: txID, host: host) else { return nil }

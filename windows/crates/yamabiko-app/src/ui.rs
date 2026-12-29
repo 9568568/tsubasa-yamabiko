@@ -5,7 +5,9 @@ use gpui::{
     SharedString, Window, WindowAppearance,
 };
 use std::sync::Arc;
-use tsubasa_core::{AppearancePreference, NodeConfig, RoutingPolicy, ShinkansenLine};
+use tsubasa_core::{
+    AppearancePreference, NodeConfig, RoutingAction, RoutingPolicy, ShinkansenLine, SplitRules,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -124,6 +126,10 @@ pub struct YamabikoRoot {
     pub(crate) mesh_share_target_field: Entity<TextField>,
     pub(crate) mesh_share_what_field: Entity<TextField>,
     pub(crate) mesh_owner_override_field: Entity<TextField>,
+    // Custom routing rules editor & live tester
+    show_rules_editor: bool,
+    rule_test_field: Entity<TextField>,
+    rule_editor_field: Entity<TextField>,
 }
 
 impl YamabikoRoot {
@@ -137,7 +143,7 @@ impl YamabikoRoot {
         let edit_also = cx.new(|cx| {
             TextField::new("可选多路附加地址（逗号分隔，如 [2001:db8::1]:15300）", false, cx)
         });
-        let edit_sni = cx.new(|cx| TextField::new("可选：留空则自动从 16 站点池轮换（如 www.cloudflare.com）", false, cx));
+        let edit_sni = cx.new(|cx| TextField::new("可选，留空自动轮换 29 站点池", false, cx));
         let default_host = tsubasa_core::mesh::sanitize_hostname();
         let mesh_name_field = cx.new(|cx| {
             let mut tf = TextField::new("本机名称（a-z0-9-）", false, cx);
@@ -145,15 +151,28 @@ impl YamabikoRoot {
             tf
         });
         let mesh_join_field =
-            cx.new(|cx| TextField::new("粘贴 tsubasa-join: 或 tsubasa-share: 邀请行", false, cx));
+            cx.new(|cx| TextField::new("粘贴 tsubasa-join: / tsubasa-share: 或完整 join 命令", false, cx));
         let mesh_invite_at_field =
-            cx.new(|cx| TextField::new("可选：服务器公网地址（如 203.0.113.7:15300）", false, cx));
+            cx.new(|cx| TextField::new("如 203.0.113.7:15300（可留空）", false, cx));
         let mesh_share_target_field =
             cx.new(|cx| TextField::new("目标机器名（默认本机）", false, cx));
         let mesh_share_what_field =
             cx.new(|cx| TextField::new("共享项（逗号分隔，如 :8096, *）", false, cx));
         let mesh_owner_override_field =
             cx.new(|cx| TextField::new("可选：高权限节点需填写 tsubasa-owner: 根密钥", true, cx));
+        let seeded_rules = Backend::seed_custom_rules_text(&snap.config);
+        let rule_test_field =
+            cx.new(|cx| TextField::new("测试目标，如 https://ads.example.com 或 1.1.1.1:443", false, cx));
+        let rule_editor_field = cx.new(|cx| {
+            let mut tf = TextField::new_multiline(
+                "每行一条：kind,what,action\n# domain,ads.example.com,block\n# suffix,internal.corp,direct\n# keyword,tracker,block\n# cidr,1.1.1.0/24,direct\n# port,25,block",
+                cx,
+            );
+            tf.set_text(seeded_rules, cx);
+            tf
+        });
+        cx.observe(&rule_test_field, |_, _, cx| cx.notify()).detach();
+        cx.observe(&rule_editor_field, |_, _, cx| cx.notify()).detach();
 
         Self {
             backend,
@@ -181,6 +200,9 @@ impl YamabikoRoot {
             mesh_share_target_field,
             mesh_share_what_field,
             mesh_owner_override_field,
+            show_rules_editor: false,
+            rule_test_field,
+            rule_editor_field,
         }
     }
 
@@ -204,6 +226,8 @@ impl YamabikoRoot {
             &self.mesh_share_target_field,
             &self.mesh_share_what_field,
             &self.mesh_owner_override_field,
+            &self.rule_test_field,
+            &self.rule_editor_field,
         ] {
             field.update(cx, |f, _| f.set_theme(pal.dark, pal.accent_hex));
         }
@@ -489,7 +513,7 @@ impl YamabikoRoot {
         let title = match self.active_tab {
             NavTab::Dashboard => "运行看板",
             NavTab::Nodes => "节点管理",
-            NavTab::Machines => "机器与 Mesh 组网",
+            NavTab::Machines => "机器",
             NavTab::Settings => "设置",
         };
         let next_pref = if pal.dark {
@@ -544,7 +568,7 @@ impl YamabikoRoot {
             .unwrap_or_else(|| "尚未添加节点".into());
         let node_server = active_node
             .map(|n| n.server.clone())
-            .unwrap_or_else(|| "请前往「节点」导入 tsubasa:// 链接或手动添加".into());
+            .unwrap_or_else(|| "请在「节点」中添加节点".into());
 
         let (badge_bg, badge_fg, badge_text) = if self.snap.is_busy {
             (rgba(0xF5A52424), pal.warn, "● 处理中…")
@@ -1037,7 +1061,7 @@ impl YamabikoRoot {
                 .justify_center()
                 .text_size(px(12.0))
                 .text_color(pal.text_tertiary)
-                .child("连接后绘制实时吞吐曲线")
+                .child("连接后显示")
         };
 
         let speed_card = div()
@@ -1290,7 +1314,7 @@ impl YamabikoRoot {
                     .justify_center()
                     .text_size(px(12.0))
                     .text_color(pal.text_tertiary)
-                    .child("连接后展示各 UDP 并发轨道状态与实时延迟")
+                    .child("连接后显示")
             });
 
         let version_banner = self.snap.version_error.clone();
@@ -1334,7 +1358,7 @@ impl YamabikoRoot {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(pal.text_secondary)
-                                        .child("本版本已硬切换至 Wire Protocol v2，请将服务端升级至 tsubasa v310.29+ 后重新连接。"),
+                                        .child("请将服务端升级至 tsubasa v310.29+。"),
                                 ),
                         )
                         .child(
@@ -1399,7 +1423,7 @@ impl YamabikoRoot {
                         div()
                             .text_size(px(11.5))
                             .text_color(pal.text_tertiary)
-                            .child("支持 tsubasa:// 单条/多行链接、-peers 输出、Base64 订阅或 主机:端口"),
+                            .child("支持 tsubasa://、订阅或 主机:端口"),
                     ),
             )
             .child(
@@ -1610,7 +1634,7 @@ impl YamabikoRoot {
                                 if self.edit_look.is_empty() {
                                     "TLS 回落 SNI（可选）"
                                 } else {
-                                    "伪装覆盖域名 SNI（可选，留空自动从 16 站点池轮换）"
+                                    "伪装域名 SNI（可选，留空自动轮换）"
                                 },
                                 self.edit_sni.clone(),
                             ))
@@ -1652,12 +1676,6 @@ impl YamabikoRoot {
                                             .child(obfs_pill("obfs-tls", "tls", "TLS"))
                                             .child(obfs_pill("obfs-none", "none", "随机流"))
                                             .child(obfs_pill("obfs-off", "off", "无混淆")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(pal.text_tertiary)
-                                            .child("v312.25+ 服务端自动识别客户端伪装，无需手动修改服务端参数。"),
                                     ),
                             )
                             .child(
@@ -1770,13 +1788,13 @@ impl YamabikoRoot {
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.warn)
-                                            .child("反作弊警告：Fake-TCP 在 Windows 上需加载内核态 WinDivert 驱动，可能触发 BattlEye、Easy Anti-Cheat (EAC)、Riot Vanguard 等游戏反作弊系统拦截或风险提示；启动受保护游戏前请切回 UDP / 自动 模式。"),
+                                            .child("注意：Fake-TCP 需 WinDivert 内核驱动，可能触发游戏反作弊拦截，游玩前请切回 UDP / 自动。"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(pal.text_secondary)
-                                            .child("部署提示：需管理员系统服务（YamabikoService）及用户自行放置于服务目录的 WinDivert.dll / WinDivert64.sys；未安装时将自动回落至 UDP / TCP-TLS。"),
+                                            .child("需系统服务及目录内 WinDivert.dll / WinDivert64.sys。"),
                                     ),
                             )
                         },
@@ -1909,7 +1927,7 @@ impl YamabikoRoot {
                     .justify_center()
                     .text_size(px(12.5))
                     .text_color(pal.text_tertiary)
-                    .child("暂无节点，请在上方粘贴 tsubasa:// 链接或点击「+ 手动添加」")
+                    .child("暂无节点")
             } else {
                 div()
                     .flex()
@@ -2166,22 +2184,10 @@ impl YamabikoRoot {
                     .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text_primary)
-                                    .child("外观模式"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(pal.text_secondary)
-                                    .child("选择浅色、深色或跟随系统自动切换"),
-                            ),
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child("外观模式"),
                     )
                     .child(
                         div()
@@ -2274,9 +2280,9 @@ impl YamabikoRoot {
             "立即更新"
         };
         let svc_sub = if self.snap.service_installed {
-            "已就绪 · 支持一键无感切换 TUN 虚拟网卡模式"
+            "已安装"
         } else {
-            "未安装 · 代理模式无需安装；启用 TUN 模式时按需授权安装"
+            "未安装（TUN 模式按需安装）"
         };
 
         let rules_service_card = div()
@@ -2438,7 +2444,7 @@ impl YamabikoRoot {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(pal.text_secondary)
-                                    .child("关闭时在 TUN 模式下引导浏览器回落 HTTP/2 走 BBR 可靠流通道（默认关闭，推荐）"),
+                                    .child("关闭时在 TUN 模式引导回落 HTTP/2（推荐）"),
                             ),
                     )
                     .child(
@@ -2463,6 +2469,235 @@ impl YamabikoRoot {
                                 this.refresh_snapshot(cx);
                             }))
                             .child(if allow_h3 { "已允许" } else { "已关闭（推荐）" }),
+                    )
+            });
+
+        // Custom Unified Rules & Live Rule Tester Card
+        let draft_text = self.rule_editor_field.read(cx).text();
+        let (draft_valid, draft_invalid) = SplitRules::parse_rules_text(&draft_text);
+        let test_input = self.rule_test_field.read(cx).text();
+        let test_result = if test_input.trim().is_empty() {
+            None
+        } else if self.show_rules_editor {
+            Some(SplitRules::shared().test_target(&test_input, Some(&draft_valid)))
+        } else {
+            Some(SplitRules::shared().test_target(&test_input, None))
+        };
+        let saved_rule_count = self.snap.config.custom_rules.len()
+            + self.snap.config.custom_direct_domains.len()
+            + self.snap.config.custom_proxy_domains.len();
+        let editor_open = self.show_rules_editor;
+
+        let custom_rules_card = div()
+            .p(px(16.0))
+            .rounded(px(14.0))
+            .bg(pal.card_bg)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(11.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("自定义分流规则"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .bg(if saved_rule_count > 0 {
+                                        pal.accent_soft
+                                    } else {
+                                        pal.subcard_bg
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if saved_rule_count > 0 {
+                                        pal.accent
+                                    } else {
+                                        pal.text_secondary
+                                    })
+                                    .child(if saved_rule_count > 0 {
+                                        format!("{saved_rule_count} 条")
+                                    } else {
+                                        "未配置".into()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-custom-rules-editor-btn")
+                            .cursor(CursorStyle::PointingHand)
+                            .px(px(13.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(if editor_open {
+                                pal.accent_soft
+                            } else {
+                                pal.subcard_bg
+                            })
+                            .border_1()
+                            .border_color(if editor_open { pal.accent } else { pal.border })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if editor_open {
+                                pal.accent
+                            } else {
+                                pal.text_primary
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_rules_editor = !this.show_rules_editor;
+                                if this.show_rules_editor {
+                                    let seeded = Backend::seed_custom_rules_text(&this.snap.config);
+                                    this.rule_editor_field
+                                        .update(cx, |f, cx| f.set_text(seeded, cx));
+                                }
+                                cx.notify();
+                            }))
+                            .child(if editor_open { "收起编辑" } else { "编辑规则" }),
+                    ),
+            )
+            // Live Rule Tester
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(self.rule_test_field.clone())
+                    .when_some(test_result, |el, res| {
+                        let (badge_label, badge_bg, badge_fg) = match res.action {
+                            Some(RoutingAction::Direct) => ("直连", pal.ok_soft, pal.ok),
+                            Some(RoutingAction::Proxy) => ("代理", pal.accent_soft, pal.accent),
+                            Some(RoutingAction::Block) => ("拦截", pal.danger_soft, pal.danger),
+                            None => ("智能", pal.subcard_bg, pal.text_secondary),
+                        };
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(badge_bg)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(badge_fg)
+                                        .child(badge_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text_secondary)
+                                        .child(res.matched_rule),
+                                ),
+                        )
+                    }),
+            )
+            // Collapsible Multiline Rules Editor
+            .when(editor_open, |el| {
+                let valid_n = draft_valid.len();
+                let invalid_n = draft_invalid.len();
+                el.child(div().h(px(1.0)).w_full().bg(pal.border))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.text_tertiary)
+                            .child("kind,what,action（domain / suffix / keyword / cidr / port · direct / proxy / block）"),
+                    )
+                    .child(self.rule_editor_field.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.text_secondary)
+                                            .child(format!("有效 {valid_n} 条")),
+                                    )
+                                    .when(invalid_n > 0, |st| {
+                                        st.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.danger)
+                                                .child(format!("无效 {invalid_n} 行")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("reset-custom-rules-btn")
+                                            .cursor(CursorStyle::PointingHand)
+                                            .px(px(11.0))
+                                            .py(px(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(pal.subcard_bg)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .text_size(px(12.0))
+                                            .text_color(pal.text_secondary)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let seeded =
+                                                    Backend::seed_custom_rules_text(&this.snap.config);
+                                                this.rule_editor_field
+                                                    .update(cx, |f, cx| f.set_text(seeded, cx));
+                                                cx.notify();
+                                            }))
+                                            .child("重置"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("save-custom-rules-btn")
+                                            .cursor(CursorStyle::PointingHand)
+                                            .px(px(14.0))
+                                            .py(px(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(pal.accent)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let raw = this.rule_editor_field.read(cx).text();
+                                                if let Ok(canon) = this.backend.save_custom_rules(raw) {
+                                                    this.rule_editor_field
+                                                        .update(cx, |f, cx| f.set_text(canon, cx));
+                                                }
+                                                this.refresh_snapshot(cx);
+                                            }))
+                                            .child("保存并生效"),
+                                    ),
+                            ),
                     )
             });
 
@@ -2553,7 +2788,7 @@ impl YamabikoRoot {
                     .child(if logs.is_empty() {
                         div()
                             .text_color(pal.text_tertiary)
-                            .child("暂无日志（连接节点或点击「刷新」查看运行输出）")
+                            .child("暂无日志")
                     } else {
                         div()
                             .flex()
@@ -2578,7 +2813,7 @@ impl YamabikoRoot {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text_primary)
-                    .child("许可与致谢 / License & Attribution"),
+                    .child("许可与致谢"),
             )
             .child(
                 div()
@@ -2587,16 +2822,8 @@ impl YamabikoRoot {
                     .child(concat!(
                         "Yamabiko Windows v",
                         env!("CARGO_PKG_VERSION"),
-                        " · 非官方 tsubasa 原生客户端（theslugger/yamabiko-slugger），与原作者无官方隶属关系。",
+                        " · PolyForm Noncommercial 1.0.0（仅限非商业用途）",
                     )),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(pal.text_secondary)
-                    .child(
-                        "核心协议与代码基于 PolyForm Noncommercial License 1.0.0 许可（仅限非商业用途）。",
-                    ),
             )
             .child(
                 div()
@@ -2612,9 +2839,7 @@ impl YamabikoRoot {
                 div()
                     .text_size(px(11.0))
                     .text_color(pal.text_tertiary)
-                    .child(
-                        "TUN 驱动使用官方 Wintun 0.14.1（WireGuard Prebuilt Binaries License）；中国 IP 分流规则基于 gaoyifan/china-operator-ip（MIT）。完整第三方声明见安装目录 LICENSE、NOTICE、THIRD_PARTY_NOTICES.md 与 WINTUN-LICENSE.txt。",
-                    ),
+                    .child("Wintun 0.14.1 · china-operator-ip (MIT) · 详见安装目录 LICENSE / NOTICE / THIRD_PARTY_NOTICES.md"),
             );
 
         div()
@@ -2623,6 +2848,7 @@ impl YamabikoRoot {
             .gap(px(14.0))
             .child(look_card)
             .child(rules_service_card)
+            .child(custom_rules_card)
             .child(logs_card)
             .child(legal_card)
     }

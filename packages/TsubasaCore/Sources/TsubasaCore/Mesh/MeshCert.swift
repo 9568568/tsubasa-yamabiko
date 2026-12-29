@@ -328,12 +328,25 @@ public enum MeshText {
         return decoded
     }
 
+    /// Extracts a `tsubasa-join:` or `tsubasa-share:` token from raw input (trimming surrounding whitespace
+    /// and stripping CLI wrappers like `tsubasa-tun mesh join /etc/tsubasa/mesh tsubasa-join:...`).
+    public static func extractJoinOrShare(_ s: String) -> String {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        for token in trimmed.split(whereSeparator: { $0.isWhitespace }) {
+            let candidate = String(token).trimmingCharacters(in: CharacterSet(charactersIn: "\"'<>()"))
+            if candidate.hasPrefix(inviteLine) || candidate.hasPrefix(shareLine) {
+                return candidate
+            }
+        }
+        return trimmed
+    }
+
     public static func isShare(_ s: String) -> Bool {
-        s.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(shareLine)
+        extractJoinOrShare(s).hasPrefix(shareLine)
     }
 
     public static func isInvite(_ s: String) -> Bool {
-        s.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(inviteLine)
+        extractJoinOrShare(s).hasPrefix(inviteLine)
     }
 
     public static func isJoinOrShare(_ s: String) -> Bool {

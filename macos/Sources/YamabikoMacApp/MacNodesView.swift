@@ -393,25 +393,19 @@ private struct MacNodeEditorSheet: View {
                         Text("TLS").tag("tls")
                         Text("无混淆（直连）").tag("off")
                     }
-                    Text("v312.25+ 服务端会自动识别客户端伪装，无需单独匹配服务端参数；旧版兼容 QUIC/DTLS 伪装将自动以兼容模式通信。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     if isMimicSelected {
-                        TextField("伪装域名 (SNI，留空自动 16 站点轮换，如 www.fastly.com)", text: coverDomainBinding)
+                        TextField("伪装域名 (SNI，可选)", text: coverDomainBinding)
                     }
                     Toggle("抗量子加密 (ML-KEM-768)", isOn: $draft.pqEnabled)
                     Picker("传输策略", selection: $draft.transport) {
                         Text("自动（UDP 优先）").tag("auto")
                         Text("仅 UDP").tag("udp")
                         Text("仅 TCP (TLS)").tag("tcp")
-                        Text("Fake-TCP（需 root TUN 服务）").tag("faketcp")
-                        Text("Fake-TCP 自动切换（UDP/Fake-TCP）").tag("faketcp-auto")
+                        Text("Fake-TCP").tag("faketcp")
+                        Text("Fake-TCP 自动切换").tag("faketcp-auto")
                     }
                     if isFakeTCPSelected {
-                        TextField("Fake-TCP 端口（留空复用服务器端口）", text: fakeTCPPortTextBinding)
-                        Text("Fake-TCP 仅在 macOS root 后台服务（TUN 特权助手）下使用原生 XNU 原始套接字 + BPF；非 root 环境将自动回落至 TCP/TLS。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        TextField("Fake-TCP 端口（可选）", text: fakeTCPPortTextBinding)
                     }
                     Stepper("多路径并发：\(draft.paths) 路", value: $draft.paths, in: 1...8)
                     TextField("端口跳跃范围（如 15000-15999）", text: $draft.portHop)

@@ -59,8 +59,8 @@ impl WinRoutingMode {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Proxy => "自动配置系统代理，轻量化接管浏览器与系统应用",
-            Self::Tun => "系统级虚拟网卡，接管终端与全机应用流量",
+            Self::Proxy => "系统代理接管浏览器与应用",
+            Self::Tun => "虚拟网卡接管全机流量",
         }
     }
 
@@ -348,6 +348,11 @@ impl Backend {
                 let _ = SplitRules::shared().apply_packed_base64(&pack.packed_base64, &pack.version);
             }
         }
+        SplitRules::shared().set_custom_rules(
+            &config.custom_rules,
+            &config.custom_direct_domains,
+            &config.custom_proxy_domains,
+        );
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -534,6 +539,80 @@ impl Backend {
         if let Ok(bytes) = serde_json::to_vec_pretty(&p) {
             let _ = std::fs::write(&self.prefs_path, bytes);
         }
+    }
+
+    /// Seeds multiline editor text from unified `custom_rules` plus any legacy direct/proxy domain lists.
+    pub fn seed_custom_rules_text(cfg: &AppConfig) -> String {
+        let mut lines = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in &cfg.custom_rules {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                lines.push(trimmed.to_string());
+            }
+        }
+        for d in &cfg.custom_direct_domains {
+            if let Some(norm) = SplitRules::normalize_domain_rule(d) {
+                let line = format!("suffix,{norm},direct");
+                if seen.insert(line.clone()) {
+                    lines.push(line);
+                }
+            }
+        }
+        for d in &cfg.custom_proxy_domains {
+            if let Some(norm) = SplitRules::normalize_domain_rule(d) {
+                let line = format!("suffix,{norm},proxy");
+                if seen.insert(line.clone()) {
+                    lines.push(line);
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// Parses, persists, and live-pushes unified custom rules to the daemon (`POST /custom-rules`).
+    /// Returns `Ok(canonical_text)` on success, or `Err(reason)` if any line is malformed.
+    pub fn save_custom_rules(self: &Arc<Self>, raw_text: String) -> Result<String, String> {
+        let (valid, invalid) = SplitRules::parse_rules_text(&raw_text);
+        if !invalid.is_empty() {
+            let first = &invalid[0];
+            let msg = format!("有 {} 行规则格式无效（如：{first}）", invalid.len());
+            self.show_toast(msg.clone());
+            return Err(msg);
+        }
+        let (daemon_online, is_connected, port) = {
+            let mut st = self.state.lock();
+            st.config.custom_rules = valid.clone();
+            st.config.custom_direct_domains.clear();
+            st.config.custom_proxy_domains.clear();
+            (st.daemon_online, st.is_connected, st.active_daemon_port)
+        };
+        self.save_config();
+        SplitRules::shared().set_custom_rules(&valid, &[], &[]);
+        let count = valid.len();
+        let canonical = valid.join("\n");
+
+        if daemon_online || is_connected {
+            let me = Arc::clone(self);
+            self.rt.spawn(async move {
+                let body = serde_json::json!({
+                    "custom_rules": valid,
+                    "custom_direct_domains": [],
+                    "custom_proxy_domains": [],
+                });
+                match me.authed_post(port, "/custom-rules").json(&body).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        me.show_toast(format!("已保存并生效 {count} 条自定义规则"));
+                    }
+                    _ => {
+                        me.show_toast(format!("已保存 {count} 条自定义规则（重连后生效）"));
+                    }
+                }
+            });
+        } else {
+            self.show_toast(format!("已保存 {count} 条自定义规则"));
+        }
+        Ok(canonical)
     }
 
     pub fn set_appearance(&self, pref: AppearancePreference) {
@@ -763,7 +842,7 @@ impl Backend {
             } else if node.tcp_sni.is_empty() && !node.look_name.is_empty() {
                 node.tcp_sni = node.look_name.clone();
             }
-            // v313.33: empty look_name/tcp_sni is allowed (auto-selects from 16-site SNI pool).
+            // v313.70: empty look_name/tcp_sni is allowed (auto-selects from 29-site SNI pool).
             node.obfs_enabled = false;
             node.obfs_prefix.clear();
         }
@@ -1087,7 +1166,18 @@ impl Backend {
     }
 
     async fn connect_async(&self, override_node: Option<NodeConfig>) {
-        let (node, mode, policy, device_tun_addr, allow_http3, prev_port, was_connected) = {
+        let (
+            node,
+            mode,
+            policy,
+            device_tun_addr,
+            allow_http3,
+            custom_rules,
+            custom_direct_domains,
+            custom_proxy_domains,
+            prev_port,
+            was_connected,
+        ) = {
             let mut st = self.state.lock();
             if st.is_busy {
                 return;
@@ -1108,6 +1198,9 @@ impl Backend {
                 st.config.routing_policy,
                 st.config.device_tun_addr.clone(),
                 st.config.allow_http3,
+                st.config.custom_rules.clone(),
+                st.config.custom_direct_domains.clone(),
+                st.config.custom_proxy_domains.clone(),
                 st.active_daemon_port,
                 st.is_connected,
             )
@@ -1156,6 +1249,9 @@ impl Backend {
 
         let mut tunnel_cfg = node.to_tunnel_config(psk_hex, &device_tun_addr, policy);
         tunnel_cfg.allow_http3 = allow_http3;
+        tunnel_cfg.custom_rules = custom_rules;
+        tunnel_cfg.custom_direct_domains = custom_direct_domains;
+        tunnel_cfg.custom_proxy_domains = custom_proxy_domains;
         let mut req_body = DaemonConnectDTO {
             tunnel: tunnel_cfg,
             mode: mode.as_str().to_string(),
@@ -1561,7 +1657,8 @@ impl Backend {
                 }
             };
             me.state.lock().active_daemon_port = port;
-            let body = serde_json::json!({ "line": line.trim(), "name": name.trim() });
+            let cleaned = tsubasa_core::mesh::extract_join_or_share(&line);
+            let body = serde_json::json!({ "line": cleaned, "name": name.trim() });
             match me.authed_post(port, "/mesh/join").json(&body).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(dto) = resp.json::<MeshRespDTO>().await {

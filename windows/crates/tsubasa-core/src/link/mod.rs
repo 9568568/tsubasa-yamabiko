@@ -1610,6 +1610,7 @@ struct RecvState {
 struct ParamsState {
     params: SizingParams,
     base_max_wire: usize,
+    short_cap: Option<usize>,
     fec_on: bool,
     obfs_overhead: usize,
 }
@@ -1825,6 +1826,7 @@ impl TsubasaLink {
             params: Mutex::new(ParamsState {
                 params: p,
                 base_max_wire: max_wire,
+                short_cap: None,
                 fec_on: false,
                 obfs_overhead: 0,
             }),
@@ -2480,6 +2482,36 @@ impl TsubasaLink {
         self.params.lock().params
     }
 
+    pub fn base_max_wire(&self) -> usize {
+        self.params.lock().base_max_wire
+    }
+
+    /// Permanent outgoing wire-length ceiling (`link/reach.go:Short`): under `look == "quic"`
+    /// browser datagrams never exceed 1250B (`mimic::DEFAULT_SHAPE.datagram`). Subsequent
+    /// `set_window` / `fits` / `reach` updates will never raise outgoing `max_wire` above `cap`.
+    pub fn short(&self, max_wire: usize) -> Result<(), crate::wire::SizingError> {
+        let cap = max_wire.max(REACH_MIN);
+        let reserve = self.fec_reserve();
+        let mut ps = self.params.lock();
+        ps.short_cap = Some(cap);
+        let base = ps.base_max_wire.min(cap);
+        let mut np = ps.params;
+        np.max_wire = if ps.fec_on {
+            base.saturating_sub(reserve)
+        } else {
+            base
+        };
+        np.validate()?;
+        ps.base_max_wire = base;
+        ps.params = np;
+        drop(ps);
+        for e in &self.estimators {
+            e.sizes(base);
+        }
+        self.reach.lock().set_base(base);
+        Ok(())
+    }
+
     pub fn enable_fec(&self, raw_max_gen: usize, raw_redundancy: usize) {
         if self.session.has_capability(CAP_ALONG) {
             let reserve = (FrameCodec::REPAIR_HDR - FrameCodec::SOURCE_HDR) + SYM_OVERHEAD;
@@ -2571,7 +2603,10 @@ impl TsubasaLink {
     ) -> Result<(), crate::wire::SizingError> {
         let reserve = self.fec_reserve();
         let mut ps = self.params.lock();
-        let base = if max_wire > 0 { max_wire } else { ps.base_max_wire };
+        let mut base = if max_wire > 0 { max_wire } else { ps.base_max_wire };
+        if let Some(cap) = ps.short_cap {
+            base = base.min(cap);
+        }
         let mut np = ps.params;
         np.win = win;
         np.max_wire = if ps.fec_on {
@@ -2596,7 +2631,10 @@ impl TsubasaLink {
         let clamped = max_wire.max(REACH_MIN);
         let reserve = self.fec_reserve();
         let mut ps = self.params.lock();
-        let base = ps.base_max_wire.min(clamped);
+        let mut base = ps.base_max_wire.min(clamped);
+        if let Some(cap) = ps.short_cap {
+            base = base.min(cap);
+        }
         let mut np = ps.params;
         np.max_wire = if ps.fec_on {
             base.saturating_sub(reserve)
@@ -2620,7 +2658,10 @@ impl TsubasaLink {
         let reserve = self.fec_reserve();
         let mut ps = self.params.lock();
         let mut np = ps.params;
-        let target = clamped.min(ps.base_max_wire);
+        let mut target = clamped.min(ps.base_max_wire);
+        if let Some(cap) = ps.short_cap {
+            target = target.min(cap);
+        }
         np.max_wire = if ps.fec_on {
             target.saturating_sub(reserve)
         } else {

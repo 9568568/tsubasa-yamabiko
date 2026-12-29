@@ -89,36 +89,44 @@ class TsubasaV31333Test {
         assertEquals(0, spEmpty.size)
     }
 
-    // 2. 16-Site SNI Pool Exact Go HMAC-SHA256 Ordering & Blocked-SNI Rotation
+    // 2. 29-Site Akamai HTTP/3 SNI Pool Exact Go HMAC-SHA256 Ordering & Blocked-SNI Rotation
 
     @Test
-    fun sixteenSitePoolMatchesGoHmacOrderingAndRotation() {
-        assertEquals(16, Sites.SITE_NAMES.size)
+    fun twentyNineSitePoolMatchesGoHmacOrderingAndRotation() {
+        assertEquals(29, Sites.SITE_NAMES.size)
         val psk = ByteArray(32) { it.toByte() }
 
-        // Bit-for-bit Go reference vectors verified against Go `relay/sites.go`
+        // Bit-for-bit Go v313.70 reference vectors verified against Go `relay/sites.go`
         val expectedV4 = listOf(
-            "www.deepl.com", "www.jsdelivr.com", "www.shopify.com", "getbootstrap.com",
-            "www.wix.com", "www.mozilla.org", "www.kayak.com", "www.decathlon.com",
-            "www.w3.org", "www.dell.com", "developer.mozilla.org", "www.hubspot.com",
-            "www.canva.com", "www.evernote.com", "www.wireshark.org", "www.fastly.com"
+            "www.bottegaveneta.com", "www.trivago.com", "www.keurigdrpepper.com", "www.siriusxm.com",
+            "www.intervalworld.com", "www.hitachi-hightech.com", "www.statsperform.com", "www.choicehotels.com",
+            "www.hansgrohe.com", "www.trivago.jp", "www.concur.com", "www.beneteau.com",
+            "www.fullertonhotels.com", "www.trivago.hk", "www.balenciaga.com", "www.scalemates.com",
+            "www.moet.com", "www.parkhotelgroup.com", "www.dell.com", "www.loewe.com",
+            "www.repsol.com", "www.maersk.com", "www.lacoste.com", "www.etam.com",
+            "www.sephora.fr", "www.swarovski.com", "www.frenchbee.com", "www.weatherford.com",
+            "www.maxongroup.com"
         )
         val expectedV6 = listOf(
-            "getbootstrap.com", "www.hubspot.com", "www.dell.com", "www.fastly.com",
-            "www.shopify.com", "www.deepl.com", "www.evernote.com", "www.wix.com",
-            "www.kayak.com", "www.mozilla.org", "www.jsdelivr.com", "www.wireshark.org",
-            "www.canva.com", "www.w3.org", "developer.mozilla.org", "www.decathlon.com"
+            "www.moet.com", "www.lacoste.com", "www.hitachi-hightech.com", "www.dell.com",
+            "www.choicehotels.com", "www.balenciaga.com", "www.sephora.fr", "www.frenchbee.com",
+            "www.concur.com", "www.swarovski.com", "www.maersk.com", "www.bottegaveneta.com",
+            "www.weatherford.com", "www.intervalworld.com", "www.siriusxm.com", "www.keurigdrpepper.com",
+            "www.parkhotelgroup.com", "www.loewe.com", "www.etam.com", "www.maxongroup.com",
+            "www.hansgrohe.com", "www.scalemates.com", "www.trivago.hk", "www.trivago.jp",
+            "www.repsol.com", "www.beneteau.com", "www.fullertonhotels.com", "www.statsperform.com",
+            "www.trivago.com"
         )
         assertEquals(expectedV4, Sites.orderedNames("", psk, "198.51.100.4:443"))
         assertEquals(expectedV6, Sites.orderedNames("", psk, "[2001:db8::1]:443"))
 
         // User-given lookName prepended without duplicates
         val withCustom = Sites.orderedNames("custom.example.org", psk, "198.51.100.4:443")
-        assertEquals(17, withCustom.size)
+        assertEquals(30, withCustom.size)
         assertEquals("custom.example.org", withCustom.first())
-        val withPoolMember = Sites.orderedNames("www.fastly.com", psk, "198.51.100.4:443")
-        assertEquals(16, withPoolMember.size)
-        assertEquals("www.fastly.com", withPoolMember.first())
+        val withPoolMember = Sites.orderedNames("www.weatherford.com", psk, "198.51.100.4:443")
+        assertEquals(29, withPoolMember.size)
+        assertEquals("www.weatherford.com", withPoolMember.first())
 
         // Mutable clock Sites state machine: siteTries=3, doubts, refuse (24h expiry), went/answered/behind, again, siteOf
         var nowMs = 1_700_000_000_000L
@@ -129,45 +137,99 @@ class TsubasaV31333Test {
         assertEquals(listOf("my.site.example"), sites.names("my.site.example", psk, "198.51.100.4:443", unanswered = 2))
         // On 3rd unanswered hello, pool sites join behind user-given site
         val afterTries = sites.names("my.site.example", psk, "198.51.100.4:443", unanswered = Sites.SITE_TRIES)
-        assertEquals(17, afterTries.size)
+        assertEquals(30, afterTries.size)
         assertEquals("my.site.example", afterTries[0])
-        assertEquals("www.deepl.com", afterTries[1])
+        assertEquals("www.bottegaveneta.com", afterTries[1])
 
         // Per-path distinct site selection with CAP_ELSEWHERE vs shared without
         val p0 = sites.siteOf("", psk, "198.51.100.4:443", peerElsewhere = true, path = 0)
         val p1 = sites.siteOf("", psk, "198.51.100.4:443", peerElsewhere = true, path = 1)
         val p2 = sites.siteOf("", psk, "198.51.100.4:443", peerElsewhere = true, path = 2)
-        assertEquals("www.deepl.com", p0)
-        assertEquals("www.jsdelivr.com", p1)
-        assertEquals("www.shopify.com", p2)
+        assertEquals("www.bottegaveneta.com", p0)
+        assertEquals("www.trivago.com", p1)
+        assertEquals("www.keurigdrpepper.com", p2)
         assertEquals(p0, sites.siteOf("", psk, "198.51.100.4:443", peerElsewhere = false, path = 1))
         assertEquals(p0, sites.siteOf("", psk, "198.51.100.4:443", peerElsewhere = false, path = 2))
 
         // Doubting excludes site while probing elsewhere
-        sites.doubts("www.deepl.com")
-        assertEquals("www.jsdelivr.com", sites.names("", psk, "198.51.100.4:443").first())
+        sites.doubts("www.bottegaveneta.com")
+        assertEquals("www.trivago.com", sites.names("", psk, "198.51.100.4:443").first())
         sites.doubts("")
-        assertEquals("www.deepl.com", sites.names("", psk, "198.51.100.4:443").first())
+        assertEquals("www.bottegaveneta.com", sites.names("", psk, "198.51.100.4:443").first())
 
         // went / answered / behind correlation
-        sites.went("198.51.100.4:443", "www.deepl.com")
-        sites.answered("198.51.100.4:443", "www.deepl.com")
+        sites.went("198.51.100.4:443", "www.bottegaveneta.com")
+        sites.answered("198.51.100.4:443", "www.bottegaveneta.com")
         nowMs += 500L
         val (behindName, wasAnswered) = sites.behind("198.51.100.4:443", arrivedMs = nowMs - 200L, sinceMs = nowMs)
-        assertEquals("www.deepl.com", behindName)
+        assertEquals("www.bottegaveneta.com", behindName)
         assertTrue(wasAnswered)
 
         // again() triggers on 2nd unanswered silence within 24h
-        assertFalse(sites.again("www.wix.com"))
-        assertTrue(sites.again("www.wix.com"))
+        assertFalse(sites.again("www.dell.com"))
+        assertTrue(sites.again("www.dell.com"))
 
         // refuse() blocks site for 24h, then expires automatically after 24h + 1ms
-        sites.refuse("www.deepl.com")
-        assertEquals("www.jsdelivr.com", sites.names("", psk, "198.51.100.4:443").first())
-        assertTrue(sites.cut().containsKey("www.deepl.com"))
+        sites.refuse("www.bottegaveneta.com")
+        assertEquals("www.trivago.com", sites.names("", psk, "198.51.100.4:443").first())
+        assertTrue(sites.cut().containsKey("www.bottegaveneta.com"))
         nowMs += Sites.SITE_CUT_FOR_MS + 1L
-        assertFalse(sites.cut().containsKey("www.deepl.com"))
-        assertEquals("www.deepl.com", sites.names("", psk, "198.51.100.4:443").first())
+        assertFalse(sites.cut().containsKey("www.bottegaveneta.com"))
+        assertEquals("www.bottegaveneta.com", sites.names("", psk, "198.51.100.4:443").first())
+    }
+
+    // 2b. v313.70 Protocol / Security / QUIC fixes: ack byte-delta clamp, Fates/Along NaN/Inf guard, QUIC 1250B ceiling
+
+    @Test
+    fun v31370CcByteDeltaClampFatesClumpGuardAndQuic1250Cap() {
+        // 1. CC estimator anti-DoS clamp: malicious peer reporting huge a.bytes delta (> 2^31) must not overflow Int
+        val est = PathEstimator(epochNanosInit = 1_000_000_000L)
+        est.onSend(1L, 1200, 1_000_000_000L)
+        est.onSend(2L, 1200, 1_010_000_000L)
+        est.onAck(PathEstimator.AckReport(ctr = 1L, number = 1L, packets = 1L, bytes = 1200L, recvAtMicros = 20_000L, holdMicros = 0L), 1_020_000_000L)
+        // Adversarial peer claims 0x1_0000_0500L bytes delivered in 1 packet (wraps positive/negative if cast directly to Int)
+        val sample = est.onAck(
+            PathEstimator.AckReport(ctr = 2L, number = 2L, packets = 2L, bytes = 1200L + (1L shl 32) + 500L, recvAtMicros = 30_000L, holdMicros = 0L),
+            1_030_000_000L
+        )
+        assertEquals(0, sample.vanished)
+
+        // 2. Fates & FECMath clump NaN/Inf guard under 100% loss
+        val fates = com.theslugger.tsubasa.link.FatesEstimator()
+        val t0 = 1_000_000_000L
+        for (n in 1L..20L) {
+            fates.onSend(0, n, t0 + n * 10_000_000L)
+        }
+        // 100% loss bitmap (came0 = 0, came1 = 0)
+        fates.onReport(0, 20L, 0L, 0L, 0L, t0 + 300_000_000L)
+        val w = fates.weather(intArrayOf(0))
+        assertTrue(w.loss.isFinite() && w.loss in 0.0..0.6, "loss must be finite and clamped: ${w.loss}")
+        assertTrue(w.clump.isFinite() && w.clump == 1.0, "clump under 100% loss must be finite 1.0, got ${w.clump}")
+        assertTrue(w.lone.isFinite(), "lone must be finite")
+        assertTrue(com.theslugger.tsubasa.fec.FECMath.enough(0.2, Double.NaN, 16, 0.01) > 0)
+        assertTrue(com.theslugger.tsubasa.fec.FECMath.enough(0.2, Double.POSITIVE_INFINITY, 16, 0.01) > 0)
+        assertEquals(0, com.theslugger.tsubasa.fec.FECMath.enough(Double.NaN, 1.0, 16, 0.01))
+
+        // 3. QUIC look outgoing maxWire ceiling (1250B) vs uncapped non-QUIC UDP
+        val psk = TsubasaCrypto.randomBytes(32)
+        val caps = TsubasaCrypto.CAPABILITIES and TsubasaCrypto.CAP_PQ.inv()
+        val init = TsubasaInitiator(psk, caps = caps)
+        val acc = TsubasaResponder(psk, caps = caps).accept(init.makeHello())
+        val quicLink = TsubasaLink(init.finish(acc.response), maxWire = 1360)
+        quicLink.short(TsubasaEngine.LOOK_QUIC_MAX_WIRE)
+        assertEquals(1250, quicLink.outgoingMaxWire)
+        // Calibration or peer ShapeCfg trying to raise maxWire to 1452 must stay capped at 1250
+        quicLink.setWindow(com.theslugger.tsubasa.wire.DropWindow(), 1452)
+        assertEquals(1250, quicLink.outgoingMaxWire)
+        // Lowering below 1250 still works
+        quicLink.setWindow(com.theslugger.tsubasa.wire.DropWindow(), 1100)
+        assertEquals(1100, quicLink.outgoingMaxWire)
+
+        // Non-QUIC link is NOT capped at 1250
+        val plainLink = TsubasaLink(acc.session, maxWire = 1360)
+        assertEquals(1360, plainLink.outgoingMaxWire)
+        plainLink.setWindow(com.theslugger.tsubasa.wire.DropWindow(), 1452)
+        assertEquals(1452, plainLink.outgoingMaxWire)
     }
 
     // 3. Link ACK Pacing (3200B / 250ms) & Unknown Frame Trailing Fields
@@ -417,9 +479,10 @@ class TsubasaV31333Test {
                             pqEnabled = true
                         )
                     ) {}
-                    assertTrue(eng.capElsewhereNegotiated, "v313.33 Go server must negotiate CAP_ELSEWHERE")
-                    assertTrue(eng.activeCoverSite in Sites.SITE_NAMES, "Expected auto-selected site in 16-site pool, got '${eng.activeCoverSite}'")
+                    assertTrue(eng.capElsewhereNegotiated, "v313.70 Go server must negotiate CAP_ELSEWHERE")
+                    assertTrue(eng.activeCoverSite in Sites.SITE_NAMES, "Expected auto-selected site in 29-site pool, got '${eng.activeCoverSite}'")
                     assertNotEquals("", eng.activeCoverSite)
+                    assertTrue(eng.telemetrySnapshot().stats.maxWire <= TsubasaEngine.LOOK_QUIC_MAX_WIRE, "look=quic outgoing maxWire must be <= 1250")
 
                     val s = eng.openStream(tcpEchoAddr)
                     val msg = "v313.33-auto-pool-echo".toByteArray()

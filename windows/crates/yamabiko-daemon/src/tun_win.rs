@@ -1046,6 +1046,21 @@ mod imp {
             }
         }
 
+        /// Flushes in-memory + Windows DNS caches and re-applies WinTun bypass routes after custom rule updates.
+        pub fn refresh_custom_rules(&self) -> Result<(), String> {
+            if self.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(ic) = self.dns_interceptor.lock().clone() {
+                ic.clear_cache();
+            }
+            flush_windows_dns_cache();
+            if self.rule_mode.load(Ordering::Acquire) {
+                self.install_all_routes(true)?;
+            }
+            Ok(())
+        }
+
         pub fn deliver_inbound(&self, packets: Vec<Vec<u8>>) {
             if self.stopped.load(Ordering::Acquire) || packets.is_empty() {
                 return;
@@ -1499,6 +1514,7 @@ mod imp {
         }
         pub fn adapter_name(&self) -> &str { "" }
         pub fn set_allow_http3(&self, _allow: bool) {}
+        pub fn refresh_custom_rules(&self) -> Result<(), String> { Ok(()) }
         pub fn deliver_inbound(&self, _packets: Vec<Vec<u8>>) {}
         pub fn update_mesh_state(
             self: &Arc<Self>,

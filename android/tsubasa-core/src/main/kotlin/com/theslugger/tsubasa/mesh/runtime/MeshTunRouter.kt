@@ -24,6 +24,7 @@ class MeshTunRouter(
     virtualDNSIP: Long = 0L,
     remoteDNSIP: Long = 0x0101_0101L,
     @Volatile var activeExit: MeshExitSpec? = null,
+    private val enforceBlockRules: Boolean = true,
     private val deliverToTUN: (List<ByteArray>) -> Unit,
     private val onByteCount: ((Long, Long) -> Unit)? = null
 ) {
@@ -89,7 +90,7 @@ class MeshTunRouter(
 
         val proto = pkt[9].toInt() and 0xFF
         return when (proto) {
-            6 -> tcpBridge.interceptOutboundSingle(pkt, allowNewStreams = true)
+            6 -> tcpBridge.interceptOutboundSingle(pkt, allowNewStreams = true, enforceBlockRules = enforceBlockRules && route == null)
             17 -> handleOutboundUdp(pkt, dstIp4, route, exit)
             else -> route != null // ICMP/other non-TCP/UDP inside mesh
         }

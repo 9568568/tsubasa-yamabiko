@@ -42,7 +42,15 @@ internal interface UDPPathSlot {
     val pathIndex: Int
     val port: Int
     fun send(sealed: ByteArray): Boolean
+    fun sendBatch(sealedList: List<ByteArray>): Boolean {
+        var allOk = true
+        for (i in sealedList.indices) {
+            if (!send(sealedList[i])) allOk = false
+        }
+        return allOk
+    }
     fun close()
+    fun setSleeping(sleeping: Boolean) {}
     fun isOver(): Boolean = false
     fun isWaitingHello(): Boolean = false
     fun leftMs(): Long = Long.MAX_VALUE
@@ -63,6 +71,8 @@ internal class UDPSocketSlot(
     private val onDatagram: (ByteArray) -> Unit
 ) : UDPPathSlot {
     private val closed = AtomicBoolean(false)
+    private val remoteAddr: InetAddress? = socket.inetAddress
+    private val remotePort: Int = socket.port
     private val readerThread = Thread({ readLoop() }, "yamabiko-udp-rx-$pathIndex-$port").apply {
         isDaemon = true
         priority = Thread.MAX_PRIORITY - 1
@@ -102,7 +112,12 @@ internal class UDPSocketSlot(
     override fun send(sealed: ByteArray): Boolean {
         if (closed.get()) return false
         val wire = shaper?.wrap(sealed) ?: sealed
-        val pkt = DatagramPacket(wire, wire.size)
+        val pkt = txPacketTL.get()
+        pkt.setData(wire, 0, wire.size)
+        if (remoteAddr != null && remotePort >= 0) {
+            pkt.address = remoteAddr
+            pkt.port = remotePort
+        }
         for (attempt in 0 until 4) {
             try {
                 socket.send(pkt)
@@ -115,6 +130,34 @@ internal class UDPSocketSlot(
         return false
     }
 
+    override fun sendBatch(sealedList: List<ByteArray>): Boolean {
+        if (closed.get()) return false
+        val pkt = txPacketTL.get()
+        if (remoteAddr != null && remotePort >= 0) {
+            pkt.address = remoteAddr
+            pkt.port = remotePort
+        }
+        var allOk = true
+        for (i in sealedList.indices) {
+            if (closed.get()) return false
+            val wire = shaper?.wrap(sealedList[i]) ?: sealedList[i]
+            pkt.setData(wire, 0, wire.size)
+            var sent = false
+            for (attempt in 0 until 4) {
+                try {
+                    socket.send(pkt)
+                    sent = true
+                    break
+                } catch (e: Exception) {
+                    if (isMessageTooLong(e) && attempt < 3) continue
+                    break
+                }
+            }
+            if (!sent) allOk = false
+        }
+        return allOk
+    }
+
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             try {
@@ -124,6 +167,9 @@ internal class UDPSocketSlot(
     }
 
     companion object {
+        private val EMPTY_TX_BUF = ByteArray(0)
+        internal val txPacketTL: ThreadLocal<DatagramPacket> =
+            ThreadLocal.withInitial { DatagramPacket(EMPTY_TX_BUF, 0) }
         internal fun isMessageTooLong(e: Throwable): Boolean {
             val m = e.message?.lowercase() ?: return false
             return m.contains("message too long") || m.contains("emsgsize") || m.contains("wsaemsgsize")
@@ -221,6 +267,8 @@ internal class LookFlowSlot(
 
     private val lock = ReentrantLock()
     private val closed = AtomicBoolean(false)
+    private var sleeping = false
+    private var resendFuture: ScheduledFuture<*>? = null
     private val cur = AtomicReference<LookConnState?>(null)
     private val lastWallMs = AtomicLong(0L)
     private val bornWallMs = AtomicLong(0L)
@@ -275,13 +323,22 @@ internal class LookFlowSlot(
         return true
     }
 
+    private fun sendDatagram(sock: DatagramSocket, data: ByteArray): Boolean {
+        val pkt = UDPSocketSlot.txPacketTL.get()
+        pkt.setData(data, 0, data.size)
+        pkt.address = remoteAddr
+        pkt.port = port
+        return try {
+            sock.send(pkt)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun writeAll(sock: DatagramSocket, datagrams: List<ByteArray>): Boolean {
         for (d in datagrams) {
-            try {
-                sock.send(DatagramPacket(d, d.size))
-            } catch (_: Exception) {
-                return false
-            }
+            if (!sendDatagram(sock, d)) return false
         }
         return true
     }
@@ -331,11 +388,14 @@ internal class LookFlowSlot(
     }
 
     private fun scheduleResendLocked(state: LookConnState) {
+        resendFuture?.cancel(false)
+        resendFuture = null
+        if (closed.get() || sleeping) return
         val delayMs = LOOK_RESEND_MS shl minOf(state.tries, 4)
-        try {
+        resendFuture = try {
             scheduler.schedule({
                 lock.withLock {
-                    if (closed.get() || cur.get() !== state) return@withLock
+                    if (closed.get() || sleeping || cur.get() !== state) return@withLock
                     val hs = state.hello ?: return@withLock
                     state.tries += 1
                     if (state.tries > 3) {
@@ -348,10 +408,14 @@ internal class LookFlowSlot(
                     scheduleResendLocked(state)
                 }
             }, delayMs, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun answeredLocked(state: LookConnState) {
+        resendFuture?.cancel(false)
+        resendFuture = null
         state.hello?.destroy()
         state.hello = null
         waitingHello.set(false)
@@ -359,8 +423,24 @@ internal class LookFlowSlot(
             val pkt = state.held.removeFirst()
             try {
                 val wire = state.shaper.wrap(pkt)
-                state.socket.send(DatagramPacket(wire, wire.size))
+                sendDatagram(state.socket, wire)
             } catch (_: Exception) {}
+        }
+    }
+
+    override fun setSleeping(sleeping: Boolean) {
+        lock.withLock {
+            if (closed.get() || this.sleeping == sleeping) return
+            this.sleeping = sleeping
+            if (sleeping) {
+                resendFuture?.cancel(false)
+                resendFuture = null
+            } else {
+                val st = cur.get()
+                if (st != null && st.hello != null) {
+                    scheduleResendLocked(st)
+                }
+            }
         }
     }
 
@@ -393,6 +473,21 @@ internal class LookFlowSlot(
         }
     }
 
+    override fun sendBatch(sealedList: List<ByteArray>): Boolean {
+        if (sealedList.isEmpty()) return true
+        return lock.withLock {
+            if (closed.get()) return@withLock false
+            if (!crossed()) {
+                if (!comeBackLocked()) return@withLock false
+            }
+            var allOk = true
+            for (i in sealedList.indices) {
+                if (!putLocked(sealedList[i])) allOk = false
+            }
+            allOk
+        }
+    }
+
     private fun putLocked(p: ByteArray): Boolean {
         val c = cur.get() ?: return false
         val hs = c.hello
@@ -400,8 +495,7 @@ internal class LookFlowSlot(
             hs == null -> {
                 try {
                     val wire = c.shaper.wrap(p)
-                    c.socket.send(DatagramPacket(wire, wire.size))
-                    true
+                    sendDatagram(c.socket, wire)
                 } catch (_: Exception) {
                     false
                 }
@@ -409,8 +503,7 @@ internal class LookFlowSlot(
             p.size + MimicDataShaper.DATA_OVERHEAD_CLIENT + MimicDataShaper.EARLY_OVERHEAD <= MimicClientHandshake.DEFAULT_DATAGRAM_SIZE -> {
                 try {
                     val early = hs.early(c.shaper, p)
-                    c.socket.send(DatagramPacket(early, early.size))
-                    true
+                    sendDatagram(c.socket, early)
                 } catch (_: Exception) {
                     false
                 }
@@ -490,6 +583,8 @@ internal class LookFlowSlot(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             val c = lock.withLock {
+                resendFuture?.cancel(false)
+                resendFuture = null
                 val old = cur.getAndSet(null)
                 old?.hello?.destroy()
                 old?.held?.clear()
@@ -542,6 +637,7 @@ internal class UDPMultiPath private constructor(
     private val draining = ArrayList<UDPPathSlot>()
     private var closed = false
     private var idle = false
+    private var sleeping = false
     private var lastHopNanos = System.nanoTime()
     private var hopFuture: ScheduledFuture<*>? = null
     private var nextHopPath = 0
@@ -601,20 +697,53 @@ internal class UDPMultiPath private constructor(
         }
     }
 
+    private fun pathIndexOf(sealed: ByteArray, slotCount: Int): Int {
+        if (sealed.size >= 8) {
+            val nonZero = (sealed[0].toInt() or sealed[1].toInt() or sealed[2].toInt() or sealed[3].toInt()) != 0
+            if (nonZero) {
+                val p = sealed[4].toInt() and 0x7F
+                if (p < slotCount) return p
+            }
+        }
+        return 0
+    }
+
     fun send(sealed: ByteArray): Boolean {
         val slot = lock.withLock {
             if (closed || slots.isEmpty()) return false
-            var path = 0
-            if (sealed.size >= 8) {
-                val nonZero = (sealed[0].toInt() or sealed[1].toInt() or sealed[2].toInt() or sealed[3].toInt()) != 0
-                if (nonZero) {
-                    val p = sealed[4].toInt() and 0x7F
-                    if (p < slots.size) path = p
-                }
-            }
-            slots[path]
+            slots[pathIndexOf(sealed, slots.size)]
         }
         return slot.send(sealed)
+    }
+
+    fun sendBatch(sealedList: List<ByteArray>): Boolean {
+        if (sealedList.isEmpty()) return true
+        val slotSnapshot: List<UDPPathSlot> = lock.withLock {
+            if (closed || slots.isEmpty()) return false
+            val n = slots.size
+            val firstPath = pathIndexOf(sealedList[0], n)
+            var uniform = true
+            for (i in 1 until sealedList.size) {
+                if (pathIndexOf(sealedList[i], n) != firstPath) {
+                    uniform = false
+                    break
+                }
+            }
+            if (uniform) {
+                val singleSlot = slots[firstPath]
+                return@withLock listOf(singleSlot)
+            }
+            ArrayList(slots)
+        }
+        if (slotSnapshot.size == 1) {
+            return slotSnapshot[0].sendBatch(sealedList)
+        }
+        var allOk = true
+        val n = slotSnapshot.size
+        for (i in sealedList.indices) {
+            if (!slotSnapshot[pathIndexOf(sealedList[i], n)].send(sealedList[i])) allOk = false
+        }
+        return allOk
     }
 
     fun close() {
@@ -644,11 +773,31 @@ internal class UDPMultiPath private constructor(
             if (idle) {
                 toCancel = hopFuture
                 hopFuture = null
-            } else if (hopFuture == null && hopRange != null && hopIntervalSeconds > 0.0) {
+            } else if (!sleeping && hopFuture == null && hopRange != null && hopIntervalSeconds > 0.0) {
                 needSchedule = true
             }
         }
         toCancel?.cancel(false)
+        if (needSchedule) scheduleNextHop()
+    }
+
+    fun setSleeping(nowSleeping: Boolean) {
+        var toCancel: ScheduledFuture<*>? = null
+        var needSchedule = false
+        val slotSnap: List<UDPPathSlot>
+        lock.withLock {
+            if (closed || sleeping == nowSleeping) return
+            sleeping = nowSleeping
+            slotSnap = ArrayList(slots)
+            if (sleeping) {
+                toCancel = hopFuture
+                hopFuture = null
+            } else if (!idle && hopFuture == null && hopRange != null && hopIntervalSeconds > 0.0) {
+                needSchedule = true
+            }
+        }
+        toCancel?.cancel(false)
+        for (s in slotSnap) s.setSleeping(nowSleeping)
         if (needSchedule) scheduleNextHop()
     }
 
@@ -659,7 +808,7 @@ internal class UDPMultiPath private constructor(
         val elapsedMs = lock.withLock { (System.nanoTime() - lastHopNanos) / 1_000_000L }
         val waitMs = maxOf(5000L, targetMs - minOf(elapsedMs, targetMs - 5000L))
         lock.withLock {
-            if (closed || idle) return
+            if (closed || idle || sleeping) return
             hopFuture?.cancel(false)
             hopFuture = scheduler.schedule({ performHop(range) }, waitMs, TimeUnit.MILLISECONDS)
         }
@@ -667,7 +816,7 @@ internal class UDPMultiPath private constructor(
 
     private fun performHop(range: IntRange) {
         val targetPath = lock.withLock {
-            if (closed || idle || slots.isEmpty()) return
+            if (closed || idle || sleeping || slots.isEmpty()) return
             nextHopPath % slots.size
         }
         val newPort = randomPort(range)

@@ -68,6 +68,12 @@ pub struct TunnelConfig {
     pub allow_http3: bool,
     #[serde(default)]
     pub hello_browser: bool,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub custom_direct_domains: Vec<String>,
+    #[serde(default)]
+    pub custom_proxy_domains: Vec<String>,
 }
 
 fn default_tun_addr() -> String { "10.9.0.42/24".into() }
@@ -120,6 +126,7 @@ impl fmt::Debug for TunnelConfig {
             .field("also", &self.also)
             .field("allow_http3", &self.allow_http3)
             .field("hello_browser", &self.hello_browser)
+            .field("custom_rules", &self.custom_rules.len())
             .finish()
     }
 }

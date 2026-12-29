@@ -155,6 +155,14 @@ public final class MeshDHTNode: @unchecked Sendable {
     public static let mostQueries = 100 - copies // 92
     public static let withinSeconds: TimeInterval = 8.0
     public static let keeps = 100
+    /// Upstream v313.70 `dht.Again` constants (`internal/dht/dht.go`).
+    public static let againFew = 4
+    public static let againMute = 3
+
+    private struct Keeper {
+        let at: MeshAddrPort
+        var silent: Int = 0
+    }
 
     private struct NodeID: Hashable {
         let bytes: [UInt8] // 20 bytes
@@ -208,6 +216,7 @@ public final class MeshDHTNode: @unchecked Sendable {
         var out: [Question: Asked] = [:]
         var known: [Host] = []
         var seen: [MeshAddrPort] = []
+        var near: [Data: [Keeper]] = [:]
     }
 
     private let sendPacket: @Sendable (MeshAddrPort, Data) -> Void
@@ -227,24 +236,28 @@ public final class MeshDHTNode: @unchecked Sendable {
         lock.withLock { $0.known.map(\.at) }
     }
 
-    /// Opportunistic BEP 5 reflexive IP:port voting (`Node.Seen()` in `dht.go`).
+    /// Returns all recent BEP 5 reflexive IP:port observations, most recent first (`Node.Seen()` in v313.70 `dht.go`).
+    public func seenAddresses() -> [MeshAddrPort] {
+        lock.withLock { $0.seen }
+    }
+
+    /// Opportunistic BEP 5 reflexive IP:port voting (legacy convenience wrapper over `seenAddresses()`).
     public func seenAddress() -> (addr: MeshAddrPort, agreed: Bool)? {
-        lock.withLock { st in
-            guard !st.seen.isEmpty else { return nil }
-            var votes: [MeshAddrPort: Int] = [:]
-            var best: MeshAddrPort?
-            var bestCount = 0
-            for a in st.seen {
-                let c = (votes[a] ?? 0) + 1
-                votes[a] = c
-                if c > bestCount {
-                    bestCount = c
-                    best = a
-                }
+        let all = seenAddresses()
+        guard !all.isEmpty else { return nil }
+        var votes: [MeshAddrPort: Int] = [:]
+        var best: MeshAddrPort?
+        var bestCount = 0
+        for a in all {
+            let c = (votes[a] ?? 0) + 1
+            votes[a] = c
+            if c > bestCount {
+                bestCount = c
+                best = a
             }
-            guard let best else { return nil }
-            return (best, bestCount > 2 && bestCount * 2 > st.seen.count)
         }
+        guard let best else { return nil }
+        return (best, bestCount > 2 && bestCount * 2 > all.count)
     }
 
     /// Inspects an incoming UDP datagram from `from`; returns `true` if consumed as DHT traffic.
@@ -318,11 +331,75 @@ public final class MeshDHTNode: @unchecked Sendable {
         return (v, seq)
     }
 
-    /// Fetches the latest signed BEP 44 mutable item stored under 32-byte Ed25519 `publicKey`.
+    /// Fetches the latest signed BEP 44 mutable item stored under 32-byte Ed25519 `publicKey`
+    /// and caches the closest keepers for subsequent lightweight `again(publicKey:)` checks (`v313.70`).
     public func get(publicKey: Data, isCancelled: @Sendable () -> Bool = { false }) throws -> (value: Data, seq: Int64) {
         let place = try look(publicKey: publicKey, isCancelled: isCancelled)
+        let targetKey = Self.targetHash(for: publicKey)
+        let keepers = place.near.map { Keeper(at: $0.at, silent: 0) }
+        lock.withLock { st in
+            if st.near.count > Self.keeps { st.near.removeAll() }
+            st.near[targetKey] = keepers
+        }
         guard let v = place.v else { throw MeshDHTError.none }
         return (v, place.seq)
+    }
+
+    /// Lightweight follow-up lookup querying only cached nearest keepers (`againFew` at a time, 1/20th traffic),
+    /// matching upstream `v313.70` `internal/dht/dht.go:Again()`. Throws `.alone` when none respond so caller falls back to `get`.
+    public func again(publicKey: Data, isCancelled: @Sendable () -> Bool = { false }) throws -> (value: Data, seq: Int64) {
+        let targetKey = Self.targetHash(for: publicKey)
+        let askList: [Keeper] = lock.withLock { st in
+            guard let near = st.near[targetKey], !near.isEmpty else { return [] }
+            let count = min(Self.againFew, near.count)
+            let slice = Array(near[0..<count])
+            st.near[targetKey] = Array(near[count...])
+            return slice
+        }
+        guard !askList.isEmpty else { throw MeshDHTError.alone }
+
+        let answers = AnswerBox()
+        var args = Data("6:target20:".utf8)
+        args.append(targetKey)
+        for k in askList {
+            ask(to: k.at, box: answers, verb: "get", restArgs: args)
+        }
+
+        let deadline = Date().addingTimeInterval(Self.lateSeconds)
+        var told = Set<MeshAddrPort>()
+        var bestVal: Data?
+        var bestSeq: Int64 = 0
+        var cancelled = false
+        for _ in 0..<askList.count {
+            if isCancelled() {
+                cancelled = true
+                break
+            }
+            guard let ans = answers.pop(until: deadline) else { break }
+            told.insert(ans.from)
+            if let verified = Self.verifyItem(says: ans.says, publicKey: publicKey),
+               bestVal == nil || verified.seq > bestSeq {
+                bestVal = verified.value
+                bestSeq = verified.seq
+            }
+        }
+
+        let respondedSet = told
+        lock.withLock { st in
+            var remaining = st.near[targetKey] ?? []
+            for var k in askList {
+                k.silent = respondedSet.contains(k.at) ? 0 : (k.silent + 1)
+                if k.silent < Self.againMute {
+                    remaining.append(k)
+                }
+            }
+            st.near[targetKey] = remaining
+        }
+
+        if cancelled { throw MeshDHTError.cancelled }
+        if let v = bestVal { return (v, bestSeq) }
+        if told.isEmpty { throw MeshDHTError.alone }
+        throw MeshDHTError.none
     }
 
     /// Stores a signed BEP 44 mutable item under `signingKey` across up to 8 closest nodes.

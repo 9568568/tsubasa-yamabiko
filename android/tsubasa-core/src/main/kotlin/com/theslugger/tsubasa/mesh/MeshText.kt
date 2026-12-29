@@ -104,9 +104,36 @@ object MeshText {
         return decodeBase64Url(trimmed.substring(kind.length))
     }
 
-    fun isShare(s: String): Boolean = s.trim().startsWith(SHARE_LINE)
-    fun isJoin(s: String): Boolean = s.trim().startsWith(INVITE_LINE)
-    fun isJoinOrShare(s: String): Boolean = isJoin(s) || isShare(s)
+    /**
+     * Extracts a `tsubasa-join:` or `tsubasa-share:` token from raw user input, stripping CLI wrappers
+     * such as `tsubasa-tun mesh join /etc/tsubasa/mesh tsubasa-join:...` or surrounding quotes.
+     */
+    fun extractJoinOrShare(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val joinIdx = trimmed.indexOf(INVITE_LINE)
+        val shareIdx = trimmed.indexOf(SHARE_LINE)
+        val start = when {
+            joinIdx >= 0 && shareIdx >= 0 -> minOf(joinIdx, shareIdx)
+            joinIdx >= 0 -> joinIdx
+            shareIdx >= 0 -> shareIdx
+            else -> return trimmed
+        }
+        var end = start
+        while (end < trimmed.length) {
+            val c = trimmed[end]
+            if (c.isWhitespace() || c == '\'' || c == '"' || c == '`' || c == ')' || c == '>' || c == ';') {
+                break
+            }
+            end += 1
+        }
+        return trimmed.substring(start, end)
+    }
+
+    fun isShare(s: String): Boolean = extractJoinOrShare(s).startsWith(SHARE_LINE)
+    fun isInvite(s: String): Boolean = extractJoinOrShare(s).startsWith(INVITE_LINE)
+    fun isJoin(s: String): Boolean = isInvite(s)
+    fun isJoinOrShare(s: String): Boolean = isInvite(s) || isShare(s)
 
     fun formatNetwork(net: MeshNetwork): String = formatLine(NET_LINE, net.owner)
 

@@ -41,6 +41,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var allowHTTP3: Bool         // false = refuse UDP:443 QUIC Initials via RFC 9000 VN (noHTTP3)
     public var customDirectDomains: [String]
     public var customProxyDomains: [String]
+    public var customRules: [String]
 
     public var isRuleMode: Bool {
         routingPolicy.lowercased() != "global"
@@ -81,6 +82,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case allowHTTP3 = "allow_http3"
         case customDirectDomains = "custom_direct_domains"
         case customProxyDomains = "custom_proxy_domains"
+        case customRules = "custom_rules"
     }
 
     public init(
@@ -117,7 +119,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         strictPrivacyDNS: Bool = false,
         allowHTTP3: Bool = false,
         customDirectDomains: [String] = [],
-        customProxyDomains: [String] = []
+        customProxyDomains: [String] = [],
+        customRules: [String] = []
     ) {
         self.name = name
         self.server = server
@@ -153,6 +156,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.allowHTTP3 = allowHTTP3
         self.customDirectDomains = customDirectDomains
         self.customProxyDomains = customProxyDomains
+        self.customRules = customRules
     }
 
     public init(from decoder: Decoder) throws {
@@ -191,6 +195,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         allowHTTP3 = try c.decodeIfPresent(Bool.self, forKey: .allowHTTP3) ?? false
         customDirectDomains = try c.decodeIfPresent([String].self, forKey: .customDirectDomains) ?? []
         customProxyDomains = try c.decodeIfPresent([String].self, forKey: .customProxyDomains) ?? []
+        customRules = try c.decodeIfPresent([String].self, forKey: .customRules) ?? []
     }
 }
 

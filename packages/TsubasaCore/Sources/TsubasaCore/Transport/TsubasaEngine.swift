@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.5.5-swift"
+    public static let engineVersion = "3.5.6-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -993,25 +993,38 @@ public final class TsubasaEngine: @unchecked Sendable {
     /// Feeds a burst of IPv4 packets read from `NEPacketTunnelFlow.readPackets`.
     public func pushPackets(_ packets: [Data]) {
         guard !packets.isEmpty else { return }
-        let (bridge, streamsAvail) = stateLock.withLock { st -> (LocalTCPBridge?, Bool) in
-            guard st.running else { return (nil, false) }
+        let (bridge, streamsAvail, isRuleMode) = stateLock.withLock { st -> (LocalTCPBridge?, Bool, Bool) in
+            guard st.running else { return (nil, false, true) }
             let avail: Bool
             if st.transport.isDatagram, let l = st.link, l.hasCapability(TsubasaCrypto.capStream) {
                 avail = true
             } else {
                 avail = false
             }
-            return (st.tcpBridge, avail)
+            return (st.tcpBridge, avail, st.config?.isRuleMode ?? true)
         }
 
         // In UDP+Streams mode, intercept new & active TCP flows into `LocalTCPBridge` -> `TsubasaStream` (BBR + Tail-FEC),
         // while UDP/DNS/ICMP (and any pre-existing non-bridge TCP flows) continue over the 4-path GF(256) FEC tunnel.
-        let forward: [Data]
+        var forward: [Data]
         if let bridge {
-            forward = bridge.interceptOutbound(packets, allowNewStreams: streamsAvail)
+            forward = bridge.interceptOutbound(packets, allowNewStreams: streamsAvail, enforceBlockRules: isRuleMode)
             if forward.isEmpty { return }
         } else {
             forward = packets
+        }
+
+        // Enforce custom IPv4 CIDR / port `block` rules on non-bridged UDP/ICMP/TCP-fallback packets in Rule Mode
+        // (zero overhead when no IP/port block rules are configured).
+        if isRuleMode && SplitRules.shared.hasIPOrPortBlockRules {
+            var filtered: [Data] = []
+            filtered.reserveCapacity(forward.count)
+            for pkt in forward {
+                if Self.isIPv4PacketBlockedByCustomRules(pkt) { continue }
+                filtered.append(pkt)
+            }
+            guard !filtered.isEmpty else { return }
+            forward = filtered
         }
 
         let now: ContinuousClock.Instant = .now
@@ -1070,6 +1083,25 @@ public final class TsubasaEngine: @unchecked Sendable {
             let upDelta = totalBytes
             stateLock.withLock { $0.bytesUp &+= upDelta }
         }
+    }
+
+    /// Checks whether a raw IPv4 packet's destination IP / L4 port matches a custom `block` rule.
+    private static func isIPv4PacketBlockedByCustomRules(_ pkt: Data) -> Bool {
+        guard pkt.count >= 20 else { return false }
+        let base = pkt.startIndex
+        guard (pkt[base] >> 4) == 4 else { return false }
+        let ihl = Int(pkt[base] & 0x0F) * 4
+        guard ihl >= 20, pkt.count >= ihl else { return false }
+        let dstIP = (UInt32(pkt[base + 16]) << 24)
+            | (UInt32(pkt[base + 17]) << 16)
+            | (UInt32(pkt[base + 18]) << 8)
+            | UInt32(pkt[base + 19])
+        let proto = pkt[base + 9]
+        var dstPort: UInt16 = 0
+        if (proto == 6 || proto == 17), pkt.count >= ihl + 4 {
+            dstPort = (UInt16(pkt[base + ihl + 2]) << 8) | UInt16(pkt[base + ihl + 3])
+        }
+        return SplitRules.shared.isBlockedIPv4(dstIP, port: dstPort)
     }
 
     /// Clamps MSS option on non-bridged passthrough TCP SYN packets (e.g. during TCP/TLS fallback when
@@ -1373,10 +1405,12 @@ public final class TsubasaEngine: @unchecked Sendable {
         cancelCheck: (@Sendable () -> Bool)? = nil
     ) throws {
         let effectiveCancel: @Sendable () -> Bool = cancelCheck ?? { [weak self] in self?.isStopped() ?? true }
-        let (savedWin, savedMaxWire) = stateLock.withLock { st -> (DropWindow, Int) in
+        let lookLower = cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let (savedWin, rawMaxWire) = stateLock.withLock { st -> (DropWindow, Int) in
             st.haveCalib ? (st.calibWin, st.calibMaxWire) : (DropWindow(), cfg.maxWire)
         }
-        let lookLower = cfg.look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Upstream v313.70 QUIC look anti-fingerprint cap: browsers never emit QUIC datagrams > 1250B.
+        let savedMaxWire = (lookLower == "quic") ? min(rawMaxWire, 1250) : rawMaxWire
         let effectiveLookName = cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? cfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
             : cfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines)

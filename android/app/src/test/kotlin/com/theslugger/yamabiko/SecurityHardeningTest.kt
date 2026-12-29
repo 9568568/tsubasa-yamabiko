@@ -3,6 +3,7 @@ package com.theslugger.yamabiko
 import com.theslugger.yamabiko.data.RootHelper
 import com.theslugger.yamabiko.model.AppConfig
 import com.theslugger.yamabiko.model.NodeConfig
+import com.theslugger.yamabiko.vpn.YamabikoVpnService
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -239,5 +240,16 @@ class SecurityHardeningTest {
             NodeConfig.parseImport("tsubasa://$badSecret@not-a-valid-host-no-port?look=quic&sni=www.fastly.com")
         }
         assertFalse(ex.message.orEmpty().contains(badSecret), "Error message must never leak password!")
+    }
+
+    @Test
+    fun effectiveAndroidTunMtuDefaultsTo4064() {
+        assertEquals(4064, YamabikoVpnService.ANDROID_HIGH_SPEED_TUN_MTU)
+        assertEquals(4064, YamabikoVpnService.effectiveAndroidTunMTU(1280))
+        assertEquals(4064, YamabikoVpnService.effectiveAndroidTunMTU(0))
+        assertEquals(4064, YamabikoVpnService.effectiveAndroidTunMTU(-1))
+        assertEquals(1500, YamabikoVpnService.effectiveAndroidTunMTU(1500))
+        assertEquals(4096, YamabikoVpnService.effectiveAndroidTunMTU(9000))
+        assertEquals(1200, YamabikoVpnService.effectiveAndroidTunMTU(500))
     }
 }

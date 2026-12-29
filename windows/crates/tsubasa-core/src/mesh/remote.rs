@@ -108,7 +108,7 @@ pub fn encode_http_request(
         format!("/{path}")
     };
     let mut head = format!(
-        "{method} {clean_path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: yamabiko-win/313.33\r\nConnection: close\r\n"
+        "{method} {clean_path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: yamabiko/313.70\r\nConnection: close\r\n"
     );
     if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
         if let Some(ct) = content_type {

@@ -58,9 +58,10 @@ class NodeStore(context: Context) {
 
     init {
         loadCachedRulePack()
-        SplitRules.setCustomDomains(
-            _config.value.customDirectDomains,
-            _config.value.customProxyDomains
+        SplitRules.setCustomRules(
+            _config.value.customRules,
+            legacyDirect = _config.value.customDirectDomains,
+            legacyProxy = _config.value.customProxyDomains
         )
     }
 
@@ -269,11 +270,27 @@ class NodeStore(context: Context) {
     fun setCustomDomains(direct: List<String>, proxy: List<String>) {
         val normDirect = SplitRules.parseDomainRuleList(direct.joinToString("\n"))
         val normProxy = SplitRules.parseDomainRuleList(proxy.joinToString("\n"))
-        SplitRules.setCustomDomains(normDirect, normProxy)
+        SplitRules.setCustomRules(
+            _config.value.customRules,
+            legacyDirect = normDirect,
+            legacyProxy = normProxy
+        )
         update { cfg ->
             cfg.copy(
                 customDirectDomains = normDirect,
                 customProxyDomains = normProxy
+            )
+        }
+    }
+
+    fun setCustomRules(rules: List<String>) {
+        val norm = SplitRules.parseRulesText(rules.joinToString("\n")).first
+        SplitRules.setCustomRules(norm, legacyDirect = emptyList(), legacyProxy = emptyList())
+        update { cfg ->
+            cfg.copy(
+                customRules = norm,
+                customDirectDomains = emptyList(),
+                customProxyDomains = emptyList()
             )
         }
     }

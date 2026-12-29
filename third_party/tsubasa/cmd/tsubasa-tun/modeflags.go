@@ -15,7 +15,7 @@ import (
 // receive; -report and -autotune: they also turn on the delivery reports the
 // peer measures by) are not here, so they draw no warning.
 var (
-	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via", "via-password"}
+	clientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "via"}
 	serverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "faketcp-listen", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}
 
 	retiredFlags []string

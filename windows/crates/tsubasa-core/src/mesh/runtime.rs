@@ -18,15 +18,17 @@ use crate::crypto::{
     CAP_STREAM,
 };
 use crate::link::{LinkEvent, TsubasaLink, WAY_LOSS_COST_S, WAY_ROOM};
-use crate::mesh::dht::{DhtNode, DHT_ENTRIES};
-use crate::mesh::identity::{MeshError, NodeId, Owner};
+use crate::mesh::dht::{DhtError, DhtNode, DHT_ENTRIES};
+use crate::mesh::identity::{
+    MeshError, NodeId, Owner, INVITE_LINE_PREFIX, SHARE_LINE_PREFIX,
+};
 use crate::mesh::map::{AccessKind, Ask, Answer, Digest, MeshDir, MeshMap, MeshNode, Whereabouts};
 use crate::mesh::remote::{
     http_over_stream, things_over_stream, try_afar_trial, MeshHttpResponse, MeshThing,
     RemoteAbout, RemoteTrialResult, RemoteUpdateCheck, STREAM_TARGET_IP, STREAM_TARGET_KEEPER,
     STREAM_TARGET_THINGS,
 };
-use crate::mesh::wire::{is_share_line, unmap_ip, Place, Rights};
+use crate::mesh::wire::{is_share_line, unmap_ip, unmap_sockaddr, Place, Rights};
 use crate::obfs::{ObfsMode, Obfuscator};
 use crate::stream::{
     parse_datagram_packet, MeshDatagramCodec, MeshDatagramReassembler, StreamConfig, StreamConn,
@@ -49,6 +51,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
+pub const MESH_RUNS_LABEL: &str = "yamabiko 313.70";
 pub const NODE_KEEPALIVE: Duration = Duration::from_secs(10);
 pub const NODE_QUIET: Duration = Duration::from_secs(25);
 pub const KEEP_AFTER: Duration = Duration::from_secs(60);
@@ -58,6 +61,19 @@ pub const MAX_WAYS: usize = 2;
 pub const A_TALK: u32 = 1 << 31;
 pub const BESIDE_IT: u32 = 1 << 30;
 pub const MESH_DEFAULT_MAX_WIRE: usize = 1350 - WAY_ROOM;
+
+// DHT rendezvous & lost diagnostics (`relay/find.go`, `tsubasa v313.70`)
+pub const MISSED_FOR: Duration = Duration::from_secs(3);
+pub const LOOK_LEAST: Duration = Duration::from_secs(5);
+pub const LOOK_MOST: Duration = Duration::from_secs(10 * 60);
+pub const LOOK_SOON: Duration = Duration::from_secs(10);
+pub const LOOK_AGAIN: Duration = Duration::from_secs(30);
+pub const WORD_FOR: Duration = Duration::from_secs(50 * 60);
+pub const LOST_AFTER: Duration = Duration::from_secs(15);
+pub const LOST_NETWORK: &str = "network";
+pub const LOST_OTHER: &str = "other";
+pub const LOST_ROUTERS: &str = "routers";
+const LOOKS_AT: usize = 3;
 
 // MARK: - Synthetic Relay Path Addressing (`relay/via.go`)
 
@@ -124,28 +140,87 @@ pub fn draw_half() -> u32 {
     u32::from_be_bytes(b)
 }
 
-// MARK: - Reflexive Consensus, Knock Packets, Relay Selection
+// MARK: - Reflexive Consensus, Knock Packets, Relay Selection, Join Token Extraction
 
-/// Exact Go `relay/door.go:agreed` consensus across peer-reported `FieldFrom` endpoints.
+fn addr_cmp(a: SocketAddr, b: SocketAddr) -> std::cmp::Ordering {
+    match (a.ip(), b.ip()) {
+        (IpAddr::V4(va), IpAddr::V4(vb)) => va.octets().cmp(&vb.octets()).then_with(|| a.port().cmp(&b.port())),
+        (IpAddr::V6(va), IpAddr::V6(vb)) => va.octets().cmp(&vb.octets()).then_with(|| a.port().cmp(&b.port())),
+        (IpAddr::V4(_), IpAddr::V6(_)) => std::cmp::Ordering::Less,
+        (IpAddr::V6(_), IpAddr::V4(_)) => std::cmp::Ordering::Greater,
+    }
+}
+
+/// Exact Go `relay/door.go:agreed`: returns `(best_addr, host_votes, exact_addr_port_votes)`.
+/// A symmetric NAT reports the same external IP at a different port per peer (`says > 1 && port == 1`).
+pub fn agreed(all: &[SocketAddr]) -> Option<(SocketAddr, usize, usize)> {
+    if all.is_empty() {
+        return None;
+    }
+    let mut hosts: HashMap<IpAddr, usize> = HashMap::new();
+    let mut ports: HashMap<SocketAddr, usize> = HashMap::new();
+    for &raw in all {
+        let a = unmap_sockaddr(raw);
+        *hosts.entry(a.ip()).or_insert(0) += 1;
+        *ports.entry(a).or_insert(0) += 1;
+    }
+    let mut best: Option<(SocketAddr, usize, usize)> = None;
+    for (a, n) in ports {
+        let h = hosts[&a.ip()];
+        let better = match best {
+            None => true,
+            Some((ba, bs, bp)) => {
+                h > bs || (h == bs && (n > bp || (n == bp && addr_cmp(a, ba).is_lt())))
+            }
+        };
+        if better {
+            best = Some((a, h, n));
+        }
+    }
+    best
+}
+
+/// Extracts a `tsubasa-join:...` or `tsubasa-share:...` token from raw user input,
+/// stripping surrounding CLI invocations (e.g. `tsubasa-tun mesh join /etc/tsubasa/mesh <token>`),
+/// quotes, and whitespace.
+pub fn extract_join_or_share(raw: &str) -> String {
+    let strip_punct = |c: char| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | ',' | ';' | ')' | '(' | '<' | '>' | '[' | ']'
+        )
+    };
+    for tok in raw.split_whitespace() {
+        let cleaned = tok.trim_matches(strip_punct);
+        if cleaned.starts_with(INVITE_LINE_PREFIX) || cleaned.starts_with(SHARE_LINE_PREFIX) {
+            return cleaned.to_string();
+        }
+    }
+    for prefix in [INVITE_LINE_PREFIX, SHARE_LINE_PREFIX] {
+        if let Some(idx) = raw.find(prefix) {
+            let rest = &raw[idx..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || strip_punct(c))
+                .unwrap_or(rest.len());
+            return rest[..end].to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+/// Exact non-symmetric consensus across peer-reported `FieldFrom` endpoints.
 pub fn agreed_reflexive(seen: &HashMap<NodeId, SocketAddr>) -> Option<SocketAddr> {
     if seen.is_empty() {
         return None;
     }
     let has_public = seen.values().any(|a| is_open_ip(a.ip()));
-    let mut counts: HashMap<SocketAddr, usize> = HashMap::new();
-    for &a in seen.values() {
-        if is_open_ip(a.ip()) || !has_public {
-            *counts.entry(a).or_insert(0) += 1;
-        }
-    }
-    let mut best: Option<(SocketAddr, usize)> = None;
-    for (addr, n) in &counts {
-        if best.is_none_or(|(ba, bn)| *n > bn || (*n == bn && addr.to_string() < ba.to_string())) {
-            best = Some((*addr, *n));
-        }
-    }
-    let (at, votes) = best?;
-    if votes > 1 || counts.len() == 1 {
+    let filtered: Vec<SocketAddr> = seen
+        .values()
+        .copied()
+        .filter(|a| is_open_ip(a.ip()) || !has_public)
+        .collect();
+    let (at, _says, port) = agreed(&filtered)?;
+    if port > 1 || filtered.len() == 1 {
         Some(at)
     } else {
         None
@@ -329,6 +404,7 @@ impl MeshDoor {
 struct PeerSession {
     peer_id: NodeId,
     mine: bool,
+    psk: [u8; 32],
     remote_addr: SocketAddr,
     via_relay: Option<NodeId>,
     link: Arc<TsubasaLink>,
@@ -370,6 +446,17 @@ pub struct MeshTalk {
 /// Handler invoked when a remote peer opens a `tsubasa:` control stream to this node.
 pub type LocalKeeperHandler = Arc<dyn Fn(NodeId, TsubasaStream) + Send + Sync>;
 
+#[derive(Clone, Debug)]
+struct MissedPeer {
+    since: SystemTime,
+    next: SystemTime,
+    again: SystemTime,
+    near: bool,
+    whereabouts: Option<Whereabouts>,
+    left: Vec<Place>,
+    until: Option<SystemTime>,
+}
+
 /// Live Mesh network runtime for a single Mesh directory (either primary owner network or a guest share).
 pub struct MeshRuntime {
     dir: MeshDir,
@@ -377,14 +464,20 @@ pub struct MeshRuntime {
     map: Arc<Mutex<MeshMap>>,
     door: Arc<MeshDoor>,
     dht: Mutex<Option<Arc<DhtNode>>>,
+    dht_busy: AtomicBool,
+    dht_alone: AtomicBool,
+    dht_seen: Mutex<Option<Place>>,
+    my_places: Mutex<Vec<Place>>,
     find_enabled: AtomicBool,
     runs_label: String,
     sessions: Arc<Mutex<HashMap<NodeId, Arc<PeerSession>>>>,
-    pending_dials: Arc<Mutex<HashMap<NodeId, (TsubasaInitiator, [u8; 32], SocketAddr)>>>,
+    pending_dials: Arc<Mutex<HashMap<NodeId, (TsubasaInitiator, [u8; 32], Vec<SocketAddr>)>>>,
     talks: Arc<Mutex<HashMap<(NodeId, u32), Arc<MeshTalk>>>>,
     halves: Arc<Mutex<HashMap<NodeId, u32>>>,
     seen_from: Arc<Mutex<HashMap<NodeId, SocketAddr>>>,
+    from_ips: Arc<Mutex<HashMap<NodeId, IpAddr>>>,
     whereabouts: Arc<Mutex<HashMap<NodeId, Whereabouts>>>,
+    missed: Mutex<HashMap<NodeId, MissedPeer>>,
     handed_on_bytes: Arc<AtomicU64>,
     map_datagrams_sent: Arc<AtomicU64>,
     keeper_handler: Mutex<Option<LocalKeeperHandler>>,
@@ -400,6 +493,11 @@ impl MeshRuntime {
         runs_label: String,
         find_enabled: bool,
     ) -> Result<Arc<Self>, MeshError> {
+        let runs_label = if runs_label.trim().is_empty() {
+            MESH_RUNS_LABEL.to_string()
+        } else {
+            runs_label
+        };
         let now = SystemTime::now();
         let mut m = dir.open(now)?;
         m.set_runs(runs_label.clone(), now);
@@ -418,6 +516,10 @@ impl MeshRuntime {
             map: Arc::new(Mutex::new(m)),
             door: MeshDoor::new(static_port),
             dht: Mutex::new(None),
+            dht_busy: AtomicBool::new(false),
+            dht_alone: AtomicBool::new(false),
+            dht_seen: Mutex::new(None),
+            my_places: Mutex::new(Vec::new()),
             find_enabled: AtomicBool::new(find_enabled),
             runs_label,
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -425,7 +527,9 @@ impl MeshRuntime {
             talks: Arc::new(Mutex::new(HashMap::new())),
             halves: Arc::new(Mutex::new(HashMap::new())),
             seen_from: Arc::new(Mutex::new(HashMap::new())),
+            from_ips: Arc::new(Mutex::new(HashMap::new())),
             whereabouts: Arc::new(Mutex::new(HashMap::new())),
+            missed: Mutex::new(HashMap::new()),
             handed_on_bytes: Arc::new(AtomicU64::new(0)),
             map_datagrams_sent: Arc::new(AtomicU64::new(0)),
             keeper_handler: Mutex::new(None),
@@ -501,6 +605,16 @@ impl MeshRuntime {
         self.rt.spawn(async move {
             let _ = me.door.rebind().await;
             me.seen_from.lock().clear();
+            me.from_ips.lock().clear();
+            *me.dht_seen.lock() = None;
+            let now = SystemTime::now();
+            for m in me.missed.lock().values_mut() {
+                m.since = now;
+                m.next = now;
+                m.again = now;
+                m.until = Some(now);
+            }
+            me.reach(now);
             me.wake.notify_waiters();
         });
     }
@@ -658,6 +772,7 @@ impl MeshRuntime {
         let sess = Arc::new(PeerSession {
             peer_id,
             mine: false,
+            psk,
             remote_addr,
             via_relay,
             link: Arc::clone(&link),
@@ -708,6 +823,47 @@ impl MeshRuntime {
         }
     }
 
+    /// `v313.43` invitation-PSK isolation guard (`relay/mesh.go:418`):
+    /// Talk streams may ONLY open/accept once this node is a full member (`map.is_in()`)
+    /// AND the session is authenticated with the permanent pairwise PSK (`sess.psk == map.shared(peer_id)`),
+    /// never on a session established under an invitation PSK.
+    fn session_allows_talk(&self, peer_id: NodeId, sess: &PeerSession) -> bool {
+        let mut m = self.map.lock();
+        m.is_in() && m.shared(peer_id) == Some(sess.psk)
+    }
+
+    /// Drops sessions whose PSK no longer matches the current pairwise PSK (e.g. after graduating
+    /// from an invitation PSK into the network so we immediately re-dial with our own key).
+    fn drop_stale_psk_sessions(&self) {
+        let stale_ids: Vec<NodeId> = {
+            let mut m = self.map.lock();
+            self.sessions
+                .lock()
+                .iter()
+                .filter(|(&pid, sess)| m.shared(pid) != Some(sess.psk))
+                .map(|(&pid, _)| pid)
+                .collect()
+        };
+        if stale_ids.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.lock();
+        let mut talks = self.talks.lock();
+        for pid in stale_ids {
+            sessions.remove(&pid);
+            let removed: Vec<(NodeId, u32)> = talks
+                .keys()
+                .copied()
+                .filter(|&(p, _)| p == pid)
+                .collect();
+            for k in removed {
+                if let Some(t) = talks.remove(&k) {
+                    t.conn.close();
+                }
+            }
+        }
+    }
+
     async fn handle_link_events(
         &self,
         peer_id: NodeId,
@@ -719,28 +875,51 @@ impl MeshRuntime {
             match ev {
                 LinkEvent::Have { digest, half } => {
                     *sess.peer_half.lock() = Some(half);
-                    self.map.lock().have(peer_id, Digest(digest), now);
-                    self.ensure_main_talk(peer_id, half, Arc::clone(sess));
+                    let (was_in, now_in) = {
+                        let mut m = self.map.lock();
+                        let was = m.is_in();
+                        m.have(peer_id, Digest(digest), now);
+                        (was, m.is_in())
+                    };
+                    if !was_in && now_in {
+                        let _ = self.persist_now();
+                        self.drop_stale_psk_sessions();
+                        self.wake.notify_waiters();
+                        continue;
+                    }
+                    if self.session_allows_talk(peer_id, sess) {
+                        self.ensure_main_talk(peer_id, half, Arc::clone(sess));
+                    }
                     self.wake.notify_waiters();
                 }
                 LinkEvent::From { addr } => {
-                    if sess.is_direct() {
-                        let mut sf = self.seen_from.lock();
-                        sf.insert(peer_id, addr);
-                        if let Some(agreed) = agreed_reflexive(&sf) {
-                            let place = Place {
-                                addr: agreed,
-                                seen: true,
-                                near: false,
+                    let unmapped = unmap_sockaddr(addr);
+                    if unmapped.is_ipv4() {
+                        self.from_ips.lock().insert(peer_id, unmapped.ip());
+                        if sess.is_direct() {
+                            let changed = {
+                                let mut sf = self.seen_from.lock();
+                                let prev = sf.insert(peer_id, unmapped);
+                                prev != Some(unmapped)
                             };
-                            self.map.lock().set_reached(vec![place], now);
+                            if changed {
+                                self.reach(now);
+                            }
                         }
                     }
                 }
                 LinkEvent::Map { messages } => {
-                    let (changed, _) = self.map.lock().hear_messages(peer_id, &messages, now);
+                    let (was_in, changed, now_in) = {
+                        let mut m = self.map.lock();
+                        let was = m.is_in();
+                        let (ch, _) = m.hear_messages(peer_id, &messages, now);
+                        (was, ch, m.is_in())
+                    };
                     if changed {
                         let _ = self.persist_now();
+                        if !was_in && now_in {
+                            self.drop_stale_psk_sessions();
+                        }
                         self.wake.notify_waiters();
                     }
                 }
@@ -752,6 +931,9 @@ impl MeshRuntime {
                     Box::pin(self.handle_via_event(peer_id, NodeId(node), how, datagram)).await;
                 }
                 LinkEvent::Stream { path, token, data } => {
+                    if !self.session_allows_talk(peer_id, sess) {
+                        continue;
+                    }
                     let talk = self
                         .talks
                         .lock()
@@ -777,6 +959,9 @@ impl MeshRuntime {
                     }
                 }
                 LinkEvent::Data { payload, .. } => {
+                    if !self.session_allows_talk(peer_id, sess) {
+                        continue;
+                    }
                     if let Some((token, stream_id, dgram)) = parse_datagram_packet(&payload) {
                         if let Some(t) = self.talks.lock().get(&(peer_id, token)).cloned() {
                             t.bytes_down
@@ -791,11 +976,12 @@ impl MeshRuntime {
     }
 
     fn ensure_main_talk(&self, peer_id: NodeId, peer_half: u32, sess: Arc<PeerSession>) {
-        let (knows, self_id) = {
-            let m = self.map.lock();
-            (m.knows(peer_id), m.self_id())
+        let (allowed, self_id) = {
+            let mut m = self.map.lock();
+            let ok = m.is_in() && m.knows(peer_id) && m.shared(peer_id) == Some(sess.psk);
+            (ok, m.self_id())
         };
-        if !knows {
+        if !allowed {
             return;
         }
         let my_half = self.my_half_for(peer_id);
@@ -907,6 +1093,15 @@ impl MeshRuntime {
 
     /// Opens a bidirectional stream to `peer_id` for `target` (`:port`, `:`, `host:port`, `udp:...`, `tsubasa:`, `ip:`).
     pub fn open_stream(&self, peer_id: NodeId, target: &str) -> Result<TsubasaStream, String> {
+        let sess = self
+            .sessions
+            .lock()
+            .get(&peer_id)
+            .cloned()
+            .ok_or_else(|| format!("no active mesh session with {}", self.map.lock().name(peer_id)))?;
+        if !self.session_allows_talk(peer_id, &sess) {
+            return Err("mesh session is not yet authenticated with permanent peer key".into());
+        }
         let talk = {
             let talks = self.talks.lock();
             talks
@@ -944,6 +1139,15 @@ impl MeshRuntime {
                 return Err(format!("node {} cannot relay sessions", relay_node.cert.name));
             }
         }
+        let sess = self
+            .sessions
+            .lock()
+            .get(&exit_id)
+            .cloned()
+            .ok_or_else(|| "no active mesh session to exit node".to_string())?;
+        if !self.session_allows_talk(exit_id, &sess) {
+            return Err("mesh session is not yet authenticated with permanent peer key".into());
+        }
         let existing = {
             let talks = self.talks.lock();
             talks
@@ -954,12 +1158,6 @@ impl MeshRuntime {
         let talk = if let Some(t) = existing {
             t
         } else {
-            let sess = self
-                .sessions
-                .lock()
-                .get(&exit_id)
-                .cloned()
-                .ok_or_else(|| "no active mesh session to exit node".to_string())?;
             let token = beside_talk_token(self.my_half_for(exit_id));
             self.create_talk(exit_id, token, true, true, Some(relay_id), sess)
         };
@@ -1055,18 +1253,20 @@ impl MeshRuntime {
         let mut last_kept_digest = self.map.lock().digest();
         let mut last_kept_signed = self.map.lock().signed_count();
         let mut last_dial = Instant::now() - Duration::from_secs(30);
-        let mut last_dht = Instant::now() - Duration::from_secs(60);
         let mut rx_buf = vec![0u8; 2048];
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while !self.stopped.load(Ordering::Acquire) {
+            let now_check = SystemTime::now();
             let has_peers = {
                 let m = self.map.lock();
-                m.nodes().len() > 1 || !m.is_in()
+                m.nodes().len() > 1 || !m.invitations(now_check).is_empty() || !m.is_in()
             };
             if has_peers && !self.door.is_open() {
-                let _ = self.door.ensure_open().await;
+                if self.door.ensure_open().await.is_ok() {
+                    self.reach(now_check);
+                }
             }
 
             let sock_opt = self.door.sock.lock().clone();
@@ -1076,7 +1276,7 @@ impl MeshRuntime {
                     res = sock.recv_from(&mut rx_buf) => {
                         if let Ok((n, from)) = res {
                             let pkt = rx_buf[..n].to_vec();
-                            self.handle_door_udp(from, &pkt).await;
+                            self.handle_door_udp(unmap_sockaddr(from), &pkt).await;
                         }
                     }
                     _ = self.wake.notified() => {}
@@ -1129,18 +1329,40 @@ impl MeshRuntime {
                 }
             }
 
-            // 3. Dial missing peers periodically.
-            if now_inst.duration_since(last_dial) >= Duration::from_secs(5) {
+            // 3. Dial missing peers periodically (fast 2s cadence when whereabouts exist).
+            let dial_interval = if !self.whereabouts.lock().is_empty() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            };
+            if now_inst.duration_since(last_dial) >= dial_interval {
                 last_dial = now_inst;
                 self.dial_missing_peers().await;
             }
 
-            // 4. Read-only DHT rendezvous when peers are unreachable and `find` is enabled.
+            // 4. Read-only DHT rendezvous (`misses` + 30s `again` polling) spawned concurrently so
+            //    `sock.recv_from` continues feeding `dht.take()` while `get`/`again`/`put` wait!
             if self.find_enabled.load(Ordering::Acquire)
-                && now_inst.duration_since(last_dht) >= Duration::from_secs(20)
+                && !self.dht_busy.load(Ordering::Acquire)
             {
-                last_dht = now_inst;
-                self.run_dht_step(now_sys).await;
+                let (look, again, leave, _next) = self.misses(now_sys);
+                if !look.is_empty() || !again.is_empty() || !leave.is_empty() {
+                    if self.door.ensure_open().await.is_ok() {
+                        self.reach(now_sys);
+                        if self
+                            .dht_busy
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let me = Arc::clone(&self);
+                            self.rt.spawn(async move {
+                                me.run_dht_round(look, again, leave, now_sys).await;
+                                me.dht_busy.store(false, Ordering::Release);
+                                me.wake.notify_waiters();
+                            });
+                        }
+                    }
+                }
             }
 
             // 5. Persist map immediately on cert change, or debounced every 60s.
@@ -1169,16 +1391,7 @@ impl MeshRuntime {
         if pkt[0] == b'd' {
             if let Some(dht) = self.dht.lock().clone() {
                 if dht.take(from, pkt) {
-                    if let Some(seen) = dht.seen() {
-                        self.map.lock().set_reached(
-                            vec![Place {
-                                addr: SocketAddr::V4(seen),
-                                seen: true,
-                                near: false,
-                            }],
-                            SystemTime::now(),
-                        );
-                    }
+                    self.sees(&dht);
                     return;
                 }
             }
@@ -1202,12 +1415,12 @@ impl MeshRuntime {
                 return;
             }
         }
-        // Check pending outbound initiator dials waiting for responder reply.
+        // Check pending outbound initiator dials waiting for responder reply (any dialed candidate addr).
         let completed_dial = {
             let mut pd = self.pending_dials.lock();
             let mut found: Option<(NodeId, [u8; 32], SocketAddr, crate::crypto::TsubasaSession)> = None;
-            for (&pid, (init, psk, addr)) in pd.iter() {
-                if *addr != from {
+            for (&pid, (init, psk, addrs)) in pd.iter() {
+                if !addrs.contains(&from) {
                     continue;
                 }
                 let obfs = Obfuscator::new(psk, ObfsMode::Plain);
@@ -1235,6 +1448,7 @@ impl MeshRuntime {
                 let sess = Arc::new(PeerSession {
                     peer_id,
                     mine: true,
+                    psk,
                     remote_addr,
                     via_relay: None,
                     link,
@@ -1281,23 +1495,198 @@ impl MeshRuntime {
         }
     }
 
+    /// Exact Go `relay/door.go:doorAt`: resolves how other peers (or the DHT table) see our door,
+    /// flagging `moves: true` when a symmetric NAT assigns a different port per peer.
+    pub fn door_at(&self) -> Option<Place> {
+        let mut all: Vec<SocketAddr> = self.seen_from.lock().values().copied().collect();
+        if all.iter().any(|a| is_open_ip(a.ip())) {
+            all.retain(|a| is_open_ip(a.ip()));
+        }
+        if all.is_empty() {
+            return *self.dht_seen.lock();
+        }
+        let (a, says, port) = agreed(&all)?;
+        if says > 1 || says == all.len() {
+            Some(Place {
+                addr: a,
+                seen: true,
+                near: false,
+                moves: says > 1 && port == 1,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Exact Go `relay/find.go:sees`: ingests DHT `seen_addresses()`, detecting symmetric NAT
+    /// (`moves: !most(port)`) and updating `dht_seen` + advertised `Place` list via `reach()`.
+    pub fn sees(&self, dht: &DhtNode) {
+        let all = dht.seen_addresses();
+        let Some((at, says, port)) = agreed(&all) else {
+            return;
+        };
+        let most = |n: usize| n > 2 && 2 * n > all.len();
+        if !most(says) {
+            return;
+        }
+        let is = Place {
+            addr: at,
+            seen: true,
+            near: false,
+            moves: !most(port),
+        };
+        {
+            let mut cur = self.dht_seen.lock();
+            if let Some(prev) = *cur {
+                if prev == is || (is.moves && prev.moves && at.ip() == prev.addr.ip()) {
+                    return;
+                }
+            }
+            *cur = Some(is);
+        }
+        self.reach(SystemTime::now());
+    }
+
+    /// Exact Go `relay/door.go:reach`: computes our advertised `Place` list (reflexive door
+    /// including `moves: true` for symmetric NAT + private `Near` LAN IP + global IPv6).
+    fn reach(&self, now: SystemTime) {
+        let has_cert_at = {
+            let m = self.map.lock();
+            !m.node(m.self_id()).cert.at.is_empty()
+        };
+        let mut places = Vec::new();
+        let near = self.local_lan_place();
+        if !has_cert_at {
+            if let Some(seen) = self.door_at() {
+                places.push(seen);
+                if let Some(lan) = near {
+                    if lan.addr.ip() != seen.addr.ip() {
+                        places.push(lan);
+                    }
+                }
+            } else if let Some(lan) = near {
+                // Publish LAN address even before external reflexive address is confirmed
+                places.push(lan);
+            }
+            if let Some(v6) = self.local_v6_place() {
+                if !places.iter().any(|p| p.addr == v6.addr) {
+                    places.push(v6);
+                }
+            }
+        } else if let Some(lan) = near {
+            if !is_open_ip(lan.addr.ip()) && !lan.addr.ip().is_loopback() {
+                places.push(lan);
+            }
+        }
+
+        let changed = {
+            let mut cur = self.my_places.lock();
+            if *cur == places {
+                false
+            } else {
+                *cur = places.clone();
+                true
+            }
+        };
+        if changed {
+            self.map.lock().set_reached(places, now);
+        }
+    }
+
+    fn outside_ips_of(n: &MeshNode) -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        for a in &n.cert.at {
+            let ip = unmap_ip(a.ip());
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        for p in &n.said.at {
+            if !p.near {
+                let ip = unmap_ip(p.addr.ip());
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        out
+    }
+
+    fn my_outside_ips(&self) -> Vec<IpAddr> {
+        let mut mine = {
+            let m = self.map.lock();
+            Self::outside_ips_of(&m.node(m.self_id()))
+        };
+        for &ip in self.from_ips.lock().values() {
+            if !mine.contains(&ip) {
+                mine.push(ip);
+            }
+        }
+        if let Some(ds) = *self.dht_seen.lock() {
+            let ip = unmap_ip(ds.addr.ip());
+            if !mine.contains(&ip) {
+                mine.push(ip);
+            }
+        }
+        for p in self.my_places.lock().iter() {
+            if !p.near {
+                let ip = unmap_ip(p.addr.ip());
+                if !mine.contains(&ip) {
+                    mine.push(ip);
+                }
+            }
+        }
+        mine
+    }
+
+    fn behind_one(at: &[Place], mine: &[IpAddr]) -> bool {
+        at.iter()
+            .any(|p| !p.near && mine.contains(&unmap_ip(p.addr.ip())))
+    }
+
     fn meet_addresses(&self, peer_id: NodeId) -> Vec<SocketAddr> {
         let mut addrs = Vec::new();
         let node = self.map.lock().node(peer_id);
-        for a in node.cert.at {
-            if !addrs.contains(&a) {
-                addrs.push(a);
+        let reached = !node.cert.at.is_empty()
+            || node.said.at.iter().any(|p| !p.seen && !p.near);
+        let mine = self.my_outside_ips();
+        let peer_outside = Self::outside_ips_of(&node);
+        let same = peer_outside.iter().any(|ip| mine.contains(ip));
+
+        for a in &node.cert.at {
+            let u = unmap_sockaddr(*a);
+            if !addrs.contains(&u) {
+                addrs.push(u);
             }
         }
-        for p in node.said.at {
-            if !addrs.contains(&p.addr) {
-                addrs.push(p.addr);
+        for p in &node.said.at {
+            let u = unmap_sockaddr(p.addr);
+            if (!p.seen && !p.near) || (p.seen && !reached) || (p.near && same) {
+                if !addrs.contains(&u) {
+                    addrs.push(u);
+                }
             }
         }
         if let Some(wb) = self.whereabouts.lock().get(&peer_id) {
+            let same_wb = Self::behind_one(&wb.at, &mine);
+            // Put LAN `Near` addresses first when behind the same router so symmetric-NAT LAN peers
+            // connect immediately over LAN!
+            if same_wb {
+                for p in &wb.at {
+                    if p.near {
+                        let u = unmap_sockaddr(p.addr);
+                        if !addrs.contains(&u) {
+                            addrs.push(u);
+                        }
+                    }
+                }
+            }
             for p in &wb.at {
-                if !addrs.contains(&p.addr) {
-                    addrs.push(p.addr);
+                if !p.near || same_wb {
+                    let u = unmap_sockaddr(p.addr);
+                    if !addrs.contains(&u) {
+                        addrs.push(u);
+                    }
                 }
             }
         }
@@ -1311,7 +1700,7 @@ impl MeshRuntime {
         }
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         probe.connect("192.0.2.1:9").ok()?;
-        let ip = probe.local_addr().ok()?.ip();
+        let ip = unmap_ip(probe.local_addr().ok()?.ip());
         if ip.is_unspecified() || ip.is_loopback() {
             return None;
         }
@@ -1319,12 +1708,232 @@ impl MeshRuntime {
             addr: SocketAddr::new(ip, port),
             seen: false,
             near: true,
+            moves: false,
         })
+    }
+
+    fn local_v6_place(&self) -> Option<Place> {
+        let port = self.door.local_addr()?.port();
+        if port == 0 {
+            return None;
+        }
+        let probe = std::net::UdpSocket::bind("[::]:0").ok()?;
+        probe.connect("[2001:db8::1]:9").ok()?;
+        let ip = unmap_ip(probe.local_addr().ok()?.ip());
+        if !ip.is_ipv6() || !is_open_ip(ip) {
+            return None;
+        }
+        Some(Place {
+            addr: SocketAddr::new(ip, port),
+            seen: true,
+            near: false,
+            moves: false,
+        })
+    }
+
+    /// Exact Go `relay/find.go:misses`: computes `(look, again, leave, next_wakeup)` for missed
+    /// peers and pending invitations, driving 30s lightweight `dht.again()` polling in between full
+    /// `get()` lookups.
+    pub fn misses(
+        &self,
+        now: SystemTime,
+    ) -> (Vec<NodeId>, Vec<NodeId>, Vec<NodeId>, Option<SystemTime>) {
+        let mut look = Vec::new();
+        let mut again = Vec::new();
+        let mut leave = Vec::new();
+        let mut next: Option<SystemTime> = None;
+
+        let (gone, may, invited_set) = {
+            let mut m = self.map.lock();
+            let sessions = self.sessions.lock();
+            let self_id = m.self_id();
+            let self_node = m.node(self_id);
+            let stopped = self.stopped.load(Ordering::Acquire);
+            let out = self_node.cert.can.intersects(Rights::REVOKED);
+            let late = m.is_late(now);
+
+            let online_ids: Vec<NodeId> = sessions
+                .iter()
+                .filter(|(_, s)| !s.is_quiet())
+                .map(|(&id, _)| id)
+                .collect();
+            let meets = |map: &MeshMap, id: NodeId| !map.node(id).cert.at.is_empty();
+            let mut there =
+                stopped || out || late || (!online_ids.is_empty() && meets(&m, self_id));
+            for &id in &online_ids {
+                if meets(&m, id) {
+                    there = true;
+                    break;
+                }
+            }
+            let nodes = m.nodes();
+            let may = nodes.iter().any(|n| !n.cert.at.is_empty());
+            let mut gone: HashSet<NodeId> = HashSet::new();
+            let mut invited_set: HashSet<NodeId> = HashSet::new();
+
+            if !there {
+                for n in &nodes {
+                    if n.id == self_id
+                        || n.cert.can.intersects(Rights::REVOKED)
+                        || online_ids.contains(&n.id)
+                    {
+                        continue;
+                    }
+                    if m.shared(n.id).is_some() {
+                        gone.insert(n.id);
+                    }
+                }
+                for inv in m.invitations(now) {
+                    invited_set.insert(inv.id);
+                    if online_ids.contains(&inv.id) {
+                        continue;
+                    }
+                    let should_find = inv.cert.by == self_id
+                        || inv.cert.by.is_zero()
+                        || (inv.cert.is_guest() && m.deal(self_id, inv.id));
+                    if should_find && m.shared(inv.id).is_some() {
+                        gone.insert(inv.id);
+                    }
+                }
+                // Remove peers reachable via an already-online neighbor (`m.way(other, id)`).
+                let candidates: Vec<NodeId> = gone.iter().copied().collect();
+                for id in candidates {
+                    if online_ids.iter().any(|&other| m.way(other, id).is_some()) {
+                        gone.remove(&id);
+                    }
+                }
+            }
+            (gone, may, invited_set)
+        };
+
+        let my_place = self.my_places.lock().clone();
+        let mut missed = self.missed.lock();
+        missed.retain(|id, _| gone.contains(id));
+
+        let mut gone_sorted: Vec<NodeId> = gone.into_iter().collect();
+        gone_sorted.sort_by_key(|id| id.0);
+
+        for id in gone_sorted {
+            let entry = missed.entry(id).or_insert_with(|| {
+                let has_addr = !self.meet_addresses(id).is_empty();
+                let first_next = if may || has_addr {
+                    now + MISSED_FOR
+                } else {
+                    now
+                };
+                let wb = self.whereabouts.lock().get(&id).cloned();
+                MissedPeer {
+                    since: now,
+                    next: first_next,
+                    again: first_next,
+                    near: false,
+                    whereabouts: wb,
+                    left: Vec::new(),
+                    until: None,
+                }
+            });
+
+            // Guard against wall-clock jumps (`find.go:134`).
+            let next_too_far = entry
+                .next
+                .duration_since(now)
+                .is_ok_and(|d| d > LOOK_MOST);
+            let again_too_far = entry
+                .again
+                .duration_since(now)
+                .is_ok_and(|d| d > LOOK_MOST);
+            let until_too_far = entry
+                .until
+                .and_then(|u| u.duration_since(now).ok())
+                .is_some_and(|d| d > WORD_FOR);
+            if next_too_far || again_too_far || until_too_far {
+                entry.since = now;
+                entry.next = now;
+                entry.again = now;
+                entry.until = Some(now);
+            }
+
+            let elapsed = now.duration_since(entry.since).unwrap_or_default();
+            let between = entry.near;
+            let due = now >= entry.next;
+            if due || (between && now >= entry.again) {
+                let again_step = (elapsed / 1000).clamp(LOOK_AGAIN, LOOK_MOST);
+                entry.again = now + again_step;
+                if !due {
+                    again.push(id);
+                }
+            }
+            if due {
+                let most = if invited_set.contains(&id) && elapsed < LOOK_MOST {
+                    LOOK_SOON
+                } else {
+                    LOOK_MOST
+                };
+                let step = (elapsed / 4).clamp(LOOK_LEAST, most);
+                entry.next = now + step;
+                look.push(id);
+            }
+            let need_leave = (due || entry.until.is_some())
+                && (entry.until.is_none_or(|u| now >= u) || entry.left != my_place);
+            if need_leave {
+                entry.left = my_place.clone();
+                entry.until = Some(now + WORD_FOR);
+                leave.push(id);
+            }
+
+            let mut at = entry.next;
+            if let Some(u) = entry.until {
+                if u < at {
+                    at = u;
+                }
+            }
+            if between && entry.again < at {
+                at = entry.again;
+            }
+            if next.is_none_or(|prev| at < prev) {
+                next = Some(at);
+            }
+        }
+
+        (look, again, leave, next)
+    }
+
+    /// Exact Go `relay/find.go:losses`: classifies why missed peers / invitations are unreachable
+    /// after `LOST_AFTER` (15s) as `"network"` | `"routers"` | `"other"`.
+    pub fn losses(&self, now: SystemTime) -> HashMap<NodeId, String> {
+        let mut out = HashMap::new();
+        let my_places = self.my_places.lock().clone();
+        let alone = self.dht_alone.load(Ordering::Acquire);
+        let missed = self.missed.lock();
+        let has_six = |ps: &[Place]| ps.iter().any(|p| p.addr.is_ipv6());
+        let has_moves = |ps: &[Place]| ps.iter().any(|p| p.moves);
+
+        for (&id, m) in missed.iter() {
+            let elapsed = now.duration_since(m.since).unwrap_or_default();
+            if elapsed < LOST_AFTER {
+                continue;
+            }
+            if alone {
+                out.insert(id, LOST_NETWORK.to_string());
+            } else if let Some(ref wb) = m.whereabouts {
+                if !wb.at.is_empty()
+                    && (has_moves(&my_places) || has_moves(&wb.at))
+                    && !(has_six(&my_places) && has_six(&wb.at))
+                {
+                    out.insert(id, LOST_ROUTERS.to_string());
+                } else {
+                    out.insert(id, LOST_OTHER.to_string());
+                }
+            } else {
+                out.insert(id, LOST_OTHER.to_string());
+            }
+        }
+        out
     }
 
     async fn dial_missing_peers(&self) {
         let now = SystemTime::now();
-        let targets: Vec<(NodeId, [u8; 32], Vec<SocketAddr>)> = {
+        let peer_psks: Vec<(NodeId, [u8; 32])> = {
             let mut m = self.map.lock();
             let self_id = m.self_id();
             let active: HashSet<NodeId> = self
@@ -1345,26 +1954,18 @@ impl MeshRuntime {
                     continue;
                 }
                 if let Some(psk) = m.shared(n.id) {
-                    let mut addrs = n.cert.at.clone();
-                    for p in &n.said.at {
-                        if !addrs.contains(&p.addr) {
-                            addrs.push(p.addr);
-                        }
-                    }
-                    if let Some(wb) = self.whereabouts.lock().get(&n.id) {
-                        for p in &wb.at {
-                            if !addrs.contains(&p.addr) {
-                                addrs.push(p.addr);
-                            }
-                        }
-                    }
-                    if !addrs.is_empty() {
-                        out.push((n.id, psk, addrs));
-                    }
+                    out.push((n.id, psk));
                 }
             }
             out
         };
+        let mut targets: Vec<(NodeId, [u8; 32], Vec<SocketAddr>)> = Vec::new();
+        for (peer_id, psk) in peer_psks {
+            let addrs = self.meet_addresses(peer_id);
+            if !addrs.is_empty() {
+                targets.push((peer_id, psk, addrs));
+            }
+        }
 
         for (peer_id, psk, addrs) in targets {
             let caps = CAPABILITIES | CAP_STREAM | CAP_312 | CAP_DATAGRAM | CAP_DATAGRAM_PACKET;
@@ -1376,65 +1977,80 @@ impl MeshRuntime {
             };
             let obfs = Obfuscator::new(&psk, ObfsMode::Plain);
             let wire = obfs.wrap(&hello);
-            if let Some(&first_addr) = addrs.first() {
-                self.pending_dials
-                    .lock()
-                    .insert(peer_id, (init, psk, first_addr));
-            }
-            for addr in addrs.into_iter().take(4) {
+            let dial_addrs: Vec<SocketAddr> = addrs.into_iter().take(6).collect();
+            self.pending_dials
+                .lock()
+                .insert(peer_id, (init, psk, dial_addrs.clone()));
+            for addr in dial_addrs {
                 let _ = self.door.send_to(&wire, addr).await;
             }
         }
     }
 
-    async fn run_dht_step(&self, now: SystemTime) {
-        // Activate DHT for missed peers AND active invitations whenever no static-address anchor is online (`relay/find.go`).
-        let (need_dht, missing_peers) = {
-            let mut m = self.map.lock();
-            let sessions = self.sessions.lock();
-            let self_id = m.self_id();
-            let has_online_anchor = sessions.iter().any(|(&id, s)| {
-                !s.is_quiet() && !m.node(id).cert.at.is_empty()
-            });
-            if has_online_anchor || m.node(self_id).cert.can.intersects(Rights::REVOKED) {
-                (false, Vec::new())
-            } else {
-                let mut miss: Vec<NodeId> = Vec::new();
-                for n in m.nodes().into_iter().chain(m.invitations(now)) {
-                    if n.id == self_id
-                        || n.cert.can.intersects(Rights::REVOKED)
-                        || sessions.get(&n.id).is_some_and(|s| !s.is_quiet())
-                        || m.shared(n.id).is_none()
-                    {
-                        continue;
-                    }
-                    if !miss.contains(&n.id) {
-                        miss.push(n.id);
-                    }
-                    if miss.len() >= 3 {
-                        break;
-                    }
-                }
-                (!miss.is_empty(), miss)
-            }
-        };
-        if !need_dht {
-            return;
-        }
+    async fn run_dht_round(
+        &self,
+        look: Vec<NodeId>,
+        again: Vec<NodeId>,
+        leave: Vec<NodeId>,
+        now: SystemTime,
+    ) {
         let dht = self.ensure_dht().await;
-        for &peer_id in &missing_peers {
-            let spots = self.map.lock().whereabouts_spots(peer_id, now);
-            for pub_key in spots {
-                if let Ok((val, _seq)) = dht.get(&pub_key).await {
-                    if let Ok(wb) = self.map.lock().found_whereabouts(peer_id, &val, now) {
-                        self.whereabouts.lock().insert(peer_id, wb);
-                        break;
+        let mut any_alone = false;
+        let mut found_new_whereabouts = false;
+
+        // 1. Full DHT `get()` lookups for `look` peers (capped to LOOKS_AT per round).
+        for peer_id in look.into_iter().take(LOOKS_AT) {
+            let res = self.dht_look_peer(&dht, peer_id, false, now).await;
+            match res {
+                Ok(updated) => {
+                    if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                        m.near = true;
+                    }
+                    found_new_whereabouts |= updated;
+                }
+                Err(DhtError::Alone) => {
+                    any_alone = true;
+                    if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                        m.near = false;
+                    }
+                }
+                Err(_) => {
+                    if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                        m.near = true;
                     }
                 }
             }
         }
-        let lan_place = self.local_lan_place();
-        for &peer_id in &missing_peers {
+
+        // 2. Lightweight 30s `again()` polls for `again` peers, falling back to `get()` on `Alone`.
+        for peer_id in again.into_iter().take(LOOKS_AT) {
+            let res = match self.dht_look_peer(&dht, peer_id, true, now).await {
+                Err(DhtError::Alone) => self.dht_look_peer(&dht, peer_id, false, now).await,
+                other => other,
+            };
+            match res {
+                Ok(updated) => {
+                    if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                        m.near = true;
+                    }
+                    found_new_whereabouts |= updated;
+                }
+                Err(DhtError::Alone) => {
+                    any_alone = true;
+                    if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                        m.near = false;
+                    }
+                }
+                Err(_) => {
+                    if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                        m.near = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Publish our whereabouts (`leave`) via `dht.put()`, refreshing `sees()` inside callback.
+        for peer_id in leave.into_iter().take(LOOKS_AT) {
             let seed_opt = self
                 .map
                 .lock()
@@ -1443,41 +2059,88 @@ impl MeshRuntime {
             let Some(ed_seed) = seed_opt else {
                 continue;
             };
-            let _ = dht
+            let put_res = dht
                 .put(&ed_seed, || {
-                    let mut places = Vec::new();
-                    if let Some(seen) = dht.seen() {
-                        places.push(Place {
-                            addr: SocketAddr::V4(seen),
-                            seen: true,
-                            near: false,
-                        });
-                    }
-                    if let Some(lan) = lan_place {
-                        if !places.iter().any(|p| p.addr.ip() == lan.addr.ip()) {
-                            places.push(lan);
-                        }
-                    }
+                    self.sees(&dht);
+                    let places = self.my_places.lock().clone();
                     if places.is_empty() {
                         return None;
                     }
-                    let mut m = self.map.lock();
-                    m.set_reached(places.clone(), now);
-                    let (_, word) = m.leave_whereabouts(peer_id, &places, now)?;
-                    let seq = now
-                        .duration_since(std::time::UNIX_EPOCH)
+                    let put_now = SystemTime::now();
+                    if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                        m.left = places.clone();
+                    }
+                    let mut map = self.map.lock();
+                    let (_, word) = map.leave_whereabouts(peer_id, &places, put_now)?;
+                    let seq = put_now
+                        .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
                     Some((seq, word))
                 })
                 .await;
+            if let Err(err) = put_res {
+                if matches!(err, DhtError::Alone) {
+                    any_alone = true;
+                }
+                if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                    m.until = Some(m.next);
+                }
+            }
         }
+
+        self.sees(&dht);
+        self.dht_alone.store(any_alone, Ordering::Release);
         let known = dht.known();
         if !known.is_empty() {
             self.dir.keep_table(&known);
-        } else {
+        }
+        if any_alone {
             *self.dht.lock() = None;
         }
+        if found_new_whereabouts {
+            self.dial_missing_peers().await;
+        }
+    }
+
+    async fn dht_look_peer(
+        &self,
+        dht: &DhtNode,
+        peer_id: NodeId,
+        use_again: bool,
+        now: SystemTime,
+    ) -> Result<bool, DhtError> {
+        let spots = self.map.lock().whereabouts_spots(peer_id, now);
+        let mut updated = false;
+        for pub_key in spots {
+            let res = if use_again {
+                dht.again(&pub_key).await
+            } else {
+                dht.get(&pub_key).await
+            };
+            match res {
+                Ok((val, _seq)) => {
+                    if let Ok(wb) = self.map.lock().found_whereabouts(peer_id, &val, now) {
+                        let is_newer = self
+                            .whereabouts
+                            .lock()
+                            .get(&peer_id)
+                            .is_none_or(|old| wb.when > old.when);
+                        if is_newer {
+                            self.whereabouts.lock().insert(peer_id, wb.clone());
+                            if let Some(m) = self.missed.lock().get_mut(&peer_id) {
+                                m.whereabouts = Some(wb);
+                            }
+                            updated = true;
+                        }
+                        return Ok(updated);
+                    }
+                }
+                Err(DhtError::NoneFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(updated)
     }
 
     async fn ensure_dht(&self) -> Arc<DhtNode> {
@@ -1780,6 +2443,8 @@ pub struct MeshPeerView {
     pub grants: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1789,6 +2454,8 @@ pub struct MeshInvitationView {
     pub is_guest: bool,
     pub expires_unix: u64,
     pub grants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1808,6 +2475,8 @@ pub struct MeshStatusView {
     pub self_id: String,
     pub self_name: String,
     pub self_inside_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_lost: Option<String>,
     pub find_enabled: bool,
     pub active_exit: String,
     pub handed_on_bytes: u64,
@@ -1816,6 +2485,9 @@ pub struct MeshStatusView {
     pub invitations: Vec<MeshInvitationView>,
     pub shared: Vec<MeshSharedNetworkView>,
 }
+
+/// Alias matching cross-platform naming (`MeshSnapshot` == `MeshStatusView`).
+pub type MeshSnapshot = MeshStatusView;
 
 /// Manages one primary owner Mesh network (`<base>/mesh`) plus unlimited isolated guest shares
 /// (`<base>/shared/<id>`), computing unified `.internal` DNS hosts & `10.a.b.c` inside routes.
@@ -1907,8 +2579,9 @@ impl MeshManager {
 
     /// Joins via `tsubasa-join:` (primary owner network) or `tsubasa-share:` (isolated guest share directory).
     pub fn join_line(&self, line: &str, name: &str) -> Result<MeshStatusView, MeshError> {
+        let extracted = extract_join_or_share(line);
         let find = self.find_enabled.load(Ordering::Acquire);
-        if is_share_line(line) {
+        if is_share_line(&extracted) {
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as u32)
@@ -1916,12 +2589,12 @@ impl MeshManager {
             let rand_suffix: u16 = rand::random();
             let id = format!("{ts:08x}{rand_suffix:04x}");
             let sdir = MeshDir::new(self.shared_root().join(&id));
-            sdir.join(line, name)?;
+            sdir.join(&extracted, name)?;
             let runtime = MeshRuntime::start(sdir, self.rt.clone(), self.runs_label.clone(), find)?;
             self.shared.lock().insert(id, runtime);
         } else {
             let dir = self.owner_dir();
-            dir.join(line, name)?;
+            dir.join(&extracted, name)?;
             let runtime = MeshRuntime::start(dir, self.rt.clone(), self.runs_label.clone(), find)?;
             if let Some(old) = self.owner.lock().replace(runtime) {
                 old.stop();
@@ -2162,7 +2835,7 @@ impl MeshManager {
         };
 
         if let Some(o) = self.owner.lock().clone() {
-            let (state, net, digest, self_id, self_name, self_ip, nodes, invitations) =
+            let (state, net, digest, self_id, self_name, self_ip, self_lost, nodes, invitations) =
                 build_runtime_views(&o, None, now);
             view.state = state;
             view.network = net;
@@ -2170,6 +2843,7 @@ impl MeshManager {
             view.self_id = self_id;
             view.self_name = self_name;
             view.self_inside_ip = self_ip;
+            view.self_lost = self_lost;
             view.handed_on_bytes = o.handed_on_bytes();
             view.map_sent = o.map_datagrams_sent();
             view.nodes = nodes;
@@ -2178,7 +2852,7 @@ impl MeshManager {
 
         let mut shared_views = Vec::new();
         for (sid, srt) in self.shared.lock().iter() {
-            let (state, _, _, _, self_name, _, nodes, _) =
+            let (state, _, _, _, self_name, _, _, nodes, _) =
                 build_runtime_views(srt, Some(sid.as_str()), now);
             shared_views.push(MeshSharedNetworkView {
                 id: sid.clone(),
@@ -2213,9 +2887,11 @@ fn build_runtime_views(
     String,
     String,
     String,
+    Option<String>,
     Vec<MeshPeerView>,
     Vec<MeshInvitationView>,
 ) {
+    let losses = rt.losses(now);
     let m = rt.map().lock();
     let self_id = m.self_id();
     let self_node = m.node(self_id);
@@ -2229,6 +2905,22 @@ fn build_runtime_views(
         "in"
     }
     .to_string();
+
+    let self_lost = if let Some(l) = losses.get(&self_id) {
+        Some(l.clone())
+    } else if losses.values().any(|v| v == LOST_NETWORK) {
+        Some(LOST_NETWORK.to_string())
+    } else if state == "coming" {
+        if losses.values().any(|v| v == LOST_ROUTERS) {
+            Some(LOST_ROUTERS.to_string())
+        } else if losses.values().any(|v| v == LOST_OTHER) {
+            Some(LOST_OTHER.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let name_lookup: HashMap<NodeId, String> = m
         .nodes()
@@ -2260,6 +2952,11 @@ fn build_runtime_views(
                     format!("{target_name} {}", g.what)
                 })
                 .collect();
+            let lost = if is_self || online {
+                None
+            } else {
+                losses.get(&n.id).cloned()
+            };
             MeshPeerView {
                 id: n.id.to_hex(),
                 fqdn: format!("{}.internal", n.cert.name),
@@ -2282,6 +2979,7 @@ fn build_runtime_views(
                 at: n.cert.at.iter().map(ToString::to_string).collect(),
                 grants,
                 shared_id: shared_id.map(str::to_string),
+                lost,
             }
         })
         .collect();
@@ -2311,6 +3009,7 @@ fn build_runtime_views(
                     format!("{target_name} {}", g.what)
                 })
                 .collect(),
+            lost: losses.get(&inv.id).cloned(),
         })
         .collect();
 
@@ -2324,7 +3023,215 @@ fn build_runtime_views(
             .inside_ip
             .map(|ip| ip.to_string())
             .unwrap_or_default(),
+        self_lost,
         nodes,
         invitations,
     )
+}
+
+#[cfg(test)]
+mod v31370_runtime_tests {
+    use super::*;
+    use crate::mesh::identity::NodeKey;
+    use crate::mesh::wire::Cert;
+
+    #[test]
+    fn runtime_v31370_losses_misses_door_at_and_invite_psk_guard() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "yamabiko-mesh-rt-v31370-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let dir = MeshDir::new(tmp.join("mesh"));
+            let _owner = dir
+                .found("desk", Rights::OWN, SystemTime::now())
+                .expect("found mesh");
+
+            let runtime = MeshRuntime::start(
+                dir,
+                tokio::runtime::Handle::current(),
+                String::new(),
+                false, // drive misses/losses deterministically in test without hitting public DHT
+            )
+            .expect("start runtime");
+            assert_eq!(runtime.runs_label(), "yamabiko 313.70");
+            // Enable map-level `finds` flag so `invite` is allowed without a static cert.at anchor.
+            runtime.map().lock().set_finds(true);
+
+            // Create a 24h invitation so there is a missed target (no static-addr anchor online).
+            let t0 = SystemTime::now();
+            let ans = runtime
+                .do_ask(Ask {
+                    action: "invite".into(),
+                    can: "own".into(),
+                    ..Ask::default()
+                })
+                .expect("invite");
+            assert!(ans.line.starts_with(INVITE_LINE_PREFIX));
+
+            let inv_id = {
+                let m = runtime.map().lock();
+                m.invitations(t0)[0].id
+            };
+
+            // 1. `misses()` immediately schedules `look` and `leave`, then after setting `near = true`
+            //    schedules lightweight `again` at +30s (`LOOK_AGAIN`) before next full `look`!
+            let (look0, again0, leave0, _) = runtime.misses(t0);
+            assert!(look0.contains(&inv_id), "initial misses() must look for invitation");
+            assert!(again0.is_empty());
+            assert!(leave0.contains(&inv_id));
+
+            // Add a normal member peer (longer backoff) to test 30s `again` polling between full looks.
+            let peer_key = NodeKey::from_seed([0x61; 32]);
+            let peer_id = peer_key.id();
+            {
+                let mut m = runtime.map().lock();
+                m.change(
+                    Cert {
+                        can: Rights::OWN,
+                        key: peer_key.public(),
+                        name: "laptop".into(),
+                        ..Cert::default()
+                    },
+                    None,
+                    t0 + Duration::from_secs(1),
+                )
+                .unwrap();
+            }
+            let t1 = t0 + Duration::from_secs(2);
+            let (look1, _, _, _) = runtime.misses(t1);
+            assert!(look1.contains(&peer_id));
+            // Simulate peer having been missed for 4 minutes with cached keepers (`near = true`):
+            // next full look is +60s, while `again` triggers at +30s!
+            {
+                let mut missed = runtime.missed.lock();
+                let mp = missed.get_mut(&peer_id).unwrap();
+                mp.since = t1 - Duration::from_secs(240);
+                mp.near = true;
+                mp.next = t1 + Duration::from_secs(60);
+                mp.again = t1 + LOOK_AGAIN;
+            }
+            let (look_30, again_30, _, _) = runtime.misses(t1 + LOOK_AGAIN);
+            assert!(!look_30.contains(&peer_id));
+            assert!(
+                again_30.contains(&peer_id),
+                "misses() must schedule 30s `again` poll while next full look is 60s away"
+            );
+
+            // 2. `losses()` classification after 15s (`LOST_AFTER`):
+            //    - < 15s: none
+            {
+                let mut missed = runtime.missed.lock();
+                let mp = missed.get_mut(&peer_id).unwrap();
+                mp.since = t1;
+                mp.whereabouts = None;
+            }
+            assert!(!runtime.losses(t1 + Duration::from_secs(10)).contains_key(&peer_id));
+            //    - >= 15s, no whereabouts, not alone -> "other"
+            assert_eq!(
+                runtime.losses(t1 + Duration::from_secs(16)).get(&peer_id).map(String::as_str),
+                Some(LOST_OTHER)
+            );
+            //    - >= 15s, symmetric NAT `moves: true` without dual IPv6 -> "routers"
+            {
+                let mut missed = runtime.missed.lock();
+                let mp = missed.get_mut(&peer_id).unwrap();
+                mp.whereabouts = Some(Whereabouts {
+                    at: vec![Place {
+                        addr: "198.51.100.55:44444".parse().unwrap(),
+                        seen: true,
+                        near: false,
+                        moves: true,
+                    }],
+                    when: t1,
+                });
+            }
+            assert_eq!(
+                runtime.losses(t1 + Duration::from_secs(16)).get(&peer_id).map(String::as_str),
+                Some(LOST_ROUTERS)
+            );
+            //    - >= 15s, `dht_alone = true` -> "network"
+            runtime.dht_alone.store(true, Ordering::Release);
+            assert_eq!(
+                runtime.losses(t1 + Duration::from_secs(16)).get(&peer_id).map(String::as_str),
+                Some(LOST_NETWORK)
+            );
+            runtime.dht_alone.store(false, Ordering::Release);
+
+            // 3. `door_at()` marks `moves: true` when peers report same external IP on different ports!
+            {
+                let mut sf = runtime.seen_from.lock();
+                sf.insert(NodeId([1; 8]), "198.51.100.9:50001".parse().unwrap());
+                sf.insert(NodeId([2; 8]), "198.51.100.9:50002".parse().unwrap());
+            }
+            let door = runtime.door_at().expect("door_at with symmetric NAT");
+            assert_eq!(door.addr.ip(), "198.51.100.9".parse::<IpAddr>().unwrap());
+            assert!(door.seen);
+            assert!(door.moves, "door_at() must flag moves=true under symmetric NAT");
+
+            // 4. `v313.43` invitation-PSK isolation guard:
+            //    A session authenticated with a stale/invitation PSK MUST NOT be allowed to open/accept Talk streams!
+            let real_psk = runtime.map().lock().shared(peer_id).unwrap();
+            let stale_inv_psk = [0xEEu8; 32];
+            assert_ne!(real_psk, stale_inv_psk);
+            let caps = CAPABILITIES | CAP_STREAM | CAP_312;
+            let init = TsubasaInitiator::new(&stale_inv_psk, caps).unwrap();
+            let resp = TsubasaResponder::new(&stale_inv_psk, caps).unwrap();
+            let (reply, _) = resp.accept(&init.make_hello().unwrap()).unwrap();
+            let link = Arc::new(
+                TsubasaLink::new(
+                    init.finish(&reply).unwrap(),
+                    DropWindow::default(),
+                    MESH_DEFAULT_MAX_WIRE,
+                    SizingPolicy::Auto,
+                )
+                .unwrap(),
+            );
+            let now_inst = Instant::now();
+            let inv_sess = PeerSession {
+                peer_id,
+                mine: true,
+                psk: stale_inv_psk,
+                remote_addr: "127.0.0.1:40000".parse().unwrap(),
+                via_relay: None,
+                link: Arc::clone(&link),
+                obfs: None,
+                last_rx: Mutex::new(now_inst),
+                last_tx: Mutex::new(now_inst),
+                last_knock: Mutex::new(now_inst),
+                peer_half: Mutex::new(None),
+            };
+            assert!(
+                !runtime.session_allows_talk(peer_id, &inv_sess),
+                "v313.43 guard: invitation-PSK session must be rejected for Talk streams"
+            );
+            let real_sess = PeerSession {
+                peer_id,
+                mine: true,
+                psk: real_psk,
+                remote_addr: "127.0.0.1:40000".parse().unwrap(),
+                via_relay: None,
+                link,
+                obfs: None,
+                last_rx: Mutex::new(now_inst),
+                last_tx: Mutex::new(now_inst),
+                last_knock: Mutex::new(now_inst),
+                peer_half: Mutex::new(None),
+            };
+            assert!(
+                runtime.session_allows_talk(peer_id, &real_sess),
+                "permanent pairwise-PSK session for in-mesh member must be allowed for Talk streams"
+            );
+
+            runtime.stop();
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
 }

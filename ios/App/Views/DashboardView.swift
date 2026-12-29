@@ -69,10 +69,10 @@ struct DashboardView: View {
                 .font(.subheadline)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 3) {
-                Text("隧道扩展未响应 IPC")
+                Text("隧道扩展未响应")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text("隧道可能仍在运行，但主应用无法读取状态。若通过 TrollStore 安装未签名 IPA，请确认使用 v3.3.0+（包含 application-identifier 与 team-identifier 权限签名）。")
+                Text("无法读取扩展状态，请重新连接。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -214,10 +214,6 @@ struct DashboardView: View {
             }
             .pickerStyle(.segmented)
             .disabled(vpn.isBusy)
-
-            Text(vpn.config.routingPolicy.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .yamabikoContentCard()
     }

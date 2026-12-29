@@ -102,9 +102,10 @@ final class VPNManager {
 
         loadConfigWithMigration()
         loadCachedRules()
-        SplitRules.shared.setCustomDomains(
-            direct: config.customDirectDomains,
-            proxy: config.customProxyDomains
+        SplitRules.shared.setCustomRules(
+            config.customRules,
+            legacyDirect: config.customDirectDomains,
+            legacyProxy: config.customProxyDomains
         )
         if let raw = try? Data(contentsOf: meshCacheURL),
            let cached = try? JSONDecoder().decode(MeshStatusSnapshot.self, from: raw) {
@@ -219,7 +220,8 @@ final class VPNManager {
             strictPrivacyDNS: config.strictPrivacyDNS,
             allowHTTP3: config.allowHTTP3,
             customDirectDomains: config.customDirectDomains,
-            customProxyDomains: config.customProxyDomains
+            customProxyDomains: config.customProxyDomains,
+            customRules: config.customRules
         )
         guard let payloadData = try? JSONEncoder().encode(tunnelCfg),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
@@ -326,9 +328,29 @@ final class VPNManager {
         guard config.customDirectDomains != normDirect || config.customProxyDomains != normProxy else { return }
         config.customDirectDomains = normDirect
         config.customProxyDomains = normProxy
-        SplitRules.shared.setCustomDomains(direct: normDirect, proxy: normProxy)
+        SplitRules.shared.setCustomRules(config.customRules, legacyDirect: normDirect, legacyProxy: normProxy)
         saveConfig()
         showToast("已保存自定义分流规则（直连 \(normDirect.count) / 代理 \(normProxy.count)）")
+
+        if isConnectedOrConnecting, config.routingPolicy == .rule, let node = activeNode {
+            await connect(node: node)
+        }
+    }
+
+    func setCustomRules(_ lines: [String], direct: [String] = [], proxy: [String] = []) async {
+        let parsed = SplitRules.parseRulesText(lines.joined(separator: "\n")).rules
+        let normDirect = SplitRules.parseDomainRuleList(direct.joined(separator: "\n"))
+        let normProxy = SplitRules.parseDomainRuleList(proxy.joined(separator: "\n"))
+        guard config.customRules != parsed
+            || config.customDirectDomains != normDirect
+            || config.customProxyDomains != normProxy else { return }
+        config.customRules = parsed
+        config.customDirectDomains = normDirect
+        config.customProxyDomains = normProxy
+        SplitRules.shared.setCustomRules(parsed, legacyDirect: normDirect, legacyProxy: normProxy)
+        saveConfig()
+        let total = parsed.count + normDirect.count + normProxy.count
+        showToast("已保存 \(total) 条分流规则")
 
         if isConnectedOrConnecting, config.routingPolicy == .rule, let node = activeNode {
             await connect(node: node)

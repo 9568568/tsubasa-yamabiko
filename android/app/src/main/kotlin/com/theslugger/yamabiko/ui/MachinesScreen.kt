@@ -103,6 +103,7 @@ import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
 import com.theslugger.tsubasa.mesh.runtime.MeshHttpClient
 import com.theslugger.tsubasa.mesh.runtime.MeshNetworkState
 import com.theslugger.tsubasa.mesh.runtime.MeshPeerSnapshot
+import com.theslugger.tsubasa.mesh.runtime.MeshRuntime
 import com.theslugger.tsubasa.mesh.runtime.MeshSnapshot
 import com.theslugger.tsubasa.mesh.runtime.MeshThing
 import com.theslugger.tsubasa.mesh.runtime.RemoteAbout
@@ -261,6 +262,13 @@ fun MachinesScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                formatLostReason(inv.lost)?.let { reason ->
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
                             }
                             TextButton(
                                 onClick = {
@@ -353,18 +361,12 @@ fun MachinesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "BitTorrent DHT 寻址 (只读 BEP 43/44)",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = "无公网锚点服务器时，通过每日轮换加密槽位发现移动后的设备",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "DHT 节点发现",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
                     Spacer(Modifier.width(12.dp))
                     Switch(
                         checked = mesh.findEnabled,
@@ -439,7 +441,7 @@ fun MachinesScreen(
             onDismissRequest = { showLeaveConfirm = false },
             title = { Text("退出当前网格？", fontWeight = FontWeight.Bold) },
             text = {
-                Text("本机网格配置将归档并停止与其他设备互通。如你是唯一管理员，请先确认已备份 tsubasa-owner: 根密钥。")
+                Text("将归档本机配置并断开互通。唯一管理员退出前请先备份 tsubasa-owner: 根密钥。")
             },
             confirmButton = {
                 Button(
@@ -486,32 +488,24 @@ private fun MeshOnboardingCard(
                         tint = MaterialTheme.colorScheme.primary
                     )
                     Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text("Tsubasa Mesh 私有网格", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            "去中心化端到端加密内网 · *.internal 域名 · NAT 打洞与 1 跳盲中继",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text("私有网格", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
 
                 OutlinedTextField(
                     value = machineName,
                     onValueChange = { machineName = it },
                     label = { Text("本机名称") },
-                    supportingText = { Text("内网域名: $sanitized.internal", fontFamily = FontFamily.Monospace) },
+                    supportingText = { Text("$sanitized.internal", fontFamily = FontFamily.Monospace) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
                 HorizontalDivider()
 
-                Text("加入已有网格或接收分享", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                 OutlinedTextField(
                     value = joinLine,
                     onValueChange = { joinLine = it },
-                    label = { Text("粘贴 tsubasa-join: 或 tsubasa-share: 凭据") },
+                    label = { Text("粘贴 tsubasa-join: / tsubasa-share: 或 CLI 命令") },
                     minLines = 2,
                     maxLines = 4,
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
@@ -522,7 +516,7 @@ private fun MeshOnboardingCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { onJoin(joinLine.trim(), sanitized) },
+                        onClick = { onJoin(MeshText.extractJoinOrShare(joinLine), sanitized) },
                         enabled = MeshText.isJoinOrShare(joinLine),
                         modifier = Modifier.weight(1f)
                     ) {
@@ -596,10 +590,17 @@ private fun MeshSummaryCard(
                         )
                     }
                     Text(
-                        text = "$stateLabel · ${mesh.selfInsideIp.ifEmpty { "分配中" }} · 在线节点 $onlineCount · UDP:${mesh.localDoorPort}",
+                        text = "$stateLabel · ${mesh.selfInsideIp.ifEmpty { "分配中" }} · 在线 $onlineCount · UDP:${mesh.localDoorPort}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    formatLostReason(mesh.selfLost)?.let { reason ->
+                        Text(
+                            text = reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
                 IconButton(onClick = onLeaveClick) {
                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "退出网格", tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -693,7 +694,7 @@ private fun MeshExitSelectorCard(
 
             if (options.isEmpty()) {
                 Text(
-                    text = "当前网格中尚无带 Exit 权限的出口节点；可使用 Direct 模式访问 *.internal 内网服务，或继续使用「节点」页中的单节点代理。",
+                    text = "暂无可用出口节点",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -770,17 +771,19 @@ private fun MeshPeerCard(
                     }
                 }
 
+                val lostReason = if (!peer.isSelf && !peer.online) formatLostReason(peer.lost) else null
                 val statusText = when {
                     peer.isSelf -> "${peer.insideIp} · ${peer.runs}"
                     peer.online && peer.direct -> "${peer.insideIp} · 直连 · ${formatRtt(peer.rttMs)}"
                     peer.online -> "${peer.insideIp} · 经 ${peer.viaRelayName ?: "中继"} · ${formatRtt(peer.rttMs)}"
+                    lostReason != null -> "${peer.insideIp} · $lostReason"
                     else -> "${peer.insideIp} · 离线"
                 }
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontFamily = if (lostReason != null) FontFamily.Default else FontFamily.Monospace,
+                    color = if (lostReason != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -837,7 +840,7 @@ private fun OwnerKeyBackupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "此 tsubasa-owner: 密钥仅展示这一次且不会保存在设备上。若管理员设备全部丢失，仅可通过此密钥恢复网络控制权。",
+                    text = "仅显示一次且不保存在本机。管理员设备全部丢失时，仅可用此密钥恢复。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -899,7 +902,7 @@ private fun JoinMeshDialog(
                 OutlinedTextField(
                     value = line,
                     onValueChange = { line = it },
-                    label = { Text("tsubasa-join: 或 tsubasa-share: 行") },
+                    label = { Text("tsubasa-join: / tsubasa-share: 或 CLI 命令") },
                     minLines = 2,
                     maxLines = 4,
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
@@ -917,7 +920,7 @@ private fun JoinMeshDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(line.trim(), cleanName) },
+                onClick = { onConfirm(MeshText.extractJoinOrShare(line), cleanName) },
                 enabled = MeshText.isJoinOrShare(line)
             ) { Text("确认加入") }
         },
@@ -982,7 +985,7 @@ private fun InviteAndShareSheet(
                     OutlinedTextField(
                         value = reverseAt,
                         onValueChange = { reverseAt = it },
-                        label = { Text("服务器公网地址:端口（可选，用于反向回连）") },
+                        label = { Text("公网地址 (如 203.0.113.10:15300)") },
                         placeholder = { Text("203.0.113.10:15300") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -998,7 +1001,7 @@ private fun InviteAndShareSheet(
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("生成 24h 单机邀请凭据")
+                    Text("生成邀请")
                 }
             } else {
                 OutlinedTextField(
@@ -1011,8 +1014,8 @@ private fun InviteAndShareSheet(
                 OutlinedTextField(
                     value = shareWhat,
                     onValueChange = { shareWhat = it },
-                    label = { Text("允许访问目标 (:PORT / udp::PORT / IP:PORT / *)") },
-                    supportingText = { Text("可填多个，以逗号分隔；* 表示允许作为公网出口") },
+                    label = { Text("允许目标 (:PORT / udp::PORT / *)") },
+                    supportingText = { Text("逗号分隔，* 表示公网出口") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1027,7 +1030,7 @@ private fun InviteAndShareSheet(
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("生成 24h 访客分享凭据")
+                    Text("生成分享")
                 }
             }
 
@@ -1065,7 +1068,7 @@ private fun InviteAndShareSheet(
                                     .clip(RoundedCornerShape(12.dp))
                             )
                             Text(
-                                text = "QR v${qrMatrix.version} · 限单台设备使用 · 24 小时有效",
+                                text = "24 小时内单机有效",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1078,6 +1081,23 @@ private fun InviteAndShareSheet(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        val serverCliCmd = "tsubasa-tun mesh join /etc/tsubasa/mesh ${generatedLine!!}"
+                        if (tab == 0 && role == "server") {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = serverCliCmd,
+                                    modifier = Modifier.padding(10.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1088,14 +1108,16 @@ private fun InviteAndShareSheet(
                             ) {
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("复制凭据")
+                                Text("复制链接")
                             }
                             if (tab == 0 && role == "server") {
                                 OutlinedButton(
-                                    onClick = { onCopy("tsubasa-tun mesh join /etc/tsubasa/mesh ${generatedLine!!}") },
+                                    onClick = { onCopy(serverCliCmd) },
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text("复制 CLI")
+                                    Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("复制服务器命令")
                                 }
                             }
                         }
@@ -1231,11 +1253,12 @@ private fun PeerInspectorSheet(
             ) {
                 Column {
                     Text(peer.fqdn, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    val peerLostText = if (!peer.isSelf && !peer.online) formatLostReason(peer.lost) else null
                     Text(
-                        text = "${peer.insideIp} · rank #${peer.rank} · ${if (peer.online) (if (peer.direct) "直连" else "经 ${peer.viaRelayName}") else "离线"}",
+                        text = "${peer.insideIp} · rank #${peer.rank} · ${if (peer.online) (if (peer.direct) "直连" else "经 ${peer.viaRelayName}") else (peerLostText ?: "离线")}",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (peerLostText != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 if (!peer.isSelf && peer.online && selectedTab in 0..3) {
@@ -1348,20 +1371,17 @@ private fun PeerInspectorSheet(
                     }
                     3 -> {
                         if (peer.isSelf) {
-                            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                                Text(
-                                    "受 Android 应用沙盒限制，本机不会自动替换自身 APK；您可在其他远端 VPS 节点的「设置与更新」页触发安全 60 秒试用升级。",
-                                    modifier = Modifier.padding(12.dp),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
+                            Text(
+                                "本机不支持远端更新。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         } else {
-                            Text("远端 VPS 升级 (60s 试用回滚)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text("远端升级 (60s 自动回滚)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                             val ui = updateInfo
                             Text(
-                                text = if (ui != null && ui.newer) "发现新版本 ${ui.release}，升级后 60 秒内确认连通即提交，否则自动回滚。"
-                                else "当前已是最新兼容版本${ui?.release?.takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()}。",
+                                text = if (ui != null && ui.newer) "可升级至 ${ui.release}"
+                                else "已是最新${ui?.release?.takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1547,6 +1567,13 @@ private fun MonospaceBox(text: String) {
             fontFamily = FontFamily.Monospace
         )
     }
+}
+
+private fun formatLostReason(lost: String?): String? = when (lost) {
+    MeshRuntime.LOST_NET -> "网络或 UDP 受阻"
+    MeshRuntime.LOST_ROUTERS -> "对称 NAT，需 IPv6 或服务器中继"
+    MeshRuntime.LOST_OTHER -> "对方未在线"
+    else -> null
 }
 
 private fun formatRtt(ms: Double): String =

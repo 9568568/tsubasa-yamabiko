@@ -535,6 +535,8 @@ pub struct Place {
     pub seen: bool,
     /// Private LAN address behind the same router.
     pub near: bool,
+    /// Router changes the external port per peer (symmetric NAT, wire bit 2 = `0x04`).
+    pub moves: bool,
 }
 
 /// Quantized link metric advertised in a node `Record`.
@@ -728,7 +730,7 @@ pub(crate) fn append_places(b: &mut Vec<u8>, at: &[Place]) {
     for p in &at[..take] {
         append_addr(b, p.addr.ip());
         b.extend_from_slice(&p.addr.port().to_be_bytes());
-        let flags = u8::from(p.seen) | (u8::from(p.near) << 1);
+        let flags = u8::from(p.seen) | (u8::from(p.near) << 1) | (u8::from(p.moves) << 2);
         b.push(flags);
     }
 }
@@ -848,6 +850,7 @@ impl<'a> WireReader<'a> {
                 addr: SocketAddr::new(a, port),
                 seen: (how & 1) != 0,
                 near: (how & 2) != 0,
+                moves: (how & 4) != 0,
             });
         }
         out

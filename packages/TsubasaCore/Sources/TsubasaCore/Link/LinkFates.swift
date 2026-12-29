@@ -236,8 +236,9 @@ public final class FatesEstimator {
             return WeatherSnapshot(loss: 0, clump: 1.0, full: full, samples: 0)
         }
         let rawLoss = min(1.0, max(0.0, totLost / totN))
-        let clump = totHoles > 0 ? max(1.0, totLost / totHoles) : 1.0
-        let effN = max(1, Int((totN / clump).rounded()))
+        let rawClump = totHoles > 0 ? (totLost / totHoles) : 1.0
+        let clump = (rawClump.isFinite && rawClump >= 1.0) ? min(rawClump, max(1.0, totN)) : 1.0
+        let effN = max(1, Int(min(Double(Int.max / 2), (totN / clump).rounded())))
         let upper = FECMath.wilsonUpper(p: rawLoss, n: effN, z: 1.645)
         let clampedLoss = min(upper, max(0.10, 1.5 * rawLoss), 0.60)
         return WeatherSnapshot(loss: rawLoss > 0 ? clampedLoss : 0.0, clump: clump, full: full, samples: totN)

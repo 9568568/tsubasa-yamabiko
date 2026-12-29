@@ -54,8 +54,18 @@ internal object GF256 {
         addMul(dst, 0, src, 0, dst.size, c)
     }
 
-    /** `dst[dstOff + i] ^= src[srcOff + i] * c` for `i in 0 until len`, 8-byte loop-unrolled. */
+    /** `dst[dstOff + i] ^= src[srcOff + i] * c` for `i in 0 until len`, NEON JNI or 8-byte unrolled Kotlin. */
     fun addMul(dst: ByteArray, dstOff: Int, src: ByteArray, srcOff: Int, len: Int, c: Int) {
+        val uc = c and 0xFF
+        if (uc == 0 || len <= 0) return
+        if (NativeGF256.isAvailable && len >= 64) {
+            NativeGF256.nativeAddMul(dst, dstOff, src, srcOff, len, uc)
+            return
+        }
+        addMulKotlin(dst, dstOff, src, srcOff, len, uc)
+    }
+
+    internal fun addMulKotlin(dst: ByteArray, dstOff: Int, src: ByteArray, srcOff: Int, len: Int, c: Int) {
         val uc = c and 0xFF
         if (uc == 0 || len <= 0) return
         if (uc == 1) {
@@ -109,8 +119,22 @@ internal object GF256 {
         scale(buf, 0, buf.size, c)
     }
 
-    /** `buf[off + i] *= c` in place over GF(256), 8-byte loop-unrolled. */
+    /** `buf[off + i] *= c` in place over GF(256), NEON JNI or 8-byte unrolled Kotlin. */
     fun scale(buf: ByteArray, off: Int, len: Int, c: Int) {
+        val uc = c and 0xFF
+        if (uc == 1 || len <= 0) return
+        if (uc == 0) {
+            buf.fill(0, off, off + len)
+            return
+        }
+        if (NativeGF256.isAvailable && len >= 64) {
+            NativeGF256.nativeScale(buf, off, len, uc)
+            return
+        }
+        scaleKotlin(buf, off, len, uc)
+    }
+
+    internal fun scaleKotlin(buf: ByteArray, off: Int, len: Int, c: Int) {
         val uc = c and 0xFF
         if (uc == 1 || len <= 0) return
         if (uc == 0) {
@@ -137,6 +161,92 @@ internal object GF256 {
             val p = off + i
             buf[p] = tbl[row or (buf[p].toInt() and 0xFF)]
             i += 1
+        }
+    }
+
+    /**
+     * Multi-source GF(256) linear combination over a flat `k * e` symbol buffer:
+     * `dst[i] ^= sum_{j=0..k-1} coeffs[j] * syms[j * e + i]`.
+     *
+     * Dispatches to ONE JNI `tsubasa_gf256_sum_pmull` call when `libtsubasa_gf.so` is available,
+     * falling back to a 4-row unrolled Kotlin kernel that cuts `dst` memory writes by 4x.
+     */
+    fun sumFlat(dst: ByteArray, syms: ByteArray, coeffs: ByteArray, k: Int, e: Int) {
+        if (k <= 0 || e <= 0) return
+        require(dst.size >= e && coeffs.size >= k && syms.size >= k * e) {
+            "sumFlat bounds invalid: dst=${dst.size} syms=${syms.size} coeffs=${coeffs.size} k=$k e=$e"
+        }
+        if (NativeGF256.isAvailable && e >= 16 && k <= FECConstants.MAX_GEN_K) {
+            NativeGF256.nativeSumFlat(dst, syms, coeffs, k, e)
+            return
+        }
+        sumFlatKotlin(dst, syms, coeffs, k, e)
+    }
+
+    internal fun sumFlatKotlin(dst: ByteArray, syms: ByteArray, coeffs: ByteArray, k: Int, e: Int) {
+        if (k <= 0 || e <= 0) return
+        val tbl = mulTable
+        var j = 0
+        while (j + 3 < k) {
+            val row0 = (coeffs[j].toInt() and 0xFF) shl 8
+            val row1 = (coeffs[j + 1].toInt() and 0xFF) shl 8
+            val row2 = (coeffs[j + 2].toInt() and 0xFF) shl 8
+            val row3 = (coeffs[j + 3].toInt() and 0xFF) shl 8
+            val o0 = j * e
+            val o1 = o0 + e
+            val o2 = o1 + e
+            val o3 = o2 + e
+            var i = 0
+            val limit = e - 3
+            while (i < limit) {
+                val i1 = i + 1
+                val i2 = i + 2
+                val i3 = i + 3
+                dst[i] = (
+                    dst[i].toInt() xor
+                        tbl[row0 or (syms[o0 + i].toInt() and 0xFF)].toInt() xor
+                        tbl[row1 or (syms[o1 + i].toInt() and 0xFF)].toInt() xor
+                        tbl[row2 or (syms[o2 + i].toInt() and 0xFF)].toInt() xor
+                        tbl[row3 or (syms[o3 + i].toInt() and 0xFF)].toInt()
+                    ).toByte()
+                dst[i1] = (
+                    dst[i1].toInt() xor
+                        tbl[row0 or (syms[o0 + i1].toInt() and 0xFF)].toInt() xor
+                        tbl[row1 or (syms[o1 + i1].toInt() and 0xFF)].toInt() xor
+                        tbl[row2 or (syms[o2 + i1].toInt() and 0xFF)].toInt() xor
+                        tbl[row3 or (syms[o3 + i1].toInt() and 0xFF)].toInt()
+                    ).toByte()
+                dst[i2] = (
+                    dst[i2].toInt() xor
+                        tbl[row0 or (syms[o0 + i2].toInt() and 0xFF)].toInt() xor
+                        tbl[row1 or (syms[o1 + i2].toInt() and 0xFF)].toInt() xor
+                        tbl[row2 or (syms[o2 + i2].toInt() and 0xFF)].toInt() xor
+                        tbl[row3 or (syms[o3 + i2].toInt() and 0xFF)].toInt()
+                    ).toByte()
+                dst[i3] = (
+                    dst[i3].toInt() xor
+                        tbl[row0 or (syms[o0 + i3].toInt() and 0xFF)].toInt() xor
+                        tbl[row1 or (syms[o1 + i3].toInt() and 0xFF)].toInt() xor
+                        tbl[row2 or (syms[o2 + i3].toInt() and 0xFF)].toInt() xor
+                        tbl[row3 or (syms[o3 + i3].toInt() and 0xFF)].toInt()
+                    ).toByte()
+                i += 4
+            }
+            while (i < e) {
+                dst[i] = (
+                    dst[i].toInt() xor
+                        tbl[row0 or (syms[o0 + i].toInt() and 0xFF)].toInt() xor
+                        tbl[row1 or (syms[o1 + i].toInt() and 0xFF)].toInt() xor
+                        tbl[row2 or (syms[o2 + i].toInt() and 0xFF)].toInt() xor
+                        tbl[row3 or (syms[o3 + i].toInt() and 0xFF)].toInt()
+                    ).toByte()
+                i += 1
+            }
+            j += 4
+        }
+        while (j < k) {
+            addMulKotlin(dst, 0, syms, j * e, e, coeffs[j].toInt() and 0xFF)
+            j += 1
         }
     }
 

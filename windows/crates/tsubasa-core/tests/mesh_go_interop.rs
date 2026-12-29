@@ -129,6 +129,7 @@ fn live_go_third_party_mesh_byte_for_byte_wire_parity() {
             addr: "198.51.100.11:15300".parse().unwrap(),
             seen: false,
             near: false,
+            moves: false,
         }],
         links: vec![LinkStat {
             to: r_peer.id(),
@@ -138,7 +139,7 @@ fn live_go_third_party_mesh_byte_for_byte_wire_parity() {
             via: false,
         }],
         wants: Vec::new(),
-        runs: "yamabiko-win 3.13.05-rust".into(),
+        runs: "yamabiko 313.70".into(),
     }
     .sign(r_owner.net(), &r_founder);
     r_map.add(&r_rec_raw, now + Duration::from_secs(6)).unwrap();
@@ -164,6 +165,7 @@ fn live_go_third_party_mesh_byte_for_byte_wire_parity() {
                 addr: "198.51.100.99:55555".parse().unwrap(),
                 seen: true,
                 near: false,
+                moves: true,
             }],
             now + Duration::from_secs(10),
         )
@@ -353,7 +355,7 @@ func main() {
 	}
 	wbBytes := must(b64.DecodeString(rin.WhereaboutsWordB64))
 	wb := must(rMap.Found(rFKey.Public().ID(), wbBytes, tNow.Add(10*time.Second)))
-	wbMatch := spotMatch && len(wb.At) == 1 && wb.At[0].Addr.String() == "198.51.100.99:55555" && wb.At[0].Seen
+	wbMatch := spotMatch && len(wb.At) == 1 && wb.At[0].Addr.String() == "198.51.100.99:55555" && wb.At[0].Seen && wb.At[0].Moves
 
 	// ---- PART B: Generate Go artifacts for Rust to verify ----
 	seed1 := make([]byte, 32)
@@ -424,7 +426,7 @@ func main() {
 
 	// Also export guest cert via join/share lines on a clean copy? We just take join & share lines after recording digests.
 	gWbKey, gWbWord := gMap.Leave(gVps.Public().ID(), []mesh.Place{
-		{Addr: netip.MustParseAddrPort("198.51.100.77:51820"), Seen: true},
+		{Addr: netip.MustParseAddrPort("198.51.100.77:51820"), Seen: true, Moves: true},
 	}, tNow.Add(10*time.Second))
 	gJoinLine := must(gMap.Invite(mesh.Own, nil, nil, nil, tNow.Add(20*time.Second)))
 	gShareLine := must(gMap.Invite(0, []mesh.Grant{{Of: gFounder.Public().ID(), What: ":8096"}}, nil, nil, tNow.Add(21*time.Second)))
@@ -581,4 +583,5 @@ func main() {
     assert_eq!(wb.at.len(), 1);
     assert_eq!(wb.at[0].addr.to_string(), "198.51.100.77:51820");
     assert!(wb.at[0].seen);
+    assert!(wb.at[0].moves);
 }

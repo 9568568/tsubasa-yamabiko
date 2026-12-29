@@ -179,6 +179,7 @@ public final class LocalTCPBridge: @unchecked Sendable {
         var scheduled: Bool = false
     }
 
+    private let enforceBlockRulesLock = OSAllocatedUnfairLock(initialState: true)
     private let bridgeQueue = DispatchQueue(label: "com.yamabiko.tcpbridge", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let activeKeysLock = OSAllocatedUnfairLock(initialState: Set<FlowKey>())
     private let pendingEventsLock = OSAllocatedUnfairLock(initialState: PendingStreamEvents())
@@ -248,11 +249,13 @@ public final class LocalTCPBridge: @unchecked Sendable {
     /// to `bridgeQueue` without blocking the TUN read loop.
     /// Acquires `activeKeysLock` once per burst instead of once per packet and avoids
     /// allocating `passthrough` on pure TCP bursts.
-    public func interceptOutbound(_ packets: [Data], allowNewStreams: Bool) -> [Data] {
+    public func interceptOutbound(_ packets: [Data], allowNewStreams: Bool, enforceBlockRules: Bool = true) -> [Data] {
         guard !packets.isEmpty else { return [] }
-        let (captured, passthrough): ([Data], [Data]) = activeKeysLock.withLock { keys in
+        enforceBlockRulesLock.withLock { $0 = enforceBlockRules }
+        let (captured, orphans, passthrough): ([Data], [Data], [Data]) = activeKeysLock.withLock { keys in
             var cap: [Data] = []
             cap.reserveCapacity(packets.count)
+            var orph: [Data] = []
             var pass: [Data] = []
             for pkt in packets {
                 guard let hdr = Self.quickParseIPv4TCPHeader(pkt) else {
@@ -262,24 +265,73 @@ public final class LocalTCPBridge: @unchecked Sendable {
                 let key = FlowKey(srcIP: hdr.srcIP, srcPort: hdr.srcPort, dstIP: hdr.dstIP, dstPort: hdr.dstPort)
                 if keys.contains(key) {
                     cap.append(pkt)
-                } else if allowNewStreams,
-                          (hdr.flags & (Self.flagSYN | Self.flagACK | Self.flagRST)) == Self.flagSYN,
-                          keys.count < Self.maxConnections {
-                    keys.insert(key)
-                    cap.append(pkt)
+                } else if allowNewStreams {
+                    let isSynOnly = (hdr.flags & (Self.flagSYN | Self.flagACK | Self.flagRST)) == Self.flagSYN
+                    if isSynOnly {
+                        if keys.count < Self.maxConnections {
+                            keys.insert(key)
+                            cap.append(pkt)
+                        } else {
+                            orph.append(pkt)
+                        }
+                    } else if (hdr.flags & Self.flagRST) == 0 {
+                        // Upstream v313.70: stale pre-reconnect TCP segment — reply with instant RST
+                        // instead of blackholing in the tunnel for 10-15 minutes!
+                        orph.append(pkt)
+                    }
+                    // Silently drop orphan RSTs so we never send RST-in-response-to-RST.
                 } else {
                     pass.append(pkt)
                 }
             }
-            return (cap, pass)
+            return (cap, orph, pass)
         }
 
-        if !captured.isEmpty {
+        if !captured.isEmpty || !orphans.isEmpty {
             bridgeQueue.async { [weak self] in
-                self?.processInboundFromOS(captured)
+                guard let self else { return }
+                if !captured.isEmpty {
+                    self.processInboundFromOS(captured)
+                }
+                if !orphans.isEmpty {
+                    self.replyOrphanRSTs(orphans)
+                }
             }
         }
         return passthrough
+    }
+
+    /// Sends immediate RFC 793 TCP RST packets for orphaned pre-restart segments so apps
+    /// (X, Telegram, WebSockets, SSH) detect dead flows in <1 ms instead of stalling for minutes.
+    private func replyOrphanRSTs(_ packets: [Data]) {
+        guard !stopped else { return }
+        var rsts: [Data] = []
+        rsts.reserveCapacity(packets.count)
+        for pkt in packets {
+            guard let seg = Self.parseIPv4TCP(pkt) else { continue }
+            guard (seg.flags & Self.flagRST) == 0 else { continue }
+            let key = FlowKey(srcIP: seg.srcIP, srcPort: seg.srcPort, dstIP: seg.dstIP, dstPort: seg.dstPort)
+            if conns[key] != nil { continue }
+            if (seg.flags & Self.flagACK) != 0 {
+                rsts.append(buildRawRST(
+                    srcIP: seg.dstIP, srcPort: seg.dstPort,
+                    dstIP: seg.srcIP, dstPort: seg.srcPort,
+                    seq: seg.ack, ack: 0, ackFlag: false
+                ))
+            } else {
+                var segLen = UInt32(seg.payload.count)
+                if (seg.flags & Self.flagSYN) != 0 { segLen &+= 1 }
+                if (seg.flags & Self.flagFIN) != 0 { segLen &+= 1 }
+                rsts.append(buildRawRST(
+                    srcIP: seg.dstIP, srcPort: seg.dstPort,
+                    dstIP: seg.srcIP, dstPort: seg.srcPort,
+                    seq: 0, ack: seg.seq &+ segLen, ackFlag: true
+                ))
+            }
+        }
+        if !rsts.isEmpty {
+            deliverBatched(rsts)
+        }
     }
 
     // MARK: - Event Loop (Runs strictly on `bridgeQueue`)
@@ -377,6 +429,15 @@ public final class LocalTCPBridge: @unchecked Sendable {
         let targetIP = (vdns != 0 && key.dstIP == vdns && key.dstPort == 53)
             ? remoteDNSIP
             : key.dstIP
+        if enforceBlockRulesLock.withLock({ $0 }) && SplitRules.shared.isBlockedIPv4(targetIP, port: key.dstPort) {
+            activeKeysLock.withLock { _ = $0.remove(key) }
+            out.append(buildRawRST(
+                srcIP: key.dstIP, srcPort: key.dstPort,
+                dstIP: key.srcIP, dstPort: key.srcPort,
+                seq: 0, ack: seg.seq &+ 1, ackFlag: true
+            ))
+            return
+        }
         let targetAddr = "\(Self.ipv4String(targetIP)):\(key.dstPort)"
         let stream: TsubasaStream
         do {

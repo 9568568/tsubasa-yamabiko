@@ -771,9 +771,9 @@ class MeshProtocolTest {
         val recA = MeshRecord(
             node = keyA.id(),
             version = 1,
-            at = listOf(MeshPlace(MeshAddrPort.parse("198.51.100.1:40000")!!, seen = true)),
+            at = listOf(MeshPlace(MeshAddrPort.parse("198.51.100.1:40000")!!, seen = true, moves = true)),
             links = listOf(MeshLink(keyB.id(), rttMicros = 25_000L, loss = 0.02, rateBytesPerSec = 5_000_000.0, via = false)),
-            runs = "yamabiko 313.05"
+            runs = "yamabiko 313.70"
         ).sign(net, keyA)
         mapA.add(recA, nowMs + 6_000L)
 
@@ -781,7 +781,7 @@ class MeshProtocolTest {
         val inviteKotlin = mapA.invite(MeshRights.SERVES, nowMs = nowMs + 10_000L)
         val shareKotlin = mapA.invite(0, listOf(MeshGrant(keyA.id(), ":8080")), nowMs = nowMs + 11_000L)
         val (edPrivKotlin, wordKotlin) = assertNotNull(
-            MeshWhereaboutsCodec.leave(mapA, keyB.id(), listOf(MeshPlace(MeshAddrPort.parse("203.0.113.55:12345")!!, seen = true)), nowMs + 12_000L)
+            MeshWhereaboutsCodec.leave(mapA, keyB.id(), listOf(MeshPlace(MeshAddrPort.parse("203.0.113.55:12345")!!, seen = true, moves = true)), nowMs + 12_000L)
         )
         val mapB = MeshMap.create(net, keyB, certA, certB)
         val spotPubKotlin = MeshWhereaboutsCodec.spots(mapB, keyA.id(), nowMs + 12_000L).first()
@@ -863,7 +863,7 @@ class MeshProtocolTest {
                     spots := mB.Spots(kA.Public().ID(), nowT)
                     wb, err := mB.Found(kA.Public().ID(), word, nowT)
                     if err != nil { panic(err) }
-                    if len(wb.At) != 1 || wb.At[0].Addr != netip.MustParseAddrPort("203.0.113.55:12345") {
+                    if len(wb.At) != 1 || wb.At[0].Addr != netip.MustParseAddrPort("203.0.113.55:12345") || !wb.At[0].Seen || !wb.At[0].Moves {
                         panic("whereabouts mismatch")
                     }
 
@@ -992,6 +992,205 @@ class MeshProtocolTest {
             rt.stop()
             proc.destroyForcibly()
             kotlinMeshDir.deleteRecursively()
+        }
+    }
+
+    // 11. v313.70 Mesh Parity: MeshPlace.moves (bit 2), DHTNode.seenAddresses/again, agreed/doorAt/sees,
+    //     losses("network"|"other"|"routers"), seldom=true, v313.43 PSK guard, extractJoinOrShare, runs="yamabiko 313.70"
+
+    @Test
+    fun v31370MeshMovesDhtAgainAgreedLossesPskGuardAndCliExtract() {
+        val owner = MeshOwner.generate()
+        val net = owner.net()
+        val kA = MeshKey.generate()
+        val kB = MeshKey.generate()
+        val nowMs = 1_760_000_000_000L
+
+        // 1. MeshPlace.moves (bit 2, how & 4 != 0) encode/decode in MeshRecord & MeshWhereaboutsCodec
+        val pStatic = MeshPlace(MeshAddrPort.parse("203.0.113.10:15300")!!, seen = false, near = false, moves = false)
+        val pSymNat = MeshPlace(MeshAddrPort.parse("198.51.100.9:43210")!!, seen = true, near = false, moves = true)
+        val pLan = MeshPlace(MeshAddrPort.parse("192.168.1.25:43210")!!, seen = false, near = true, moves = false)
+        val rec = MeshRecord(
+            node = kA.id(),
+            version = 3L,
+            at = listOf(pStatic, pSymNat, pLan),
+            runs = "yamabiko 313.70"
+        )
+        val parsedRec = MeshRecord.parse(rec.sign(net, kA))
+        assertEquals(listOf(pStatic, pSymNat, pLan), parsedRec.at)
+        assertTrue(parsedRec.at[1].seen && parsedRec.at[1].moves && !parsedRec.at[1].near)
+        assertEquals("yamabiko 313.70", parsedRec.runs)
+
+        val certA = owner.sign(MeshCert(1, nowMs / 1000L, MeshRights.OWN, kA.public, name = "a"))
+        val certB = owner.sign(MeshCert(2, nowMs / 1000L, MeshRights.OWN, kB.public, name = "b"))
+        val mapA = MeshMap.create(net, kA, certA, certB).apply { setFinds(true) }
+        val mapB = MeshMap.create(net, kB, certA, certB)
+        val (_, wbWord) = assertNotNull(MeshWhereaboutsCodec.leave(mapA, kB.id(), listOf(pSymNat, pLan), nowMs))
+        val wbFound = assertNotNull(MeshWhereaboutsCodec.found(mapB, kA.id(), wbWord, nowMs))
+        assertEquals(listOf(pSymNat, pLan), wbFound.at)
+        assertTrue(wbFound.at[0].moves)
+
+        // 2. MeshText.extractJoinOrShare + isInvite/isShare/isJoinOrShare + MeshDir.join with CLI wrapper
+        val invLine = mapA.invite(MeshRights.SERVES, nowMs = nowMs + 1000L)
+        val cliWrapped = "sudo tsubasa-tun mesh join /etc/tsubasa/mesh '$invLine'\n"
+        assertEquals(invLine, MeshText.extractJoinOrShare(cliWrapped))
+        assertTrue(MeshText.isInvite(cliWrapped))
+        assertTrue(MeshText.isJoinOrShare(cliWrapped))
+        assertFalse(MeshText.isShare(cliWrapped))
+
+        val shareLine = mapA.invite(0, listOf(MeshGrant(kA.id(), ":8080")), nowMs = nowMs + 2000L)
+        val wrappedShare = "tsubasa-tun mesh join /etc/tsubasa/mesh $shareLine"
+        assertEquals(shareLine, MeshText.extractJoinOrShare(wrappedShare))
+        assertTrue(MeshText.isShare(wrappedShare))
+        assertTrue(MeshText.isJoinOrShare(wrappedShare))
+
+        val tmpJoinDir = Files.createTempDirectory("mesh-cli-join").toFile()
+        try {
+            val dir = MeshDir(tmpJoinDir)
+            dir.join(cliWrapped, "srv-1")
+            assertNotNull(dir.open(nowMs + 3000L))
+        } finally {
+            tmpJoinDir.deleteRecursively()
+        }
+
+        // 3. DHTNode.seenAddresses() (most recent first) & DHTNode.again() round-robin (FEW=4, MUTE=3)
+        val pubKey = kA.public.sign
+        val targetSha1 = DHTNode.sha1(pubKey)
+        val simKeepers = (1..6).map { i ->
+            MeshAddrPort.parse("198.51.$i.10:6881")!! to ByteArray(20) { (i * 11 + it).toByte() }
+        }
+        val silentSet = HashSet<MeshAddrPort>()
+        var storedWord: ByteArray? = null
+        var storedSeq = 0L
+        var storedSig: ByteArray? = null
+        val queriedOrder = ArrayList<MeshAddrPort>()
+        var respPort = 41000
+
+        lateinit var dht: DHTNode
+        dht = DHTNode(
+            send = { to, pkt ->
+                queriedOrder.add(to)
+                if (silentSet.contains(to)) return@DHTNode
+                val d = Bencode.dict(pkt) ?: return@DHTNode
+                val tid = Bencode.text(d["t"]) ?: return@DHTNode
+                val q = String(Bencode.text(d["q"]) ?: return@DHTNode, Charsets.US_ASCII)
+                val nid = simKeepers.first { it.first == to }.second
+                respPort += 1
+                val ip6 = byteArrayOf(203.toByte(), 0, 113, 55, (respPort ushr 8).toByte(), (respPort and 0xFF).toByte())
+                val resp = ByteArrayOutputStream()
+                Bencode.writeAscii(resp, "d2:ip6:")
+                resp.write(ip6)
+                Bencode.writeAscii(resp, "1:rd2:id20:")
+                resp.write(nid)
+                if (q == "get" && storedWord != null && storedSig != null) {
+                    Bencode.writeAscii(resp, "1:k32:")
+                    resp.write(pubKey)
+                    Bencode.writeAscii(resp, "3:seqi${storedSeq}e3:sig64:")
+                    resp.write(storedSig!!)
+                }
+                Bencode.writeAscii(resp, "5:token3:tok")
+                if (q == "get" && storedWord != null && storedSig != null) {
+                    Bencode.writeAscii(resp, "1:v")
+                    Bencode.writeBytes(resp, storedWord!!)
+                }
+                Bencode.writeAscii(resp, "e1:t4:")
+                resp.write(tid)
+                Bencode.writeAscii(resp, "1:y1:re")
+                dht.take(to, resp.toByteArray())
+            },
+            initialKnown = simKeepers.map { it.first }
+        )
+
+        // Initial get returns None (nothing published yet) AND populates nearest keepers cache for again()!
+        assertFailsWith<DHTNode.DHTException.None> { dht.get(pubKey) }
+        val seenList = dht.seenAddresses()
+        assertTrue(seenList.size >= 6)
+        // Most recent response port is first!
+        assertTrue(seenList[0].port > seenList.last().port, "seenAddresses() must be most recent first")
+
+        // Now publish an item on the simulated keepers and call again() — must query only FEW=4 keepers!
+        storedWord = "fresh-word".toByteArray()
+        storedSeq = 123456L
+        val encodedV = Bencode.encodeBytes(storedWord!!)
+        storedSig = Ed25519.sign(kA.signPrivate64, DHTNode.bep44SignedBytes(storedSeq, encodedV))
+        queriedOrder.clear()
+        val (againVal, againSeq) = dht.again(pubKey)
+        assertContentEquals(storedWord, againVal)
+        assertEquals(storedSeq, againSeq)
+        assertEquals(DHTNode.FEW, queriedOrder.size, "again() must query only FEW=4 cached keepers")
+
+        // Mute all 6 keepers -> after enough rounds every keeper exceeds MUTE=3 and again() throws Alone
+        storedWord = null
+        silentSet.addAll(simKeepers.map { it.first })
+        assertFailsWith<DHTNode.DHTException.Alone> { dht.again(pubKey) }
+
+        // 4. MeshRuntime.agreed, doorAt, sees (symmetric NAT moves=true + LAN Near), losses (15s), seldom=true, runs="yamabiko 313.70", v313.43 PSK guard
+        val symAddrs = listOf(
+            MeshAddrPort.parse("203.0.113.55:41001")!!,
+            MeshAddrPort.parse("203.0.113.55:41002")!!,
+            MeshAddrPort.parse("203.0.113.55:41003")!!,
+            MeshAddrPort.parse("203.0.113.55:41004")!!
+        )
+        val ag = assertNotNull(MeshRuntime.agreed(symAddrs))
+        assertEquals(MeshAddr.parse("203.0.113.55"), ag.at.addr)
+        assertEquals(4, ag.says)
+        assertEquals(1, ag.port)
+
+        val rtDir = Files.createTempDirectory("mesh-v31370-rt").toFile()
+        val rt = MeshRuntime(rtDir)
+        try {
+            assertTrue(rt.seldom, "Android MeshRuntime must default seldom=true to save battery")
+            rt.createNetwork("phone")
+            val snapInit = rt.snapshot()
+            assertEquals("yamabiko 313.70", snapInit.peers.first { it.isSelf }.runs)
+
+            // Add a second peer with no static At so DHT tracks it as missed
+            val inst = assertNotNull(rt.ownerInstanceForTest())
+            inst.map.change(MeshCert(key = kB.public, name = "peer-b", can = MeshRights.OWN), nowMs = nowMs)
+
+            // Symmetric NAT DHT observations -> sees() stores dhtSeen with moves=true & publishes it
+            inst.sees(symAddrs, nowMs)
+            val dSeen = assertNotNull(inst.dhtSeen)
+            assertTrue(dSeen.seen && dSeen.moves)
+            assertEquals(MeshAddr.parse("203.0.113.55"), dSeen.addr.addr)
+            assertEquals(dSeen, inst.doorAt())
+            assertTrue(inst.myPlaces.any { it.seen && it.moves && it.addr.addr == dSeen.addr.addr })
+
+            // When peer-b publishes symmetric NAT same public IP + LAN Near IP in DHT, meetTargetsLocked picks peer-b's LAN IP!
+            inst.missesLocked(nowMs)
+            val mEntry = assertNotNull(inst.missed[kB.id()])
+            val peerLan = MeshAddrPort.parse("192.168.1.99:51234")!!
+            mEntry.at = listOf(
+                MeshPlace(MeshAddrPort.parse("203.0.113.55:52001")!!, seen = true, moves = true),
+                MeshPlace(peerLan, near = true)
+            )
+            val targets = inst.meetTargetsLocked(kB.id())
+            assertTrue(targets.contains(peerLan), "Symmetric NAT peers behind same public IP must discover LAN Near IP")
+
+            // losses(now): empty before 15s; "routers" after 15s with symmetric NAT and no mutual IPv6
+            assertTrue(inst.losses(nowMs + 14_999L).isEmpty(), "losses must be empty before 15s")
+            assertEquals(MeshRuntime.LOST_ROUTERS, inst.losses(nowMs + 15_000L)[kB.id()])
+
+            // "other" when peer has not published whereabouts yet
+            mEntry.at = emptyList()
+            assertEquals(MeshRuntime.LOST_OTHER, inst.losses(nowMs + 15_000L)[kB.id()])
+
+            // "network" when dhtAlone is true (also populates snapshot.selfLost and peer.lost)
+            inst.dhtAlone = true
+            mEntry.sinceMs = System.currentTimeMillis() - 20_000L
+            assertEquals(MeshRuntime.LOST_NET, inst.losses(System.currentTimeMillis())[kB.id()])
+            val snapLost = rt.snapshot()
+            assertEquals(MeshRuntime.LOST_NET, snapLost.selfLost)
+            assertEquals(MeshRuntime.LOST_NET, snapLost.peers.first { it.name == "peer-b" }.lost)
+
+            // v313.43 invitation-PSK isolation guard: wrong/invitation PSK rejected even when map.isIn() is true
+            val realPsk = assertNotNull(inst.map.shared(kB.id()))
+            val fakeInvitePsk = ByteArray(32) { 0x5A }
+            assertTrue(inst.canTalkOnSession(kB.id(), realPsk))
+            assertFalse(inst.canTalkOnSession(kB.id(), fakeInvitePsk))
+        } finally {
+            rt.stop()
+            rtDir.deleteRecursively()
         }
     }
 

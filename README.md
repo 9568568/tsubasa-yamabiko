@@ -171,10 +171,10 @@ Download prebuilt releases from **[GitHub Releases (`releases/latest`)](https://
 
 | Platform | Artifact | Requirements & Stack | Notes & Special Guidance |
 |---|---|---|---|
-| **macOS** | `Yamabiko-macOS-v3.5.5-arm64.dmg` | macOS `14.0+` (`arm64` / `x86_64`) · SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | Drag `Yamabiko.app` into `/Applications`. For ad-hoc signed builds, clear Gatekeeper quarantine once: `xattr -cr /Applications/Yamabiko.app`. Supports Proxy, `utun` TUN, Root Fake-TCP (`SOCK_RAW` + BPF + ref-counted `pf` anchor), and `/etc/resolver/internal` Mesh. |
-| **Windows** | `Yamabiko-Windows-v3.5.5-x64-Setup.exe`<br />`Yamabiko-Windows-v3.5.5-x64-Portable.zip` | Windows `10 / 11 / Server` (`x64`) · Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | Bundles official WHQL-signed `wintun.dll` 0.14.1 (SHA-256 verified) + NRPT `.internal` Mesh DNS. **Unbundled WinDivert note**: Optional Fake-TCP dynamically loads user-supplied official WHQL-signed **WinDivert 2.2+** (`WinDivert.dll` + `WinDivert64.sys` placed beside `yamabiko-daemon.exe`, never bundled due to LGPLv3/GPLv2). *Anti-cheat caution: disable Fake-TCP when playing games with kernel anti-cheat (Vanguard, BattlEye, EAC, ACE).* |
-| **Android** | `Yamabiko-Android-v3.5.5.apk` | Android `8.0+` (`API 26–35`) · Pure Kotlin/JVM + Jetpack Compose M3 + `VpnService` | Signed Release APK with zero NDK/CGO, Quick Settings Tile, per-app bypass, interactive confirmation on `tsubasa://` deep links, and `addSearchDomain("internal")` Mesh. Non-root sandbox automatically uses Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` fallback. |
-| **iOS** | `Yamabiko-iOS-v3.5.5-unsigned.ipa` | iOS `17.0+` (`arm64`) · SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL (`<15 MiB`) | **TrollStore**: Install directly — ad-hoc entitlements include `packet-tunnel-provider` and `TROLLTROLL` IPC (`sendProviderMessage` telemetry/logs work out of the box). **Self-Sign (Feather / ESign / Sideloadly / Xcode)**: Sign both `Yamabiko.app` (`<your.id>`) and `PlugIns/PacketTunnel.appex` (`<your.id>.tunnel`) with a **paid Apple Developer certificate** with `Network Extensions (packet-tunnel-provider)` (bundle IDs derive dynamically; no hardcoded App Group needed). *Free 7-day Apple IDs cannot sign Network Extensions.* |
+| **macOS** | `Yamabiko-macOS-v3.5.6-arm64.dmg` | macOS `14.0+` (`arm64` / `x86_64`) · SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | Drag `Yamabiko.app` into `/Applications`. For ad-hoc signed builds, clear Gatekeeper quarantine once: `xattr -cr /Applications/Yamabiko.app`. Supports Proxy, `utun` TUN, Root Fake-TCP (`SOCK_RAW` + BPF + ref-counted `pf` anchor), and `/etc/resolver/internal` Mesh. |
+| **Windows** | `Yamabiko-Windows-v3.5.6-x64-Setup.exe`<br />`Yamabiko-Windows-v3.5.6-x64-Portable.zip` | Windows `10 / 11 / Server` (`x64`) · Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | Bundles official WHQL-signed `wintun.dll` 0.14.1 (SHA-256 verified) + NRPT `.internal` Mesh DNS. **Unbundled WinDivert note**: Optional Fake-TCP dynamically loads user-supplied official WHQL-signed **WinDivert 2.2+** (`WinDivert.dll` + `WinDivert64.sys` placed beside `yamabiko-daemon.exe`, never bundled due to LGPLv3/GPLv2). *Anti-cheat caution: disable Fake-TCP when playing games with kernel anti-cheat (Vanguard, BattlEye, EAC, ACE).* |
+| **Android** | `Yamabiko-Android-v3.5.6.apk` | Android `8.0+` (`API 26–35`) · Kotlin/Compose M3 + `VpnService` + C99 NEON FEC (`libtsubasa_gf.so`) | Signed Release APK with zero Go runtime, 35 KB C99 NEON FEC accelerator, 4064 B high-speed TUN MTU, 0 Hz idle & Doze sleep, Quick Settings Tile, per-app split tunneling, and `addSearchDomain("internal")` Mesh. Non-root sandbox automatically uses Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` fallback. |
+| **iOS** | `Yamabiko-iOS-v3.5.6-unsigned.ipa` | iOS `17.0+` (`arm64`) · SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL (`<15 MiB`) | **TrollStore**: Install directly — ad-hoc entitlements include `packet-tunnel-provider` and `TROLLTROLL` IPC (`sendProviderMessage` telemetry/logs work out of the box). **Self-Sign (Feather / ESign / Sideloadly / Xcode)**: Sign both `Yamabiko.app` (`<your.id>`) and `PlugIns/PacketTunnel.appex` (`<your.id>.tunnel`) with a **paid Apple Developer certificate** with `Network Extensions (packet-tunnel-provider)` (bundle IDs derive dynamically; no hardcoded App Group needed). *Free 7-day Apple IDs cannot sign Network Extensions.* |
 
 *\*Client UI strings are currently in Simplified Chinese (`zh_CN`); localization PRs are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)).*
 
@@ -192,7 +192,7 @@ We deeply respect the upstream authors of [`AFK-in-RL/tsubasa`](https://github.c
 
 | Dimension | Upstream (`AFK-in-RL/tsubasa` & `AFK-in-RL/yamabiko`) | Yamabiko Native Fork (`theslugger/yamabiko-slugger`) |
 |---|---|---|
-| **Protocol & Cryptography** | **Pioneered** `tsubasa` Wire v2 (`v313.33`), 1-RTT ML-KEM-768 PQ, `CapElsewhere` 16-site SNI rotation, upload/download ACK separation, `CapAlong` streaming FEC, `CapWaits`, Chrome 159 mimicry, kernel Fake-TCP, Mesh CRDT/DHT, and 0.2 s `anew` reload. | Tracks upstream `v313.33` (`58b7241`) bit-for-bit across all 4 native clients + full official `tsubasa://` & subscription import compatibility. |
+| **Protocol & Cryptography** | **Pioneered** `tsubasa` Wire v2 (`v313.70`), 1-RTT ML-KEM-768 PQ, `CapElsewhere` 29-site Akamai SNI rotation, upload/download ACK separation, `CapAlong` streaming FEC, `CapWaits`, Chrome 159 mimicry, kernel Fake-TCP, Mesh CRDT/DHT (`Place.Moves` + `Lost` diagnostics), and 0.2 s `anew` reload. | Tracks upstream `v313.70` (`a871558`) bit-for-bit across all 4 native clients + unified `domain/suffix/keyword/cidr/port` (`direct/proxy/block`) rules + instant stale-TCP RST + full official `tsubasa://` & subscription import compatibility. |
 | **Client Runtime & UI** | Reference Go binary + original upstream Apple/web UI inspiration. | **Zero Go runtime on clients**: native **SwiftUI** (macOS/iOS), **Jetpack Compose M3** (Android), and **Rust + GPUI** (Windows), all with native `Machines` Mesh UI & QR codes. |
 | **iOS Memory Engineering** | Go runtime footprint challenges iOS's 50 MiB `NEPacketTunnelProvider` Jetsam limit. | Purpose-built **Swift + C NEON/`PMULL+EOR3`** core targeting **`<15 MiB`** active memory under heavy loss. |
 | **UDP-Blocked Mobile Fallback** | Upstream `v312.25+`/`v313.33` removed `-tcp-listen` (UDP & Fake-TCP only). | **Preserves triple-stack TCP/TLS** + simultaneous `:15300` auto-detect (`look=tls` + `TCP/TLS` + HTTPS masquerade) so sandboxed iOS & non-root Android work on UDP-blocked networks. |
@@ -252,7 +252,7 @@ yamabiko-slugger/
 │   ├── crates/yamabiko-daemon/ # Windows Proxy/WinTun/WinDivert daemon + YamabikoService SCM
 │   ├── crates/yamabiko-app/  # Rust + GPUI native desktop UI
 │   └── installer/yamabiko.iss  # Inno Setup 6 x64 installer
-├── third_party/tsubasa/      # Vendored AFK-in-RL/tsubasa (313.33-yamabiko) + TCP/TLS overlay
+├── third_party/tsubasa/      # Vendored AFK-in-RL/tsubasa (313.70-yamabiko) + TCP/TLS overlay
 ├── scripts/
 │   ├── install-node.sh       # Hardened one-click Linux VPS deployment script
 │   └── update-rules.py       # MIT China IPv4 split-routing generator
@@ -276,7 +276,7 @@ cd yamabiko-slugger
 - **macOS (`macOS 14+`, `Swift 5.10+`, `Go 1.27.5+`)**:
   ```bash
   (cd packages/TsubasaCore && swift run -c release TsubasaVerify)
-  ./macos/build.sh            # Produces macos/dist/Yamabiko-macOS-v3.5.5-<arch>.dmg
+  ./macos/build.sh            # Produces macos/dist/Yamabiko-macOS-v3.5.6-<arch>.dmg
   ```
 - **iOS (`Xcode 16+`, `xcodegen`)**:
   ```bash

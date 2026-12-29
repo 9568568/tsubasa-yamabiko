@@ -85,7 +85,7 @@ impl Weather {
     /// Lone-loss rate (rate of distinct loss events / holes): `loss / clump`.
     #[inline]
     pub fn lone(&self) -> f64 {
-        if self.clump > 1.0 {
+        if self.clump.is_finite() && self.clump > 1.0 {
             self.loss / self.clump
         } else {
             self.loss
@@ -132,8 +132,14 @@ impl FateTally {
 
     #[inline]
     fn clump(&self) -> f64 {
-        if self.holes > 0.0 {
-            (self.lost / self.holes).max(1.0)
+        // v313.70 (`link/fates.go`): under 100% loss (p >= 1) loss does not vary, and decayed
+        // subnormal `holes` must never yield NaN/Inf.
+        if self.n <= 0.0 || self.lost < 0.01 || self.lost >= self.n || self.holes <= 0.0 {
+            return 1.0;
+        }
+        let c = self.lost / self.holes;
+        if c.is_finite() {
+            c.max(1.0)
         } else {
             1.0
         }
@@ -374,7 +380,12 @@ impl Fates {
             (all, queue_full)
         };
         let raw_loss = chosen.loss();
-        let clump = chosen.clump();
+        let clump = if raw_loss >= 1.0 {
+            1.0
+        } else {
+            let c = chosen.clump();
+            if c.is_finite() { c.max(1.0) } else { 1.0 }
+        };
         if raw_loss <= 0.0 {
             return Weather {
                 loss: 0.0,
@@ -463,5 +474,34 @@ mod tests {
         let w2 = fates.weather(&[0], t0 + Duration::from_millis(850));
         assert!(w2.loss > 0.30, "expected spike reset >0.30, got {}", w2.loss);
         assert!(w2.clump > 2.0, "expected burst clump >2.0, got {}", w2.clump);
+    }
+
+    #[test]
+    fn fates_guards_clump_against_nan_and_inf_under_total_loss() {
+        let mut fates = Fates::new();
+        let t0 = Instant::now();
+
+        // Simulate prolonged 100% loss across 400s (so `holes` decays to subnormal/zero while `lost == n`).
+        // Space packets 1ms apart so FATES_REORDER_HOLD (3ms) holds back `high` itself and the
+        // judged span [from..=to] has 100% loss (all lost, 0 arrived).
+        for round in 0..200u64 {
+            let base = round * 20;
+            let at = t0 + Duration::from_secs(round * 2);
+            for k in 1..=20u64 {
+                fates.sent(0, base + k, at + Duration::from_millis(k));
+            }
+            let high = base + 20;
+            fates.report(0, high, [1, 0], Duration::ZERO, at + Duration::from_millis(25));
+            let w = fates.weather(&[0], at + Duration::from_millis(25));
+            assert!(w.loss.is_finite() && w.loss >= 0.0 && w.loss <= 0.6, "round={round} loss={}", w.loss);
+            assert!(w.clump.is_finite() && w.clump == 1.0, "round={round} clump={}", w.clump);
+            assert!(w.lone().is_finite(), "round={round} lone={}", w.lone());
+        }
+
+        // Direct FateTally edge cases: 100% loss and tiny subnormal holes
+        let t_full = FateTally { n: 100.0, lost: 100.0, holes: 1e-320, in_hole: true };
+        assert_eq!(t_full.clump(), 1.0);
+        let t_inf = FateTally { n: 100.0, lost: 50.0, holes: f64::MIN_POSITIVE, in_hole: false };
+        assert!(t_inf.clump().is_finite() && t_inf.clump() >= 1.0);
     }
 }

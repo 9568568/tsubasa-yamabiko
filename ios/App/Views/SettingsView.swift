@@ -9,7 +9,11 @@ struct SettingsView: View {
     @State private var themeHaptic = 0
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.5"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.6"
+    }
+
+    private var totalCustomRuleCount: Int {
+        vpn.config.customRules.count + vpn.config.customDirectDomains.count + vpn.config.customProxyDomains.count
     }
 
     var body: some View {
@@ -58,9 +62,9 @@ struct SettingsView: View {
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("自定义分流域名")
+                                    Text("自定义规则与试测")
                                         .font(.subheadline)
-                                    Text("直连 \(vpn.config.customDirectDomains.count) 条 · 代理 \(vpn.config.customProxyDomains.count) 条（优先于内置规则）")
+                                    Text(totalCustomRuleCount > 0 ? "已启用 \(totalCustomRuleCount) 条自定义规则" : "支持直连、代理、拦截与试测")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -68,38 +72,22 @@ struct SettingsView: View {
                             }
                         }
 
-                        Toggle(isOn: Binding(
+                        Toggle("严格隐私 DNS", isOn: Binding(
                             get: { vpn.config.strictPrivacyDNS },
                             set: { enabled in Task { await vpn.setStrictPrivacyDNS(enabled) } }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("严格隐私 DNS")
-                                    .font(.subheadline)
-                                Text("仅内置直连域名查国内 DNS，其余全部经加密隧道解析，防止 DNS 泄露与测速误解析")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        ))
+                        .font(.subheadline)
                         .disabled(vpn.isBusy)
                     }
 
-                    Toggle(isOn: Binding(
+                    Toggle("允许 HTTP/3 (QUIC)", isOn: Binding(
                         get: { vpn.config.allowHTTP3 },
                         set: { allow in Task { await vpn.setAllowHTTP3(allow) } }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("允许 HTTP/3 (QUIC)")
-                                .font(.subheadline)
-                            Text("默认关闭，引导浏览器改走 BBR Streams 加速网页加载")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    ))
+                    .font(.subheadline)
                     .disabled(vpn.isBusy)
                 } header: {
                     Text("分流策略")
-                } footer: {
-                    Text(vpn.config.routingPolicy.subtitle)
                 }
 
                 // Appearance & Shinkansen Theme
@@ -176,14 +164,10 @@ struct SettingsView: View {
                     }
                 }
 
-                // Legal & Attribution Section
-                Section("许可与致谢") {
-                    Text("Yamabiko（theslugger/yamabiko-slugger）是基于 tsubasa 协议构建的非官方独立原生客户端，受 AFK-in-RL/yamabiko 启发，与 AFK-in-RL 无任何隶属或背书关系。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
+                // Legal Notice
+                Section("许可") {
                     Link(
-                        "PolyForm Noncommercial License 1.0.0",
+                        "PolyForm Noncommercial 1.0.0",
                         destination: URL(string: "https://polyformproject.org/licenses/noncommercial/1.0.0")!
                     )
                     .font(.subheadline)
@@ -192,17 +176,6 @@ struct SettingsView: View {
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("中国 IPv4 路由规则：gaoyifan/china-operator-ip (MIT)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Link(
-                            "第三方许可声明（THIRD_PARTY_NOTICES.md）",
-                            destination: URL(string: "https://github.com/theslugger/yamabiko-slugger/blob/main/THIRD_PARTY_NOTICES.md")!
-                        )
-                        .font(.caption)
-                    }
                 }
 
                 Section {
@@ -292,49 +265,78 @@ private struct DiagnosticsLogsView: View {
     }
 }
 
-// MARK: - Custom Direct / Proxy Domain Rules Editor
+// MARK: - Unified Custom Routing Rules & Live Tester
 
 private struct CustomDomainRulesView: View {
     @Environment(VPNManager.self) private var vpn
     @Environment(\.dismiss) private var dismiss
-    @State private var proxyText: String = ""
-    @State private var directText: String = ""
+    @State private var rulesText: String = ""
+    @State private var testInput: String = ""
+
+    private var parsedPreview: (rules: [String], invalidLines: [String]) {
+        SplitRules.parseRulesText(rulesText)
+    }
 
     var body: some View {
         Form {
-            Section {
-                TextEditor(text: $proxyText)
+            Section("规则试测") {
+                TextField("输入域名、URL 或 IP:端口", text: $testInput)
                     .font(.footnote.monospaced())
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .frame(minHeight: 110)
-            } header: {
-                Text("强制代理域名（每行或逗号分隔）")
-            } footer: {
-                Text("匹配域名及其所有子域名（如 example.com 同时匹配 api.example.com），优先级最高，可覆盖内置直连规则。")
+                if !testInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let res = SplitRules.shared.testTarget(testInput, draftRules: parsedPreview.rules)
+                    let badge = res.action?.displayTitle ?? "智能"
+                    let color: Color = {
+                        switch res.action {
+                        case .direct: return .green
+                        case .proxy: return .blue
+                        case .block: return .red
+                        case nil: return .orange
+                        }
+                    }()
+                    HStack(spacing: 8) {
+                        Text(badge)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(color)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(color.opacity(0.14)))
+                        Text(res.matchedRule)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             Section {
-                TextEditor(text: $directText)
+                TextEditor(text: $rulesText)
                     .font(.footnote.monospaced())
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .frame(minHeight: 110)
+                    .frame(minHeight: 190)
+                if !parsedPreview.invalidLines.isEmpty {
+                    Text("将忽略 \(parsedPreview.invalidLines.count) 行无效格式：\(parsedPreview.invalidLines[0])")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             } header: {
-                Text("强制直连域名（每行或逗号分隔）")
+                HStack {
+                    Text("自定义规则（\(parsedPreview.rules.count) 条有效）")
+                    Spacer()
+                }
             } footer: {
-                Text("匹配域名直接经国内 DNS 解析与本地直连，可覆盖内置代理规则。")
+                Text("每行一条：类型,目标,动作\n类型: domain / suffix / keyword / cidr / port\n动作: direct / proxy / block")
             }
         }
-        .navigationTitle("自定义分流域名")
+        .navigationTitle("分流规则与试测")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("保存") {
-                    let direct = SplitRules.parseDomainRuleList(directText)
-                    let proxy = SplitRules.parseDomainRuleList(proxyText)
+                    let valid = parsedPreview.rules
                     Task {
-                        await vpn.setCustomDomains(direct: direct, proxy: proxy)
+                        await vpn.setCustomRules(valid, direct: [], proxy: [])
                         dismiss()
                     }
                 }
@@ -342,8 +344,16 @@ private struct CustomDomainRulesView: View {
             }
         }
         .onAppear {
-            proxyText = vpn.config.customProxyDomains.joined(separator: "\n")
-            directText = vpn.config.customDirectDomains.joined(separator: "\n")
+            var lines = vpn.config.customRules
+            for d in vpn.config.customProxyDomains {
+                let line = "suffix,\(d),proxy"
+                if !lines.contains(line) { lines.append(line) }
+            }
+            for d in vpn.config.customDirectDomains {
+                let line = "suffix,\(d),direct"
+                if !lines.contains(line) { lines.append(line) }
+            }
+            rulesText = lines.joined(separator: "\n")
         }
     }
 }

@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
@@ -15,6 +17,7 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.util.Log
 import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
@@ -57,6 +60,13 @@ class YamabikoVpnService : VpnService() {
         private const val TAG = "YamabikoVPN"
         private const val CHANNEL_ID = "yamabiko_vpn_channel"
         private const val NOTIF_ID = 1001
+
+        /** High-speed local TUN MTU matching iOS `iosHighSpeedUtunMTU = 4064` (3.27x fewer TUN syscalls). */
+        const val ANDROID_HIGH_SPEED_TUN_MTU = 4064
+
+        internal fun effectiveAndroidTunMTU(configMTU: Int): Int =
+            if (configMTU == 1280 || configMTU <= 0) ANDROID_HIGH_SPEED_TUN_MTU
+            else configMTU.coerceIn(1200, 4096)
 
         const val ACTION_CONNECT = "com.theslugger.yamabiko.ACTION_CONNECT"
         const val ACTION_CONNECT_MESH = "com.theslugger.yamabiko.ACTION_CONNECT_MESH"
@@ -160,6 +170,7 @@ class YamabikoVpnService : VpnService() {
     private var telemetryFuture: ScheduledFuture<*>? = null
     private val telemetryLock = ReentrantLock()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var dozeReceiver: BroadcastReceiver? = null
     private val physLock = ReentrantLock()
     private val activePhysicalNetworks = LinkedHashMap<Long, Network>()
     private var lastPreferredHandle: Long = -1L
@@ -305,7 +316,11 @@ class YamabikoVpnService : VpnService() {
             val remoteDNS = cfg.dns.firstOrNull() ?: "1.1.1.1"
             val hasMesh = mesh?.snapshot()?.hasAnyNetwork == true
 
-            SplitRules.setCustomDomains(cfg.customDirectDomains, cfg.customProxyDomains)
+            SplitRules.setCustomRules(
+                cfg.customRules,
+                legacyDirect = cfg.customDirectDomains,
+                legacyProxy = cfg.customProxyDomains
+            )
 
             val interceptor: PacketDNSInterceptor? = if (cfg.isRuleMode || hasMesh) {
                 PacketDNSInterceptor(
@@ -313,6 +328,7 @@ class YamabikoVpnService : VpnService() {
                     remoteDNS = remoteDNS,
                     suppressHTTPSSVCB = !cfg.allowHTTP3,
                     strictPrivacyDNS = !cfg.isRuleMode || cfg.strictPrivacyDNS,
+                    enforceBlockRules = cfg.isRuleMode,
                     meshHostResolver = if (mesh != null) { q -> mesh.resolveInternalHost(q, selfTunIp4) } else null,
                     udpProtector = { sock -> protect(sock) },
                     sendToTunnel = { pkt -> eng.pushPacket(pkt) },
@@ -322,10 +338,13 @@ class YamabikoVpnService : VpnService() {
             dnsInterceptor = interceptor
             val linkOnly = LinkOnlyFilter(cfg.tunAddr)
 
+            val effectiveMTU = effectiveAndroidTunMTU(cfg.tunMTU)
+            val effectiveCfg = if (effectiveMTU != cfg.tunMTU) cfg.copy(tunMTU = effectiveMTU) else cfg
+
             val mRouter = if (mesh != null && hasMesh) {
                 MeshTunRouter(
                     runtime = mesh,
-                    tunMTU = cfg.tunMTU.coerceIn(1200, 1500),
+                    tunMTU = effectiveMTU,
                     virtualDNSIP = SplitRules.parseIPv4HostOrder(vdns) ?: 0L,
                     remoteDNSIP = SplitRules.parseIPv4HostOrder(remoteDNS) ?: 0x0101_0101L,
                     activeExit = null,
@@ -334,7 +353,7 @@ class YamabikoVpnService : VpnService() {
             } else null
             meshRouter = mRouter
 
-            eng.start(cfg) { packets ->
+            eng.start(effectiveCfg) { packets ->
                 val delivered = interceptor?.interceptInbound(packets) ?: packets
                 if (delivered.isNotEmpty()) enqueueToTun(delivered)
             }
@@ -342,7 +361,7 @@ class YamabikoVpnService : VpnService() {
             TunnelRuntime.setMeshOnlyVpn(false)
 
             // 2. Establish Android TUN interface with Rule Mode or Global Mode routing.
-            val pfd = buildTunInterface(cfg, ep.host, appPackages, appRoutingMode)
+            val pfd = buildTunInterface(effectiveCfg, ep.host, appPackages, appRoutingMode)
                 ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
             tunFd = pfd
 
@@ -374,7 +393,7 @@ class YamabikoVpnService : VpnService() {
             }
 
             readerThread = Thread({
-                val buf = ByteArray(4096)
+                val buf = ByteArray(8192)
                 var rxPkts = 0L
                 try {
                     while (!stopping.get()) {
@@ -414,8 +433,10 @@ class YamabikoVpnService : VpnService() {
                 start()
             }
 
-            // 4. Observe underlying Wi-Fi <-> 5G transitions (`onAvailable` + `onLost` + `setUnderlyingNetworks`).
+            // 4. Observe underlying Wi-Fi <-> 5G transitions (`onAvailable` + `onLost` + `setUnderlyingNetworks`)
+            //    and Android Doze idle transitions (`handleSleep` / `handleWake`).
             registerNetworkObserver()
+            registerDozeObserver()
 
             // 5. Start 1 Hz telemetry loop only while UI is in the foreground (0 Hz when backgrounded).
             telemetryLock.withLock {
@@ -473,13 +494,15 @@ class YamabikoVpnService : VpnService() {
             val remoteDnsIp4 = SplitRules.parseIPv4HostOrder(remoteDns) ?: 0x0101_0101L
             val meshOnly = exitSpec == null
             val isRule = !routingPolicy.equals("global", ignoreCase = true)
+            val meshMTU = if (exitSpec != null) ANDROID_HIGH_SPEED_TUN_MTU else 1280
 
             val mRouter = MeshTunRouter(
                 runtime = mesh,
-                tunMTU = 1280,
+                tunMTU = meshMTU,
                 virtualDNSIP = vdnsIp4,
                 remoteDNSIP = remoteDnsIp4,
                 activeExit = exitSpec,
+                enforceBlockRules = isRule,
                 deliverToTUN = { pkts -> enqueueToTun(pkts) }
             )
             meshRouter = mRouter
@@ -489,6 +512,7 @@ class YamabikoVpnService : VpnService() {
                 remoteDNS = remoteDns,
                 suppressHTTPSSVCB = !allowHTTP3,
                 strictPrivacyDNS = !isRule || strictPrivacyDNS,
+                enforceBlockRules = isRule,
                 meshHostResolver = { q -> mesh.resolveInternalHost(q, selfTunIp4) },
                 meshOnlyMode = meshOnly,
                 udpProtector = { sock -> protect(sock) },
@@ -498,7 +522,7 @@ class YamabikoVpnService : VpnService() {
             dnsInterceptor = interceptor
             val linkOnly = LinkOnlyFilter(tunAddr)
 
-            val pfd = buildMeshTunInterface(tunAddr, vdns, exitSpec, isRule, appPackages, appRoutingMode, mesh)
+            val pfd = buildMeshTunInterface(tunAddr, vdns, exitSpec, isRule, appPackages, appRoutingMode, mesh, meshMTU)
                 ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
             tunFd = pfd
             mesh.protectAllSockets { sock -> protect(sock) }
@@ -530,7 +554,7 @@ class YamabikoVpnService : VpnService() {
             }
 
             readerThread = Thread({
-                val buf = ByteArray(4096)
+                val buf = ByteArray(8192)
                 try {
                     while (!stopping.get()) {
                         val n = inStream.read(buf)
@@ -627,7 +651,8 @@ class YamabikoVpnService : VpnService() {
         ruleMode: Boolean,
         appPackages: List<String>,
         appRoutingMode: String,
-        mesh: MeshRuntime
+        mesh: MeshRuntime,
+        tunMTU: Int = if (exitSpec != null) ANDROID_HIGH_SPEED_TUN_MTU else 1280
     ): ParcelFileDescriptor? {
         val parts = tunAddr.split("/")
         val tunIP = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "10.9.0.42"
@@ -635,7 +660,7 @@ class YamabikoVpnService : VpnService() {
         val b = Builder()
             .setSession("Yamabiko Mesh · ${exitSpec?.displayName ?: "Direct"}")
             .setBlocking(true)
-            .setMtu(1280)
+            .setMtu(tunMTU)
             .addAddress(tunIP, prefixLen)
             .addDnsServer(vdns)
             .addSearchDomain("internal")
@@ -743,7 +768,7 @@ class YamabikoVpnService : VpnService() {
         val parts = cfg.tunAddr.split("/")
         val tunIP = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "10.9.0.42"
         val prefixLen = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(8, 30) ?: 24
-        val mtu = cfg.tunMTU.coerceIn(1200, 1500)
+        val mtu = effectiveAndroidTunMTU(cfg.tunMTU)
         val ruleMode = cfg.isRuleMode
         val dnsList = if (ruleMode) {
             listOf(SplitRules.virtualDNSIP(cfg.tunAddr))
@@ -964,8 +989,47 @@ class YamabikoVpnService : VpnService() {
         } catch (_: Exception) {}
     }
 
+    private fun registerDozeObserver() {
+        unregisterDozeObserver()
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
+                val idle = pm.isDeviceIdleMode
+                Log.i(TAG, "Android Doze mode changed: isDeviceIdleMode=$idle")
+                if (idle) {
+                    engine?.handleSleep()
+                } else {
+                    engine?.handleWake()
+                }
+            }
+        }
+        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(receiver, filter)
+            }
+            dozeReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register Doze observer: ${e.message}")
+        }
+    }
+
+    private fun unregisterDozeObserver() {
+        dozeReceiver?.let { r ->
+            try {
+                unregisterReceiver(r)
+            } catch (_: Exception) {}
+        }
+        dozeReceiver = null
+    }
+
     private fun stopTunnelInternal(errorMsg: String?) {
         stopping.set(true)
+        unregisterDozeObserver()
         networkCallback?.let { cb ->
             try {
                 getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)

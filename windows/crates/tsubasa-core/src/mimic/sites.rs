@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//! 16-site SNI pool & blocked-SNI rotation matching Go `relay/sites.go` & `relay/dialports.go`
-//! (`tsubasa v313.33`, `CapElsewhere = 1 << 22`, `PROTOCOL.md §8.8`).
+//! 29-site Akamai HTTP/3 SNI pool & blocked-SNI rotation matching Go `relay/sites.go` & `relay/dialports.go`
+//! (`tsubasa v313.70`, `CapElsewhere = 1 << 22`, `PROTOCOL.md §8.8`).
 
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
@@ -12,31 +12,44 @@ use std::time::{Duration, Instant, SystemTime};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Exact upstream 16-site HTTP/3 pool (`relay/sites.go:siteNames`).
-pub const SITE_NAMES: [&str; 16] = [
-    "developer.mozilla.org",
-    "getbootstrap.com",
-    "www.canva.com",
-    "www.decathlon.com",
-    "www.deepl.com",
+/// Exact upstream 29-site Akamai HTTP/3 pool (`relay/sites.go:siteNames`, `tsubasa v313.70`).
+pub const SITE_NAMES: [&str; 29] = [
+    "www.balenciaga.com",
+    "www.beneteau.com",
+    "www.bottegaveneta.com",
+    "www.choicehotels.com",
+    "www.concur.com",
     "www.dell.com",
-    "www.evernote.com",
-    "www.fastly.com",
-    "www.hubspot.com",
-    "www.jsdelivr.com",
-    "www.kayak.com",
-    "www.mozilla.org",
-    "www.shopify.com",
-    "www.w3.org",
-    "www.wireshark.org",
-    "www.wix.com",
+    "www.etam.com",
+    "www.frenchbee.com",
+    "www.fullertonhotels.com",
+    "www.hansgrohe.com",
+    "www.hitachi-hightech.com",
+    "www.intervalworld.com",
+    "www.keurigdrpepper.com",
+    "www.lacoste.com",
+    "www.loewe.com",
+    "www.maersk.com",
+    "www.maxongroup.com",
+    "www.moet.com",
+    "www.parkhotelgroup.com",
+    "www.repsol.com",
+    "www.scalemates.com",
+    "www.sephora.fr",
+    "www.siriusxm.com",
+    "www.statsperform.com",
+    "www.swarovski.com",
+    "www.trivago.com",
+    "www.trivago.hk",
+    "www.trivago.jp",
+    "www.weatherford.com",
 ];
 
 /// How long a cut-off SNI name is avoided (24 hours, `relay/sites.go:siteCutFor`).
 pub const SITE_CUT_FOR: Duration = Duration::from_secs(24 * 3600);
 /// Maximum delay between hello and start of SNI cut (`relay/sites.go:siteBehind`).
 pub const SITE_BEHIND: Duration = Duration::from_secs(1);
-/// Unanswered consecutive hellos in user-given `look_name` before rotating to the 16-site pool (`relay/sites.go:siteTries`).
+/// Unanswered consecutive hellos in user-given `look_name` before rotating to the 29-site pool (`relay/sites.go:siteTries`).
 pub const SITE_TRIES: usize = 3;
 /// How long sent hellos are remembered for silence attribution (`relay/sites.go:siteKept`).
 pub const SITE_KEPT: Duration = Duration::from_secs(5 * 60);
@@ -67,7 +80,7 @@ pub fn site_draw_key(psk: &[u8], server: &str, name: &str) -> [u8; 32] {
     key
 }
 
-/// Returns the deterministic 16-site ordering for `(psk, server)`, prepending `given`
+/// Returns the deterministic 29-site ordering for `(psk, server)`, prepending `given`
 /// (deduplicated) if non-empty. Matches Go `relay/sites.go:names` byte-for-byte.
 pub fn ordered_site_names(given: &str, psk: &[u8], server: &str) -> Vec<String> {
     let mut keyed: Vec<([u8; 32], &'static str)> = SITE_NAMES
@@ -113,7 +126,7 @@ struct SitePoolState {
     turn: HashMap<String, usize>,
 }
 
-/// Thread-safe 16-site SNI pool, 24h cut-off tracker, and spare-port planner (`relay/sites.go`).
+/// Thread-safe 29-site SNI pool, 24h cut-off tracker, and spare-port planner (`relay/sites.go`).
 #[derive(Default)]
 pub struct SitePool {
     state: Mutex<SitePoolState>,

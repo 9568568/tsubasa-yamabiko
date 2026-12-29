@@ -666,7 +666,8 @@ struct MeshWireReader {
             out.append(MeshPlace(
                 addr: MeshAddrPort(ip: ip, port: port),
                 seen: (how & 1) != 0,
-                near: (how & 2) != 0
+                near: (how & 2) != 0,
+                moves: (how & 4) != 0
             ))
         }
         return out
@@ -702,7 +703,7 @@ enum MeshWireWriter {
         for p in capped {
             appendAddr(&out, p.addr.ip)
             appendBE16(&out, p.addr.port)
-            let flags: UInt8 = (p.seen ? 1 : 0) | (p.near ? 2 : 0)
+            let flags: UInt8 = (p.seen ? 1 : 0) | (p.near ? 2 : 0) | (p.moves ? 4 : 0)
             out.append(flags)
         }
     }

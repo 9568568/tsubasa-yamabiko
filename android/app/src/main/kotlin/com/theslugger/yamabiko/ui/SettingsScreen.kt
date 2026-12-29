@@ -54,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.theslugger.tsubasa.routing.RoutingAction
 import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.transport.TsubasaEngine
 import com.theslugger.yamabiko.data.AppListLoadResult
@@ -81,6 +82,7 @@ fun SettingsScreen(
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
     onSetStrictPrivacyDNS: (Boolean) -> Unit = {},
     onSetCustomDomains: (List<String>, List<String>) -> Unit = { _, _ -> },
+    onSetCustomRules: (List<String>) -> Unit = {},
     onSetAppRoutingMode: (AppRoutingMode) -> Unit = {},
     onSetCommonAppsEnabled: (Boolean) -> Unit,
     onSetAppSelected: (String, Boolean) -> Unit,
@@ -157,11 +159,6 @@ fun SettingsScreen(
                         )
                     }
                 }
-                Text(
-                    text = appConfig.routingPolicy.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
 
                 if (appConfig.routingPolicy == RoutingPolicy.RULE) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -179,11 +176,6 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Text(
-                        text = appConfig.appRoutingMode.subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -197,11 +189,7 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = if (isProxySelectedMode) {
-                                    "已勾选 $matchedInstalledCount 个本机应用（浏览器、Telegram、YouTube、AI 等）走代理，其余全部原生直连"
-                                } else {
-                                    "已放行 $matchedInstalledCount 个本机应用（微信、支付宝、地图等）原生直连"
-                                },
+                                text = "已选 $matchedInstalledCount 个应用",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -222,7 +210,7 @@ fun SettingsScreen(
                         )
                     } else if (isProxySelectedMode && installedApps.isNotEmpty() && matchedInstalledCount == 0) {
                         Text(
-                            text = "提示：当前未勾选任何已安装的代理应用，请点击下方按钮勾选至少一个需要代理的应用。",
+                            text = "未勾选任何已安装应用",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -250,7 +238,13 @@ fun SettingsScreen(
                         shape = CircleShape,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("自定义分流域名（直连 ${appConfig.customDirectDomains.size} / 代理 ${appConfig.customProxyDomains.size}）")
+                        val totalCustomRules = appConfig.customRules.size +
+                            appConfig.customDirectDomains.size +
+                            appConfig.customProxyDomains.size
+                        Text(
+                            if (totalCustomRules > 0) "分流规则与试测（已设 $totalCustomRules 条）"
+                            else "分流规则与试测"
+                        )
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -262,7 +256,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("严格隐私 DNS", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                text = "仅内置直连域名查国内 DNS，其余全部经加密隧道解析，防止 DNS 泄露与测速误解析",
+                                text = "未知域名均经隧道解析",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -283,7 +277,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("允许 HTTP/3 (QUIC)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                         Text(
-                            text = "默认关闭：返回 QUIC 版本协商使浏览器改走 BBR 流，显著降低网页加载延迟",
+                            text = "关闭时自动回落 BBR 流",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -556,12 +550,13 @@ fun SettingsScreen(
     }
 
     if (showCustomDomainsDialog) {
-        CustomDomainRulesDialog(
-            initialDirect = appConfig.customDirectDomains,
-            initialProxy = appConfig.customProxyDomains,
-            onSave = { direct, proxy ->
+        CustomRulesEditorDialog(
+            initialRules = appConfig.customRules,
+            legacyDirect = appConfig.customDirectDomains,
+            legacyProxy = appConfig.customProxyDomains,
+            onSave = { rules ->
                 showCustomDomainsDialog = false
-                onSetCustomDomains(direct, proxy)
+                onSetCustomRules(rules)
             },
             onDismiss = { showCustomDomainsDialog = false }
         )
@@ -745,11 +740,7 @@ private fun AppRoutingPickerDialog(
                     )
                 } else {
                     Text(
-                        text = if (isProxyMode) {
-                            "仅已勾选的应用经隧道转发（规则模式下国内网站仍直连）；未勾选应用 100% 原生直连。"
-                        } else {
-                            "已勾选的应用绕过隧道原生直连；其余应用经规则分流。"
-                        },
+                        text = if (isProxyMode) "勾选的应用走代理，其余直连" else "勾选的应用直连，其余走规则",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -912,57 +903,125 @@ private fun AppRoutingPickerDialog(
 }
 
 @Composable
-private fun CustomDomainRulesDialog(
-    initialDirect: List<String>,
-    initialProxy: List<String>,
-    onSave: (List<String>, List<String>) -> Unit,
+private fun CustomRulesEditorDialog(
+    initialRules: List<String>,
+    legacyDirect: List<String>,
+    legacyProxy: List<String>,
+    onSave: (List<String>) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var proxyText by remember(initialProxy) { mutableStateOf(initialProxy.joinToString("\n")) }
-    var directText by remember(initialDirect) { mutableStateOf(initialDirect.joinToString("\n")) }
+    val initialText = remember(initialRules, legacyDirect, legacyProxy) {
+        val merged = LinkedHashSet<String>()
+        merged.addAll(initialRules)
+        for (d in legacyProxy) SplitRules.normalizeDomainRule(d)?.let { merged.add("suffix,$it,proxy") }
+        for (d in legacyDirect) SplitRules.normalizeDomainRule(d)?.let { merged.add("suffix,$it,direct") }
+        merged.joinToString("\n")
+    }
+    var rulesText by remember(initialText) { mutableStateOf(initialText) }
+    var testInput by remember { mutableStateOf("") }
+
+    val parsed = remember(rulesText) { SplitRules.parseRulesText(rulesText) }
+    val validRules = parsed.first
+    val invalidLines = parsed.second
+    val testResult = remember(testInput, validRules) {
+        if (testInput.isBlank()) null else SplitRules.testTarget(testInput, draftRules = validRules)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("自定义分流域名", fontWeight = FontWeight.Bold) },
+        title = { Text("分流规则与试测", fontWeight = FontWeight.Bold) },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "每行或逗号分隔域名后缀（自动匹配子域名）。自定义代理 > 自定义直连 > 内置规则。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 OutlinedTextField(
-                    value = proxyText,
-                    onValueChange = { proxyText = it },
-                    label = { Text("强制代理域名") },
-                    placeholder = { Text("例如 example.com") },
-                    minLines = 3,
-                    maxLines = 6,
+                    value = testInput,
+                    onValueChange = { testInput = it },
+                    label = { Text("规则试测") },
+                    placeholder = { Text("域名 / IP / URL，如 x.com:443") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (testResult != null) {
+                    val (badgeText, badgeBg, badgeFg) = when (testResult.action) {
+                        RoutingAction.DIRECT -> Triple("直连", Color(0xFF2EBF4F).copy(alpha = 0.16f), Color(0xFF1F9D45))
+                        RoutingAction.PROXY -> Triple("代理", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                        RoutingAction.BLOCK -> Triple("拦截", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+                        null -> Triple("智能", MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(shape = RoundedCornerShape(6.dp), color = badgeBg) {
+                            Text(
+                                text = badgeText,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = badgeFg
+                            )
+                        }
+                        Text(
+                            text = testResult.matchedRule,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
                 OutlinedTextField(
-                    value = directText,
-                    onValueChange = { directText = it },
-                    label = { Text("强制直连域名") },
-                    placeholder = { Text("例如 company.internal.org") },
-                    minLines = 3,
-                    maxLines = 6,
+                    value = rulesText,
+                    onValueChange = { rulesText = it },
+                    label = { Text("规则 (domain/suffix/keyword/cidr/port,目标,direct/proxy/block)") },
+                    placeholder = {
+                        Text(
+                            "suffix,example.com,proxy\ncidr,1.2.3.0/24,direct\nport,853,block",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp
+                        )
+                    },
+                    minLines = 6,
+                    maxLines = 12,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier.fillMaxWidth()
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "有效 ${validRules.size} 条",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (invalidLines.isNotEmpty()) {
+                        Text(
+                            text = "无效 ${invalidLines.size} 行: ${invalidLines.first()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                onSave(
-                    SplitRules.parseDomainRuleList(directText),
-                    SplitRules.parseDomainRuleList(proxyText)
-                )
-            }) { Text("保存") }
+            TextButton(onClick = { onSave(validRules) }) { Text("保存") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

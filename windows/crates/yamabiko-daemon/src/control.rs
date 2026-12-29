@@ -20,7 +20,7 @@ use tsubasa_core::{
     TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
 };
 
-pub const DAEMON_VERSION: &str = "3.5.5-rust";
+pub const DAEMON_VERSION: &str = "3.5.6-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -296,6 +296,16 @@ struct DaemonRulesRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct DaemonCustomRulesRequest {
+    #[serde(default)]
+    custom_rules: Vec<String>,
+    #[serde(default)]
+    custom_direct_domains: Vec<String>,
+    #[serde(default)]
+    custom_proxy_domains: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct DaemonHttp3Request {
     #[serde(alias = "allowHTTP3")]
     allow_http3: bool,
@@ -466,7 +476,7 @@ impl DaemonController {
         let mesh = MeshManager::new(
             mesh_data_dir(is_service),
             rt.clone(),
-            format!("yamabiko-win {DAEMON_VERSION}"),
+            tsubasa_core::mesh::MESH_RUNS_LABEL.to_string(),
         );
         proxy.set_mesh(Some(Arc::clone(&mesh)));
         let ctrl = Arc::new(Self {
@@ -700,6 +710,11 @@ impl DaemonController {
             self.engine.set_faketcp_dialer(None);
         }
         let rule_mode = req.tunnel.is_rule_mode();
+        SplitRules::shared().set_custom_rules(
+            &req.tunnel.custom_rules,
+            &req.tunnel.custom_direct_domains,
+            &req.tunnel.custom_proxy_domains,
+        );
         let want_tun = req.mode.eq_ignore_ascii_case("tun");
         let socks_port = if req.socks_port > 0 { req.socks_port } else { 1080 };
         let http_port = if req.http_port > 0 { req.http_port } else { 1081 };
@@ -973,6 +988,39 @@ impl DaemonController {
         self.engine
             .log(format!("split rules updated -> {ver} ({count} CIDRs)"));
         Ok((ver, count))
+    }
+
+    pub async fn apply_custom_rules(
+        &self,
+        custom_rules: Vec<String>,
+        custom_direct_domains: Vec<String>,
+        custom_proxy_domains: Vec<String>,
+    ) -> Result<usize, String> {
+        let _guard = self.op_lock.lock().await;
+        SplitRules::shared().set_custom_rules(
+            &custom_rules,
+            &custom_direct_domains,
+            &custom_proxy_domains,
+        );
+        let count = SplitRules::shared().custom_rule_count();
+        self.proxy.clear_caches();
+        let (running, mode, tun_dev) = {
+            let mut st = self.state.lock();
+            if let Some(ref mut t) = st.active_tunnel {
+                t.custom_rules = custom_rules;
+                t.custom_direct_domains = custom_direct_domains;
+                t.custom_proxy_domains = custom_proxy_domains;
+            }
+            (st.running, st.mode.clone(), st.tun_dev.clone())
+        };
+        if running && mode == "tun" {
+            if let Some(tun) = tun_dev {
+                tun.refresh_custom_rules()?;
+            }
+        }
+        self.engine
+            .log(format!("custom split rules updated live -> {count} active"));
+        Ok(count)
     }
 
     pub fn status(&self) -> DaemonStatusResponse {
@@ -1504,6 +1552,38 @@ async fn handle_http_conn(
                 .await
             }
         },
+        ("POST", "/custom-rules") => match serde_json::from_slice::<DaemonCustomRulesRequest>(body)
+        {
+            Ok(req) => match ctrl
+                .apply_custom_rules(
+                    req.custom_rules,
+                    req.custom_direct_domains,
+                    req.custom_proxy_domains,
+                )
+                .await
+            {
+                Ok(count) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "count": count }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
         ("POST", "/http3") => match serde_json::from_slice::<DaemonHttp3Request>(body) {
             Ok(req) => {
                 let allow = ctrl.set_allow_http3(req.allow_http3).await;
@@ -1957,6 +2037,10 @@ async fn probe_single_node(spec: NodeCheckSpec, deadline: std::time::Instant) ->
 }
 
 #[cfg(test)]
+pub(crate) static SHARED_RULES_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2198,6 +2282,44 @@ mod tests {
         .await;
         assert!(r_find.starts_with("HTTP/1.1 200"), "got: {r_find}");
         assert!(r_find.contains("\"find_enabled\":false"));
+
+        // 14. POST /custom-rules updates unified rules live and requires Bearer auth
+        {
+            let _rules_guard = SHARED_RULES_TEST_LOCK.lock().await;
+            let custom_body = serde_json::json!({
+                "custom_rules": [
+                    "domain,ads.example.com,block",
+                    "port,25,block",
+                    "cidr,1.1.1.1/32,direct"
+                ],
+                "custom_direct_domains": [],
+                "custom_proxy_domains": []
+            })
+            .to_string();
+            let r_custom = raw_http(
+                port,
+                &format!(
+                    "POST /custom-rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{custom_body}",
+                    custom_body.len()
+                ),
+            )
+            .await;
+            assert!(r_custom.starts_with("HTTP/1.1 200"), "got: {r_custom}");
+            assert!(r_custom.contains("\"count\":3"));
+            assert!(SplitRules::shared().is_blocked_domain("ads.example.com"));
+            // Reset custom rules cleanly
+            let clear_body = r#"{"custom_rules":[],"custom_direct_domains":[],"custom_proxy_domains":[]}"#;
+            let r_clear = raw_http(
+                port,
+                &format!(
+                    "POST /custom-rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{clear_body}",
+                    clear_body.len()
+                ),
+            )
+            .await;
+            assert!(r_clear.starts_with("HTTP/1.1 200"), "got: {r_clear}");
+            assert!(r_clear.contains("\"count\":0"));
+        }
 
         stop.notify_waiters();
         let _ = srv.await;

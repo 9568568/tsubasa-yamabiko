@@ -35,7 +35,7 @@ that they matter.
 | A recorded session, read later by someone who can break X25519 | the session keys mix in the pre-shared key, so the password is needed as well; and every session then moves to keys that also need ML-KEM-768 broken, so that learning the password later (or sharing it) is not enough either | ✓ + test (authentication is still the password's: this is secrecy of what was recorded, not protection against an active attacker with a quantum computer and the password) |
 | Replay (data) | per-session monotonic counter, replay window checked **after** AEAD verifies | ✓ + test |
 | Replay/stale handshake | responder tracks seen ephemeral keys + a ±120 s timestamp window (`ErrReplay`/`ErrStale`) | ✓ + test |
-| Active probing | server returns **zero bytes** to any garbage / bad-auth / replayed / stale packet (`relay_probe_test.go`) | ✓ + test |
+| Active probing | server returns **zero bytes** to any garbage / bad-auth / replayed / stale packet | ✓ + test |
 | Passive classification (entropy, fixed bytes) | obfs layer: what the encryption leaves in the clear, a packet's header, goes under a keystream, and a handshake's datagrams whole, so no two datagrams share fixed bytes; over UDP a datagram is uniformly random, and under TCP headers it begins like a TLS application-data record (`\x17\x03\x03` + length), since a TCP flow that begins with random bytes is blocked in places | ✓ implemented |
 | Being recognised as a tunnel by protocol, or by what the server answers a prober | the QUIC look (`-look quic`, the client's): a session opens with a captured browser ClientHello in QUIC Initial packets that carries the handshake, data packets have the form of QUIC short-header packets, and a flight that is not a handshake under one of the server's passwords is carried to a real HTTP/3 site, whose certificate the prober is shown. Over fake-TCP the flow opens as a browser's TLS handshake; the server's own system answers everyone who connects, a client is known by the sealed part of its hello, and any other connection is given to the site's TCP port as it is, from its first byte | ✓ + tests; fetched through with an HTTP/3 client on a real path; the site over TCP between network namespaces, told from the site itself by nothing that was asked of both |
 | Length/timing "drop window" | self-calibrated pad-up/split keeps wire datagrams out of a path's known drop range | ✓ implemented |
@@ -85,8 +85,7 @@ that they matter.
   adapter's resolver when the tunnel's do not answer. A resolver the
   application picks itself (a LAN address, or one in the ranges
   `route.domestic` keeps outside the tunnel) is reached directly. `tsubasa-tun` configures no DNS.
-  The `smart` app bucket steers its apps' DNS to `apps.smart-dns` through the
-  tunnel. The proxy resolves domains through the tunnel too, with Go's own
+  The proxy resolves domains through the tunnel too, with Go's own
   resolver over a connection inside it (`apps.smart-dns`): the system's
   resolver is not asked, though its hosts file is read.
 - **IPv6 is refused unless it is asked for.** yamabiko routes the host's
@@ -161,7 +160,9 @@ that they matter.
   node knows of every other its name, its addresses inside and
   outside, and how far each is from each. A node that hands on the others'
   sessions (`relay`) cannot read them; it sees which two talk, when, and how
-  much. A node that is taken out is refused by each of the others once that one
+  much. A client may come to one server by another (`to` in `-peers`): that one sees where
+  it comes from, under which password, when, and how much; its own server sees what it does,
+  and not where from. A node that is taken out is refused by each of the others once that one
   has heard of it, and not before. One that may see to the others (`manage`, the same
   ones by default) changes their settings, reads their logs and sends their traffic out
   elsewhere; what it has them run is their own program, and a release that the author has
@@ -190,7 +191,8 @@ that they matter.
   has to be its alone. A Windows client sends it through
   WinDivert, a third-party kernel driver loaded as administrator. It is given
   only the inbound segments of the one flow, but a driver has the kernel's
-  privileges: take it from the official release and check its signature.
+  privileges: take it from the official release and check its signature. A Mac client
+  needs root and no driver: it reads by a capture (BPF), of the one flow alone.
 - Treat subscription URLs as trusted input (they carry per-node credentials).
 - Keep the PSK out of share-links you post publicly.
 

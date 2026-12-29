@@ -36,7 +36,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.5-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.6-swift")
         XCTAssertEqual(UDPSocketSlot.darwinIPBoundIf, 25)
         XCTAssertEqual(UDPSocketSlot.darwinIPv6BoundIf, 125)
         UDPSocketSlot.setOutboundInterface(name: "lo0")
@@ -1089,7 +1089,7 @@ final class TsubasaCoreTests: XCTestCase {
 
     func testFakeTCPEndpointExactRSTClosesAndBlocksSeal() throws {
         let cliIP: (UInt8, UInt8, UInt8, UInt8) = (10, 0, 0, 2)
-        let srvIP: (UInt8, UInt8, UInt8, UInt8) = (104, 251, 234, 43)
+        let srvIP: (UInt8, UInt8, UInt8, UInt8) = (203, 0, 113, 43)
         let cliEP = FakeTCPEndpoint(localIP: cliIP, localPort: 36675, remoteIP: srvIP, remotePort: 443, isn: 0x3000_0001, isServer: false)
         let srvEP = FakeTCPEndpoint(localIP: srvIP, localPort: 443, remoteIP: cliIP, remotePort: 36675, isn: 0x4000_0001, isServer: true)
 
@@ -2653,5 +2653,165 @@ final class TsubasaCoreTests: XCTestCase {
         let parsedResp = try MeshHTTPClient.parseResponse(chunkedRaw)
         XCTAssertEqual(parsedResp.statusCode, 200)
         XCTAssertEqual(parsedResp.bodyString, "{\"ok\":true}\n")
+    }
+
+    func testUnifiedRoutingRulesNXDomainAndInstantStaleTCPRST() throws {
+        defer { SplitRules.shared.setCustomRules([], legacyDirect: [], legacyProxy: []) }
+
+        let parsed = SplitRules.parseRulesText("""
+        # Comment line
+        domain,api.example.com,direct
+        suffix,sub.example.com,proxy
+        suffix,example.com,block
+        keyword,doubleclick,block
+        cidr,114.114.114.114/32,proxy
+        cidr,114.114.114.0/24,block
+        cidr,8.8.4.0/24,direct
+        cidr,8.8.4.8/32,proxy
+        port,853,block
+        port,22,direct
+        invalid_line_without_commas
+        """)
+        XCTAssertEqual(parsed.rules.count, 10)
+        XCTAssertEqual(parsed.invalidLines, ["invalid_line_without_commas"])
+
+        SplitRules.shared.setCustomRules(parsed.rules)
+
+        // Specificity: exact domain > longest suffix > keyword > built-in
+        XCTAssertEqual(SplitRules.shared.evaluateDomain("api.example.com").action, .direct)
+        XCTAssertEqual(SplitRules.shared.evaluateDomain("a.sub.example.com").action, .proxy)
+        XCTAssertEqual(SplitRules.shared.evaluateDomain("other.example.com").action, .block)
+        XCTAssertEqual(SplitRules.shared.evaluateDomain("stats.doubleclick.net").action, .block)
+        XCTAssertTrue(SplitRules.shared.isBlockedDomain("stats.doubleclick.net"))
+
+        // Narrowest CIDR wins before wider CIDR and before port rules
+        let ip114 = try XCTUnwrap(SplitRules.parseIPv4HostOrder("114.114.114.114"))
+        let ip114Other = try XCTUnwrap(SplitRules.parseIPv4HostOrder("114.114.114.115"))
+        let ipGoogleDNS = try XCTUnwrap(SplitRules.parseIPv4HostOrder("8.8.4.4"))
+        let ipGoogleCarved = try XCTUnwrap(SplitRules.parseIPv4HostOrder("8.8.4.8"))
+        let ipCloudflare = try XCTUnwrap(SplitRules.parseIPv4HostOrder("1.1.1.1"))
+        XCTAssertEqual(SplitRules.shared.evaluateIPv4(ip114, port: 853).action, .proxy)
+        XCTAssertEqual(SplitRules.shared.evaluateIPv4(ip114Other, port: 443).action, .block)
+        XCTAssertEqual(SplitRules.shared.evaluateIPv4(ipGoogleDNS, port: 443).action, .direct)
+        XCTAssertEqual(SplitRules.shared.evaluateIPv4(ipGoogleCarved, port: 443).action, .proxy)
+        XCTAssertEqual(SplitRules.shared.evaluateIPv4(ipCloudflare, port: 853).action, .block)
+        XCTAssertEqual(SplitRules.shared.evaluateIPv4(ipCloudflare, port: 22).action, .direct)
+
+        // Draft preview in Rule Tester works without mutating active rules
+        let draftHit = SplitRules.shared.testTarget("https://preview.test:8443/path", draftRules: ["domain,preview.test,block"])
+        XCTAssertEqual(draftHit.action, .block)
+        XCTAssertEqual(SplitRules.shared.testTarget("https://preview.test:8443/path").action, nil)
+
+        // bypassCIDRs subtracts custom proxy/block CIDRs broad-to-narrow and respects maxRoutes cap
+        let bypass = SplitRules.shared.bypassCIDRs(maxPrefixLen: 19, maxRoutes: 1400)
+        XCTAssertLessThanOrEqual(bypass.count, 1400)
+        XCTAssertFalse(bypass.contains { ip114 >= $0.network && ip114 <= $0.end })
+        XCTAssertFalse(bypass.contains { ip114Other >= $0.network && ip114Other <= $0.end })
+        XCTAssertTrue(bypass.contains { ipGoogleDNS >= $0.network && ipGoogleDNS <= $0.end })
+        XCTAssertFalse(bypass.contains { ipGoogleCarved >= $0.network && ipGoogleCarved <= $0.end })
+
+        // PacketDNSInterceptor returns immediate NXDOMAIN (RCODE=3) for blocked domains
+        func buildDNSQuery(txID: UInt16, domain: String, qtype: UInt16) -> Data {
+            var q: [UInt8] = [UInt8(txID >> 8), UInt8(txID & 0xFF), 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+            for label in domain.split(separator: ".") {
+                let bytes = Array(label.utf8)
+                q.append(UInt8(bytes.count))
+                q.append(contentsOf: bytes)
+            }
+            q.append(0)
+            q.append(contentsOf: [UInt8(qtype >> 8), UInt8(qtype & 0xFF), 0x00, 0x01])
+            return Data(q)
+        }
+        let dnsDelivered = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let dnsInt = PacketDNSInterceptor(
+            virtualDNS: "10.9.0.254",
+            sendToTunnel: { _ in XCTFail("blocked domain must never be forwarded to tunnel") },
+            deliverToTUN: { pkts in dnsDelivered.withLock { $0.append(contentsOf: pkts) } }
+        )
+        defer { dnsInt.stop() }
+        let blockedQ = PacketDNSInterceptor.buildIPv4UDP(
+            srcIP: 0x0A09_002A, srcPort: 51234, dstIP: 0x0A09_00FE, dstPort: 53,
+            payload: buildDNSQuery(txID: 0xBEEF, domain: "stats.doubleclick.net", qtype: 1)
+        )
+        XCTAssertTrue(dnsInt.interceptOutbound([blockedQ]).isEmpty)
+        let dnsReplies = dnsDelivered.withLock { $0 }
+        XCTAssertEqual(dnsReplies.count, 1)
+        let (nxRcode, nxIPs) = PacketDNSInterceptor.extractARecords(from: Data(dnsReplies[0].dropFirst(28)))
+        XCTAssertEqual(nxRcode, 3)
+        XCTAssertTrue(nxIPs.isEmpty)
+
+        // LocalTCPBridge: instant RFC 793 RST for stale pre-reconnect TCP ACK segments & blocked SYNs
+        let rstDelivered = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let rstSem = DispatchSemaphore(value: 0)
+        let bridge = LocalTCPBridge(
+            tunMTU: 1280,
+            openStream: { _ in
+                XCTFail("blocked SYN / orphan ACK must never open a remote stream")
+                throw StreamError.closed
+            },
+            deliverToTUN: { pkts in
+                rstDelivered.withLock { $0.append(contentsOf: pkts) }
+                for _ in pkts { rstSem.signal() }
+            }
+        )
+        defer { bridge.stop() }
+
+        func makeIPv4TCP(srcIP: UInt32, srcPort: UInt16, dstIP: UInt32, dstPort: UInt16, seq: UInt32, ack: UInt32, flags: UInt8) -> Data {
+            var b = [UInt8](repeating: 0, count: 40)
+            b[0] = 0x45; b[2] = 0; b[3] = 40; b[8] = 64; b[9] = 6
+            b[12] = UInt8((srcIP >> 24) & 0xFF); b[13] = UInt8((srcIP >> 16) & 0xFF)
+            b[14] = UInt8((srcIP >> 8) & 0xFF); b[15] = UInt8(srcIP & 0xFF)
+            b[16] = UInt8((dstIP >> 24) & 0xFF); b[17] = UInt8((dstIP >> 16) & 0xFF)
+            b[18] = UInt8((dstIP >> 8) & 0xFF); b[19] = UInt8(dstIP & 0xFF)
+            b[20] = UInt8(srcPort >> 8); b[21] = UInt8(srcPort & 0xFF)
+            b[22] = UInt8(dstPort >> 8); b[23] = UInt8(dstPort & 0xFF)
+            b[24] = UInt8((seq >> 24) & 0xFF); b[25] = UInt8((seq >> 16) & 0xFF)
+            b[26] = UInt8((seq >> 8) & 0xFF); b[27] = UInt8(seq & 0xFF)
+            b[28] = UInt8((ack >> 24) & 0xFF); b[29] = UInt8((ack >> 16) & 0xFF)
+            b[30] = UInt8((ack >> 8) & 0xFF); b[31] = UInt8(ack & 0xFF)
+            b[32] = 0x50; b[33] = flags; b[34] = 0xFF; b[35] = 0xFF
+            return Data(b)
+        }
+
+        let srcIP: UInt32 = 0x0A09_002A
+        // 1) Orphan pre-reconnect PSH+ACK -> instant RST with seq == incoming ack (RFC 793)
+        let orphanAck = makeIPv4TCP(
+            srcIP: srcIP, srcPort: 52001, dstIP: ipCloudflare, dstPort: 443,
+            seq: 1000, ack: 7777, flags: 0x18
+        )
+        // 2) Blocked SYN (port 853) -> instant RST+ACK with ack == syn.seq + 1
+        let blockedSyn = makeIPv4TCP(
+            srcIP: srcIP, srcPort: 52002, dstIP: ipCloudflare, dstPort: 853,
+            seq: 2000, ack: 0, flags: 0x02
+        )
+        // 3) Orphan RST -> silently dropped (never RST-on-RST loop)
+        let orphanRst = makeIPv4TCP(
+            srcIP: srcIP, srcPort: 52003, dstIP: ipCloudflare, dstPort: 443,
+            seq: 3000, ack: 0, flags: 0x04
+        )
+        let pass = bridge.interceptOutbound([orphanAck, blockedSyn, orphanRst], allowNewStreams: true, enforceBlockRules: true)
+        XCTAssertTrue(pass.isEmpty)
+        XCTAssertEqual(rstSem.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(rstSem.wait(timeout: .now() + 2.0), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+
+        let rsts = rstDelivered.withLock { $0 }
+        XCTAssertEqual(rsts.count, 2)
+        func parseRst(_ pkt: Data) -> (dstPort: UInt16, seq: UInt32, ack: UInt32, flags: UInt8) {
+            let b = [UInt8](pkt)
+            let ihl = Int(b[0] & 0x0F) * 4
+            let dstPort = (UInt16(b[ihl + 2]) << 8) | UInt16(b[ihl + 3])
+            let seq = (UInt32(b[ihl + 4]) << 24) | (UInt32(b[ihl + 5]) << 16) | (UInt32(b[ihl + 6]) << 8) | UInt32(b[ihl + 7])
+            let ack = (UInt32(b[ihl + 8]) << 24) | (UInt32(b[ihl + 9]) << 16) | (UInt32(b[ihl + 10]) << 8) | UInt32(b[ihl + 11])
+            return (dstPort, seq, ack, b[ihl + 13])
+        }
+        let parsedRsts = rsts.map(parseRst)
+        let orphanReply = try XCTUnwrap(parsedRsts.first(where: { $0.dstPort == 52001 }))
+        XCTAssertEqual(orphanReply.flags, 0x04) // RST
+        XCTAssertEqual(orphanReply.seq, 7777)
+
+        let blockedReply = try XCTUnwrap(parsedRsts.first(where: { $0.dstPort == 52002 }))
+        XCTAssertEqual(blockedReply.flags, 0x14) // RST|ACK
+        XCTAssertEqual(blockedReply.ack, 2001)
     }
 }

@@ -646,6 +646,9 @@ impl NodeConfig {
             also: self.also.clone(),
             allow_http3: false,
             hello_browser: self.hello_browser,
+            custom_rules: Vec::new(),
+            custom_direct_domains: Vec::new(),
+            custom_proxy_domains: Vec::new(),
         }
     }
 }
@@ -832,6 +835,12 @@ pub struct AppConfig {
     pub routing_policy: RoutingPolicy,
     #[serde(default)]
     pub allow_http3: bool,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub custom_direct_domains: Vec<String>,
+    #[serde(default)]
+    pub custom_proxy_domains: Vec<String>,
 }
 
 fn default_device_tun() -> String {
@@ -848,6 +857,9 @@ impl Default for AppConfig {
             device_tun_addr: default_device_tun(),
             routing_policy: RoutingPolicy::Rule,
             allow_http3: false,
+            custom_rules: Vec::new(),
+            custom_direct_domains: Vec::new(),
+            custom_proxy_domains: Vec::new(),
         }
     }
 }

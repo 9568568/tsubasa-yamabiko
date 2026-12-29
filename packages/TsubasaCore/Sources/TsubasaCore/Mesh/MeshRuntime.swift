@@ -56,6 +56,8 @@ public struct MeshPeerSnapshot: Codable, Equatable, Hashable, Sendable, Identifi
     public var links: [MeshLinkSnapshot]
     public var isSelf: Bool
     public var sharedID: String?
+    /// Upstream v313.70 `Lost` diagnostic reason (`"network"` | `"other"` | `"routers"` | `nil`).
+    public var lost: String?
 
     public init(
         id: String,
@@ -78,7 +80,8 @@ public struct MeshPeerSnapshot: Codable, Equatable, Hashable, Sendable, Identifi
         only: [MeshGiven] = [],
         links: [MeshLinkSnapshot] = [],
         isSelf: Bool = false,
-        sharedID: String? = nil
+        sharedID: String? = nil,
+        lost: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -101,6 +104,7 @@ public struct MeshPeerSnapshot: Codable, Equatable, Hashable, Sendable, Identifi
         self.links = links
         self.isSelf = isSelf
         self.sharedID = sharedID
+        self.lost = lost
     }
 
     public var dnsName: String { "\(name).internal" }
@@ -117,13 +121,15 @@ public struct MeshInvitationSnapshot: Codable, Equatable, Hashable, Sendable, Id
     public var until: String
     public var guest: Bool
     public var only: [MeshGiven]
+    public var lost: String?
 
-    public init(id: String, can: String, until: String, guest: Bool, only: [MeshGiven] = []) {
+    public init(id: String, can: String, until: String, guest: Bool, only: [MeshGiven] = [], lost: String? = nil) {
         self.id = id
         self.can = can
         self.until = until
         self.guest = guest
         self.only = only
+        self.lost = lost
     }
 }
 
@@ -156,6 +162,8 @@ public struct MeshStatusSnapshot: Codable, Equatable, Sendable {
     public var invitations: [MeshInvitationSnapshot]
     public var shared: [MeshSharedGroupSnapshot]
     public var insideCIDRs: [String]
+    /// Diagnostic reason when joining (`state == "coming"`) stalls >15s (`"network"` | `"other"` | `"routers"`).
+    public var selfLost: String?
 
     public init(
         state: String = "off",
@@ -171,7 +179,8 @@ public struct MeshStatusSnapshot: Codable, Equatable, Sendable {
         nodes: [MeshPeerSnapshot] = [],
         invitations: [MeshInvitationSnapshot] = [],
         shared: [MeshSharedGroupSnapshot] = [],
-        insideCIDRs: [String] = []
+        insideCIDRs: [String] = [],
+        selfLost: String? = nil
     ) {
         self.state = state
         self.selfID = selfID
@@ -187,6 +196,7 @@ public struct MeshStatusSnapshot: Codable, Equatable, Sendable {
         self.invitations = invitations
         self.shared = shared
         self.insideCIDRs = insideCIDRs
+        self.selfLost = selfLost
     }
 }
 
@@ -246,23 +256,37 @@ public enum MeshWireHelpers {
         ((token >> 16) & 0x3FFF) == (half & 0x3FFF)
     }
 
-    /// Evaluates reflexive NAT address consensus (`agreed()` in `relay/door.go`).
+    /// Evaluates reflexive NAT address & port consensus (`agreed()` in v313.70 `relay/door.go`).
+    /// Returns the majority IP:port, how many voters agreed on the IP (`says`), and how many agreed on the exact IP:port (`port`).
+    public static func agreed(_ all: [MeshAddrPort]) -> (addr: MeshAddrPort, says: Int, port: Int)? {
+        guard !all.isEmpty else { return nil }
+        var hosts: [MeshIP: Int] = [:]
+        var ports: [MeshAddrPort: Int] = [:]
+        for a in all {
+            hosts[a.ip, default: 0] += 1
+            ports[a, default: 0] += 1
+        }
+        var best: MeshAddrPort?
+        var bestSays = 0
+        var bestPort = 0
+        for (a, n) in ports {
+            let h = hosts[a.ip] ?? 0
+            if h > bestSays || (h == bestSays && (n > bestPort || (n == bestPort && (best == nil || a < best!)))) {
+                best = a
+                bestSays = h
+                bestPort = n
+            }
+        }
+        guard let best else { return nil }
+        return (best, bestSays, bestPort)
+    }
+
+    /// Evaluates reflexive NAT address consensus (`doorAt()` in v313.70 `relay/door.go`).
     public static func agreedReflexive(_ seen: [MeshID: MeshAddrPort]) -> MeshAddrPort? {
         guard !seen.isEmpty else { return nil }
         let hasOutside = seen.values.contains { $0.ip.isPubliclyReachable }
-        var counts: [MeshAddrPort: Int] = [:]
-        for ap in seen.values where ap.ip.isPubliclyReachable || !hasOutside {
-            counts[ap, default: 0] += 1
-        }
-        var best: MeshAddrPort?
-        var bestCount = 0
-        for (ap, n) in counts {
-            if n > bestCount || (n == bestCount && (best == nil || ap < best!)) {
-                best = ap
-                bestCount = n
-            }
-        }
-        guard let best, bestCount > 1 || counts.count == 1 else { return nil }
+        let filtered = seen.values.filter { $0.ip.isPubliclyReachable || !hasOutside }
+        guard let (best, says, _) = agreed(filtered), says > 1 || says == filtered.count else { return nil }
         return best
     }
 
@@ -715,6 +739,8 @@ public final class MeshRuntime: @unchecked Sendable {
     private struct MissedPeer {
         var since: Date
         var next: Date
+        var again: Date = Date.distantPast
+        var near: Bool = false
         var leftPlaces: [MeshPlace] = []
         var until: Date = Date.distantPast
     }
@@ -732,8 +758,10 @@ public final class MeshRuntime: @unchecked Sendable {
     private static let missedForSeconds: TimeInterval = 3.0
     private static let lookLeastSeconds: TimeInterval = 5.0
     private static let lookSoonSeconds: TimeInterval = 10.0
+    private static let lookAgainSeconds: TimeInterval = 30.0
     private static let lookMostSeconds: TimeInterval = 600.0
     private static let wordForSeconds: TimeInterval = 3000.0
+    private static let lostAfterSeconds: TimeInterval = 15.0
     private static let dhtLooksAt: Int = 3
 
     private struct State {
@@ -748,7 +776,8 @@ public final class MeshRuntime: @unchecked Sendable {
         var besideTalks: [TalkKey: TalkBox] = [:]
         var wholeStreams: [MeshID: WholeStreamBox] = [:]
         var seenReflexive: [MeshID: MeshAddrPort] = [:]
-        var dhtSeen: MeshAddrPort?
+        var dhtSeen: MeshPlace?
+        var dhtAlone: Bool = false
         var myPlaces: [MeshPlace] = []
         var dhtFound: [MeshID: MeshWhereabouts] = [:]
         var missed: [MeshID: MissedPeer] = [:]
@@ -779,13 +808,15 @@ public final class MeshRuntime: @unchecked Sendable {
     private let bindInterfaceIndex: (@Sendable () -> UInt32?)?
     private let canUseDHTNow: (@Sendable () -> Bool)?
     private let advertiseSeen: Bool
+    private let seldom: Bool
 
     public init(
         dir: MeshDir,
         map: MeshMap,
-        runsName: String = "yamabiko 313.05",
+        runsName: String = "yamabiko 313.70",
         findEnabled: Bool = true,
         advertiseSeen: Bool = true,
+        seldom: Bool = false,
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         canUseDHTNow: (@Sendable () -> Bool)? = nil,
         localKeeperHandler: (@Sendable (_ method: String, _ path: String, _ body: Data) -> (Int, Data))? = nil,
@@ -795,6 +826,7 @@ public final class MeshRuntime: @unchecked Sendable {
         self.dir = dir
         self.runsName = runsName
         self.advertiseSeen = advertiseSeen
+        self.seldom = seldom
         self.bindInterfaceIndex = bindInterfaceIndex
         self.canUseDHTNow = canUseDHTNow
         self.localKeeperHandler = localKeeperHandler
@@ -1238,6 +1270,7 @@ public final class MeshRuntime: @unchecked Sendable {
             let nodes = m.allNodes()
             var namesByID: [MeshID: String] = [:]
             for n in nodes { namesByID[n.id] = n.cert.name }
+            let losses = lossesLocked(&st, now: now)
 
             var peerSnaps: [MeshPeerSnapshot] = []
             var insideCIDRs: [String] = []
@@ -1302,7 +1335,8 @@ public final class MeshRuntime: @unchecked Sendable {
                     only: onlyGivens,
                     links: linkSnaps,
                     isSelf: isSelf,
-                    sharedID: sharedID
+                    sharedID: sharedID,
+                    lost: isSelf ? nil : losses[n.id]
                 ))
             }
 
@@ -1312,9 +1346,12 @@ public final class MeshRuntime: @unchecked Sendable {
                     can: inv.cert.can.stringValue,
                     until: iso.string(from: inv.cert.until),
                     guest: inv.cert.isGuest,
-                    only: inv.cert.only.map { MeshGiven(of: namesByID[$0.of] ?? $0.of.hexString, what: $0.what) }
+                    only: inv.cert.only.map { MeshGiven(of: namesByID[$0.of] ?? $0.of.hexString, what: $0.what) },
+                    lost: losses[inv.id]
                 )
             }
+
+            let selfLost: String? = !m.isIn ? losses.values.first : nil
 
             var exitLabel = ""
             if let exitID = st.activeExitPeerID {
@@ -1341,7 +1378,8 @@ public final class MeshRuntime: @unchecked Sendable {
                 nodes: peerSnaps,
                 invitations: invSnaps,
                 shared: [],
-                insideCIDRs: Array(Set(insideCIDRs)).sorted()
+                insideCIDRs: Array(Set(insideCIDRs)).sorted(),
+                selfLost: selfLost
             )
         }
     }
@@ -1470,6 +1508,7 @@ public final class MeshRuntime: @unchecked Sendable {
         var knocks: [MeshAddrPort] = []
         var dialJobs: [(MeshID, Data, [MeshAddrPort], MeshID?)] = []
         var dhtLookPeers: [MeshID] = []
+        var dhtAgainPeers: [MeshID] = []
         var dhtLeavePeers: [MeshID] = []
         var shouldKeepMap: MeshMap? = nil
         var expiredTalks: [TalkBox] = []
@@ -1536,7 +1575,23 @@ public final class MeshRuntime: @unchecked Sendable {
         }
     }
 
-    /// Recomputes `st.myPlaces` (public NAT `Seen` + same-router LAN `Near` + global IPv6 `Seen`) and publishes into `MeshMap` (`relay/door.go:reach`).
+    /// Computes this node's external reflexive `MeshPlace` (including `moves: true` for symmetric NAT),
+    /// matching upstream `v313.70` `relay/door.go:doorAt()`.
+    private func doorAtLocked(_ st: inout State) -> MeshPlace? {
+        var all = Array(st.seenReflexive.values)
+        if all.contains(where: { $0.ip.isPubliclyReachable }) {
+            all.removeAll { !$0.ip.isPubliclyReachable }
+        }
+        if all.isEmpty {
+            return st.dhtSeen
+        }
+        guard let (a, says, port) = MeshWireHelpers.agreed(all), says > 1 || says == all.count else {
+            return nil
+        }
+        return MeshPlace(addr: a, seen: true, near: false, moves: says > 1 && port == 1)
+    }
+
+    /// Recomputes `st.myPlaces` (public NAT `Seen`/`Moves` + same-router LAN `Near` + global IPv6 `Seen`) and publishes into `MeshMap` (`relay/door.go:reach`).
     private func recomputePlacesLocked(_ st: inout State, now: Date) {
         var places: [MeshPlace] = []
         let me = st.map.node(st.map.selfID)
@@ -1545,13 +1600,9 @@ public final class MeshRuntime: @unchecked Sendable {
 
         if !hasStaticAt {
             guard advertiseSeen else { return }
-            var seen: MeshAddrPort? = MeshWireHelpers.agreedReflexive(st.seenReflexive)
-            if seen == nil && st.seenReflexive.isEmpty {
-                seen = st.dhtSeen
-            }
-            if let seen {
-                places.append(MeshPlace(addr: seen, seen: true, near: false))
-                if let near4, near4.addr.ip != seen.ip, !near4.addr.ip.isLoopback {
+            if let seen = doorAtLocked(&st) {
+                places.append(seen)
+                if let near4, near4.addr.ip != seen.addr.ip, !near4.addr.ip.isLoopback {
                     places.append(MeshPlace(addr: near4.addr, seen: false, near: true))
                 }
             } else if let near4, !near4.addr.ip.isLoopback {
@@ -1571,11 +1622,31 @@ public final class MeshRuntime: @unchecked Sendable {
         }
     }
 
-    /// Upstream-parity `relay/find.go:misses()` scheduler for both regular peers AND active invitations.
-    private func missesLocked(_ st: inout State, now: Date) -> (look: [MeshID], leave: [MeshID]) {
+    /// Evaluates upstream `v313.70` `relay/find.go:losses()` diagnostics (`"network"` | `"other"` | `"routers"`).
+    private func lossesLocked(_ st: inout State, now: Date) -> [MeshID: String] {
+        var out: [MeshID: String] = [:]
+        let myHas6 = st.myPlaces.contains { $0.addr.ip.isIPv6 }
+        let myMoves = st.myPlaces.contains { $0.moves }
+        for (id, mp) in st.missed {
+            guard now.timeIntervalSince(mp.since) >= Self.lostAfterSeconds else { continue }
+            if st.dhtAlone {
+                out[id] = "network"
+            } else if let found = st.dhtFound[id], !found.at.isEmpty,
+                      (myMoves || found.at.contains(where: { $0.moves })),
+                      !(myHas6 && found.at.contains(where: { $0.addr.ip.isIPv6 })) {
+                out[id] = "routers"
+            } else {
+                out[id] = "other"
+            }
+        }
+        return out
+    }
+
+    /// Upstream-parity `v313.70` `relay/find.go:misses()` scheduler for regular peers + invitations + 30s `again` checks.
+    private func missesLocked(_ st: inout State, now: Date) -> (look: [MeshID], again: [MeshID], leave: [MeshID]) {
         guard st.findEnabled else {
             st.missed.removeAll()
-            return ([], [])
+            return ([], [], [])
         }
         let m = st.map
         let meets: (MeshID) -> Bool = { id in !(m.node(id)?.cert.at.isEmpty ?? true) }
@@ -1615,6 +1686,7 @@ public final class MeshRuntime: @unchecked Sendable {
         }
 
         var look: [MeshID] = []
+        var again: [MeshID] = []
         var leave: [MeshID] = []
         for id in gone.sorted() {
             var mp = st.missed[id] ?? {
@@ -1623,12 +1695,23 @@ public final class MeshRuntime: @unchecked Sendable {
                     : now
                 return MissedPeer(since: now, next: initNext)
             }()
-            if mp.next.timeIntervalSince(now) > Self.lookMostSeconds || mp.until.timeIntervalSince(now) > Self.wordForSeconds {
+            if mp.next.timeIntervalSince(now) > Self.lookMostSeconds
+                || mp.again.timeIntervalSince(now) > Self.lookMostSeconds
+                || mp.until.timeIntervalSince(now) > Self.wordForSeconds {
                 mp.since = now
                 mp.next = now
+                mp.again = now
                 mp.until = now
             }
+            let between = mp.near && !seldom
             let due = now >= mp.next
+            if due || (between && now >= mp.again) {
+                let againStep = min(max(now.timeIntervalSince(mp.since) / 1000.0, Self.lookAgainSeconds), Self.lookMostSeconds)
+                mp.again = now.addingTimeInterval(againStep)
+                if !due {
+                    again.append(id)
+                }
+            }
             if due {
                 let isInv = (m.node(id)?.cert.can.contains(.invited) == true) || !m.isIn
                 let most = (isInv && now.timeIntervalSince(mp.since) < Self.lookMostSeconds) ? Self.lookSoonSeconds : Self.lookMostSeconds
@@ -1643,7 +1726,7 @@ public final class MeshRuntime: @unchecked Sendable {
             }
             st.missed[id] = mp
         }
-        return (Array(look.prefix(Self.dhtLooksAt)), Array(leave.prefix(Self.dhtLooksAt)))
+        return (Array(look.prefix(Self.dhtLooksAt)), Array(again.prefix(Self.dhtLooksAt)), Array(leave.prefix(Self.dhtLooksAt)))
     }
 
     private func maintenanceTick() {
@@ -1750,9 +1833,10 @@ public final class MeshRuntime: @unchecked Sendable {
                 }
             }
 
-            // 3b. Upstream-parity DHT rendezvous (invitations + missed peers without static anchor)
-            let (dhtLook, dhtLeave) = missesLocked(&st, now: now)
+            // 3b. Upstream-parity v313.70 DHT rendezvous (invitations + missed peers + 30s again checks)
+            let (dhtLook, dhtAgain, dhtLeave) = missesLocked(&st, now: now)
             w.dhtLookPeers = dhtLook
+            w.dhtAgainPeers = dhtAgain
             w.dhtLeavePeers = dhtLeave
 
             // 4. iOS Jetsam idle talk reaper (reap non-exit talks idle > 60s with 0 open streams)
@@ -1805,8 +1889,8 @@ public final class MeshRuntime: @unchecked Sendable {
         if let mapToSave = work.shouldKeepMap {
             try? dir.keep(mapToSave)
         }
-        if !work.dhtLookPeers.isEmpty || !work.dhtLeavePeers.isEmpty {
-            runDHTRendezvous(lookPeers: work.dhtLookPeers, leavePeers: work.dhtLeavePeers)
+        if !work.dhtLookPeers.isEmpty || !work.dhtAgainPeers.isEmpty || !work.dhtLeavePeers.isEmpty {
+            runDHTRendezvous(lookPeers: work.dhtLookPeers, againPeers: work.dhtAgainPeers, leavePeers: work.dhtLeavePeers)
         }
     }
 
@@ -1829,7 +1913,7 @@ public final class MeshRuntime: @unchecked Sendable {
     private func myOutsideIPsLocked(_ st: inout State) -> [MeshIP] {
         var mine = outsideIPsLocked(&st, for: st.map.node(st.map.selfID))
         for ap in st.seenReflexive.values where !mine.contains(ap.ip) { mine.append(ap.ip) }
-        if let d = st.dhtSeen, !mine.contains(d.ip) { mine.append(d.ip) }
+        if let d = st.dhtSeen, !mine.contains(d.addr.ip) { mine.append(d.addr.ip) }
         return mine
     }
 
@@ -2220,9 +2304,9 @@ public final class MeshRuntime: @unchecked Sendable {
             case unavailable
         }
         let lookup: Lookup = stateLock.withLock { st in
-            guard st.map.knows(peerID) else { return .unavailable }
+            guard st.map.isIn, st.map.knows(peerID), let wantPSK = st.map.shared(with: peerID) else { return .unavailable }
             if let viaRelay, viaRelay != .zero {
-                guard let relaySess = (st.peerSessions[peerID] ?? []).last(where: { $0.relayBy == viaRelay && !$0.link.isSilent }) else {
+                guard let relaySess = (st.peerSessions[peerID] ?? []).last(where: { $0.relayBy == viaRelay && !$0.link.isSilent && $0.psk == wantPSK }) else {
                     return .unavailable
                 }
                 if let existing = st.besideTalks.values.first(where: { $0.peerID == peerID && $0.forcedRelayBy == viaRelay }) {
@@ -2232,7 +2316,7 @@ public final class MeshRuntime: @unchecked Sendable {
                 let tok = MeshWireHelpers.besideToken(half: halfLocked(&st, for: peerID))
                 return .create(TalkSpec(peerID: peerID, token: tok, isClient: true, isBeside: true, isExit: true, forcedRelayBy: viaRelay, peerHalf: relaySess.peerHalf, overhead: relaySess.link.streamOverhead()))
             }
-            guard let sess = bestSessionLocked(&st, for: peerID) else { return .unavailable }
+            guard let sess = bestSessionLocked(&st, for: peerID), sess.psk == wantPSK else { return .unavailable }
             if let existing = st.talks[peerID] {
                 existing.lastActiveAt = Date()
                 return .existing(existing)
@@ -2281,6 +2365,10 @@ public final class MeshRuntime: @unchecked Sendable {
             case unavailable
         }
         let lookup: Lookup = stateLock.withLock { st in
+            // Upstream v313.43: ignore streams on temporary invitation sessions even after this node enters.
+            guard st.map.isIn, let wantPSK = st.map.shared(with: peerID), session.psk == wantPSK else {
+                return .unavailable
+            }
             if MeshWireHelpers.isBeside(token) {
                 let k = TalkKey(peerID: peerID, token: token)
                 if let existing = st.besideTalks[k] {
@@ -2706,21 +2794,27 @@ public final class MeshRuntime: @unchecked Sendable {
         }
     }
 
-    // MARK: - BEP 5/43/44 DHT Rendezvous (`relay/find.go`)
+    // MARK: - BEP 5/43/44 DHT Rendezvous (`relay/find.go` v313.70)
 
     private func absorbDHTSeen(_ node: MeshDHTNode) {
-        if let (reflected, agreed) = node.seenAddress(), agreed {
-            stateLock.withLock { st in
-                if st.dhtSeen != reflected {
-                    st.dhtSeen = reflected
-                    recomputePlacesLocked(&st, now: Date())
-                }
-            }
+        let all = node.seenAddresses()
+        guard let (at, says, port) = MeshWireHelpers.agreed(all) else { return }
+        let most: (Int) -> Bool = { n in n > 2 && 2 * n > all.count }
+        guard most(says) else { return }
+        let place = MeshPlace(addr: at, seen: true, near: false, moves: !most(port))
+        stateLock.withLock { st in
+            if st.dhtSeen == place { return }
+            if let cur = st.dhtSeen, place.moves && cur.moves && place.addr.ip == cur.addr.ip { return }
+            st.dhtSeen = place
+            recomputePlacesLocked(&st, now: Date())
         }
     }
 
-    private func runDHTRendezvous(lookPeers: [MeshID], leavePeers: [MeshID]) {
-        if let canUse = canUseDHTNow, !canUse() { return }
+    private func runDHTRendezvous(lookPeers: [MeshID], againPeers: [MeshID], leavePeers: [MeshID]) {
+        if let canUse = canUseDHTNow, !canUse() {
+            stateLock.withLock { $0.dhtAlone = true }
+            return
+        }
         dhtQueue.async { [weak self] in
             guard let self else { return }
             let node = self.ensureDHTNode()
@@ -2728,11 +2822,36 @@ public final class MeshRuntime: @unchecked Sendable {
                 self.recomputePlacesLocked(&st, now: Date())
             }
 
+            var anyAlone = false
             var foundAnyNew = false
-            for pid in lookPeers {
+
+            func lookupPeer(_ pid: MeshID, useAgain: Bool) {
                 let spots = self.stateLock.withLock { $0.map.spotsWhereabouts(of: pid, now: Date()) }
+                var sawAlone = false
+                var sawAnswer = false
                 for pub in spots {
-                    if let (val, _) = try? node.get(publicKey: pub) {
+                    let result: (value: Data, seq: Int64)?
+                    do {
+                        if useAgain {
+                            do {
+                                result = try node.again(publicKey: pub)
+                            } catch MeshDHTError.alone {
+                                result = try node.get(publicKey: pub)
+                            }
+                        } else {
+                            result = try node.get(publicKey: pub)
+                        }
+                        sawAnswer = true
+                    } catch MeshDHTError.none {
+                        sawAnswer = true
+                        result = nil
+                    } catch MeshDHTError.alone {
+                        sawAlone = true
+                        result = nil
+                    } catch {
+                        result = nil
+                    }
+                    if let (val, _) = result {
                         let updated = self.stateLock.withLock { st -> Bool in
                             guard let w = try? st.map.foundWhereabouts(of: pid, word: val, now: Date()) else { return false }
                             if let cur = st.dhtFound[pid], w.when <= cur.when {
@@ -2746,16 +2865,25 @@ public final class MeshRuntime: @unchecked Sendable {
                         break
                     }
                 }
+                if sawAlone && !sawAnswer { anyAlone = true }
+                let hasNear = sawAnswer
+                self.stateLock.withLock { st in
+                    if var mp = st.missed[pid] {
+                        mp.near = hasNear
+                        st.missed[pid] = mp
+                    }
+                }
                 self.absorbDHTSeen(node)
             }
+
+            for pid in lookPeers { lookupPeer(pid, useAgain: false) }
+            for pid in againPeers { lookupPeer(pid, useAgain: true) }
 
             if foundAnyNew {
                 self.ioQueue.async { [weak self] in self?.maintenanceTick() }
             }
 
             for pid in leavePeers {
-                // Derive the daily signing key even if `myPlaces` is empty yet — `node.put` runs `look()` first,
-                // learning `dhtSeen` before invoking `say`, matching upstream `relay/find.go:leaves()`.
                 let signKey = self.stateLock.withLock { st -> Curve25519.Signing.PrivateKey? in
                     st.map.leaveWhereabouts(to: pid, at: [], now: Date())?.signingKey
                 }
@@ -2774,11 +2902,13 @@ public final class MeshRuntime: @unchecked Sendable {
                             return (Int64(now.timeIntervalSince1970 * 1000.0), word)
                         }
                     })
+                } catch MeshDHTError.alone {
+                    anyAlone = true
+                    kept = 0
                 } catch {
                     kept = 0
                 }
                 if kept == 0 {
-                    // Nothing published yet (no places or DHT unreachable) -> retry on next short backoff instead of waiting 50 min!
                     self.stateLock.withLock { st in
                         if var mp = st.missed[pid] {
                             mp.until = mp.next
@@ -2790,10 +2920,11 @@ public final class MeshRuntime: @unchecked Sendable {
 
             self.absorbDHTSeen(node)
             let known = node.knownNodes()
+            let isAloneNow = anyAlone || known.isEmpty
+            self.stateLock.withLock { $0.dhtAlone = isAloneNow }
             if !known.isEmpty {
                 self.dir.keepTable(known)
             } else {
-                // Re-bootstrap cleanly on the next cycle if the network was offline (`relay/find.go:196`).
                 self.dhtNode = nil
             }
         }
@@ -3166,7 +3297,7 @@ public final class MeshManager: @unchecked Sendable {
 
     public init(
         rootURL: URL,
-        runsName: String = "yamabiko 313.05",
+        runsName: String = "yamabiko 313.70",
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         canUseDHTNow: (@Sendable () -> Bool)? = nil,
         onChanged: (@Sendable () -> Void)? = nil
@@ -3696,11 +3827,17 @@ public final class MeshManager: @unchecked Sendable {
     // MARK: - Helpers
 
     private func makeRuntime(dir: MeshDir, map: MeshMap, findEnabled: Bool) -> MeshRuntime {
+        #if os(iOS)
+        let isMobile = true
+        #else
+        let isMobile = false
+        #endif
         let rt = MeshRuntime(
             dir: dir,
             map: map,
             runsName: runsName,
             findEnabled: findEnabled,
+            seldom: isMobile,
             bindInterfaceIndex: bindInterfaceIndex,
             canUseDHTNow: canUseDHTNow,
             onWholePacket: { [weak self] pkt in

@@ -540,7 +540,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         strictPrivacyDNS: Bool = false,
         allowHTTP3: Bool = false,
         customDirectDomains: [String] = [],
-        customProxyDomains: [String] = []
+        customProxyDomains: [String] = [],
+        customRules: [String] = []
     ) -> TunnelConfig {
         let rawTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
         var effectiveTun: String
@@ -596,7 +597,8 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             strictPrivacyDNS: strictPrivacyDNS,
             allowHTTP3: allowHTTP3,
             customDirectDomains: customDirectDomains,
-            customProxyDomains: customProxyDomains
+            customProxyDomains: customProxyDomains,
+            customRules: customRules
         )
     }
 }
@@ -676,6 +678,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var allowHTTP3: Bool = false
     public var customDirectDomains: [String] = []
     public var customProxyDomains: [String] = []
+    public var customRules: [String] = []
     public var nodes: [NodeConfig] = []
     public var look: LookTheme = LookTheme()
 
@@ -687,6 +690,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         case allowHTTP3 = "allow_http3"
         case customDirectDomains = "custom_direct_domains"
         case customProxyDomains = "custom_proxy_domains"
+        case customRules = "custom_rules"
         case nodes
         case look
     }
@@ -699,6 +703,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         allowHTTP3: Bool = false,
         customDirectDomains: [String] = [],
         customProxyDomains: [String] = [],
+        customRules: [String] = [],
         nodes: [NodeConfig] = [],
         look: LookTheme = LookTheme()
     ) {
@@ -709,6 +714,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.allowHTTP3 = allowHTTP3
         self.customDirectDomains = customDirectDomains
         self.customProxyDomains = customProxyDomains
+        self.customRules = customRules
         self.nodes = nodes
         self.look = look
     }
@@ -722,6 +728,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         allowHTTP3 = try c.decodeIfPresent(Bool.self, forKey: .allowHTTP3) ?? false
         customDirectDomains = try c.decodeIfPresent([String].self, forKey: .customDirectDomains) ?? []
         customProxyDomains = try c.decodeIfPresent([String].self, forKey: .customProxyDomains) ?? []
+        customRules = try c.decodeIfPresent([String].self, forKey: .customRules) ?? []
         nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
         look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
     }

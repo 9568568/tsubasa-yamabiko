@@ -3,15 +3,15 @@ set -euo pipefail
 
 # Portable macOS Yamabiko.app builder.
 # Usage:
-#   ./build.sh            -> builds dist/Yamabiko.app and dist/Yamabiko-macOS-v3.5.5-<arch>.dmg
+#   ./build.sh            -> builds dist/Yamabiko.app and dist/Yamabiko-macOS-v3.5.6-<arch>.dmg
 #   ./build.sh --install  -> also installs into /Applications/Yamabiko.app
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$OUT_DIR/Yamabiko.app"
-VERSION="${YAMABIKO_VERSION:-3.5.5}"
-BUILD_NUM="${YAMABIKO_BUILD:-45}"
+VERSION="${YAMABIKO_VERSION:-3.5.6}"
+BUILD_NUM="${YAMABIKO_BUILD:-46}"
 BUNDLE_ID="${MAC_BUNDLE_ID:-com.theslugger.yamabiko.mac}"
 INSTALL_APP=false
 

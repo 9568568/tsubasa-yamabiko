@@ -8,7 +8,7 @@ use ed25519_dalek::SigningKey;
 use parking_lot::Mutex;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,6 +38,8 @@ const LATE: Duration = Duration::from_millis(600);
 const MOST_QUERIES: usize = 100 - COPIES; // 92
 const WITHIN: Duration = Duration::from_secs(8);
 const KEEPS: usize = 100;
+const FEW: usize = 4; // of the copies are asked by Again (`dht.go:few`)
+const MUTE: usize = 3; // silent polls in a row before dropping keeper (`dht.go:mute`)
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DhtError {
@@ -242,10 +244,17 @@ struct Answer {
     says: Option<HashMap<String, Vec<u8>>>,
 }
 
+#[derive(Clone, Copy)]
+struct Keeper {
+    at: SocketAddrV4,
+    silent: usize,
+}
+
 struct Inner {
     out: HashMap<QuestionKey, Asked>,
     known: Vec<Host>,
     seen: Vec<SocketAddrV4>,
+    near: HashMap<[u8; 20], Vec<Keeper>>,
 }
 
 pub type DhtSendFn = Arc<dyn Fn(SocketAddr, &[u8]) + Send + Sync>;
@@ -279,6 +288,7 @@ impl DhtNode {
                 out: HashMap::new(),
                 known,
                 seen: Vec::new(),
+                near: HashMap::new(),
             }),
         })
     }
@@ -289,6 +299,16 @@ impl DhtNode {
             .known
             .iter()
             .map(|h| SocketAddr::V4(h.at))
+            .collect()
+    }
+
+    /// Returns the reflexive addresses reported by answering DHT nodes, most recent first (`dht.Node.Seen`).
+    pub fn seen_addresses(&self) -> Vec<SocketAddr> {
+        self.inner
+            .lock()
+            .seen
+            .iter()
+            .map(|&a| SocketAddr::V4(a))
             .collect()
     }
 
@@ -392,12 +412,99 @@ impl DhtNode {
         (self.send)(SocketAddr::V4(to), &pkt);
     }
 
-    /// Fetches the newest valid BEP 44 mutable item signed by `pub_key`.
+    /// Fetches the newest valid BEP 44 mutable item signed by `pub_key` and caches
+    /// the nearest keepers for lightweight `again()` polling (`dht.Node.Get`).
     pub async fn get(&self, pub_key: &[u8; 32]) -> Result<(Vec<u8>, i64), DhtError> {
         let place = self.look(pub_key).await?;
+        let target = dht_sha1_target(&[pub_key]);
+        let near: Vec<Keeper> = place
+            .near
+            .iter()
+            .map(|s| Keeper {
+                at: s.at,
+                silent: 0,
+            })
+            .collect();
+        {
+            let mut guard = self.inner.lock();
+            if guard.near.len() > KEEPS {
+                guard.near.clear();
+            }
+            guard.near.insert(target, near);
+        }
         match place.v {
             Some(v) => Ok((v, place.seq)),
             None => Err(DhtError::NoneFound),
+        }
+    }
+
+    /// Polls up to `FEW` (4) cached nearest keepers for `pub_key` in round-robin order (`dht.Node.Again`),
+    /// dropping keepers silent for `MUTE` (3) consecutive polls. Returns `DhtError::Alone` if none
+    /// answered or no cached keepers remain (caller should fall back to `get`).
+    pub async fn again(&self, pub_key: &[u8; 32]) -> Result<(Vec<u8>, i64), DhtError> {
+        let target = dht_sha1_target(&[pub_key]);
+        let ask: Vec<Keeper> = {
+            let mut guard = self.inner.lock();
+            let Some(near) = guard.near.get_mut(&target) else {
+                return Err(DhtError::Alone);
+            };
+            let take = FEW.min(near.len());
+            if take == 0 {
+                return Err(DhtError::Alone);
+            }
+            near.drain(..take).collect()
+        };
+
+        let (ans_tx, mut ans_rx) = mpsc::unbounded_channel();
+        let mut rest = Vec::with_capacity(11 + 20);
+        rest.extend_from_slice(b"6:target20:");
+        rest.extend_from_slice(&target);
+        for k in &ask {
+            self.ask(k.at, ans_tx.clone(), "get", &rest);
+        }
+
+        let mut told = HashSet::new();
+        let mut best_v: Option<Vec<u8>> = None;
+        let mut best_seq = 0i64;
+        let deadline = tokio::time::Instant::now() + LATE;
+        for _ in 0..ask.len() {
+            match tokio::time::timeout_at(deadline, ans_rx.recv()).await {
+                Ok(Some(a)) => {
+                    told.insert(a.from);
+                    if let Some(ref says) = a.says {
+                        if let Some((w, at)) = verify_bep44_item(says, pub_key) {
+                            if best_v.is_none() || at > best_seq {
+                                best_v = Some(w);
+                                best_seq = at;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        {
+            let mut guard = self.inner.lock();
+            let entry = guard.near.entry(target).or_default();
+            for mut k in ask {
+                if told.contains(&k.at) {
+                    k.silent = 0;
+                } else {
+                    k.silent += 1;
+                }
+                if k.silent < MUTE {
+                    entry.push(k);
+                }
+            }
+        }
+
+        if let Some(v) = best_v {
+            Ok((v, best_seq))
+        } else if told.is_empty() {
+            Err(DhtError::Alone)
+        } else {
+            Err(DhtError::NoneFound)
         }
     }
 

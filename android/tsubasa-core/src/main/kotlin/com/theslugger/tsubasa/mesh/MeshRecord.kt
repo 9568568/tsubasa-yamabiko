@@ -15,7 +15,8 @@ import kotlin.math.pow
 data class MeshPlace(
     val addr: MeshAddrPort,
     val seen: Boolean = false,
-    val near: Boolean = false
+    val near: Boolean = false,
+    val moves: Boolean = false
 )
 
 /**

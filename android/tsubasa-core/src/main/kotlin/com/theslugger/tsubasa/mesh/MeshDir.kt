@@ -47,17 +47,18 @@ class MeshDir(val root: File) {
         return owner
     }
 
-    /** Stages joining an existing network via `tsubasa-join:` or `tsubasa-share:` line. */
+    /** Stages joining an existing network via `tsubasa-join:` or `tsubasa-share:` line (or CLI wrapper). */
     fun join(invitation: String, name: String) {
         if (isIn()) throw IllegalStateException("mesh: this machine has a network already, in ${root.path}")
+        val token = MeshText.extractJoinOrShare(invitation)
         val cleanName = if (name.isBlank()) "android" else name.trim()
         if (!MeshCert.goodName(cleanName)) {
             throw IllegalArgumentException("mesh: \"$cleanName\" is no name for a machine: a to z, 0 to 9 and -, 63 at most")
         }
         val k = key()
-        MeshMap.invited(invitation, k) // validate before writing
+        MeshMap.invited(token, k) // validate before writing
         file("map").delete()
-        writeAtomic("network", "${invitation.trim()} $cleanName\n")
+        writeAtomic("network", "$token $cleanName\n")
     }
 
     /** Opens persisted map or returns `null` if not in a network. */

@@ -15,3 +15,8 @@
 -keepclasseswithmembers class com.theslugger.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# Keep JNI native bridge for libtsubasa_gf.so
+-keep class com.theslugger.tsubasa.fec.NativeGF256 {
+    native <methods>;
+}

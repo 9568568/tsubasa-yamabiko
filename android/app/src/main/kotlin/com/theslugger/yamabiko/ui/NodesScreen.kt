@@ -142,7 +142,7 @@ fun NodesScreen(
                 ) {
                     Text("尚未配置任何节点", fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "支持直接粘贴 tsubasa:// 链接导入（与 iOS / macOS 互通）或点击「手动添加」填写服务端地址与密码。",
+                        text = "粘贴 tsubasa:// 链接或手动添加节点",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -469,18 +469,13 @@ private fun NodeEditorDialog(
 
                 if (initial.usesFakeTCPFallbackOnAndroid || transport.startsWith("faketcp", ignoreCase = true)) {
                     Text(
-                        text = "提示：非 Root Android VpnService 不支持原始套接字 Fake-TCP，连接时将自动回落至 TCP/TLS 拟态或标准 TLS。",
+                        text = "非 Root 下 Fake-TCP 将自动回落至 TCP/TLS",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
                 Text("外层伪装 / 浏览器拟态", style = MaterialTheme.typography.labelMedium)
-                Text(
-                    text = "tsubasa v312.25+ 服务端会自动识别客户端伪装模式（明文 / obfs / Chrome QUIC），无需在服务端重复匹配。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -514,11 +509,11 @@ private fun NodeEditorDialog(
                     onValueChange = { coverOrSni = it; err = null },
                     label = {
                         Text(
-                            if (isMimic) "伪装域名 / Cover Domain (SNI，留空自动从 16 站池选择)"
+                            if (isMimic) "伪装域名 (SNI，留空自动选站)"
                             else "TCP/TLS 回落 SNI（可选）"
                         )
                     },
-                    placeholder = { Text(if (isMimic) "留空自动选站（推荐）" else "www.cloudflare.com") },
+                    placeholder = { Text(if (isMimic) "留空自动选站" else "www.cloudflare.com") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -528,14 +523,11 @@ private fun NodeEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("后量子加密 (ML-KEM-768)", style = MaterialTheme.typography.labelMedium)
-                        Text(
-                            text = if (isMimic) "Chrome 158 1-RTT 拟态默认开启混合后量子握手" else "握手后升级至抗量子会话密钥",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        "后量子加密 (ML-KEM-768)",
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.weight(1f)
+                    )
                     Switch(
                         checked = if (isMimic) true else pqEnabled,
                         onCheckedChange = { if (!isMimic) pqEnabled = it },
@@ -546,7 +538,7 @@ private fun NodeEditorDialog(
                 OutlinedTextField(
                     value = portHop,
                     onValueChange = { portHop = it },
-                    label = { Text("端口跳跃 (如 15000-15999，留空关闭)") },
+                    label = { Text("端口跳跃 (可选)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -560,7 +552,7 @@ private fun NodeEditorDialog(
                 OutlinedTextField(
                     value = alsoRaw,
                     onValueChange = { alsoRaw = it },
-                    label = { Text("备用服务器地址 also=（逗号分隔，可选）") },
+                    label = { Text("备用地址 also (逗号分隔，可选)") },
                     placeholder = { Text("203.0.113.20:15300, [2001:db8::1]") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

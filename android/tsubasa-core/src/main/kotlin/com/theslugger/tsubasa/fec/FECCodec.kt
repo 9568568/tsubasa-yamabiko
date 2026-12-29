@@ -95,9 +95,7 @@ class FECBlock(src: List<ByteArray>) {
         val seed = FECEncoder.repairSeed(0L, r)
         val coeffs = GF256.genCoeffsMixed(seed, k)
         val coded = ByteArray(e)
-        for (i in 0 until k) {
-            GF256.addMul(coded, 0, syms, i * e, e, coeffs[i].toInt() and 0xFF)
-        }
+        GF256.sumFlat(coded, syms, coeffs, k, e)
         return FECRepair(seed, coded)
     }
 
@@ -306,12 +304,12 @@ object FECMath {
      * out of `k + r` symbols under bursty loss `(loss, clump)` is `<= miss`.
      */
     fun enough(loss: Double, clump: Double, k: Int, miss: Double): Int {
-        if (k <= 0 || loss <= 0.0 || miss >= 1.0) return 0
+        if (k <= 0 || !loss.isFinite() || loss <= 0.0 || !miss.isFinite() || miss >= 1.0) return 0
         if (loss >= 0.999) return k
-        val c = maxOf(clump, 1.0)
+        val c = if (clump.isFinite() && clump > 1.0) clump else 1.0
         val q = (1.0 - (1.0 - loss) / c).coerceIn(1e-12, 1.0 - 1e-12)
         val shape = k.toDouble() * loss / (c - 1.0 + loss)
-        if (shape <= 0.0) return 0
+        if (!shape.isFinite() || shape <= 0.0) return 0
 
         val target = 1.0 - miss
         val logP0 = shape * ln1p(-q)
@@ -401,8 +399,13 @@ class FECEncoder {
         val metas = ArrayList<RepairMeta>(n)
         val coded = ArrayList<ByteArray>(n)
         if (n > 0) {
+            val flat = if (k >= 4 && e >= 16) packFlat(cur, e) else null
             for (r in 0 until n) {
-                val (m, c) = encodeRepair(gen, r, cur, e)
+                val (m, c) = if (flat != null) {
+                    encodeRepairFlat(gen, r, k, e, flat)
+                } else {
+                    encodeRepair(gen, r, cur, e)
+                }
                 metas.add(m)
                 coded.add(c)
             }
@@ -489,6 +492,35 @@ class FECEncoder {
             z = z xor (z shr 33)
             return (z and 0xFFFF_FFFFuL).toLong()
         }
+    }
+
+    private fun packFlat(src: List<ByteArray>, e: Int): ByteArray {
+        val flat = ByteArray(src.size * e)
+        for (i in src.indices) {
+            val s = src[i]
+            val off = i * e
+            val sLen = s.size
+            flat[off] = (sLen ushr 8).toByte()
+            flat[off + 1] = sLen.toByte()
+            if (sLen > 0) {
+                System.arraycopy(s, 0, flat, off + FECConstants.SYM_LEN_HDR, sLen)
+            }
+        }
+        return flat
+    }
+
+    private fun encodeRepairFlat(
+        g: Long,
+        r: Int,
+        k: Int,
+        e: Int,
+        flat: ByteArray
+    ): Pair<RepairMeta, ByteArray> {
+        val seed = repairSeed(g, r)
+        val c = ByteArray(e)
+        val coeffs = GF256.coeffsFor(seed, k, mixed)
+        GF256.sumFlat(c, flat, coeffs, k, e)
+        return RepairMeta(g, k, e, seed, mixed, r) to c
     }
 
     private fun encodeRepair(

@@ -149,6 +149,11 @@ impl PacketDNSInterceptor {
         self.state.lock().internal_hosts.get(label).copied()
     }
 
+    pub fn clear_cache(&self) {
+        let mut st = self.state.lock();
+        st.cache.clear();
+    }
+
     pub fn stop(&self) {
         let mut st = self.state.lock();
         st.stopped = true;
@@ -246,6 +251,16 @@ impl PacketDNSInterceptor {
                     (me.deliver_to_tun)(vec![ip]);
                 }
             });
+            return;
+        }
+
+        // 1. Unified custom block rule -> immediate synthetic RFC 1035 NXDOMAIN (RCODE=3)
+        //    with zero domestic or tunnel DNS leak.
+        if SplitRules::shared().is_blocked_domain(&qname) {
+            if let Some(nx) = Self::build_nxdomain(dns) {
+                let ip = Self::build_ipv4_udp(self.virtual_dns_ip, 53, src_ip, src_port, &nx);
+                (self.deliver_to_tun)(vec![ip]);
+            }
             return;
         }
 
@@ -732,6 +747,24 @@ impl PacketDNSInterceptor {
         Some(out)
     }
 
+    /// Builds a synthetic RFC 1035 `NXDOMAIN` (`RCODE=3`) response for blocked domains.
+    pub fn build_nxdomain(query: &[u8]) -> Option<Vec<u8>> {
+        if query.len() < 12 {
+            return None;
+        }
+        let end_q = Self::skip_dns_name(query, 12)? + 4;
+        if end_q > query.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(end_q);
+        out.extend_from_slice(&query[0..end_q]);
+        out[2] = 0x81; // QR=1, RD=1
+        out[3] = 0x83; // RA=1, RCODE=3 (NXDOMAIN)
+        out[4..6].copy_from_slice(&1u16.to_be_bytes());
+        out[6..12].fill(0);
+        Some(out)
+    }
+
     fn build_empty_noerror(query: &[u8]) -> Option<Vec<u8>> {
         if query.len() < 12 {
             return None;
@@ -988,6 +1021,42 @@ mod tests {
                 "60ms wakeup timer must flush buffered remote reply"
             );
             assert!(!ic.state.lock().pending.contains_key(&pkey_u));
+
+            // 6. Blocked domain rule returns immediate synthetic RFC 1035 NXDOMAIN (RCODE=3)
+            //    with zero tunnel or domestic leak, and clear_cache invalidates entries.
+            {
+                let _rules_guard = crate::routing::shared_rules_test_lock();
+                SplitRules::shared().set_custom_rules(&["suffix,blocked-ads-unit.test,block".into()], &[], &[]);
+                to_tun_pkts.lock().clear();
+                to_tunnel_pkts.lock().clear();
+                for (idx, qt) in [1u16, 28, 65].into_iter().enumerate() {
+                    let q_blk = make_dns_query(900 + idx as u16, "pixel.blocked-ads-unit.test", qt);
+                    let out_blk = PacketDNSInterceptor::build_ipv4_udp(
+                        u32::from(client_ip),
+                        53456 + idx as u16,
+                        u32::from(vdns),
+                        53,
+                        &q_blk,
+                    );
+                    let pass = ic.intercept_outbound(vec![out_blk]);
+                    assert!(pass.is_empty());
+                }
+                assert!(
+                    to_tunnel_pkts.lock().is_empty(),
+                    "blocked domains must never leak to tunnel DNS"
+                );
+                {
+                    let replies = to_tun_pkts.lock();
+                    assert_eq!(replies.len(), 3);
+                    for pkt in replies.iter() {
+                        let (_, _, _, _, dns) = PacketDNSInterceptor::parse_ipv4_udp(pkt).unwrap();
+                        assert_eq!(dns[2] & 0x80, 0x80, "QR must be 1");
+                        assert_eq!(dns[3] & 0x0F, 3, "RCODE must be 3 (NXDOMAIN)");
+                        assert_eq!(u16::from_be_bytes([dns[6], dns[7]]), 0, "ANCOUNT must be 0");
+                    }
+                }
+                SplitRules::shared().set_custom_rules(&[], &[], &[]);
+            }
 
             ic.stop();
         });

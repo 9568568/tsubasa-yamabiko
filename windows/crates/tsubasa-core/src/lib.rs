@@ -56,7 +56,10 @@ pub use node::{
     ScorecardEvaluator, ShinkansenLine,
 };
 pub use obfs::{ObfsError, ObfsMode, Obfuscator, ShortObfuscator};
-pub use routing::{no_http3, IPv4CIDR, LinkOnlyFilter, PacketDNSInterceptor, Refuser6, SplitRules};
+pub use routing::{
+    no_http3, CustomRule, CustomRuleKind, IPv4CIDR, LinkOnlyFilter, PacketDNSInterceptor,
+    Refuser6, RoutingAction, RuleMatchResult, SplitRules,
+};
 pub use stream::{
     encode_datagram_packet, parse_datagram_packet, too_long_quic_datagram, LocalTCPBridge,
     MaxPacketFn, MeshDatagramCodec, MeshDatagramReassembler, NonBlockingReadResult, OwedFn,

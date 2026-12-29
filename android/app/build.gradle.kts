@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -9,15 +11,66 @@ android {
     namespace = "com.theslugger.yamabiko"
     compileSdk = 35
 
+    val requireNativeBuild = System.getenv("CI").equals("true", ignoreCase = true) ||
+        System.getenv("ANDROID_REQUIRE_NATIVE").equals("true", ignoreCase = true)
+
+    fun detectAndroidNdk(): Boolean {
+        val envCandidates = listOfNotNull(
+            System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() },
+            System.getenv("ANDROID_NDK_ROOT")?.takeIf { it.isNotBlank() }
+        )
+        if (envCandidates.any { file(it).resolve("source.properties").isFile }) return true
+
+        val localPropsFile = rootProject.file("local.properties")
+        val localSdkDir = if (localPropsFile.isFile) {
+            Properties().apply { localPropsFile.inputStream().use { load(it) } }
+                .getProperty("sdk.dir")?.takeIf { it.isNotBlank() }
+        } else null
+
+        val sdkRoots = listOfNotNull(
+            localSdkDir,
+            System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() },
+            System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }
+        ).distinct()
+
+        for (root in sdkRoots) {
+            val ndkDir = file(root).resolve("ndk")
+            if (ndkDir.isDirectory) {
+                val hasValid = ndkDir.listFiles()?.any {
+                    it.isDirectory && it.resolve("source.properties").isFile
+                } == true
+                if (hasValid) return true
+            }
+            if (file(root).resolve("ndk-bundle/source.properties").isFile) return true
+        }
+        return false
+    }
+
+    val enableNativeGF256 = requireNativeBuild || detectAndroidNdk()
+
     defaultConfig {
         applicationId = "com.theslugger.yamabiko"
         minSdk = 26
         targetSdk = 35
-        versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 45)
-        versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "3.5.5"
+        versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 46)
+        versionName = System.getenv("YAMABIKO_VERSION")?.takeIf { it.isNotBlank() } ?: "3.5.6"
+
+        if (enableNativeGF256) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            }
+        }
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    if (enableNativeGF256) {
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+            }
         }
     }
 

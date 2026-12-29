@@ -2759,7 +2759,9 @@ impl PathEstimator {
         } else {
             1.0
         };
-        let lost_bytes = (total_bytes as isize) - (a.bytes.saturating_sub(st.last.bytes) as isize);
+        // v313.70 anti-DoS clamp (`internal/cc/cc.go:651`): a peer may claim any ack byte total.
+        let delta_bytes = a.bytes.saturating_sub(st.last.bytes).min(1u64 << 30) as isize;
+        let lost_bytes = (total_bytes as isize) - delta_bytes;
         let mut lost: isize = -1;
         if known == sent && owed == 0 && excluded == 0 {
             if got <= sent {

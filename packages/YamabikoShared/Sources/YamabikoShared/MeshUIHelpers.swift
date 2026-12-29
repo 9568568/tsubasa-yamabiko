@@ -156,7 +156,7 @@ public struct MeshExitOption: Identifiable, Hashable, Sendable {
 
     public static func buildOptions(from status: MeshStatusSnapshot) -> [MeshExitOption] {
         var out: [MeshExitOption] = [
-            MeshExitOption(spec: "", title: "直连 (Direct)", subtitle: "仅访问组网内机器，公网流量走本地网络", rttMs: nil)
+            MeshExitOption(spec: "", title: "直连 (Direct)", subtitle: "直连", rttMs: nil)
         ]
         let allPeers = status.nodes.filter { !$0.isSelf && !$0.isRevoked }
             + status.shared.flatMap(\.peers).filter { !$0.isRevoked }
@@ -168,7 +168,7 @@ public struct MeshExitOption: Identifiable, Hashable, Sendable {
             out.append(MeshExitOption(
                 spec: directSpec,
                 title: directSpec,
-                subtitle: ex.online ? (ex.direct ? "自动直连" : "自动中继\(ex.viaRelay.map { " · via \($0)" } ?? "")") : "离线",
+                subtitle: ex.online ? (ex.direct ? "直连" : "中继\(ex.viaRelay.map { " · \($0)" } ?? "")") : "离线",
                 rttMs: ex.rttMs > 0 ? ex.rttMs : nil
             ))
             for rel in relays where rel.id != ex.id && rel.online {
@@ -178,12 +178,28 @@ public struct MeshExitOption: Identifiable, Hashable, Sendable {
                 out.append(MeshExitOption(
                     spec: spec,
                     title: spec,
-                    subtitle: "经 \(rel.name) 盲中继出站（端到端加密）",
+                    subtitle: "经 \(rel.name) 中继",
                     rttMs: combinedRTT
                 ))
             }
         }
         return out
+    }
+}
+
+public enum MeshDiagnosticText {
+    public static func lostReason(_ code: String?) -> String? {
+        switch code {
+        case "network": return "网络或 UDP 受阻"
+        case "routers": return "对称 NAT，需 IPv6 或服务器中继"
+        case "other": return "对方未在线"
+        default: return nil
+        }
+    }
+
+    public static func serverJoinCommand(line: String) -> String {
+        let token = MeshText.extractJoinOrShare(line)
+        return "tsubasa-tun mesh join /etc/tsubasa/mesh \(token)"
     }
 }
 
