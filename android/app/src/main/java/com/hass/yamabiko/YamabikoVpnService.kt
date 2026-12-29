@@ -291,7 +291,7 @@ class YamabikoVpnService : VpnService() {
         if (config != rawConfig) { lastConfig = config; persistSession(config, serverLabel) }
         val gen = synchronized(lifecycleLock) { ++generation }
         try {
-            Mobile.setMemoryLimit(256)
+            Mobile.setMemoryLimit(256L) // 313.43: 参数为 long
             val stateDir = File(filesDir, "state").apply { mkdirs() }.absolutePath
             // Start the core first: it handshakes with the server over the
             // physical network and tells us how to build the adapter.

@@ -2,10 +2,10 @@
 # yamabiko TV 版构建（tv-v14）：与手机版同源码、同核心、同签名，
 # 独立包名 com.hass.yamabiko.tv + leanback 清单，运行时 isTv() 分支适配。
 set -e
-export JAVA_HOME=$HOME/workspace/tools/jdk-21.0.12.1+1
+export JAVA_HOME=$HOME/workspace/tools/jdk-17.0.21.1+2
 export PATH=$JAVA_HOME/bin:$PATH
 SDK=$HOME/workspace/tools/android-sdk
-BT=$SDK/build-tools/35.0.0
+BT=$SDK/build-tools/34.0.0
 AJAR=$SDK/platforms/android-34/android.jar
 cd $HOME/workspace/yamabiko-android
 rm -rf build-tv && mkdir -p build-tv/res build-tv/gen build-tv/classes build-tv/dex build-tv/lib/arm64-v8a build-tv/lib/armeabi-v7a build-tv/res-merged
