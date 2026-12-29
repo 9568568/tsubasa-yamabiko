@@ -133,7 +133,7 @@ func SetupDNS(tunName string, servers []netip.Addr) (func(), error) {
 }
 
 // SetupGateway is Linux-only; the landing/gateway server runs on Linux.
-func SetupGateway(string, TunDevice) (func(), error) {
+func SetupGateway(string, TunDevice, []uint16) (func(), error) {
 	return nil, fmt.Errorf("netcfg: -gateway is not supported on Windows; run the gateway server on Linux")
 }
 
@@ -161,6 +161,6 @@ func tableOf(tunName string) (*routeTable, error) {
 }
 
 // SetupLANGateway is Linux's alone for now.
-func SetupLANGateway([]string, string, netip.Addr) (func(), error) {
+func SetupLANGateway([]string, string, string, netip.Addr, bool) (func(), error) {
 	return nil, errors.New("netcfg: the LAN gateway (gateway.enabled) runs on Linux only")
 }
