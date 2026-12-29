@@ -37,7 +37,6 @@
 - v22（310.34-android22）：节点增加 look 选项（节点配置区+编辑弹窗「look quic 伪装」开关与 look 域名输入，默认 quic / www.intel.com、按节点保存，旧配置迁移默认 quic 且 obfs 置关、节点密码不丢）；look 与 obfs 互斥，开 look 自动关并禁用 obfs，连接配置顶层写 `look="quic"`/`look-name` 且 `[obfs] enabled=false`，关 look 不写 look、保留 look-name、obfs 按开关；订阅导出 look=quic&sni=<域名> 不带 obfs=tls（关 look 用扩展参数 nolook/lookName，桌面端忽略后按无 look 导入），JSON look/lookName 同步；仪表盘显示 look quic 标签，改当前连接节点 look/域名自动重连。streams 保持默认开。核心仍 v310.34；服务端须改 `-look quic -look-site www.intel.com:443` 并去掉 `-obfs`。同签名覆盖安装。测评见 docs/测评-v22.md
 - v29（313.43-android29）/ tv-v14（313.43-android-tv14）：核心升上游 v313.43（与 310/312/313 互通；streams 首次访问少一往返需两端同版，look 被掐 SNI 自动换端口/换名，多项安全修复）；适配 mobile TunnelControl 新返回类型 Answer{status,body}；默认 plain、look 域名 www.fastly.com、hello=browser、首次安装空列表不预置；同签名覆盖安装，旧节点与配置不丢。测评见 docs/测评-v29.md，真机项待实测。
 
-- v29（313.43-android29 / TV tv-v14 313.43-android-tv14）：核心升上游 v313.43（2026-12-28，310 世代、与 310/312/313 服务端互通；QUIC look 被网络掐 SNI 时自动换端口/域名、streams 预连接等，详见上游 CHANGELOG）。适配核心 API 变化：tunnelControl 返回 Answer(Status/Body)、setMemoryLimit 参数 long。无预置节点（同 v28）。**签名警告：旧 yamabiko.keystore 本地未找到，本版为新生成签名，与 v28 及更早版本不同，覆盖安装会被系统拒绝，须卸载旧版后重装（节点配置随卸载丢失，装前先导出订阅备份）。** 测评见 docs/测评-v29.md
 
 ## 桌面客户端（Windows/macOS/Linux）
 
