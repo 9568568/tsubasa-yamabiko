@@ -718,6 +718,8 @@ final class UDPMultiPath: @unchecked Sendable {
     private let capBack: Bool
     private let peerTwoKeys: Bool
     private let peerElsewhere: Bool
+    private let renewFlows: Bool
+    private let flowKind: String
     private let flowOverSeconds: Double
     private let look: String
     private let lookName: String
@@ -733,6 +735,9 @@ final class UDPMultiPath: @unchecked Sendable {
 
     private struct State {
         var slots: [UDPSocketSlot]
+        var slotSites: [String]
+        var slotBegunAt: [Date]
+        var renewAttempt: Int = 0
         var draining: [UDPSocketSlot] = []
         var closed: Bool = false
         var idle: Bool = false
@@ -779,6 +784,7 @@ final class UDPMultiPath: @unchecked Sendable {
         shaper: (any WireShaper)?,
         look: String = "",
         lookName: String = "",
+        renewFlows: Bool = true,
         hello: String = "",
         fecEnabled: Bool = false,
         pqEnabled: Bool = true,
@@ -803,10 +809,11 @@ final class UDPMultiPath: @unchecked Sendable {
             }
         }
         let serverKey = "\(endpoint.host):\(endpoint.port)"
+        let flowKind = "\(endpoint.host) udp"
         let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let rawLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveLookName = lookLower == "quic"
-            ? SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: serverKey)
+            ? SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: serverKey, kind: renewFlows ? flowKind : nil)
             : (rawLookName.isEmpty ? endpoint.host : rawLookName)
 
         let session: TsubasaSession
@@ -998,9 +1005,12 @@ final class UDPMultiPath: @unchecked Sendable {
             capBack: hasCapBack,
             peerTwoKeys: peerTwoKeys,
             peerElsewhere: peerElsewhere,
+            renewFlows: renewFlows,
+            flowKind: flowKind,
             flowOverSeconds: flowOverSeconds,
             look: lookLower,
             lookName: rawLookName,
+            initialSite: effectiveLookName,
             slots: slots,
             hopRange: hopRange,
             hopIntervalSeconds: hopIntervalSeconds,
@@ -1747,9 +1757,12 @@ final class UDPMultiPath: @unchecked Sendable {
         capBack: Bool,
         peerTwoKeys: Bool,
         peerElsewhere: Bool,
+        renewFlows: Bool,
+        flowKind: String,
         flowOverSeconds: Double,
         look: String,
         lookName: String,
+        initialSite: String,
         slots: [UDPSocketSlot],
         hopRange: (lo: UInt16, hi: UInt16)?,
         hopIntervalSeconds: Double,
@@ -1771,6 +1784,8 @@ final class UDPMultiPath: @unchecked Sendable {
         self.capBack = capBack
         self.peerTwoKeys = peerTwoKeys
         self.peerElsewhere = peerElsewhere
+        self.renewFlows = renewFlows
+        self.flowKind = flowKind
         self.flowOverSeconds = flowOverSeconds
         self.look = look
         self.lookName = lookName
@@ -1782,7 +1797,12 @@ final class UDPMultiPath: @unchecked Sendable {
         self.onSessionGone = onSessionGone
         self.onPathBackKeepalive = onPathBackKeepalive
         self.onDatagramBatch = onDatagramBatch
-        self.stateLock = OSAllocatedUnfairLock(initialState: State(slots: slots))
+        let nowDate = Date()
+        self.stateLock = OSAllocatedUnfairLock(initialState: State(
+            slots: slots,
+            slotSites: Array(repeating: initialSite, count: slots.count),
+            slotBegunAt: Array(repeating: nowDate, count: slots.count)
+        ))
 
         if hopRange != nil && hopIntervalSeconds > 0 {
             scheduleNextHop()
@@ -1837,7 +1857,47 @@ final class UDPMultiPath: @unchecked Sendable {
         return resumeCapBackFlow(at: (path >= 0 && path < slotAddrs.count) ? path : 0, replacing: slot) ?? slot
     }
 
-    private func resumeCapBackFlow(at pathIdx: Int, replacing expiredSlot: UDPSocketSlot) -> UDPSocketSlot? {
+    /// v313.90 (`relay/flows.go:nextFlow` / `wasCut`): when a QUIC look flow stops receiving after
+    /// carrying fewer than `flowGoesOn (800)` datagrams, records the cut in `SiteChooser`, seamlessly
+    /// opens a fresh returning flow in the same session, and returns any newly learned per-flow packet credit.
+    func renewCutFlow(path pathIdx: Int, carried: Int) -> (renewed: Bool, credit: Int) {
+        guard capBack && renewFlows else { return (false, 0) }
+        let snap: (slot: UDPSocketSlot, site: String, begun: Date, attempt: Int)? = stateLock.withLock { st in
+            guard !st.closed, pathIdx >= 0, pathIdx < st.slots.count else { return nil }
+            let site = pathIdx < st.slotSites.count ? st.slotSites[pathIdx] : ""
+            let begun = pathIdx < st.slotBegunAt.count ? st.slotBegunAt[pathIdx] : Date()
+            st.renewAttempt &+= 1
+            return (st.slots[pathIdx], site, begun, st.renewAttempt)
+        }
+        guard let snap else { return (false, 0) }
+        if carried > 0 && carried < SiteChooser.flowGoesOn {
+            SiteChooser.shared.noteFlowCut(kind: flowKind, name: snap.site, packets: carried, begun: snap.begun, fell: Date())
+            logger.log("path \(pathIdx): flow cut after \(carried) datagrams (asked for \(SiteChooser.said(site: snap.site, given: lookName))) -> renewing in-session")
+        }
+        guard resumeCapBackFlow(at: pathIdx, replacing: snap.slot, attempt: snap.attempt) != nil else {
+            return (false, 0)
+        }
+        let (cutCount, isRule) = SiteChooser.shared.far(kind: flowKind).count()
+        let credit = (isRule && cutCount >= SiteChooser.flowLeast && cutCount < SiteChooser.flowGoesOn) ? cutCount : 0
+        return (true, credit)
+    }
+
+    /// Notes that a flow of `pathIdx` carried enough datagrams to exceed known firewall packet cuts (`Sites.goesOn`).
+    func noteFlowHealthy(path pathIdx: Int, carried: Int) {
+        guard capBack && renewFlows && carried >= SiteChooser.flowGoesOn else { return }
+        let site: String? = stateLock.withLock { st in
+            guard !st.closed, pathIdx >= 0, pathIdx < st.slotSites.count else { return nil }
+            return st.slotSites[pathIdx]
+        }
+        if let site, !site.isEmpty {
+            let f = SiteChooser.shared.far(kind: flowKind)
+            if !f.cuts.isEmpty && f.on[site] == nil {
+                SiteChooser.shared.noteFlowWentOn(kind: flowKind, name: site)
+            }
+        }
+    }
+
+    private func resumeCapBackFlow(at pathIdx: Int, replacing expiredSlot: UDPSocketSlot, attempt: Int = 0) -> UDPSocketSlot? {
         let targetAddr = pathIdx < slotAddrs.count ? slotAddrs[pathIdx] : baseAddr
         let port = hopRange.map { Self.randomPort(lo: $0.lo, hi: $0.hi) } ?? expiredSlot.port
         let dialAddr = targetAddr.withPort(port)
@@ -1851,7 +1911,9 @@ final class UDPMultiPath: @unchecked Sendable {
             psk: psk,
             server: serverKey,
             path: UInt8(pathIdx),
-            peerAnnouncedElsewhere: peerElsewhere
+            peerAnnouncedElsewhere: peerElsewhere,
+            attempt: attempt,
+            kind: renewFlows ? flowKind : nil
         )
         guard let (hs, flight) = try? MimicClientHandshake.start(
             psk: psk,
@@ -1889,6 +1951,8 @@ final class UDPMultiPath: @unchecked Sendable {
             guard st.slots[pathIdx] === expiredSlot else { return nil }
             let old = st.slots[pathIdx]
             st.slots[pathIdx] = newSlot
+            if pathIdx < st.slotSites.count { st.slotSites[pathIdx] = flowSite }
+            if pathIdx < st.slotBegunAt.count { st.slotBegunAt[pathIdx] = Date() }
             st.draining.append(old)
             return old
         }

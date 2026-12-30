@@ -7,9 +7,10 @@
 use crate::crypto::{
     dht_sha1_target, mesh_derive_node_keys, mesh_ed25519_sign, mesh_ed25519_verify, mesh_node_id,
     mesh_pairwise_psk, HybridInitiator, PathJoin, TsubasaCryptoError, TsubasaInitiator,
-    TsubasaResponder, CAPABILITIES, CAP_310, CAP_312, CAP_ALONG, CAP_ANY_CUT, CAP_DATAGRAM,
-    CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS,
-    FIELD_SPARE, HYBRID_REPLY_MIN, PSK_SIZE,
+    TsubasaResponder, CAPABILITIES, CAP_310, CAP_312, CAP_ALONG, CAP_ANY_CUT, CAP_BRIEF,
+    CAP_CREDIT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_NAMED, CAP_OUTSIDERS, CAP_PQ,
+    CAP_PROBED, CAP_RUNS, CAP_STREAM, CAP_THIRDS, CAP_TWO_KEYS, CAP_WAITS, FIELD_SPARE,
+    HYBRID_REPLY_MIN, PSK_SIZE,
 };
 use crate::faketcp::{
     answer_tls_segments, parse_packet, FakeTcpEndpoint, SegClient, AGAIN_MOST, FLAG_ACK, FLAG_PSH,
@@ -38,7 +39,8 @@ use crate::stream::{
 use crate::transport::udp_multipath::UDPMultiPath;
 use crate::transport::{encode_hex, ServerEndpoint};
 use crate::wire::{
-    DropWindow, FrameCodec, SizingPolicy, ACK_CAME_LEN, KEEP_OVER, VIA_PASSED_ON, VIA_TO_MAKER,
+    spends, CreditEntry, DropWindow, FrameCodec, SizingPolicy, ACK_CAME_LEN, FIELD_CREDIT,
+    KEEP_OVER, ON_TRIAL, VIA_PASSED_ON, VIA_TO_MAKER,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -53,12 +55,19 @@ fn v313_cap_bits_and_defaults() {
     assert_eq!(CAP_ANY_CUT, 1 << 20);
     assert_eq!(CAP_PROBED, 1 << 21);
     assert_eq!(CAP_ELSEWHERE, 1 << 22);
+    assert_eq!(CAP_NAMED, 1 << 23);
+    assert_eq!(CAP_THIRDS, 1 << 24);
+    assert_eq!(CAP_BRIEF, 1 << 25);
+    assert_eq!(CAP_RUNS, 1 << 26);
+    assert_eq!(CAP_OUTSIDERS, 1 << 27);
+    assert_eq!(CAP_CREDIT, 1 << 28);
     assert_eq!(FIELD_SPARE, 6);
+    assert_eq!(FIELD_CREDIT, 0x1a);
 
-    // Default capabilities exclude CAP_ALONG (added only when FEC is enabled).
-    assert_eq!(CAPABILITIES, 0x007D_9199);
+    // Default capabilities include CAP_CREDIT (1<<28) and exclude CAP_ALONG (added when FEC is enabled).
+    assert_eq!(CAPABILITIES, 0x107D_9199);
     assert_eq!(CAPABILITIES & CAP_ALONG, 0);
-    assert_eq!(CAPABILITIES | CAP_ALONG, 0x007F_9199);
+    assert_eq!(CAPABILITIES | CAP_ALONG, 0x107F_9199);
 }
 
 #[test]
@@ -1679,4 +1688,465 @@ fn v31370_cc_ack_bytes_clamp_and_quic_look_1250_max_wire_ceiling() {
     assert_eq!(cl_u.base_max_wire(), 1360);
     cl_u.set_window(DropWindow::default(), 1400).unwrap();
     assert_eq!(cl_u.base_max_wire(), 1400);
+}
+
+#[test]
+fn v31371_stream_recv_store_64_entry_blocks_all_here_and_rest() {
+    use crate::stream::{StreamRecvStore, IN_BLOCK};
+
+    assert_eq!(IN_BLOCK, 64);
+    let mut store = StreamRecvStore::new();
+    assert_eq!(store.base, 0);
+    assert_eq!(store.block_count(), 0);
+    assert_eq!(store.held, 0);
+
+    // Put pn 1..=63 (no payload) after advancing base to 1 -> block 0 has slots 0..64 all present,
+    // collapsing immediately to the zero-byte `AllHere` sentinel and recycling the block into `spare`!
+    store.advance(1);
+    for pn in 1..=63u64 {
+        assert!(store.put(pn, None, 0, 0));
+    }
+    assert!(
+        store.is_block_all_here(1),
+        "block 0 (base=1, pn=1..=63, kept=0) must collapse to AllHere"
+    );
+    assert_eq!(store.partial_block_count(), 0);
+    assert!(store.has_spare(), "collapsed block must be saved as single spare");
+    for pn in 1..=63u64 {
+        assert!(store.got(pn));
+    }
+
+    // Populate block 1 (pn 64..=127) with kept payloads belonging to stripe first=64.
+    for pn in 64..=127u64 {
+        assert!(store.put(pn, Some(vec![0x5Au8; 100]), 64, (pn - 64) as usize));
+    }
+    assert_eq!(store.held, 64 * 100);
+    assert!(!store.is_block_all_here(64), "block with kept payloads stays Partial");
+    assert_eq!(store.partial_block_count(), 1);
+
+    // Marking stripe whole releases all 64 kept payloads AND collapses block 1 to AllHere!
+    store.whole(64, 127);
+    assert_eq!(store.held, 0);
+    assert!(store.is_block_all_here(64), "whole() must collapse completed block to AllHere");
+    assert_eq!(store.partial_block_count(), 0);
+    assert!(store.got(64) && store.got(127));
+
+    // Large gap behind missing pn=128: put pn=10_000 -> only 1 Partial block allocated (not 10k slots!).
+    assert!(store.put(10_000, None, 0, 0));
+    assert!(store.got(10_000));
+    assert!(!store.got(128));
+    assert_eq!(store.partial_block_count(), 1);
+
+    // Advance past 10_000 and call rest() -> reclaims blocks + spare cleanly.
+    store.advance(10_001);
+    assert!(store.got(10_000));
+    store.rest();
+    assert_eq!(store.block_count(), 0);
+    assert!(!store.has_spare());
+    assert!(!store.needs_rest());
+}
+
+#[test]
+fn v31390_reach_fast_reprobe_again_fates_pass_along_pass_and_stream_fallback() {
+    use crate::link::{
+        came_mark, FatesEstimator, PathReach, REACH_DOUBT, REACH_GUESS, REACH_MIN, REACH_SOON_MS,
+    };
+
+    // 1. PathReach: fast re-probe (250ms << guesses, up to 7) under >12.5% loss + lost-report `again`.
+    assert!((REACH_DOUBT - 0.125).abs() < 1e-12);
+    assert_eq!(REACH_SOON_MS, 250);
+    assert_eq!(REACH_GUESS, 7);
+
+    let t0 = Instant::now();
+    let rtt = Duration::from_millis(40);
+    let mut reach = PathReach::new(1400);
+    reach.trigger(0, t0);
+    // Run narrowing rounds until under == REACH_MIN (508) with all probes dropped under 25% loss (> 1/8).
+    let mut cur_t = t0;
+    let mut seq = 10u64;
+    let mut settled_at_floor = false;
+    for _ in 0..8 {
+        if let Some(probes) = reach.due_probes(0, cur_t, rtt) {
+            for (sz, _want) in probes {
+                reach.record_sent(0, seq, sz, cur_t);
+                seq += 1;
+            }
+            cur_t += Duration::from_millis(50);
+            // Report with high_num = seq + 5 where ONLY seq + 5 arrived (all probes dropped!).
+            let high = seq + 5;
+            let came = [1u64, 0u64]; // bit 0 = high itself arrived, probes all missed
+            let res = reach.answer_with_loss(0, high, came, 0.25, cur_t);
+            if res == Some(REACH_MIN) && !reach.is_probing(0) {
+                settled_at_floor = true;
+                break;
+            }
+            seq = high + 1;
+        }
+    }
+    assert!(settled_at_floor, "reach must settle at 508B floor when all probes drop");
+    assert_eq!(reach.guesses(0), 1, "first high-loss settle must arm guess #1");
+    assert!(
+        reach.due_probes(0, cur_t + Duration::from_millis(249), rtt).is_none(),
+        "must wait 250ms before fast re-probe #1"
+    );
+    let mut probes = reach
+        .due_probes(0, cur_t + Duration::from_millis(251), rtt)
+        .expect("fast re-probe #1 must fire at 250ms instead of 30s");
+    assert!(!probes.is_empty());
+
+    // Verify exponential backoff up to REACH_GUESS (7) guesses under >12.5% loss!
+    cur_t += Duration::from_millis(251);
+    for g in 1..REACH_GUESS {
+        for (sz, _want) in &probes {
+            reach.record_sent(0, seq, *sz, cur_t);
+            seq += 1;
+        }
+        cur_t += Duration::from_millis(20);
+        let high = seq + 5;
+        let came = [1u64, 0u64];
+        let _ = reach.answer_with_loss(0, high, came, 0.25, cur_t);
+        assert_eq!(reach.guesses(0), g + 1);
+        let wait_ms = REACH_SOON_MS << g;
+        assert!(
+            reach.due_probes(0, cur_t + Duration::from_millis(wait_ms - 1), rtt).is_none(),
+            "fast re-probe #{} must wait {}ms",
+            g + 1,
+            wait_ms
+        );
+        cur_t += Duration::from_millis(wait_ms + 1);
+        probes = reach
+            .due_probes(0, cur_t, rtt)
+            .expect("next fast re-probe must fire on schedule");
+        seq = high + 1;
+    }
+
+    // Lost-report `again` retry: when `high_num - first_probe > 127`, triggers immediate retry once.
+    let mut reach_again = PathReach::new(1400);
+    reach_again.trigger(0, t0);
+    let p_again = reach_again.due_probes(0, t0, rtt).expect("initial probes");
+    for (i, (sz, _)) in p_again.iter().enumerate() {
+        reach_again.record_sent(0, 10 + i as u64, *sz, t0);
+    }
+    let _ = reach_again.answer_with_loss(0, 200, [1u64, 0u64], 0.01, t0 + Duration::from_millis(20));
+    assert!(
+        reach_again.is_again(0),
+        "high - tried[0] > 127 must trigger lost-report again retry"
+    );
+    let retry_probes = reach_again
+        .due_probes(0, t0 + Duration::from_millis(25), rtt)
+        .expect("again retry must emit replacement probes immediately");
+    assert!(!retry_probes.is_empty());
+
+    // 2. FatesEstimator::pass(path) skips judging packets sent up to now (PMTU probes don't inflate loss).
+    let mut fates = FatesEstimator::new();
+    for n in 1..=10u64 {
+        fates.sent(0, n, t0 + Duration::from_millis(n));
+    }
+    fates.pass(0); // skip packets 1..=10 (oversize PMTU probes)
+    for n in 11..=20u64 {
+        fates.sent(0, n, t0 + Duration::from_millis(n));
+    }
+    // Only packets 11..=20 arrived (1..=10 were all dropped probes!).
+    let mut came = [0u64; 2];
+    let mut high = 0u64;
+    for (idx, n) in (11..=20u64).enumerate() {
+        came_mark(&mut came, &mut high, idx > 0, n);
+    }
+    let t_rep = t0 + Duration::from_millis(25);
+    fates.report(0, high, came, Duration::ZERO, t_rep);
+    let weather = fates.weather(&[0], t_rep);
+    assert!(
+        weather.loss <= 0.001,
+        "Fates::pass(0) must prevent oversize PMTU probes from inflating loss (got {:.3})",
+        weather.loss
+    );
+
+    // 3. AlongSent::pass(n) + forget() scratch clear (PR #77 / #80).
+    let mut sent = AlongSent::new();
+    for i in 0..4u8 {
+        sent.add(&vec![i; 400], t0 + Duration::from_millis(i as u64));
+    }
+    assert_eq!(sent.first(), 0);
+    assert_eq!(sent.since(t0), 4);
+    sent.pass(1);
+    assert_eq!(sent.first(), 2);
+    assert_eq!(sent.since(t0), 2, "since() must respect passed floor");
+    let (_how, repair_bytes) = sent.repair(3, 4, 0.0, 0).expect("repair over 2..=3");
+    assert_eq!(repair_bytes.len(), 402, "Along coded repair = 2B source length prefix + 400B payload");
+    sent.forget();
+    assert_eq!(sent.since(t0), 0);
+
+    // 4. Live TsubasaLink: Along MTU ceiling (`try_build_along_repair` calls `pass`), PR #79 burst-end
+    //    timestamp guard, AND `encode_stream` `longest()` fallback behind a shrunken 508B floor!
+    let psk = [0x91u8; PSK_SIZE];
+    let caps = (CAPABILITIES | CAP_ALONG) & !CAP_PQ;
+    let init = TsubasaInitiator::new(&psk, caps).unwrap();
+    let resp = TsubasaResponder::new(&psk, caps).unwrap();
+    let (rw, srv_sess) = resp.accept(&init.make_hello().unwrap()).unwrap();
+    let cli = TsubasaLink::new(init.finish(&rw).unwrap(), DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+    let srv = TsubasaLink::new(srv_sess, DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+    cli.enable_fec(16, 1);
+    cli.want_reports(REPORT_EVERY);
+    srv.want_reports(REPORT_EVERY);
+    assert!(cli.along_active());
+    assert_eq!(cli.longest(), 1360);
+
+    // Deliver 6 packets with 2 dropped so `srv` reports loss > 0 back to `cli`'s Along fates!
+    for i in 0..6u8 {
+        let wires = cli.encode(&vec![i; 200]).unwrap();
+        if i != 1 && i != 3 {
+            for w in wires {
+                let _ = srv.decode(&w).unwrap();
+            }
+        }
+    }
+    for rep in srv.tell() {
+        let _ = cli.decode(&rep).unwrap();
+    }
+
+    // Encode a large 1100B source packet (queued in AlongSent), then simulate a false 508B PMTU
+    // ceiling from `Reach` (`apply_reach_ceiling(508)` -> shrinks base_max_wire while keeping longest()).
+    let _ = cli.encode(&vec![0x77u8; 1100]).unwrap();
+    cli.apply_reach_ceiling_for_test(508);
+    assert_eq!(cli.base_max_wire(), 508);
+    assert_eq!(cli.longest(), 1360, "longest() preserves original pre-shrink wire ceiling");
+
+    // Flushing Along repair at +20ms (after flush_due, before ALONG_KEEP): repair wire size (~1140B)
+    // exceeds 508B ceiling, so try_build_along_repair must skip emitting and call sent.pass(last)!
+    let before_burst_count = cli.along_burst_repair_count();
+    let repairs = cli.flush_along_at(Instant::now() + Duration::from_millis(20));
+    assert!(
+        repairs.is_empty(),
+        "Along repair exceeding discovered arrives ceiling (508B) must be skipped (PR #80/#81)"
+    );
+    assert!(cli.along_sent_first() >= 1, "oversize Along repair must advance sent.pass(last)");
+    assert_eq!(
+        cli.along_burst_repair_count(),
+        before_burst_count,
+        "skipped/non-tail repair must not append spurious burst_repairs timestamp (PR #79)"
+    );
+
+    // Pre-cut stream packet (900B) exceeding shrunken 508B base_max_wire must succeed via longest() fallback!
+    let pre_cut_stream = vec![0x44u8; 900];
+    let sealed = cli
+        .encode_stream(42, &pre_cut_stream, false)
+        .expect("encode_stream must fall back to longest() instead of stalling behind a false 508B probe");
+    assert!(sealed.len() > 900);
+}
+
+#[test]
+fn v31390_credit_protocol_sites_local_domains_and_dual_stack_uri() {
+    use crate::mimic::{
+        given_names, said, Far, SiteChooser, CUTS_BELIEVED, CUTS_KEPT, FLOW_GOES_ON, FLOW_LEAST,
+    };
+    use crate::routing::{is_local_network_domain, PacketDNSInterceptor, RoutingAction, SplitRules};
+    use crate::stream::bbr::CCTally;
+    use crate::transport::{parse_dual_stack_tun_addrs, TsubasaEngine};
+
+    // 1. FieldCredit (0x1a) encode/decode + ON_TRIAL + spends() formula.
+    assert_eq!(ON_TRIAL, 1);
+    assert_eq!(spends(0), 1);
+    assert_eq!(spends(10), 3); // (10 - max(2, 4)) / 2 = 3
+    assert_eq!(spends(100), 40); // (100 - max(20, 4)) / 2 = 40
+    assert_eq!(spends(400), 160); // (400 - 80) / 2 = 160
+
+    let entries = vec![
+        CreditEntry { path: 0, packets: 120 },
+        CreditEntry { path: 1, packets: ON_TRIAL },
+    ];
+    let wire_credit = FrameCodec::encode_credit(&entries);
+    assert_eq!(wire_credit.len(), 6);
+    assert_eq!(FrameCodec::parse_credit(&wire_credit).unwrap(), entries);
+    assert!(FrameCodec::parse_credit(&[0, 1]).is_err());
+
+    // 2. PathEstimator::lend + CCTally::skip().
+    let t0 = Instant::now();
+    let est = PathEstimator::new_at(t0);
+    assert!(!est.view().scarce);
+    est.on_send(10, 1200, t0, false);
+    est.on_send(11, 1200, t0 + Duration::from_millis(1), false);
+    est.on_send(12, 1200, t0 + Duration::from_millis(2), false);
+    est.lend(10, 5); // newest=12, from=10 -> left = max(5 - (12 - 10) - 1, 0) = 2
+    let v = est.view();
+    assert!(v.scarce);
+    assert_eq!(v.left, 2);
+    est.lend(10, 0); // clears scarcity -> zero overhead on healthy lines
+    assert!(!est.view().scarce);
+    assert_eq!(est.view().left, 0);
+
+    let mut tally = CCTally::default();
+    tally.add(0, 0, t0); // baseline sample
+    tally.add(10, 7, t0 + Duration::from_millis(10)); // of=10, came=7 -> gap = 3
+    assert!(tally.skip(), "skip() must return true when gap > 0");
+    assert!(!tally.skip(), "second skip() with no new gap returns false");
+
+    // 3. Live paired TsubasaLink CapCredit (FIELD_CREDIT 0x1a) round-trip + carried() + flow_told().
+    let psk = [0x63u8; PSK_SIZE];
+    let caps = CAPABILITIES & !CAP_PQ;
+    let init = TsubasaInitiator::new(&psk, caps).unwrap();
+    let resp = TsubasaResponder::new(&psk, caps).unwrap();
+    let (rw, srv_sess) = resp.accept(&init.make_hello().unwrap()).unwrap();
+    let cli = TsubasaLink::new(init.finish(&rw).unwrap(), DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+    let srv = TsubasaLink::new(srv_sess, DropWindow::default(), 1360, SizingPolicy::Auto).unwrap();
+    assert!(cli.has_capability(CAP_CREDIT) && srv.has_capability(CAP_CREDIT));
+    cli.flow_begins(0);
+    assert_eq!(cli.carried(0), 0);
+    assert!(cli.set_credit(0, 40));
+    assert_eq!(cli.credit(0), 40);
+    let told_pkts = cli.tell();
+    assert!(!told_pkts.is_empty());
+    let mut saw_credit_event = false;
+    for pkt in told_pkts {
+        for ev in srv.decode(&pkt).unwrap() {
+            if let LinkEvent::Credit { entries: got } = ev {
+                assert_eq!(got, vec![CreditEntry { path: 0, packets: 40 }]);
+                saw_credit_event = true;
+            }
+        }
+    }
+    assert!(saw_credit_event, "server must decode FIELD_CREDIT (0x1a) declaration");
+    let srv_pv = srv.path_estimator(0).view();
+    assert!(srv_pv.scarce && srv_pv.left == 40);
+    // Server replies with ACK/report -> client learns declaration was seen (`flow_told`).
+    for pkt in srv.tell() {
+        let _ = cli.decode(&pkt).unwrap();
+    }
+    assert!(cli.flow_told(0));
+
+    // 4. Comma-separated look_name (`given_names`), `said()` redaction, and `Far` / `SiteChooser` cut tracking.
+    assert_eq!(
+        given_names("  Example.COM., a.example.org, b.example.net  example.com "),
+        vec!["example.com", "a.example.org", "b.example.net"]
+    );
+    assert_eq!(said("example.com", "example.com, a.example.org"), "(given site)");
+    assert_eq!(said("www.dell.com", "example.com, a.example.org"), "www.dell.com");
+
+    assert_eq!(FLOW_GOES_ON, 800);
+    assert_eq!(FLOW_LEAST, 8);
+    assert_eq!(CUTS_BELIEVED, 2);
+    assert_eq!(CUTS_KEPT, 5);
+    let mut far = Far::new();
+    far.cut(4); // < FLOW_LEAST ignored
+    assert_eq!(far.far(), 0);
+    far.cut(120); // only 1 cut (< CUTS_BELIEVED) -> still 0
+    assert_eq!(far.far(), 0);
+    far.cut(80); // 2 cuts -> lower median of [80, 120] = 80
+    assert_eq!(far.far(), 80);
+    far.cut(100); // [80, 100, 120] -> 100
+    assert_eq!(far.far(), 100);
+    far.goes_on(FLOW_GOES_ON); // healthy flow clears cut memory -> 0
+    assert_eq!(far.far(), 0);
+
+    let chooser = SiteChooser::new();
+    chooser.cut("quic", 90);
+    chooser.cut("quic", 110);
+    assert_eq!(chooser.far("quic"), 90);
+    chooser.goes_on("quic", 900);
+    assert_eq!(chooser.far("quic"), 0);
+
+    let multi_names = chooser.names("alpha.example.com, beta.example.org", &psk, "198.51.100.1:443", 0);
+    assert_eq!(multi_names, vec!["alpha.example.com", "beta.example.org"]);
+
+    // 5. Local network domains (`is_local_network_domain`), explicit user rule precedence,
+    //    and `.internal` exclusion (stays Mesh-first) + DNS interceptor local bypass.
+    for local_dom in [
+        "router.lan",
+        "nas.home",
+        "git.corp",
+        "printer.local",
+        "wiki.intranet",
+        "db.private",
+        "box.localdomain",
+        "gateway.home.arpa",
+        "LAN.",
+    ] {
+        assert!(is_local_network_domain(local_dom), "expected local domain: {local_dom}");
+    }
+    assert!(!is_local_network_domain("peer.internal"), ".internal stays Mesh-first");
+    assert!(!is_local_network_domain("example.com"));
+    assert!(!is_local_network_domain("mylan.com"));
+
+    let rules = SplitRules::new_from_embedded();
+    assert_eq!(rules.evaluate_domain("nas.lan").action, Some(RoutingAction::Direct));
+    assert_eq!(rules.evaluate_domain("gateway.home.arpa").action, Some(RoutingAction::Direct));
+    // Explicit user `block` / `proxy` rules MUST take precedence over local-domain direct bypass!
+    rules.set_custom_rules(
+        &[
+            "domain,blocked.lan,block".to_string(),
+            "suffix,corp,proxy".to_string(),
+        ],
+        &[],
+        &[],
+    );
+    assert_eq!(rules.evaluate_domain("blocked.lan").action, Some(RoutingAction::Block));
+    assert_eq!(rules.evaluate_domain("app.corp").action, Some(RoutingAction::Proxy));
+    assert_eq!(rules.evaluate_domain("router.lan").action, Some(RoutingAction::Direct));
+
+    // Verify DNS interceptor NEVER sends `.lan` queries to remote tunnel DNS.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let sent_to_tunnel = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let st_c = Arc::clone(&sent_to_tunnel);
+        let interceptor = PacketDNSInterceptor::new(
+            Ipv4Addr::new(10, 9, 0, 254),
+            Ipv4Addr::new(1, 1, 1, 1),
+            tokio::runtime::Handle::current(),
+            Arc::new(move |_| {
+                st_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            Arc::new(|_| {}),
+        );
+        // Build a minimal IPv4/UDP DNS query for `nas.lan` (QTYPE=A) to virtual DNS 10.9.0.254:53.
+        let mut dns = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        dns.extend_from_slice(&[3, b'n', b'a', b's', 3, b'l', b'a', b'n', 0, 0, 1, 0, 1]);
+        let udp_len = (8 + dns.len()) as u16;
+        let ip_len = (20 + udp_len) as u16;
+        let mut pkt = vec![0u8; ip_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&ip_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[10, 9, 0, 42]);
+        pkt[16..20].copy_from_slice(&[10, 9, 0, 254]);
+        pkt[20..22].copy_from_slice(&54321u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&53u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(&dns);
+
+        let passthrough = interceptor.intercept_outbound(vec![pkt]);
+        assert!(passthrough.is_empty(), "virtual DNS query must be intercepted");
+        assert_eq!(
+            sent_to_tunnel.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "local network domain (.lan) must NEVER leak to remote tunnel DNS"
+        );
+        interceptor.stop();
+    });
+
+    // 6. Dual-stack `ip=10.9.0.0/24,fd09::/64` & explicit `ip=10.9.0.2/24,fd09::2/64` parsing + `renew_flows`.
+    let (v4_rand, v6_rand) = parse_dual_stack_tun_addrs("10.9.0.0/24,fd09::/64");
+    assert!(v4_rand.starts_with("10.9.0.") && v4_rand.ends_with("/24") && v4_rand != "10.9.0.0/24");
+    assert!(v6_rand.starts_with("fd09::") && v6_rand.ends_with("/64") && v6_rand != "fd09::/64");
+
+    let (v4_exact, v6_exact) = parse_dual_stack_tun_addrs("10.9.0.2/24,fd09::2/64");
+    assert_eq!(v4_exact, "10.9.0.2/24");
+    assert_eq!(v6_exact, "fd09::2/64");
+
+    let node_dual = NodeConfig::parse_import(
+        "tsubasa://secret@198.51.100.10:443?look=quic&sni=a.example.com,b.example.org&ip=10.9.0.0/24,fd09::/64",
+        "",
+    )
+    .expect("dual-stack URI with comma-separated sni");
+    assert!(node_dual.tun_addr.is_empty(), "10.9.0.0/24 falls back to device_tun_addr");
+    assert!(node_dual.tun_addr6.starts_with("fd09::") && node_dual.tun_addr6.ends_with("/64"));
+    assert!(node_dual.renew_flows, "renew_flows defaults to true");
+    let tc = node_dual.to_tunnel_config("11".repeat(32), "10.9.0.42/24", RoutingPolicy::Rule);
+    assert_eq!(tc.tun_addr, "10.9.0.42/24");
+    assert_eq!(tc.tun_addr6, node_dual.tun_addr6);
+    assert!(tc.renew_flows);
+
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.5.7-rust");
 }

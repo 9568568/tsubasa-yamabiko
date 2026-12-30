@@ -300,6 +300,7 @@ public struct CCTally: Sendable {
     private var lastSent: UInt64 = 0
     private var lastRecv: UInt64 = 0
     private var have: Bool = false
+    private var gap: Double = 0
 
     public init() {}
 
@@ -313,15 +314,30 @@ public struct CCTally: Sendable {
             }
         }
         at = now
+        gap = 0
         if have && curSent >= lastSent && curRecv >= lastRecv {
             let ds = Double(curSent - lastSent)
+            let dr = Double(curRecv - lastRecv)
             sent += ds
-            recv += Double(curRecv - lastRecv)
+            recv += dr
             totalCounted += ds
+            gap = max(ds - dr, 0)
         }
         lastSent = curSent
         lastRecv = curRecv
         have = true
+    }
+
+    /// v313.90 (`internal/cc/cc.go:Tally.Skip`): called when a path switches to a new flow so
+    /// packets dropped at the end of the old flow are not counted as path loss.
+    @discardableResult
+    public mutating func skip() -> Bool {
+        let missing = gap > 0
+        sent = max(0, sent - gap)
+        totalCounted = max(0, totalCounted - gap)
+        gap = 0
+        have = false
+        return missing
     }
 
     public func loss() -> (loss: Double, n: Double, ok: Bool) {
@@ -448,6 +464,10 @@ public final class PathEstimator: @unchecked Sendable {
         var vanished: Int = 0
         var suspect: Int = 0
         var longestCap: Int = 0
+        var newestCtr: UInt64 = 0
+        var hasNewest: Bool = false
+        var lendFrom: UInt64 = 0
+        var lendN: Int = 0
         var changes: UInt64 = 0
         var lastAtNs: Int64 = 0
         var lastOutNs: Int64 = 0
@@ -543,6 +563,11 @@ public final class PathEstimator: @unchecked Sendable {
         let unsaid = (kind == .unsaid)
         st.changes &+= 1
         st.lastActivityAt = now
+        let ctrNum = ctr & TsubasaCrypto.numberMask
+        if !st.hasNewest || ctrNum > st.newestCtr {
+            st.newestCtr = ctrNum
+            st.hasNewest = true
+        }
         if st.epoch == nil {
             st.epoch = now
         }
@@ -964,7 +989,26 @@ public final class PathEstimator: @unchecked Sendable {
             v.outLeastNs = minOwd
             v.passes = st.lengths.passes
             v.drops = st.lengths.drops
+            if st.lendN > 0 {
+                v.scarce = true
+                var rem = st.lendN
+                if st.hasNewest && st.newestCtr >= st.lendFrom {
+                    let spent = st.newestCtr - st.lendFrom
+                    rem = spent >= UInt64(rem) ? 0 : max(rem - Int(spent) - 1, 0)
+                }
+                v.left = rem
+            }
             return v
+        }
+    }
+
+    /// v313.90 (`internal/cc/view.go:Lend`): bounds packets sent from counter `from` onward on the path's
+    /// current flow to `n` (`0` = uncapped).
+    public func lend(from: UInt64, n: Int) {
+        lock.withLock { st in
+            st.changes &+= 1
+            st.lendFrom = from & TsubasaCrypto.numberMask
+            st.lendN = max(0, n)
         }
     }
 

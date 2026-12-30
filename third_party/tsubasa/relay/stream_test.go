@@ -1126,11 +1126,11 @@ func TestStreamServerAutoDetectsLookTLSStandardTLSAndMasquerade(t *testing.T) {
 	// (f) Exhausted trialGate skips look=tls key trials while keeping HTTPS masquerade alive.
 	t.Run("TrialGateExhaustedFallsBackCleanly", func(t *testing.T) {
 		srv.keys.gate.mu.Lock()
-		srv.keys.gate.credit, srv.keys.gate.at = -time.Hour, time.Now()
+		srv.keys.gate.credit[looking], srv.keys.gate.at = -time.Hour, time.Now()
 		srv.keys.gate.mu.Unlock()
 		defer func() {
 			srv.keys.gate.mu.Lock()
-			srv.keys.gate.credit, srv.keys.gate.at = trialBudget, time.Now()
+			srv.keys.gate.credit[looking], srv.keys.gate.at = trialBurst, time.Now()
 			srv.keys.gate.mu.Unlock()
 		}()
 

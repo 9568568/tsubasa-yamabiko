@@ -14,6 +14,7 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -101,52 +102,64 @@ internal class TCPTLSStream private constructor(
             } catch (e: Exception) {
                 throw TsubasaEngineException("DNS 解析失败: ${endpoint.host}", e)
             }
-            val addr = all.firstOrNull { it is Inet4Address } ?: all.first()
+            // Prefer IPv4 first, with automatic IPv6 fallback on IPv6-only mobile networks.
+            val candidates = ArrayList<InetAddress>(all.size)
+            all.firstOrNull { it is Inet4Address }?.let { candidates.add(it) }
+            all.firstOrNull { it is Inet6Address }?.let { if (!candidates.contains(it)) candidates.add(it) }
+            if (candidates.isEmpty()) candidates.add(all.first())
 
-            if (look.isNotBlank()) {
-                val canonicalServer = Sites.formatAddrPort(addr, endpoint.port)
-                val effectiveName = lookName.trim().ifEmpty { sni.trim() }.ifEmpty {
-                    sites.names("", psk, canonicalServer, 0).first()
+            var lastErr: Exception? = null
+            for (addr in candidates) {
+                try {
+                    if (look.isNotBlank()) {
+                        val canonicalServer = Sites.formatAddrPort(addr, endpoint.port)
+                        val given = lookName.trim().ifEmpty { sni.trim() }
+                        val effectiveName = sites.names(given, psk, canonicalServer, 0).first()
+                        return dialMimicTLS(
+                            addr = addr,
+                            port = endpoint.port,
+                            serverKey = "${endpoint.host}:${endpoint.port}",
+                            canonicalServer = canonicalServer,
+                            sites = sites,
+                            psk = psk,
+                            serverName = effectiveName,
+                            hello = hello,
+                            protector = protector,
+                            makeLink = makeLink,
+                            onMessage = onMessage,
+                            onDisconnect = onDisconnect,
+                            connectTimeoutMs = connectTimeoutMs
+                        )
+                    }
+
+                    val trimmedSNI = sni.trim()
+                    if (trimmedSNI.isNotEmpty()) {
+                        return dialOnce(
+                            addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure,
+                            pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
+                            onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
+                        )
+                    }
+                    return try {
+                        dialOnce(
+                            addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true,
+                            pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
+                            onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
+                        )
+                    } catch (e: Exception) {
+                        if (containsUnsupportedVersion(e) != null) throw e
+                        dialOnce(
+                            addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false,
+                            pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
+                            onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
+                        )
+                    }
+                } catch (e: Exception) {
+                    if (containsUnsupportedVersion(e) != null) throw e
+                    lastErr = e
                 }
-                return dialMimicTLS(
-                    addr = addr,
-                    port = endpoint.port,
-                    serverKey = "${endpoint.host}:${endpoint.port}",
-                    canonicalServer = canonicalServer,
-                    sites = sites,
-                    psk = psk,
-                    serverName = effectiveName,
-                    hello = hello,
-                    protector = protector,
-                    makeLink = makeLink,
-                    onMessage = onMessage,
-                    onDisconnect = onDisconnect,
-                    connectTimeoutMs = connectTimeoutMs
-                )
             }
-
-            val trimmedSNI = sni.trim()
-            if (trimmedSNI.isNotEmpty()) {
-                return dialOnce(
-                    addr, endpoint.port, psk, useTLS = true, sni = trimmedSNI, insecure = insecure,
-                    pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
-                    onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
-                )
-            }
-            return try {
-                dialOnce(
-                    addr, endpoint.port, psk, useTLS = true, sni = "", insecure = true,
-                    pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
-                    onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
-                )
-            } catch (e: Exception) {
-                if (containsUnsupportedVersion(e) != null) throw e
-                dialOnce(
-                    addr, endpoint.port, psk, useTLS = false, sni = "", insecure = false,
-                    pqEnabled = pqEnabled, protector = protector, makeLink = makeLink,
-                    onMessage = onMessage, onDisconnect = onDisconnect, connectTimeoutMs = connectTimeoutMs
-                )
-            }
+            throw (lastErr ?: TsubasaEngineException("TCP/TLS 连接失败: ${endpoint.host}"))
         }
 
         private fun dialMimicTLS(
@@ -177,7 +190,8 @@ internal class TCPTLSStream private constructor(
                 val hsStart = System.nanoTime()
                 val mimicStreamCaps = TsubasaCrypto.CAP_PQ or TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312 or
                     TsubasaCrypto.CAP_TWO_KEYS or TsubasaCrypto.CAP_WAITS or
-                    TsubasaCrypto.CAP_ANY_CUT or TsubasaCrypto.CAP_PROBED or TsubasaCrypto.CAP_ELSEWHERE
+                    TsubasaCrypto.CAP_ANY_CUT or TsubasaCrypto.CAP_PROBED or TsubasaCrypto.CAP_ELSEWHERE or
+                    TsubasaCrypto.CAP_CREDIT
                 val oneKey = HelloCache.shouldUseOneKey(serverKey, hello)
                 sites.went(canonicalServer, serverName)
                 val res = try {
@@ -264,7 +278,8 @@ internal class TCPTLSStream private constructor(
                 val caps = (if (pqEnabled) TsubasaCrypto.CAP_PQ else 0L) or
                     TsubasaCrypto.CAP_310 or TsubasaCrypto.CAP_312 or
                     TsubasaCrypto.CAP_TWO_KEYS or TsubasaCrypto.CAP_WAITS or
-                    TsubasaCrypto.CAP_ANY_CUT or TsubasaCrypto.CAP_PROBED or TsubasaCrypto.CAP_ELSEWHERE
+                    TsubasaCrypto.CAP_ANY_CUT or TsubasaCrypto.CAP_PROBED or TsubasaCrypto.CAP_ELSEWHERE or
+                    TsubasaCrypto.CAP_CREDIT
                 val initiator = TsubasaInitiator(psk, caps = caps)
                 val hello = initiator.makeHello()
                 val hsSent = System.nanoTime()

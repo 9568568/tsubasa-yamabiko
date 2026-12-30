@@ -135,9 +135,10 @@ object FrameCodec {
     const val FIELD_EVERY: Int = 0x17
     const val FIELD_HAVE: Int = 0x18
     const val FIELD_FROM: Int = 0x19
+    const val FIELD_CREDIT: Int = 0x1A
 
     const val FIELD_DECL_LO: Int = FIELD_FEC
-    const val FIELD_DECL_HI: Int = FIELD_FROM
+    const val FIELD_DECL_HI: Int = FIELD_CREDIT
 
     const val HOP_LEN = 13
     const val ACK_LEN = 37 // path(1) + ctr(8) + pkts(8) + bytes(8) + recvAt(8) + hold(4)

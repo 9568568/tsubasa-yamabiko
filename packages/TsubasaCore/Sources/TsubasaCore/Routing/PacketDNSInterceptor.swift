@@ -300,6 +300,25 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
             return
         }
 
+        // v313.90 (`yamabiko/internal/names/kept.go:Kept`): local/LAN domains (`.lan`, `.local`, `.home.arpa`,
+        // `.home`, `.corp`, `.intranet`, `.private`, `.localdomain`) resolve directly via local/domestic DNS
+        // and never traverse the remote exit tunnel.
+        if SplitRules.isLocalNetworkDomain(question.qname) {
+            dnsQueue.async { [weak self] in
+                guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
+                let resp = self.queryDomesticDNS(query: dns, timeoutMs: 700) ?? Self.buildEmptyNoErrorResponse(for: dns)
+                if let resp {
+                    let ipPkt = Self.buildIPv4UDP(
+                        srcIP: self.virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: resp
+                    )
+                    self.deliverToTUN([ipPkt])
+                }
+            }
+            return
+        }
+
         let isKnownDirect = SplitRules.shared.isDirectDomain(question.qname)
         let key = PendingKey(srcIP: parsed.srcIP, srcPort: parsed.srcPort, txID: txID)
 

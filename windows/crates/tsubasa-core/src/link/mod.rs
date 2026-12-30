@@ -5,26 +5,29 @@ pub mod fields;
 pub mod reach;
 
 pub use crate::stream::bbr::{AckReport, LossTally, PacketKind, PathEstimator, PathView, StreamResume};
-pub use fates::{came_has, came_mark, Fates, Weather};
+pub use fates::{came_has, came_mark, Fates, FatesEstimator, Weather};
 pub use fields::{HopsProviderFn, LinkControl};
-pub use reach::{Reach, REACH_MIN, REACH_NEAR, REACH_PROBES, REACH_ROOM, REACH_RUN, REACH_SURE};
+pub use reach::{
+    PathReach, Reach, REACH_DOUBT, REACH_GUESS, REACH_MIN, REACH_NEAR, REACH_PROBES, REACH_ROOM,
+    REACH_RUN, REACH_SOON, REACH_SOON_MS, REACH_SURE,
+};
 
 use crate::crypto::{
     DecapsulationKey768, EncapsulationKey768, TsubasaPacketHeader, TsubasaSession, CAP_312,
-    CAP_ALONG, CAP_CARRY, CAP_PQ, CAP_PROBED, CIPHERTEXT_SIZE_768, ENCAPSULATION_KEY_SIZE_768,
-    HS_PAD_MAX, HS_PAD_MIN, MAX_PATHS, OVERHEAD as CRYPTO_OVERHEAD,
+    CAP_ALONG, CAP_CARRY, CAP_CREDIT, CAP_PQ, CAP_PROBED, CIPHERTEXT_SIZE_768,
+    ENCAPSULATION_KEY_SIZE_768, HS_PAD_MAX, HS_PAD_MIN, MAX_PATHS, OVERHEAD as CRYPTO_OVERHEAD,
 };
 use crate::fec::{
     fec_enough, AlongCame, AlongSent, FECDecoder, FECEncoder, FECMath, RepairMeta, MAX_GEN_K,
     SYM_OVERHEAD,
 };
 use crate::wire::{
-    AckPayload, DropWindow, FrameCodec, FrameError, FrameType, HopStatus, NackEntry, ParsedFrame,
-    ProbeSpec, Reassembler, SizingChunk, SizingError, SizingParams, SizingPolicy, CARRY_ALONE,
-    CARRY_FEW, FIELD_ADDRS4, FIELD_ADDRS6, FIELD_CARRY, FIELD_DECL_HI, FIELD_DECL_LO, FIELD_EVERY,
-    FIELD_FEC, FIELD_FROM, FIELD_HAVE, FIELD_HOPS, FIELD_PLACE, FIELD_PORTS, FIELD_REPORT,
-    FIELD_SEEN, FIELD_SHAPE, FIELD_WANT_HOPS, FLAG_WANT, KEM_CIPHER_REPAIR, KEM_CIPHER_SOURCE,
-    KEM_HAVE, KEM_KEY_REPAIR, KEM_KEY_SOURCE,
+    AckPayload, CreditEntry, DropWindow, FrameCodec, FrameError, FrameType, HopStatus, NackEntry,
+    ParsedFrame, ProbeSpec, Reassembler, SizingChunk, SizingError, SizingParams, SizingPolicy,
+    CARRY_ALONE, CARRY_FEW, FIELD_ADDRS4, FIELD_ADDRS6, FIELD_CARRY, FIELD_CREDIT, FIELD_DECL_HI,
+    FIELD_DECL_LO, FIELD_EVERY, FIELD_FEC, FIELD_FROM, FIELD_HAVE, FIELD_HOPS, FIELD_PLACE,
+    FIELD_PORTS, FIELD_REPORT, FIELD_SEEN, FIELD_SHAPE, FIELD_WANT_HOPS, FLAG_WANT,
+    KEM_CIPHER_REPAIR, KEM_CIPHER_SOURCE, KEM_HAVE, KEM_KEY_REPAIR, KEM_KEY_SOURCE,
 };
 use parking_lot::Mutex;
 use rand::Rng;
@@ -1424,6 +1427,10 @@ pub enum LinkEvent {
     From {
         addr: SocketAddr,
     },
+    /// Peer-declared per-path flow packet credit (`FieldCredit = 0x1a`, `CapCredit`).
+    Credit {
+        entries: Vec<CreditEntry>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1505,6 +1512,7 @@ struct AlongState {
     round_at: Option<Instant>,
     symbols_since_ask: usize,
     harq_tokens: f64,
+    burst_repairs: Vec<Instant>,
     n_sources: u64,
     n_repairs: u64,
     n_rebuilt: u64,
@@ -1537,6 +1545,7 @@ impl AlongState {
             round_at: None,
             symbols_since_ask: 0,
             harq_tokens: TsubasaLink::HARQ_BURST,
+            burst_repairs: Vec::new(),
             n_sources: 0,
             n_repairs: 0,
             n_rebuilt: 0,
@@ -1610,9 +1619,44 @@ struct RecvState {
 struct ParamsState {
     params: SizingParams,
     base_max_wire: usize,
+    longest_wire: usize,
     short_cap: Option<usize>,
     fec_on: bool,
     obfs_overhead: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PathFlowCredit {
+    own_credit: u16,
+    peer_credit: u16,
+    begins_ctr: u64,
+    begins_recv: u64,
+}
+
+struct FlowCreditState {
+    paths: [PathFlowCredit; MAX_PATHS],
+    ever_declared: bool,
+}
+
+impl Default for FlowCreditState {
+    fn default() -> Self {
+        Self {
+            paths: [PathFlowCredit::default(); MAX_PATHS],
+            ever_declared: false,
+        }
+    }
+}
+
+impl PathFlowCredit {
+    #[inline]
+    fn effective(&self) -> u16 {
+        match (self.own_credit, self.peer_credit) {
+            (0, 0) => 0,
+            (a, 0) => a,
+            (0, b) => b,
+            (a, b) => a.min(b),
+        }
+    }
 }
 
 struct SendState {
@@ -1675,6 +1719,7 @@ pub struct TsubasaLink {
     last_recv_wall: Mutex<Option<SystemTime>>,
     along: Mutex<Option<AlongState>>,
     reach: Mutex<Reach>,
+    flow_credit: Mutex<FlowCreditState>,
     send: Mutex<SendState>,
     decode: Mutex<DecodeState>,
     recv: Mutex<RecvState>,
@@ -1826,6 +1871,7 @@ impl TsubasaLink {
             params: Mutex::new(ParamsState {
                 params: p,
                 base_max_wire: max_wire,
+                longest_wire: max_wire,
                 short_cap: None,
                 fec_on: false,
                 obfs_overhead: 0,
@@ -1840,6 +1886,7 @@ impl TsubasaLink {
             last_recv_wall: Mutex::new(None),
             along: Mutex::new(None),
             reach: Mutex::new(Reach::new(max_wire)),
+            flow_credit: Mutex::new(FlowCreditState::default()),
             send: Mutex::new(SendState {
                 next_msg_id: 0,
                 send_seq: 0,
@@ -1932,7 +1979,148 @@ impl TsubasaLink {
                 a.came.give_up(cutoff);
             }
             a.fates.rest();
+            a.burst_repairs.clear();
+            a.burst_repairs.shrink_to_fit();
         }
+    }
+
+    // MARK: - Per-Path Flow Credit (`CapCredit`, `FIELD_CREDIT = 0x1a`, `v313.90`)
+
+    /// Returns the effective packet credit limit for `path` (`0` = unlimited / normal healthy line).
+    pub fn credit(&self, path: u8) -> u16 {
+        let p = path as usize;
+        if p >= MAX_PATHS {
+            return 0;
+        }
+        self.flow_credit.lock().paths[p].effective()
+    }
+
+    /// Marks the start of a fresh network flow on `path` (`link.FlowBegins`): records the next
+    /// outbound counter and current inbound count, and refreshes `PathEstimator::lend` if a
+    /// packet credit is active on `path`.
+    pub fn flow_begins(&self, path: u8) {
+        let p = path as usize;
+        if p >= MAX_PATHS {
+            return;
+        }
+        let next_ctr = self.session.next_ctr(path);
+        let recv_pkts = self.recv.lock().paths[p].pkts;
+        let eff = {
+            let mut fc = self.flow_credit.lock();
+            fc.paths[p].begins_ctr = next_ctr;
+            fc.paths[p].begins_recv = recv_pkts;
+            fc.paths[p].effective()
+        };
+        if eff > 0 {
+            self.estimators[p].lend(next_ctr, eff as i32);
+        } else {
+            self.estimators[p].lend(0, 0);
+        }
+    }
+
+    /// Sets our desired packet credit limit on `path` (`0` clears limit), updates local
+    /// `PathEstimator::lend`, and declares `FIELD_CREDIT` (`0x1a`) when `CAP_CREDIT` is negotiated.
+    pub fn set_credit(&self, path: u8, packets: u16) -> bool {
+        let p = path as usize;
+        if p >= MAX_PATHS {
+            return false;
+        }
+        let (begins_ctr, eff, should_declare, encoded) = {
+            let mut fc = self.flow_credit.lock();
+            fc.paths[p].own_credit = packets;
+            let eff = fc.paths[p].effective();
+            let begins = fc.paths[p].begins_ctr;
+            let mut entries = Vec::new();
+            for (i, slot) in fc.paths.iter().enumerate() {
+                if slot.own_credit > 0 {
+                    entries.push(CreditEntry {
+                        path: i as u8,
+                        packets: slot.own_credit,
+                    });
+                }
+            }
+            let declare = !entries.is_empty() || fc.ever_declared;
+            if declare {
+                fc.ever_declared = true;
+            }
+            (begins, eff, declare, FrameCodec::encode_credit(&entries))
+        };
+        if eff > 0 {
+            self.estimators[p].lend(begins_ctr, eff as i32);
+        } else {
+            self.estimators[p].lend(0, 0);
+        }
+        if should_declare && self.session.has_capability(CAP_CREDIT) {
+            self.ctl.declare(FIELD_CREDIT, &encoded)
+        } else {
+            false
+        }
+    }
+
+    /// Applies an inbound `FIELD_CREDIT` (`0x1a`) declaration from the peer, updating per-path
+    /// `peer_credit` and arming/clearing `PathEstimator::lend` for every path.
+    pub fn on_field_credit(&self, entries: &[CreditEntry]) {
+        let mut updates = [(0u64, 0u16); MAX_PATHS];
+        {
+            let mut fc = self.flow_credit.lock();
+            for slot in &mut fc.paths {
+                slot.peer_credit = 0;
+            }
+            for &e in entries {
+                if (e.path as usize) < MAX_PATHS {
+                    fc.paths[e.path as usize].peer_credit = e.packets;
+                }
+            }
+            for (i, slot) in fc.paths.iter().enumerate() {
+                updates[i] = (slot.begins_ctr, slot.effective());
+            }
+        }
+        for (i, &(begins, eff)) in updates.iter().enumerate() {
+            if eff > 0 {
+                self.estimators[i].lend(begins, eff as i32);
+            } else {
+                self.estimators[i].lend(0, 0);
+            }
+        }
+    }
+
+    /// Reports whether our `FIELD_CREDIT` declaration for `path` has been acknowledged by the peer
+    /// (or no own credit is set on `path`).
+    pub fn flow_told(&self, path: u8) -> bool {
+        let p = path as usize;
+        if p >= MAX_PATHS {
+            return true;
+        }
+        let own = self.flow_credit.lock().paths[p].own_credit;
+        if own == 0 || !self.session.has_capability(CAP_CREDIT) {
+            return true;
+        }
+        self.ctl.decl_seen(FIELD_CREDIT)
+    }
+
+    /// Total bidirectional datagrams carried by the current flow on `path` since `flow_begins`.
+    pub fn carried(&self, path: u8) -> u64 {
+        let p = path as usize;
+        if p >= MAX_PATHS {
+            return 0;
+        }
+        let (begins_ctr, begins_recv) = {
+            let fc = self.flow_credit.lock();
+            (fc.paths[p].begins_ctr, fc.paths[p].begins_recv)
+        };
+        let sent_now = self.session.next_ctr(path);
+        let sent_delta = sent_now.saturating_sub(begins_ctr);
+        let recv_delta = self.recv.lock().paths[p].pkts.saturating_sub(begins_recv);
+        sent_delta.saturating_add(recv_delta)
+    }
+
+    /// Skips the most recent inbound loss gap on `path` (e.g. across a flow renewal).
+    pub fn skip_inbound_loss(&self, path: u8) -> bool {
+        let p = path as usize;
+        if p >= MAX_PATHS {
+            return false;
+        }
+        self.recv.lock().paths[p].in_tally.skip()
     }
 
     /// Post-handshake confirmation frame (`TypeNone` with optional `FLAG_WANT`, `link.Here`).
@@ -2439,6 +2627,9 @@ impl TsubasaLink {
     }
 
     /// Seals a stream-layer packet onto a specific `path` (`Cap312` multi-path striping).
+    /// Fallback (`v313.90`): if a pre-cut stream packet overflows a temporarily shrunken
+    /// `base_max_wire` (e.g. a false 508B `Reach` probe), retries planning against `longest()`
+    /// so streams never stall behind an MTU probe dip.
     pub fn encode_stream_on(
         &self,
         path: u8,
@@ -2449,12 +2640,24 @@ impl TsubasaLink {
         if self.pq_pending() {
             return Err(FrameError::NotReady);
         }
-        let p = self.stream_params();
-        let (chunks, short) =
-            planned(p, self.stream_hdr(token), pkt.len()).map_err(|_| FrameError::OutOfBounds)?;
-        if chunks.len() != 1 || chunks[0].is_frag {
-            return Err(FrameError::OutOfBounds);
-        }
+        let mut p = self.stream_params();
+        let hdr = self.stream_hdr(token);
+        let (chunks, short) = match planned(p, hdr, pkt.len()) {
+            Ok((ch, sh)) if ch.len() == 1 && !ch[0].is_frag => (ch, sh),
+            _ => {
+                let longest = self.longest();
+                if longest > p.max_wire {
+                    p.max_wire = longest;
+                    let (ch, sh) = planned(p, hdr, pkt.len()).map_err(|_| FrameError::OutOfBounds)?;
+                    if ch.len() != 1 || ch[0].is_frag {
+                        return Err(FrameError::OutOfBounds);
+                    }
+                    (ch, sh)
+                } else {
+                    return Err(FrameError::OutOfBounds);
+                }
+            }
+        };
         Self::record_token(&self.said_tokens, token);
         let plain = if short {
             FrameCodec::build_stream_short(token, pkt)
@@ -2486,6 +2689,16 @@ impl TsubasaLink {
         self.params.lock().base_max_wire
     }
 
+    /// Configured / unshrunk maximum wire length ceiling (`link.longest()`), preserved across
+    /// temporary `Reach` probe dips so pre-cut stream packets can still be emitted cleanly.
+    pub fn longest(&self) -> usize {
+        let ps = *self.params.lock();
+        match ps.short_cap {
+            Some(cap) => ps.longest_wire.min(cap),
+            None => ps.longest_wire,
+        }
+    }
+
     /// Permanent outgoing wire-length ceiling (`link/reach.go:Short`): under `look == "quic"`
     /// browser datagrams never exceed 1250B (`mimic::DEFAULT_SHAPE.datagram`). Subsequent
     /// `set_window` / `fits` / `reach` updates will never raise outgoing `max_wire` above `cap`.
@@ -2494,6 +2707,7 @@ impl TsubasaLink {
         let reserve = self.fec_reserve();
         let mut ps = self.params.lock();
         ps.short_cap = Some(cap);
+        ps.longest_wire = ps.longest_wire.min(cap);
         let base = ps.base_max_wire.min(cap);
         let mut np = ps.params;
         np.max_wire = if ps.fec_on {
@@ -2616,6 +2830,7 @@ impl TsubasaLink {
         };
         np.validate()?;
         ps.base_max_wire = base;
+        ps.longest_wire = base;
         ps.params = np;
         drop(ps);
         for e in &self.estimators {
@@ -2643,6 +2858,7 @@ impl TsubasaLink {
         };
         np.validate()?;
         ps.base_max_wire = base;
+        ps.longest_wire = ps.longest_wire.min(base);
         ps.params = np;
         drop(ps);
         for e in &self.estimators {
@@ -2653,12 +2869,17 @@ impl TsubasaLink {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn apply_reach_ceiling_for_test(&self, fit: usize) {
+        self.apply_reach_ceiling(fit);
+    }
+
     fn apply_reach_ceiling(&self, fit: usize) {
         let clamped = fit.max(REACH_MIN);
         let reserve = self.fec_reserve();
         let mut ps = self.params.lock();
         let mut np = ps.params;
-        let mut target = clamped.min(ps.base_max_wire);
+        let mut target = clamped.min(ps.longest_wire);
         if let Some(cap) = ps.short_cap {
             target = target.min(cap);
         }
@@ -2668,6 +2889,7 @@ impl TsubasaLink {
             target
         };
         if np.validate().is_ok() {
+            ps.base_max_wire = target;
             ps.params = np;
         }
         drop(ps);
@@ -2712,6 +2934,7 @@ impl TsubasaLink {
             let Some(probes) = specs else {
                 continue;
             };
+            let mut emitted_path = false;
             for (target_wire, want) in probes {
                 if target_wire < ovh + FrameCodec::PROBE_HDR {
                     continue;
@@ -2723,6 +2946,13 @@ impl TsubasaLink {
                 let num = TsubasaPacketHeader::parse(ctr).number;
                 self.reach.lock().record_sent(path, num, wire.len(), now);
                 out.push((path, wire));
+                emitted_path = true;
+            }
+            if emitted_path {
+                // Skip judging intentional oversize PMTU probes in Fates so probe drops don't inflate loss.
+                if let Some(ref mut ag) = *self.along.lock() {
+                    ag.fates.pass(path);
+                }
             }
         }
         out
@@ -3543,8 +3773,8 @@ impl TsubasaLink {
                 let mut emitted = 0usize;
                 while a.credit >= 1.0 && emitted < Self::ALONG_AT_ONCE {
                     a.credit -= 1.0;
-                    if let Some((how, coded)) = a.sent.repair(n, k_win, a.share, a.reads) {
-                        out.push(self.build_along_repair_plain(n as u16, how, &coded, ps));
+                    if let Some(plain) = self.try_build_along_repair(a, n, k_win, ps, now) {
+                        out.push(plain);
                         a.n_repairs = a.n_repairs.wrapping_add(1);
                         emitted += 1;
                     } else {
@@ -3561,6 +3791,49 @@ impl TsubasaLink {
             self.want_reports(Self::ALONG_REPORTS);
         }
         plains.into_iter().map(|p| self.seal(p)).collect()
+    }
+
+    /// Builds a `CapAlong` `TypeRepair` frame, enforcing PR #80/#81 MTU ceiling (`arrives` =
+    /// `ps.base_max_wire`): if the coded repair would exceed `base_max_wire`, calls
+    /// `a.sent.pass(last)` and returns `None`. Also records burst-end repair timestamp ONLY when
+    /// `last == next - 1` (PR #79).
+    fn try_build_along_repair(
+        &self,
+        a: &mut AlongState,
+        last: u64,
+        k: usize,
+        ps: ParamsState,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let (how, coded) = a.sent.repair(last, k, a.share, a.reads)?;
+        let repair_wire = self.around(ps) + FrameCodec::REPAIR_HDR + coded.len();
+        if repair_wire > ps.base_max_wire {
+            a.sent.pass(last);
+            return None;
+        }
+        if a.sent.next_num() > 0 && last == a.sent.next_num() - 1 {
+            a.burst_repairs.push(now);
+            if a.burst_repairs.len() > 64 {
+                let drop_n = a.burst_repairs.len() - 32;
+                a.burst_repairs.drain(0..drop_n);
+            }
+        }
+        Some(self.build_along_repair_plain(last as u16, how, &coded, ps))
+    }
+
+    /// Exposes recorded burst-end repair timestamps (PR #79) for diagnostics and testing.
+    #[cfg(test)]
+    pub fn along_burst_repair_count(&self) -> usize {
+        self.along
+            .lock()
+            .as_ref()
+            .map_or(0, |a| a.burst_repairs.len())
+    }
+
+    /// Exposes `AlongSent::first()` for diagnostics and testing (PR #80/#81).
+    #[cfg(test)]
+    pub fn along_sent_first(&self) -> u64 {
+        self.along.lock().as_ref().map_or(0, |a| a.sent.first())
     }
 
     fn build_along_repair_plain(
@@ -3622,22 +3895,21 @@ impl TsubasaLink {
                             if total_emitted >= Self::ALONG_AT_ONCE {
                                 break;
                             }
-                            if let Some((how, coded)) =
-                                a.sent.repair(last_n, j, a.share, a.reads)
+                            if let Some(plain) = self.try_build_along_repair(a, last_n, j, ps, now)
                             {
-                                out.push(self.build_along_repair_plain(
-                                    last_n as u16,
-                                    how,
-                                    &coded,
-                                    ps,
-                                ));
+                                out.push(plain);
                                 a.n_repairs = a.n_repairs.wrapping_add(1);
                                 total_emitted += 1;
+                            } else {
+                                break;
                             }
                         }
                         j = j.saturating_mul(2);
                     }
-                    if fec_enough(w.loss, w.clump.max(1.0), 1, 0.002) > 0 {
+                    if total_emitted > 0
+                        && last_n + 1 == a.sent.next_num()
+                        && fec_enough(w.loss, w.clump.max(1.0), 1, 0.002) > 0
+                    {
                         let base = a.last_send.unwrap_or(now);
                         a.later_due = Some(base + Self::ALONG_LATER);
                     }
@@ -3653,8 +3925,8 @@ impl TsubasaLink {
                         .sent
                         .since(now.checked_sub(Self::ALONG_WINDOW).unwrap_or(now))
                         .max(1);
-                    if let Some((how, coded)) = a.sent.repair(last_n, k, a.share, a.reads) {
-                        out.push(self.build_along_repair_plain(last_n as u16, how, &coded, ps));
+                    if let Some(plain) = self.try_build_along_repair(a, last_n, k, ps, now) {
+                        out.push(plain);
                         a.n_repairs = a.n_repairs.wrapping_add(1);
                     }
                 }
@@ -3768,12 +4040,17 @@ impl TsubasaLink {
         if tw < ovh {
             return None;
         }
-        Some(self.seal_with(
-            self.path_set.pick(),
+        let path = self.path_set.pick();
+        let wire = self.seal_with(
+            path,
             FrameCodec::build_probe(gen, tw as u16, tw - ovh),
             0,
             false,
-        ))
+        );
+        if let Some(ref mut ag) = *self.along.lock() {
+            ag.fates.pass(path);
+        }
+        Some(wire)
     }
 
     /// Emits a `Cap312` `PROBE` with round `0` signaling the peer to re-calibrate its drop window.
@@ -3822,8 +4099,8 @@ impl TsubasaLink {
                     a.answered_lot = lot;
                     a.has_answered_lot = true;
                     for _ in 0..want {
-                        if let Some((how, coded)) = a.sent.repair(last, span, a.share, a.reads) {
-                            out.push(self.build_along_repair_plain(last16, how, &coded, ps));
+                        if let Some(plain) = self.try_build_along_repair(a, last, span, ps, now) {
+                            out.push(plain);
                             a.harq_tokens -= 1.0;
                             a.n_answered = a.n_answered.wrapping_add(1);
                             a.n_repairs = a.n_repairs.wrapping_add(1);
@@ -4411,6 +4688,14 @@ impl TsubasaLink {
                     Vec::new()
                 }
             }
+            FIELD_CREDIT => {
+                if let Ok(entries) = FrameCodec::parse_credit(v) {
+                    self.on_field_credit(&entries);
+                    vec![LinkEvent::Credit { entries }]
+                } else {
+                    Vec::new()
+                }
+            }
             _ => Vec::new(),
         }
     }
@@ -4452,7 +4737,18 @@ impl TsubasaLink {
         }
         if self.session.has_capability(CAP_PROBED) {
             if a.came != [0, 0] {
-                if let Some(fit) = self.reach.lock().answer(a.path, num, a.came, now) {
+                let (est_loss, _) = est.loss();
+                let fates_loss = self
+                    .along
+                    .lock()
+                    .as_ref()
+                    .map_or(0.0, |ag| ag.fates.weather(&[a.path], now).loss);
+                let path_loss = est_loss.max(fates_loss);
+                if let Some(fit) =
+                    self.reach
+                        .lock()
+                        .answer_with_loss(a.path, num, a.came, path_loss, now)
+                {
                     self.apply_reach_ceiling(fit);
                 }
             }

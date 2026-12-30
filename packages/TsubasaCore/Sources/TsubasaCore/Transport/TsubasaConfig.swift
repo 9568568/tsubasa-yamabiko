@@ -12,6 +12,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var also: [String]           // optional extra server addresses (`also=` multi-addr)
     public var pskHex: String
     public var tunAddr: String
+    public var tunAddr6: String         // optional IPv6 inner CIDR from dual-stack `ip=v4,v6` links (v313.90)
     public var tunMTU: Int
     public var transport: String        // "auto" | "udp" | "tcp" | "faketcp" | "faketcp-auto"
     public var tcpSNI: String
@@ -22,7 +23,8 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var obfsEnabled: Bool
     public var obfsPrefix: String       // "" (wire-adaptive: plain on UDP, tls on Fake-TCP) | "quic" | "dtls" | "tls" | "none"
     public var look: String             // "" | "quic" | "tls"
-    public var lookName: String         // cover domain for -look (e.g. "www.fastly.com")
+    public var lookName: String         // cover domain(s) for -look, comma-separated (v313.90)
+    public var renewFlows: Bool         // v313.90: seamlessly renew cut look flows within the same session (default true)
     public var hello: String            // "" | "browser" (v313.05 CapTwoKeys independent X25519 ClientHello)
     public var pqEnabled: Bool          // post-quantum ML-KEM-768 (CapPQ), default true
     public var fakeTCPPort: Int         // optional separate Fake-TCP server port (0 = reuse server port)
@@ -53,6 +55,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case also
         case pskHex = "psk_hex"
         case tunAddr = "tun_addr"
+        case tunAddr6 = "tun_addr6"
         case tunMTU = "tun_mtu"
         case transport
         case tcpSNI = "tcp_sni"
@@ -64,6 +67,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case obfsPrefix = "obfs_prefix"
         case look
         case lookName = "look_name"
+        case renewFlows = "renew_flows"
         case hello
         case pqEnabled = "pq_enabled"
         case fakeTCPPort = "faketcp_port"
@@ -91,6 +95,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         also: [String] = [],
         pskHex: String,
         tunAddr: String = "10.9.0.42/24",
+        tunAddr6: String = "",
         tunMTU: Int = 1280,
         transport: String = "auto",
         tcpSNI: String = "",
@@ -102,6 +107,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         obfsPrefix: String = "",
         look: String = "",
         lookName: String = "",
+        renewFlows: Bool = true,
         hello: String = "",
         pqEnabled: Bool = true,
         fakeTCPPort: Int = 0,
@@ -127,6 +133,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.also = also
         self.pskHex = pskHex
         self.tunAddr = tunAddr
+        self.tunAddr6 = tunAddr6
         self.tunMTU = tunMTU
         self.transport = transport
         self.tcpSNI = tcpSNI
@@ -138,6 +145,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.obfsPrefix = obfsPrefix
         self.look = look
         self.lookName = lookName
+        self.renewFlows = renewFlows
         self.hello = hello
         self.pqEnabled = pqEnabled
         self.fakeTCPPort = fakeTCPPort
@@ -166,6 +174,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         also = try c.decodeIfPresent([String].self, forKey: .also) ?? []
         pskHex = try c.decode(String.self, forKey: .pskHex)
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? "10.9.0.42/24"
+        tunAddr6 = try c.decodeIfPresent(String.self, forKey: .tunAddr6) ?? ""
         tunMTU = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
         transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "auto"
         tcpSNI = try c.decodeIfPresent(String.self, forKey: .tcpSNI) ?? ""
@@ -177,6 +186,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? ""
         look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        renewFlows = try c.decodeIfPresent(Bool.self, forKey: .renewFlows) ?? true
         hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
@@ -310,9 +320,11 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
     public var also: [String]
     public var password: String
     public var tunAddr: String
+    public var tunAddr6: String
     public var transport: String
     public var look: String
     public var lookName: String
+    public var renewFlows: Bool
     public var hello: String
     public var obfsEnabled: Bool
     public var obfsPrefix: String
@@ -327,9 +339,11 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
         also: [String] = [],
         password: String = "",
         tunAddr: String = "",
+        tunAddr6: String = "",
         transport: String = "auto",
         look: String = "",
         lookName: String = "",
+        renewFlows: Bool = true,
         hello: String = "",
         obfsEnabled: Bool = true,
         obfsPrefix: String = "",
@@ -343,9 +357,11 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
         self.also = also
         self.password = password
         self.tunAddr = tunAddr
+        self.tunAddr6 = tunAddr6
         self.transport = transport
         self.look = look
         self.lookName = lookName
+        self.renewFlows = renewFlows
         self.hello = hello
         self.obfsEnabled = obfsEnabled
         self.obfsPrefix = obfsPrefix
@@ -445,16 +461,20 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
                 }
             case "sni", "look_name", "lookname":
                 if !v.isEmpty { out.lookName = v }
+            case "renew_flows", "renew-flows":
+                let rv = v.lowercased()
+                if rv == "0" || rv == "false" || rv == "off" || rv == "no" {
+                    out.renewFlows = false
+                } else if rv == "1" || rv == "true" || rv == "on" || rv == "yes" {
+                    out.renewFlows = true
+                }
             case "hop":
                 out.portHop = (v.lowercased() == "none" || v.lowercased() == "off") ? "" : v
             case "tun", "ip":
                 if !v.isEmpty {
-                    let parts = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                    if let v4 = parts.first(where: { !$0.contains(":") }) {
-                        out.tunAddr = v4
-                    } else if let first = parts.first {
-                        out.tunAddr = first
-                    }
+                    let (v4, v6) = Self.assignDualStackTunAddrs(v)
+                    if !v4.isEmpty { out.tunAddr = v4 }
+                    if !v6.isEmpty { out.tunAddr6 = v6 }
                 }
             case "also":
                 let extras = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -473,6 +493,73 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
             out.transport = "tcp"
         }
         return out
+    }
+
+    /// v313.90 (`yamabiko/internal/yamabiko/init.go:firstTunAddr`): parses single or comma-separated
+    /// dual-stack `ip=10.9.0.0/24,fd09::/64` links. When a masked IPv4 network prefix (`host == 0`,
+    /// `8 <= bits <= 29`) is given, picks a random client host offset `n` clear of low manual addresses
+    /// and applies the same host number `n` to any paired masked IPv6 `/<=96` prefix.
+    public static func assignDualStackTunAddrs(_ raw: String) -> (v4: String, v6: String) {
+        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        var rawV4 = ""
+        var rawV6 = ""
+        for p in parts {
+            if p.contains(":") {
+                if rawV6.isEmpty { rawV6 = p }
+            } else {
+                if rawV4.isEmpty { rawV4 = p }
+            }
+        }
+        var chosenHost: UInt32 = 0
+        var finalV4 = rawV4
+        if let slash = rawV4.firstIndex(of: "/"),
+           let bits = Int(rawV4[rawV4.index(after: slash)...]),
+           bits >= 8, bits <= 29
+        {
+            let ipStr = String(rawV4[..<slash])
+            if let ip = SplitRules.parseIPv4HostOrder(ipStr) {
+                let hostMask: UInt32 = (UInt32(1) << UInt32(32 - bits)) - 1
+                let net = ip & ~hostMask
+                let existingHost = ip & hostMask
+                if existingHost == 0 {
+                    let size = Int(hostMask) + 1
+                    let from = min(64, size / 2)
+                    let upper = max(from, size - 2)
+                    chosenHost = UInt32(Int.random(in: from...upper))
+                    let assigned = net | chosenHost
+                    finalV4 = "\((assigned >> 24) & 0xFF).\((assigned >> 16) & 0xFF).\((assigned >> 8) & 0xFF).\(assigned & 0xFF)/\(bits)"
+                } else {
+                    chosenHost = existingHost
+                }
+            }
+        }
+        var finalV6 = rawV6
+        if chosenHost > 0,
+           let slash = rawV6.firstIndex(of: "/"),
+           let bits = Int(rawV6[rawV6.index(after: slash)...]),
+           bits >= 8, bits <= 96
+        {
+            let ip6Str = String(rawV6[..<slash])
+            var addr6 = in6_addr()
+            if ip6Str.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) {
+                var bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+                // Check if host part (bytes 12..15) is zero (masked network prefix)
+                if bytes.count == 16 && bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0 {
+                    bytes[12] = UInt8((chosenHost >> 24) & 0xFF)
+                    bytes[13] = UInt8((chosenHost >> 16) & 0xFF)
+                    bytes[14] = UInt8((chosenHost >> 8) & 0xFF)
+                    bytes[15] = UInt8(chosenHost & 0xFF)
+                    withUnsafeMutableBytes(of: &addr6) { dst in
+                        for i in 0..<16 { dst[i] = bytes[i] }
+                    }
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        finalV6 = "\(String(cString: buf))/\(bits)"
+                    }
+                }
+            }
+        }
+        return (finalV4, finalV6)
     }
 }
 

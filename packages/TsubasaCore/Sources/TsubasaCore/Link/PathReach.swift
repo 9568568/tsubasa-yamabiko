@@ -12,6 +12,11 @@ public final class PathReach {
     public static let reachAgainSec: Double = 30.0
     public static let reachMostSec: Double = 600.0
     public static let reachRestSec: Double = 1.0
+    /// v313.90 (`link/reach.go`): if observed loss exceeds 1/8 when a reduced ceiling is confirmed,
+    /// treat it as a guess (busy queue / high loss) and re-probe quickly starting at 250ms (`<< guesses`).
+    public static let reachDoubt: Double = 1.0 / 8.0
+    public static let reachSoonSec: Double = 0.250
+    public static let reachGuess: Int = 7
 
     public struct ProbeSpecOut: Sendable {
         public let size: Int
@@ -29,6 +34,8 @@ public final class PathReach {
         var over: Int = 0
         var probing: Bool = false
         var whole: Bool = false
+        var again: Bool = false
+        var guesses: Int = 0
         var sent: [SentProbe] = []
         var sentAt: ContinuousClock.Instant? = nil
         var nextProbeAt: ContinuousClock.Instant? = nil
@@ -112,6 +119,7 @@ public final class PathReach {
         came0: UInt64,
         came1: UInt64,
         baseMaxWire: Int,
+        loss: Double = 0.0,
         now: ContinuousClock.Instant = .now
     ) -> (updatedCeiling: Int?, nextProbes: [ProbeSpecOut]) {
         let idx = Int(path)
@@ -124,6 +132,23 @@ public final class PathReach {
         guard let lastProbe = paths[idx].sent.last, highNumber >= lastProbe.number else {
             return (nil, [])
         }
+
+        // v313.90 (`link/reach.go:236`): if the report covering the probes was lost (>127 packets past
+        // the first probe), re-send the probe burst once instead of misreading all bits as dropped.
+        if let firstProbe = paths[idx].sent.first,
+           !paths[idx].again,
+           highNumber > firstProbe.number,
+           highNumber - firstProbe.number > 127
+        {
+            paths[idx].again = true
+            paths[idx].sent.removeAll(keepingCapacity: true)
+            paths[idx].sentAt = now
+            let retryProbes: [ProbeSpecOut] = paths[idx].whole
+                ? [ProbeSpecOut(size: paths[idx].under, want: false), ProbeSpecOut(size: paths[idx].over, want: true)]
+                : buildTenProbes(under: paths[idx].under, over: paths[idx].over)
+            return (nil, retryProbes)
+        }
+        paths[idx].again = false
 
         var most = 0
         var over = paths[idx].over
@@ -163,7 +188,15 @@ public final class PathReach {
             let finalCeiling = min(most, baseMaxWire)
             let reachedFull = finalCeiling >= baseMaxWire
             paths[idx].ceiling = reachedFull ? 0 : finalCeiling
-            scheduleReprobe(idx: idx, reachedFull: reachedFull, now: now)
+            if !reachedFull && loss > Self.reachDoubt && paths[idx].guesses < Self.reachGuess {
+                // v313.90: busy queue / high loss may have dropped long probes -> fast exponential re-probe (250ms << guesses).
+                let wait = Self.reachSoonSec * Double(1 << paths[idx].guesses)
+                paths[idx].guesses += 1
+                paths[idx].nextProbeAt = now + streamDurationFromSeconds(wait)
+            } else {
+                paths[idx].guesses = 0
+                scheduleReprobe(idx: idx, reachedFull: reachedFull, now: now)
+            }
             return (finalCeiling, [])
         }
 
@@ -171,6 +204,7 @@ public final class PathReach {
         if most >= baseMaxWire {
             paths[idx].probing = false
             paths[idx].ceiling = 0
+            paths[idx].guesses = 0
             scheduleReprobe(idx: idx, reachedFull: true, now: now)
             return (baseMaxWire, [])
         }

@@ -22,6 +22,12 @@ pub const REACH_MOST: Duration = Duration::from_secs(600);
 pub const REACH_REST: Duration = Duration::from_secs(1);
 pub const REACH_MIN: usize = 508;
 pub const REACH_PROBES: usize = 10;
+/// Fast re-probe loss threshold (`1/8 = 0.125`, PR #76/`v313.90`): when a confirmation probe
+/// fails at `<= under` while path loss exceeds `REACH_DOUBT`, retry quickly at `250ms << guesses`.
+pub const REACH_DOUBT: f64 = 0.125;
+pub const REACH_SOON_MS: u64 = 250;
+pub const REACH_SOON: Duration = Duration::from_millis(REACH_SOON_MS);
+pub const REACH_GUESS: usize = 7;
 
 #[derive(Clone)]
 struct ReachPath {
@@ -32,6 +38,9 @@ struct ReachPath {
     probing: bool,
     whole: bool,
     in_flight: Vec<(u64, usize)>,
+    asked: u64,
+    again: bool,
+    guesses: usize,
     sent_at: Option<Instant>,
     again_at: Option<Instant>,
     again_wait: Duration,
@@ -48,6 +57,9 @@ impl ReachPath {
             probing: false,
             whole: false,
             in_flight: Vec::new(),
+            asked: 0,
+            again: false,
+            guesses: 0,
             sent_at: None,
             again_at: None,
             again_wait: REACH_AGAIN,
@@ -75,6 +87,9 @@ impl ReachPath {
         self.probing = true;
         self.whole = false;
         self.in_flight.clear();
+        self.asked = 0;
+        self.again = false;
+        self.guesses = 0;
         self.sent_at = None;
         self.again_at = Some(now + self.again_wait);
         under
@@ -89,6 +104,8 @@ impl ReachPath {
                 self.probing = true;
                 self.whole = true;
                 self.in_flight.clear();
+                self.asked = 0;
+                self.again = false;
                 self.sent_at = None;
             } else {
                 return None;
@@ -103,6 +120,7 @@ impl ReachPath {
             return None;
         }
         self.in_flight.clear();
+        self.asked = 0;
 
         if self.whole {
             let low = self.fit.clamp(REACH_MIN, self.longest);
@@ -129,33 +147,35 @@ impl ReachPath {
 
     fn record_sent(&mut self, num: u64, size: usize, now: Instant) {
         self.in_flight.push((num, size));
+        self.asked = num;
         self.sent_at = Some(now);
     }
 
-    fn answer(&mut self, high_num: u64, came: [u64; 2], now: Instant) -> Option<usize> {
-        if !self.probing || self.in_flight.is_empty() || came == [0, 0] {
+    fn answer(&mut self, high_num: u64, came: [u64; 2], loss: f64, now: Instant) -> Option<usize> {
+        let waits = !self.in_flight.is_empty();
+        if !self.probing || !waits || came == [0, 0] {
             return None;
         }
-        // Wait until the peer's report actually covers at least the last sent probe (or high_num >= last).
-        let last_probe_num = self.in_flight.last().map_or(0, |&(n, _)| n);
-        if high_num < last_probe_num {
+        // Wait until the peer's report covers at least the last sent probe (`asked`).
+        let asked = self.asked.max(self.in_flight.last().map_or(0, |&(n, _)| n));
+        if high_num < asked {
+            return None;
+        }
+        // PR #78 lost-report retry: if the first probe already slid past the 128-bit `came`
+        // window before a report arrived, retry this burst once before narrowing/settling!
+        let first_probe = self.in_flight[0].0;
+        if !self.again && high_num.saturating_sub(first_probe) > 127 {
+            self.again = true;
+            self.in_flight.clear();
+            self.asked = 0;
+            self.sent_at = None;
             return None;
         }
 
         let mut most = 0usize;
-        let mut fail_over = usize::MAX;
         for &(num, sz) in &self.in_flight {
-            match came_has(came, high_num, num) {
-                Some(true) => {
-                    if sz > most {
-                        most = sz;
-                    }
-                }
-                Some(false) | None => {
-                    if sz < fail_over {
-                        fail_over = sz;
-                    }
-                }
+            if matches!(came_has(came, high_num, num), Some(true)) && sz > most {
+                most = sz;
             }
         }
         // Only consider failures strictly above `most`.
@@ -170,14 +190,18 @@ impl ReachPath {
             }
         }
         self.in_flight.clear();
+        self.asked = 0;
+        self.again = false;
 
         if self.whole {
+            let prev_under = self.under;
             self.whole = false;
             self.probing = false;
             if most >= self.longest {
                 self.fit = 0;
                 self.under = self.longest;
                 self.over = self.longest;
+                self.guesses = 0;
                 self.again_wait = REACH_AGAIN;
                 self.again_at = Some(now + REACH_REST);
                 return Some(self.longest);
@@ -186,8 +210,15 @@ impl ReachPath {
                 self.fit = most.clamp(REACH_MIN, self.longest);
                 self.under = self.fit;
             }
-            self.again_at = Some(now + self.again_wait);
-            self.again_wait = (self.again_wait * 2).min(REACH_MOST);
+            if most <= prev_under && loss > REACH_DOUBT && self.guesses < REACH_GUESS {
+                let soon = Duration::from_millis(REACH_SOON_MS << self.guesses);
+                self.guesses += 1;
+                self.again_at = Some(now + soon);
+            } else {
+                self.guesses = 0;
+                self.again_at = Some(now + self.again_wait);
+                self.again_wait = (self.again_wait * 2).min(REACH_MOST);
+            }
             return Some(self.fit.max(REACH_MIN));
         }
 
@@ -201,8 +232,15 @@ impl ReachPath {
             }
             self.fit = REACH_MIN;
             self.probing = false;
-            self.again_at = Some(now + self.again_wait);
-            self.again_wait = (self.again_wait * 2).min(REACH_MOST);
+            if loss > REACH_DOUBT && self.guesses < REACH_GUESS {
+                let soon = Duration::from_millis(REACH_SOON_MS << self.guesses);
+                self.guesses += 1;
+                self.again_at = Some(now + soon);
+            } else {
+                self.guesses = 0;
+                self.again_at = Some(now + self.again_wait);
+                self.again_wait = (self.again_wait * 2).min(REACH_MOST);
+            }
             return Some(self.fit);
         }
 
@@ -225,6 +263,8 @@ pub struct Reach {
     base: usize,
     paths: Vec<ReachPath>,
 }
+
+pub type PathReach = Reach;
 
 impl Reach {
     pub fn new(base_max_wire: usize) -> Self {
@@ -270,9 +310,32 @@ impl Reach {
         came: [u64; 2],
         now: Instant,
     ) -> Option<usize> {
+        self.answer_with_loss(path, high_num, came, 0.0, now)
+    }
+
+    pub fn answer_with_loss(
+        &mut self,
+        path: u8,
+        high_num: u64,
+        came: [u64; 2],
+        loss: f64,
+        now: Instant,
+    ) -> Option<usize> {
         self.paths
             .get_mut(path as usize)
-            .and_then(|p| p.answer(high_num, came, now))
+            .and_then(|p| p.answer(high_num, came, loss, now))
+    }
+
+    pub fn again_at(&self, path: u8) -> Option<Instant> {
+        self.paths.get(path as usize).and_then(|p| p.again_at)
+    }
+
+    pub fn guesses(&self, path: u8) -> usize {
+        self.paths.get(path as usize).map_or(0, |p| p.guesses)
+    }
+
+    pub fn is_again(&self, path: u8) -> bool {
+        self.paths.get(path as usize).is_some_and(|p| p.again)
     }
 
     pub fn is_probing(&self, path: u8) -> bool {

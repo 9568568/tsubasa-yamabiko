@@ -85,6 +85,7 @@ class FatesEstimator {
         val rested = LongArray(FATES_RING / 64)
         var lastSendNanos: Long = 0L
         var emaGapNanos: Long = 0L
+        var lastSentNum: Long = -1L
         var judged: Long = -1L
         var lastReportNanos: Long = 0L
         val all = Tally()
@@ -143,8 +144,27 @@ class FatesEstimator {
             isRested = true
         }
         pf.lastSendNanos = nowNanos
+        if (num > pf.lastSentNum) {
+            pf.lastSentNum = num
+        }
         pf.markRested(num, isRested)
     }
+
+    /**
+     * Advances `judged` past the highest packet sent so far on `path` (`judged = sent`).
+     * Call immediately after emitting PMTU length probes so intentionally oversized probes
+     * never poison weather loss statistics (PR #76/#78).
+     */
+    fun pass(path: Int, upToNum: Long = -1L) {
+        if (path !in paths.indices) return
+        val pf = paths[path]
+        val target = if (upToNum >= 0L) maxOf(pf.lastSentNum, upToNum) else pf.lastSentNum
+        if (target > pf.judged) {
+            pf.judged = target
+        }
+    }
+
+    internal fun judgedNum(path: Int): Long = if (path in paths.indices) paths[path].judged else -1L
 
     /** Evaluates a 128-bit `Came` bitmap carried in `FieldReport` for `path`. */
     fun onReport(
@@ -277,6 +297,7 @@ class FatesEstimator {
         pf.rested.fill(0L)
         pf.lastSendNanos = 0L
         pf.emaGapNanos = 0L
+        pf.lastSentNum = -1L
         pf.judged = -1L
         pf.lastReportNanos = 0L
         pf.all.reset()

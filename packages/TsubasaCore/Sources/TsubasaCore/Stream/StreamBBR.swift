@@ -141,6 +141,9 @@ public struct CCView: Sendable {
     public var outLeastNs: Int64 = 0
     public var passes: Int = 0
     public var drops: Int = 0
+    /// v313.90 `CapCredit` per-flow packet cap (`cc.View.Scarce` / `Left`).
+    public var scarce: Bool = false
+    public var left: Int = 0
 
     public var srttSeconds: Double { Double(srttNs) * 1e-9 }
     public var rttVarSeconds: Double { Double(rttVarNs) * 1e-9 }

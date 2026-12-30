@@ -464,4 +464,45 @@ class V31333ParityAndImportTest {
             com.theslugger.yamabiko.data.AppListPermissionHelper.classifyStatus(supportsOem = true, oemGranted = true, nonSelfAppCount = 42)
         )
     }
+
+    @Test
+    fun v31390DualStackIpV4V6RenewFlowsAndCommaSeparatedLookName() {
+        // 1. Dual-stack explicit IPv4 + IPv6 preserves both and round-trips through shareURI & TunnelConfig
+        val explicit = NodeConfig.parseImport("tsubasa://pw@198.51.100.4:443?look=quic&ip=10.9.0.2/24,fd09::2/64#Dual")
+        assertEquals("10.9.0.2/24", explicit.tunAddr)
+        assertEquals("fd09::2/64", explicit.tunAddr6)
+        assertTrue(explicit.renewFlows)
+        val round = NodeConfig.parseImport(explicit.shareURI)
+        assertEquals("10.9.0.2/24", round.tunAddr)
+        assertEquals("fd09::2/64", round.tunAddr6)
+        val tunCfg = explicit.toTunnelConfig("00".repeat(32), "10.9.0.42/24")
+        assertEquals("10.9.0.2/24", tunCfg.tunAddr)
+        assertEquals("fd09::2/64", tunCfg.tunAddr6)
+        assertTrue(tunCfg.renewFlows)
+
+        // 2. Masked dual-stack CIDR (`10.9.0.0/24,fd09::/64`) picks random hosts in BOTH subnets
+        val masked = NodeConfig.parseImport("tsubasa://pw@198.51.100.4:443?look=quic&ip=10.9.0.0/24,fd09::/64")
+        assertTrue(masked.tunAddr.startsWith("10.9.0.") && masked.tunAddr.endsWith("/24"))
+        assertNotEquals("10.9.0.0/24", masked.tunAddr)
+        assertTrue(masked.tunAddr6.startsWith("fd09::") && masked.tunAddr6.endsWith("/64"))
+        assertNotEquals("fd09::/64", masked.tunAddr6)
+
+        // 3. IPv6-only `ip=fd09::2/64` leaves IPv4 empty while preserving IPv6
+        val v6Only = NodeConfig.parseImport("tsubasa://pw@198.51.100.4:443?look=quic&ip=fd09::2/64")
+        assertEquals("", v6Only.tunAddr)
+        assertEquals("fd09::2/64", v6Only.tunAddr6)
+
+        // 4. Comma-separated look_name / sni parses and feeds Sites.givenNames cleanly
+        val multiSni = NodeConfig.parseImport("tsubasa://pw@198.51.100.4:443?look=quic&sni=one.example,two.example")
+        assertEquals(listOf("one.example", "two.example"), Sites.givenNames(multiSni.lookName))
+        assertEquals("<given#1>", Sites.said("one.example", multiSni.lookName))
+
+        // 5. Legacy JSON without `tun_addr6` / `renew_flows` deserializes cleanly with safe defaults
+        val legacyNodeJson = """{"id":"n1","name":"Legacy","server":"198.51.100.4:443"}"""
+        val decodedNode = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            .decodeFromString<NodeConfig>(legacyNodeJson)
+        assertEquals("", decodedNode.tunAddr6)
+        assertTrue(decodedNode.renewFlows)
+        assertEquals("3.5.7-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
+    }
 }

@@ -1070,7 +1070,9 @@ const (
 
 func (s *StreamServer) acceptLookAuto(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, seen []byte, outcome lookAutoOutcome) {
 	refuse := func(k int) bool { return s.keys.list()[k].refuse != "" }
-	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, s.keys.gate.open, s.keys.gate.spent)
+	allow := func(now time.Time) bool { return s.keys.gate.open(looking, now) }
+	spent := func(d time.Duration, now time.Time) { s.keys.gate.spent(looking, now.Add(-d), now) }
+	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, allow, spent)
 	switch {
 	case err == nil:
 		sk := s.keys.list()[k]
@@ -1093,7 +1095,9 @@ func (s *StreamServer) acceptLookAuto(conn net.Conn) (tc *mimic.TLSConn, sess *c
 
 func (s *StreamServer) acceptLook(conn net.Conn) (tc *mimic.TLSConn, sess *crypto.Session, key *serverKey, ok bool) {
 	refuse := func(k int) bool { return s.keys.list()[k].refuse != "" }
-	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, s.keys.gate.open, s.keys.gate.spent)
+	allow := func(now time.Time) bool { return s.keys.gate.open(looking, now) }
+	spent := func(d time.Duration, now time.Time) { s.keys.gate.spent(looking, now.Add(-d), now) }
+	tc, sess, k, seen, err := s.keys.look.AcceptTLSGated(conn, refuse, streamJunk, allow, spent)
 	switch {
 	case err == nil:
 		sk := s.keys.list()[k]

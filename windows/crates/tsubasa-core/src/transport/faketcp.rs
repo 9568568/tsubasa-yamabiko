@@ -15,8 +15,8 @@
 
 use crate::crypto::{
     TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_ALONG,
-    CAP_ANY_CUT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_STREAM,
-    CAP_TWO_KEYS, CAP_WAITS,
+    CAP_ANY_CUT, CAP_CREDIT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED,
+    CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS,
 };
 use crate::faketcp::{syn_isn, FakeTcpEndpoint, RecordShaper, SegClient, MAX_PAYLOAD};
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
@@ -389,7 +389,8 @@ impl FakeTcpTransport {
             | CAP_DATAGRAM_PACKET
             | CAP_ANY_CUT
             | CAP_PROBED
-            | CAP_ELSEWHERE;
+            | CAP_ELSEWHERE
+            | CAP_CREDIT;
         if fec_enabled {
             caps |= CAP_ALONG;
         }

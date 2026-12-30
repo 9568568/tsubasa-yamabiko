@@ -57,6 +57,7 @@ internal interface UDPPathSlot {
     fun bornWallMs(): Long = 0L
     fun endFlow() {}
     fun wake() {}
+    fun renew(): Boolean = false
 }
 
 /**
@@ -447,6 +448,7 @@ internal class LookFlowSlot(
     private fun comeBackLocked(): Boolean {
         if (!beginLocked()) return false
         link.pathBack(pathIndex)
+        link.flowBegins(pathIndex)
         val ka = try {
             link.keepaliveOn(pathIndex)
         } catch (_: Exception) {
@@ -460,6 +462,13 @@ internal class LookFlowSlot(
             if (!closed.get() && isOver()) {
                 comeBackLocked()
             }
+        }
+    }
+
+    override fun renew(): Boolean {
+        return lock.withLock {
+            if (closed.get()) return@withLock false
+            comeBackLocked()
         }
     }
 
@@ -685,6 +694,16 @@ internal class UDPMultiPath private constructor(
             for (s in slots) s.endFlow()
             return true
         }
+    }
+
+    /** Proactively rotates `path`'s `CapBack` QUIC look flow before firewall flow-cut (`renewFlows`). */
+    fun renewFlow(path: Int): Boolean {
+        if (!capBack) return false
+        val slot = lock.withLock {
+            if (closed || path !in slots.indices) return@withLock null
+            slots[path]
+        } ?: return false
+        return slot.renew()
     }
 
     fun newFlowWithin(windowMs: Long): Boolean {
@@ -923,14 +942,48 @@ internal class UDPMultiPath private constructor(
             val usedSparePort: Boolean = false
         )
 
-        private fun resolvePreferIPv4(host: String): InetAddress {
+        private fun resolveCandidates(host: String): List<InetAddress> {
             val all = try {
                 InetAddress.getAllByName(host)
             } catch (e: Exception) {
                 throw TsubasaEngineException("DNS 解析失败: $host (${e.message})", e)
             }
-            return all.firstOrNull { it is Inet4Address } ?: all.first()
+            val v4 = all.filterIsInstance<Inet4Address>()
+            val v6 = all.filterIsInstance<Inet6Address>()
+            val ordered = ArrayList<InetAddress>(all.size)
+            for (a in v4) if (!ordered.contains(a)) ordered.add(a)
+            for (a in v6) if (!ordered.contains(a)) ordered.add(a)
+            for (a in all) if (!ordered.contains(a)) ordered.add(a)
+            return ordered
         }
+
+        /**
+         * Selects the first reachable address family for `host` (IPv4 preferred, automatic IPv6 fallback
+         * when IPv4 fails with ENETUNREACH on IPv6-only mobile networks).
+         */
+        private fun resolveReachableAddr(
+            host: String,
+            port: Int,
+            protector: ((DatagramSocket) -> Boolean)?
+        ): InetAddress {
+            val candidates = resolveCandidates(host)
+            if (candidates.size <= 1) return candidates.first()
+            var lastErr: Exception? = null
+            for (cand in candidates) {
+                var probe: DatagramSocket? = null
+                try {
+                    probe = UDPSocketSlot.dialRaw(cand, port, protector)
+                    return cand
+                } catch (e: Exception) {
+                    lastErr = e
+                } finally {
+                    try { probe?.close() } catch (_: Exception) {}
+                }
+            }
+            return candidates.first()
+        }
+
+        private fun resolvePreferIPv4(host: String): InetAddress = resolveCandidates(host).first()
 
         private fun randomPort(range: IntRange): Int =
             if (range.last > range.first) Random.nextInt(range.first, range.last + 1) else range.first
@@ -966,7 +1019,7 @@ internal class UDPMultiPath private constructor(
             besidePort: Int? = null,
             onRaceResolved: ((primaryFailedAfterSpareWin: Boolean) -> Unit)? = null
         ): DialResult {
-            val baseAddr = resolvePreferIPv4(endpoint.host)
+            val baseAddr = resolveReachableAddr(endpoint.host, endpoint.port, protector)
             val canonicalServer = Sites.formatAddrPort(baseAddr, endpoint.port)
             val serverKey = "${endpoint.host}:${endpoint.port}"
             val isLookQuic = look.equals("quic", ignoreCase = true)
@@ -976,7 +1029,7 @@ internal class UDPMultiPath private constructor(
             val resolvedAlso = ArrayList<Pair<InetAddress, Int>>()
             for (extra in extraEndpoints) {
                 try {
-                    val addr = resolvePreferIPv4(extra.host)
+                    val addr = resolveReachableAddr(extra.host, extra.port, protector)
                     if (addr == baseAddr && extra.port == endpoint.port) continue
                     if (resolvedAlso.none { it.first == addr && it.second == extra.port }) {
                         resolvedAlso.add(addr to extra.port)
@@ -993,7 +1046,8 @@ internal class UDPMultiPath private constructor(
                 TsubasaCrypto.CAP_STREAM or TsubasaCrypto.CAP_DATAGRAM or TsubasaCrypto.CAP_310 or
                 TsubasaCrypto.CAP_TWO_KEYS or TsubasaCrypto.CAP_WAITS or
                 TsubasaCrypto.CAP_DATAGRAM_PACKET or TsubasaCrypto.CAP_ANY_CUT or
-                TsubasaCrypto.CAP_PROBED or TsubasaCrypto.CAP_ELSEWHERE
+                TsubasaCrypto.CAP_PROBED or TsubasaCrypto.CAP_ELSEWHERE or
+                TsubasaCrypto.CAP_CREDIT
             if (fecEnabled) announcedCaps = announcedCaps or TsubasaCrypto.CAP_ALONG
             if (allowCap312) announcedCaps = announcedCaps or TsubasaCrypto.CAP_312
             if (isLookQuic && allowCapBack) announcedCaps = announcedCaps or TsubasaCrypto.CAP_BACK

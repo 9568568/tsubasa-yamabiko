@@ -258,6 +258,40 @@ struct TableSnapshot {
     packed_base64: String,
 }
 
+/// Standard local-network DNS suffixes (`tsubasa v313.90`, matching upstream `names.Kept()`).
+/// Note: `.internal` is intentionally excluded here because Mesh resolves `*.internal` first
+/// (with unknown `*.internal` falling back to local DNS without remote tunnel fallback).
+pub const LOCAL_NETWORK_DOMAINS: &[&str] = &[
+    "lan",
+    "home",
+    "corp",
+    "local",
+    "intranet",
+    "private",
+    "localdomain",
+    "home.arpa",
+];
+
+/// Returns `true` when `raw_host` belongs to a local-network domain (`LOCAL_NETWORK_DOMAINS`,
+/// e.g. `router.lan`, `printer.local`, `nas.home.arpa`), excluding `.internal` (handled first by Mesh).
+pub fn is_local_network_domain(raw_host: &str) -> bool {
+    let host = raw_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    for &suffix in LOCAL_NETWORK_DOMAINS {
+        if let Some(prefix) = host.strip_suffix(suffix) {
+            if prefix.is_empty() || prefix.ends_with('.') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Non-public / reserved IPv4 ranges that must NEVER appear in downloaded direct-bypass rules.
 const DISALLOWED_PUBLIC_CIDRS: &[(u32, u8)] = &[
     (0x0000_0000, 8),  // 0.0.0.0/8 default / "this network"
@@ -702,7 +736,15 @@ impl SplitRules {
         Ok(None)
     }
 
+    #[inline]
+    pub fn is_local_network_domain(raw_host: &str) -> bool {
+        is_local_network_domain(raw_host)
+    }
+
     fn evaluate_domain_builtin(&self, host: &str) -> RuleMatchResult {
+        if is_local_network_domain(host) {
+            return RuleMatchResult::new(Some(RoutingAction::Direct), "本地网络域名");
+        }
         if let Some(matched) = Self::matched_suffix(&self.proxy_domains, host) {
             return RuleMatchResult::new(
                 Some(RoutingAction::Proxy),

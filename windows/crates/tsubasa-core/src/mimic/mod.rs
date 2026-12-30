@@ -41,7 +41,8 @@ pub use quic_initial::{
     FRAME_CONNECTION_CLOSE, FRAME_CRYPTO, FRAME_PADDING, FRAME_PING,
 };
 pub use sites::{
-    ordered_site_names, site_draw_key, split_ports_with_spare, SitePool, SITE_BEHIND, SITE_CUT_FOR,
+    given_names, ordered_site_names, said, site_draw_key, split_ports_with_spare, Far, SiteChooser,
+    SitePool, CUTS_BELIEVED, CUTS_KEPT, FLOW_GOES_ON, FLOW_LEAST, SITE_BEHIND, SITE_CUT_FOR,
     SITE_KEPT, SITE_LONG, SITE_NAMES, SITE_TRIES,
 };
 

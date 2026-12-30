@@ -20,7 +20,7 @@ use tsubasa_core::{
     TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
 };
 
-pub const DAEMON_VERSION: &str = "3.5.6-rust";
+pub const DAEMON_VERSION: &str = "3.5.7-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -218,6 +218,16 @@ pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String
         return Err("服务器端口无效".into());
     }
     parse_strict_tun_cidr(&req.tunnel.tun_addr)?;
+    let tun6 = req.tunnel.tun_addr6.trim();
+    if !tun6.is_empty() {
+        let valid6 = tun6.split_once('/').is_some_and(|(ip_s, p_s)| {
+            ip_s.trim().parse::<std::net::Ipv6Addr>().is_ok()
+                && p_s.trim().parse::<u8>().is_ok_and(|p| p <= 128)
+        });
+        if !valid6 {
+            return Err(format!("IPv6 TUN 地址格式无效: {tun6}"));
+        }
+    }
     parse_strict_ipv4_dns(&req.tunnel.dns)?;
     if req.tunnel.tun_mtu != 0 && !(576..=1500).contains(&req.tunnel.tun_mtu) {
         return Err(format!("TUN MTU 必须在 576..=1500 之间: {}", req.tunnel.tun_mtu));
@@ -245,13 +255,23 @@ pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String
         return Err(format!("无效的浏览器拟态模式: {}", req.tunnel.look));
     }
     let look_name = req.tunnel.look_name.trim();
-    if !look_name.is_empty()
-        && (look_name.len() > 255
-            || !look_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
-    {
-        return Err(format!("伪装域名 (look_name) 包含非法字符: {look_name}"));
+    if !look_name.is_empty() {
+        if look_name.len() > 1024 {
+            return Err("伪装域名列表 (look_name) 过长".into());
+        }
+        for token in look_name.split(|c: char| c == ',' || c.is_whitespace()) {
+            let item = token.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.len() > 255
+                || !item
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err(format!("伪装域名 (look_name) 包含非法字符: {item}"));
+            }
+        }
     }
     // v313.33: empty look_name is valid for look=quic and look=tls (uses 16-site SNI pool).
     if !req.tunnel.also.trim().is_empty() {

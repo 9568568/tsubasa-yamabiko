@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.5.6-swift"
+    public static let engineVersion = "3.5.7-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -1424,6 +1424,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             shaper: shaper,
             look: lookLower,
             lookName: effectiveLookName,
+            renewFlows: cfg.renewFlows,
             hello: cfg.hello,
             fecEnabled: cfg.fecEnabled,
             pqEnabled: cfg.pqEnabled,
@@ -1455,6 +1456,7 @@ public final class TsubasaEngine: @unchecked Sendable {
             onPathBackKeepalive: { [weak self] path in
                 guard let self else { return nil }
                 let l = self.stateLock.withLock { $0.link }
+                l?.flowBegins(path: path)
                 return l?.keepaliveOn(path: path).wire
             },
             onDatagramBatch: { [weak self] batch in
@@ -2930,7 +2932,38 @@ public final class TsubasaEngine: @unchecked Sendable {
                 st.allDeadSince = nil
             }
 
-            guard let reason = triggerReason else { return (nil, probeToSend) }
+            guard let reason = triggerReason else {
+                // On healthy look flows, mark long-lived SNIs as working in `SiteChooser.Far` (zero overhead when no cuts exist).
+                if case .udp(let wire) = st.transport, cfg.renewFlows, wire.isCapBackActive {
+                    let carried = link.carried(path: 0)
+                    if carried >= SiteChooser.flowGoesOn {
+                        wire.noteFlowHealthy(path: 0, carried: carried)
+                    }
+                }
+                return (nil, probeToSend)
+            }
+
+            // v313.90 (`relay/flows.go`): before tearing down a QUIC look session whose flow was cut
+            // early by a packet-capped firewall, renew the underlying flow in-session (0 dropped streams).
+            if !isFakeTCP,
+               cfg.renewFlows,
+               case .udp(let wire) = st.transport,
+               wire.isCapBackActive
+            {
+                let carried = link.carried(path: 0)
+                if carried < SiteChooser.flowGoesOn {
+                    let (renewed, credit) = wire.renewCutFlow(path: 0, carried: carried)
+                    if renewed {
+                        st.allDeadSince = nil
+                        st.txUnansweredSince = now
+                        st.lastKeepaliveProbeAt = nil
+                        if credit > 0, let decl = link.encodeCredit(path: 0, credit: credit) {
+                            _ = wire.send(decl)
+                        }
+                        return (nil, nil)
+                    }
+                }
+            }
 
             st.allDeadSince = nil
             st.txUnansweredSince = nil

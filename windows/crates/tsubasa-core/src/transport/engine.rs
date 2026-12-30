@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 use crate::crypto::{
-    CAP_310, CAP_312, CAP_BACK, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_STREAM, CAP_TWO_KEYS,
-    CAP_WAITS, PSK_SIZE,
+    CAP_310, CAP_312, CAP_BACK, CAP_CREDIT, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_STREAM,
+    CAP_TWO_KEYS, CAP_WAITS, PSK_SIZE,
 };
 use crate::faketcp::{AutoAct, AutoIn, AutoPhase, AutoWire, AUTO_EVERY};
 use crate::link::{
@@ -10,8 +10,8 @@ use crate::link::{
     REPORT_EVERY,
 };
 use crate::mimic::{
-    split_ports_with_spare, HellosCache, MimicDataShaper, SitePool, WireShaper, DEFAULT_SHAPE,
-    EARLY_OVERHEAD, SITE_LONG,
+    said, split_ports_with_spare, HellosCache, MimicDataShaper, SitePool, WireShaper,
+    DEFAULT_SHAPE, EARLY_OVERHEAD, FLOW_GOES_ON, FLOW_LEAST, SITE_LONG,
 };
 use crate::node::parse_also_endpoints;
 use crate::obfs::{ObfsMode, Obfuscator};
@@ -33,7 +33,7 @@ use crate::transport::{
     decode_hex, parse_duration_seconds, parse_port_range, LogsSnapshot, RingLogger, ServerEndpoint,
     TelemetrySnapshot, TsubasaEngineError, TunnelConfig, TunnelStatsSnapshot,
 };
-use crate::wire::{DropWindow, ProbeSpec, SizingPolicy};
+use crate::wire::{spends, DropWindow, ProbeSpec, SizingPolicy};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -375,10 +375,11 @@ pub struct TsubasaEngine {
     timers_disarmed: Arc<AtomicBool>,
     idle_timer_turns: Arc<AtomicU64>,
     rule_mode: AtomicBool,
+    windivert_missing_logged: AtomicBool,
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.5.6-rust";
+    pub const ENGINE_VERSION: &'static str = "3.5.7-rust";
 
     /// Matches upstream `third_party/tsubasa/relay/warn.go` (`FakeTCPWarning`):
     /// warns when Fake-TCP flows to a non-loopback address open with non-TLS/random-looking bytes.
@@ -458,6 +459,9 @@ impl TsubasaEngine {
     /// Registers or clears the pluggable Fake-TCP dialer backend (e.g. `WinDivertSocket` in
     /// elevated `yamabiko-daemon` service mode, or mock loopback dialers in tests).
     pub fn set_faketcp_dialer(&self, dialer: Option<FakeTcpDialer>) {
+        if dialer.is_some() {
+            self.windivert_missing_logged.store(false, Ordering::Release);
+        }
         *self.faketcp_dialer.lock() = dialer;
     }
 
@@ -491,6 +495,7 @@ impl TsubasaEngine {
             timers_disarmed: Arc::new(AtomicBool::new(false)),
             idle_timer_turns: Arc::new(AtomicU64::new(0)),
             rule_mode: AtomicBool::new(true),
+            windivert_missing_logged: AtomicBool::new(false),
         })
     }
 
@@ -636,7 +641,7 @@ impl TsubasaEngine {
         } else if cfg.effective_look_name().is_empty() {
             format!("{}(auto-29)", cfg.look.trim())
         } else {
-            format!("{}({})", cfg.look.trim(), cfg.effective_look_name())
+            format!("{}(given site)", cfg.look.trim())
         };
         self.logger.log(format!(
             "--- connecting {} (transport={} look={} obfs={} pq={} hop={} paths={} mtu={} engine=rust wire=v2) ---",
@@ -736,7 +741,7 @@ impl TsubasaEngine {
                 }
             }
             "faketcp-auto" => {
-                if !has_faketcp {
+                if !has_faketcp && !self.windivert_missing_logged.swap(true, Ordering::AcqRel) {
                     self.logger.log(
                         "faketcp-auto: 未检测到可用 WinDivert 驱动/管理员服务，自动回落至 UDP / TCP-TLS",
                     );
@@ -1595,16 +1600,21 @@ impl TsubasaEngine {
             .is_some_and(|l| l.secured())
     }
 
-    fn parse_tun_addrs(tun_addr: &str) -> Vec<(IpAddr, u8)> {
+    fn parse_tun_addrs_dual(tun_addr: &str, tun_addr6: &str) -> Vec<(IpAddr, u8)> {
         let mut out = Vec::new();
-        for part in tun_addr.split(',') {
-            let s = part.trim();
-            let Some((ip_s, bits_s)) = s.split_once('/') else {
-                continue;
-            };
-            if let (Ok(ip), Ok(bits)) = (ip_s.trim().parse::<IpAddr>(), bits_s.trim().parse::<u8>())
-            {
-                out.push((ip, bits));
+        for raw in [tun_addr, tun_addr6] {
+            for part in raw.split(',') {
+                let s = part.trim();
+                let Some((ip_s, bits_s)) = s.split_once('/') else {
+                    continue;
+                };
+                if let (Ok(ip), Ok(bits)) =
+                    (ip_s.trim().parse::<IpAddr>(), bits_s.trim().parse::<u8>())
+                {
+                    if !out.contains(&(ip, bits)) {
+                        out.push((ip, bits));
+                    }
+                }
             }
         }
         out
@@ -1695,8 +1705,11 @@ impl TsubasaEngine {
                 {
                     self.sites.refuse(old_site);
                     self.logger.log(format!(
-                        "elsewhere: SNI {old_site} appears cut off (moved_to_spare={}) -> avoiding for 24h, now using {} on port {}",
-                        p0.moved_to_spare, p0.used_site, p0.first_port
+                        "elsewhere: SNI {} appears cut off (moved_to_spare={}) -> avoiding for 24h, now using {} on port {}",
+                        said(old_site, &look_name),
+                        p0.moved_to_spare,
+                        said(&p0.used_site, &look_name),
+                        p0.first_port
                     ));
                 }
             }
@@ -1704,7 +1717,7 @@ impl TsubasaEngine {
                 self.logger.log(format!(
                     "elsewhere: server announced {} spare port(s) in handshake (site={})",
                     session.spare_ports().len(),
-                    p0.used_site
+                    said(&p0.used_site, &look_name)
                 ));
             }
         }
@@ -1831,7 +1844,23 @@ impl TsubasaEngine {
                 link.say_carry_flags(cfg.paths.min(0x3F), false, true);
             }
         }
-        let addrs = Self::parse_tun_addrs(&cfg.tun_addr);
+        for p in 0..wire.path_count() {
+            link.flow_begins(p as u8);
+        }
+        if cfg.renew_flows && look_quic {
+            let far = self.sites.far("quic");
+            if far > 0 {
+                let budget = spends(far);
+                for p in 0..wire.path_count() {
+                    link.set_credit(p as u8, budget);
+                }
+                self.logger.log(format!(
+                    "renew-flows: learned early quic flow cut (~{far} dgs) -> per-flow credit budget={budget} (cap_credit={})",
+                    if link.has_capability(CAP_CREDIT) { "on" } else { "off" }
+                ));
+            }
+        }
+        let addrs = Self::parse_tun_addrs_dual(&cfg.tun_addr, &cfg.tun_addr6);
         if !addrs.is_empty() {
             link.say_addrs(&addrs);
         }
@@ -2165,7 +2194,8 @@ impl TsubasaEngine {
 
         let rtt_ms = hs_rtt.as_millis() as u64;
         link.want_reports(REPORT_EVERY);
-        let addrs = Self::parse_tun_addrs(&cfg.tun_addr);
+        link.flow_begins(0);
+        let addrs = Self::parse_tun_addrs_dual(&cfg.tun_addr, &cfg.tun_addr6);
         if !addrs.is_empty() {
             link.say_addrs(&addrs);
         }
@@ -2442,7 +2472,14 @@ impl TsubasaEngine {
 
         link.set_handshake_rtt(hs_rtt.clamp(Duration::from_millis(20), Duration::from_millis(300)));
         link.want_reports(REPORT_EVERY);
-        let addrs = Self::parse_tun_addrs(&cfg.tun_addr);
+        link.flow_begins(0);
+        if cfg.renew_flows && cfg.is_look_tls() {
+            let far = self.sites.far("tls");
+            if far > 0 {
+                link.set_credit(0, spends(far));
+            }
+        }
+        let addrs = Self::parse_tun_addrs_dual(&cfg.tun_addr, &cfg.tun_addr6);
         if !addrs.is_empty() {
             link.say_addrs(&addrs);
         }
@@ -2510,17 +2547,18 @@ impl TsubasaEngine {
         // Push initial FIELD_EVERY / FIELD_ADDRS4 / FIELD_PLACE declarations asynchronously.
         stream.notify_say();
 
+        let displayed_sni = if stream_look_name.is_empty() {
+            "none".to_string()
+        } else {
+            said(&stream_look_name, cfg.effective_look_name())
+        };
         self.logger.log(format!(
             "TCP/TLS connected session={} rtt={}ms look={} pq={} sni={}",
             link.id(),
             hs_rtt.as_millis(),
             if cfg.is_look_tls() { "tls" } else { "none" },
             if link.secured() { "ml-kem-768" } else { "off" },
-            if cfg.effective_look_name().is_empty() {
-                "none"
-            } else {
-                cfg.effective_look_name()
-            }
+            displayed_sni
         ));
         Ok(())
     }
@@ -2528,10 +2566,25 @@ impl TsubasaEngine {
     fn on_stream_disconnected(self: &Arc<Self>, reason: String) {
         let initial_wait_ms = {
             let mut st = self.state.lock();
-            if let (ActiveTransport::Stream(_), Some(ref l)) = (&st.transport, &st.link) {
+            let stream_info = if let (ActiveTransport::Stream(_), Some(ref l)) = (&st.transport, &st.link) {
                 let (late, answers) = l.lateness();
+                let carried = l.carried(0).min(u16::MAX as u64) as u16;
+                Some((late, answers, carried))
+            } else {
+                None
+            };
+            if let Some((late, answers, carried)) = stream_info {
                 st.stream_late = late;
                 st.stream_answers = answers;
+                if let Some(ref cfg) = st.config {
+                    if cfg.renew_flows && cfg.is_look_tls() {
+                        if carried >= FLOW_GOES_ON {
+                            self.sites.goes_on("tls", carried);
+                        } else if carried >= FLOW_LEAST {
+                            self.sites.cut("tls", carried);
+                        }
+                    }
+                }
             }
             // Immediate reconnect (0ms) for sessions that carried traffic >= 200ms (`relay/stream.go:785`).
             let age = st.stream_began.map_or(Duration::ZERO, |t| t.elapsed());
@@ -2587,6 +2640,7 @@ impl TsubasaEngine {
         let mut saw_data = false;
         let mut saw_keepalive = false;
         let mut saw_stream_answer = false;
+        let mut saw_credit = false;
         let mut keep_over_anew: Option<bool> = None;
         let mut stream_bytes_down = 0u64;
         let mut stream_packets: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -2698,6 +2752,10 @@ impl TsubasaEngine {
                             }
                         }
                     }
+                    LinkEvent::Credit { .. } => {
+                        saw_progress = true;
+                        saw_credit = true;
+                    }
                     LinkEvent::Carry { .. }
                     | LinkEvent::Hops { .. }
                     | LinkEvent::Place { .. }
@@ -2753,8 +2811,12 @@ impl TsubasaEngine {
             }
         }
         if !stream_packets.is_empty() {
-            if let Some(sc) = stream_conn {
+            if let Some(ref sc) = stream_conn {
                 sc.receive_batch_on(stream_packets);
+            }
+        } else if saw_credit {
+            if let Some(ref sc) = stream_conn {
+                sc.wake();
             }
         }
         if is_stream {
@@ -3185,9 +3247,6 @@ impl TsubasaEngine {
         let (Some(link), Some(cfg)) = (link, cfg) else {
             return;
         };
-        if link.along_active() {
-            return;
-        }
 
         if cfg.fec_enabled {
             for w in link.flush() {
@@ -3199,8 +3258,10 @@ impl TsubasaEngine {
                 }
                 self.state.lock().announced_harq_link_id = link.id();
             }
-            for w in link.nack_scan() {
-                Self::send_wire(&w, &tr);
+            if !link.along_active() {
+                for w in link.nack_scan() {
+                    Self::send_wire(&w, &tr);
+                }
             }
         }
 
@@ -3214,12 +3275,43 @@ impl TsubasaEngine {
             self.deliver_down(flushed);
         }
 
-        if matches!(tr, ActiveTransport::Udp(_)) {
-            for w in link.path_probes() {
-                Self::send_wire(&w, &tr);
+        if let ActiveTransport::Udp(ref w) = tr {
+            if cfg.renew_flows && cfg.is_look_quic() {
+                let mut renewed_any = false;
+                for p in 0..w.path_count() {
+                    let pid = p as u8;
+                    let carried = link.carried(pid);
+                    if carried >= FLOW_GOES_ON as u64 {
+                        self.sites.goes_on("quic", FLOW_GOES_ON);
+                        if link.credit(pid) > 0 {
+                            link.set_credit(pid, 0);
+                        }
+                    }
+                    let cur_credit = link.credit(pid);
+                    if cur_credit > 0 {
+                        let pv = link.path_estimator(pid).view();
+                        if (pv.scarce && pv.left <= 0)
+                            || carried >= (cur_credit as u64).saturating_mul(2)
+                        {
+                            if w.renew_path(pid, None) {
+                                link.flow_begins(pid);
+                                link.set_credit(pid, cur_credit);
+                                renewed_any = true;
+                            }
+                        }
+                    }
+                }
+                if renewed_any {
+                    if let Some(sc) = self.state.lock().stream_conn.clone() {
+                        sc.wake();
+                    }
+                }
             }
-            for (_path, w) in link.reach_probes() {
-                Self::send_wire(&w, &tr);
+            for w_pkt in link.path_probes() {
+                Self::send_wire(&w_pkt, &tr);
+            }
+            for (_path, w_pkt) in link.reach_probes() {
+                Self::send_wire(&w_pkt, &tr);
             }
         }
         for w in link.tell() {
@@ -3289,6 +3381,16 @@ impl TsubasaEngine {
             let Some(cfg) = st.config.clone() else {
                 return;
             };
+            if cfg.renew_flows && cfg.is_look_quic() {
+                if let Some(ref l) = st.link {
+                    let carried = l.carried(0).min(u16::MAX as u64) as u16;
+                    if carried >= FLOW_GOES_ON {
+                        self.sites.goes_on("quic", carried);
+                    } else if carried >= FLOW_LEAST {
+                        self.sites.cut("quic", carried);
+                    }
+                }
+            }
             if now.saturating_duration_since(st.last_hs).as_secs_f64() > 30.0 {
                 st.consecutive_dead_udps = 1;
             } else {
@@ -3483,6 +3585,14 @@ impl TsubasaEngine {
             };
 
             if !is_faketcp && cfg.is_look_quic() {
+                if cfg.renew_flows {
+                    let carried = link.carried(0).min(u16::MAX as u64) as u16;
+                    if carried >= FLOW_GOES_ON {
+                        self.sites.goes_on("quic", carried);
+                    } else if carried >= FLOW_LEAST {
+                        self.sites.cut("quic", carried);
+                    }
+                }
                 let silence_since = st.tx_unanswered_since.unwrap_or(now);
                 let arrived = Some(st.last_progress_rx);
                 let behind = st
@@ -4072,6 +4182,7 @@ mod tests {
             server: server.into(),
             psk_hex: encode_hex(psk),
             tun_addr: "10.9.0.42/24".into(),
+            tun_addr6: String::new(),
             tun_mtu: 1280,
             transport: transport.into(),
             tcp_sni: String::new(),
@@ -4094,6 +4205,7 @@ mod tests {
             routing_policy: "rule".into(),
             look: String::new(),
             look_name: String::new(),
+            renew_flows: true,
             hello_browser: false,
             enable_pq: false,
             fake_tcp_port: 0,

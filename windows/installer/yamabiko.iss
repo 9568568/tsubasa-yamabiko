@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "3.5.6"
+  #define MyAppVersion "3.5.7"
 #endif
 
 #ifndef DistDir

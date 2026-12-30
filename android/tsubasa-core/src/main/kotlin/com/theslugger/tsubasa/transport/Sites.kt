@@ -62,10 +62,45 @@ class Sites(
         const val SITE_TRIES = 3                    // 3 unanswered hellos before rotating (`siteTries`)
         const val SITE_KEPT_MS = 5L * 60_000L       // 5m hello history (`siteKept`)
         const val SITE_LONG_MS = 30_000L            // 30s prolonged silence behind answered hello (`siteLong`)
+        const val FLOW_GOES_ON = 800                // packets carried without cut -> healthy flow (`v313.90`)
+        const val FLOW_LEAST = 8                    // minimum carried packets to count as a flow cut
+        const val CUTS_BELIEVED = 2                 // cuts needed before believing per-kind flow cap
+        const val CUTS_KEPT = 5                     // sliding cut history window per kind
         private const val MAX_PORT_SERVERS = 256
 
         /** Shared process-wide site pool used by default across sessions and probes. */
         val default = Sites()
+
+        /**
+         * Splits comma- and/or whitespace-separated `lookName` entries, trimming and deduplicating
+         * while preserving user order (`relay/sites.go:givenNames`, v313.90).
+         */
+        fun givenNames(raw: String): List<String> {
+            if (raw.isBlank()) return emptyList()
+            val out = ArrayList<String>()
+            val seen = HashSet<String>()
+            for (tok in raw.split(',', ' ', '\t', '\n', '\r')) {
+                val s = tok.trim()
+                if (s.isNotEmpty() && seen.add(s.lowercase())) {
+                    out.add(s)
+                }
+            }
+            return out
+        }
+
+        /**
+         * Redacts user-configured `lookName` entries in logs while keeping public built-in pool
+         * site names readable (`relay/sites.go:said`, v313.90).
+         */
+        fun said(name: String, given: String): String {
+            if (name.isEmpty()) return ""
+            val givens = givenNames(given)
+            val idx = givens.indexOfFirst { it.equals(name, ignoreCase = true) }
+            if (idx >= 0) {
+                return if (givens.size == 1) "<given>" else "<given#${idx + 1}>"
+            }
+            return name
+        }
 
         /** Formats `(addr, port)` canonically matching Go `netip.AddrPort.String()`. */
         fun formatAddrPort(addr: InetAddress, port: Int): String {
@@ -98,7 +133,8 @@ class Sites(
 
         /**
          * Pure deterministic HMAC-SHA256 ordering of [SITE_NAMES] for `(psk, server)`,
-         * prepending `given` if non-empty. Matches Go `relay/sites.go:names` byte-for-byte.
+         * prepending any comma/whitespace-separated `given` entries if non-empty.
+         * Matches Go `relay/sites.go:names` byte-for-byte.
          */
         fun orderedNames(given: String, psk: ByteArray, server: String): List<String> {
             val scores = HashMap<String, ByteArray>(SITE_NAMES.size)
@@ -111,12 +147,15 @@ class Sites(
             val sorted = SITE_NAMES.sortedWith { a, b ->
                 compareUnsignedBytes(scores[a]!!, scores[b]!!)
             }
-            val g = given.trim()
-            if (g.isEmpty()) return sorted
-            val out = ArrayList<String>(sorted.size + 1)
-            out.add(g)
+            val givens = givenNames(given)
+            if (givens.isEmpty()) return sorted
+            val out = ArrayList<String>(sorted.size + givens.size)
+            val seen = HashSet<String>(givens.size * 2)
+            for (g in givens) {
+                if (seen.add(g.lowercase())) out.add(g)
+            }
             for (name in sorted) {
-                if (name != g) out.add(name)
+                if (seen.add(name.lowercase())) out.add(name)
             }
             return out
         }
@@ -128,6 +167,45 @@ class Sites(
                 if (d != 0) return d
             }
             return a.size - b.size
+        }
+    }
+
+    /**
+     * Per-kind flow cut tracker (`relay/sites.go:Far`, v313.90): remembers the last [CUTS_KEPT]
+     * cut lengths >= [FLOW_LEAST], reports a believed limit once >= [CUTS_BELIEVED] cuts occur,
+     * and clears when a flow survives >= [FLOW_GOES_ON] packets.
+     */
+    class Far {
+        private val cuts = ArrayDeque<Int>(CUTS_KEPT + 1)
+
+        fun recordCut(packets: Int) {
+            if (packets < FLOW_LEAST) return
+            while (cuts.size >= CUTS_KEPT) {
+                cuts.removeFirst()
+            }
+            cuts.addLast(packets)
+        }
+
+        fun recordGoesOn(packets: Int = FLOW_GOES_ON) {
+            if (packets < FLOW_GOES_ON) return
+            cuts.clear()
+        }
+
+        fun limit(): Int {
+            if (cuts.size < CUTS_BELIEVED) return 0
+            var m = Int.MAX_VALUE
+            for (c in cuts) {
+                if (c < m) m = c
+            }
+            return if (m == Int.MAX_VALUE) 0 else m
+        }
+
+        val cutCount: Int get() = cuts.size
+
+        fun snapshot(): List<Int> = cuts.toList()
+
+        fun clear() {
+            cuts.clear()
         }
     }
 
@@ -144,6 +222,31 @@ class Sites(
     private var doubtName: String = ""
     private val onceMap = HashMap<String, Long>()
     private val hellos = ArrayList<SiteHello>()
+    private val farMap = HashMap<String, Far>()
+
+    /** Records a flow cut after [packets] carried packets for [kind]; returns believed limit (0 if not believed). */
+    fun cut(kind: String, packets: Int): Int {
+        if (kind.isEmpty()) return 0
+        return lock.withLock {
+            val f = farMap.getOrPut(kind) { Far() }
+            f.recordCut(packets)
+            f.limit()
+        }
+    }
+
+    /** Records that a flow of [kind] carried >= [FLOW_GOES_ON] packets without being cut. */
+    fun goesOn(kind: String, packets: Int = FLOW_GOES_ON) {
+        if (kind.isEmpty() || packets < FLOW_GOES_ON) return
+        lock.withLock {
+            farMap[kind]?.recordGoesOn(packets)
+        }
+    }
+
+    /** Returns the believed per-flow packet limit for [kind], or `0` on healthy lines. */
+    fun far(kind: String): Int {
+        if (kind.isEmpty()) return 0
+        return lock.withLock { farMap[kind]?.limit() ?: 0 }
+    }
 
     /** Returns currently cut-off SNI names and their cut timestamps (pruning entries > 24h). */
     fun cut(): Map<String, Long> = lock.withLock {
@@ -167,11 +270,14 @@ class Sites(
             doubt = doubtName
         }
         fun isOff(name: String): Boolean = cutSnap.containsKey(name) || (doubt.isNotEmpty() && name == doubt)
-        val g = given.trim()
-        if (g.isNotEmpty() && !isOff(g) && unanswered < SITE_TRIES) {
-            return listOf(g)
+        val givens = givenNames(given)
+        if (givens.isNotEmpty() && unanswered < SITE_TRIES) {
+            val activeGiven = givens.filter { !isOff(it) }
+            if (activeGiven.isNotEmpty()) {
+                return activeGiven
+            }
         }
-        val all = orderedNames(g, psk, server)
+        val all = orderedNames(given, psk, server)
         val active = all.filter { !isOff(it) }
         return if (active.isNotEmpty()) active else all
     }
@@ -302,13 +408,14 @@ class Sites(
         }
     }
 
-    /** Clears all runtime cut/doubt/hello/port state (for isolated tests). */
+    /** Clears all runtime cut/doubt/hello/port/far state (for isolated tests). */
     fun clear() = lock.withLock {
         cutMap.clear()
         portsMap.clear()
         doubtName = ""
         onceMap.clear()
         hellos.clear()
+        farMap.clear()
     }
 
     private fun pruneCutLocked(nowMs: Long) {

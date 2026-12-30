@@ -99,14 +99,25 @@ class AlongSent {
     )
 
     private var ring: Array<Slot>? = null
+    private var firstN: Long = 0L
     private var nextN: Long = 0L
     private var count: Int = 0
     private var lastRepairN: Long = -1L
     private var seedId: Int = 0
+    private var scratchSyms: Array<ByteArray?>? = null
+    private var scratchHdr: ByteArray? = null
 
     val nextNum: Long get() = nextN
+    val firstNum: Long get() = firstN
     val hasRing: Boolean get() = ring != null
     val heldCount: Int get() = count
+
+    /** Advances `first` past `n` (`first = max(first, n + 1)`) so oversized older sources are skipped (PR #80/#81). */
+    fun pass(n: Long) {
+        if (n + 1L > firstN) {
+            firstN = n + 1L
+        }
+    }
 
     fun add(inner: ByteArray, nowNanos: Long = System.nanoTime()): Long {
         var r = ring
@@ -155,7 +166,7 @@ class AlongSent {
         var n = nextN - 1L
         var c = 0
         val limit = minOf(count, r.size)
-        while (c < limit && n >= 0L) {
+        while (c < limit && n >= firstN) {
             val sl = r[(n and mask).toInt()]
             if (sl.n != n || sl.data == null || sl.atNanos < cutoffNanos) break
             c += 1
@@ -164,12 +175,12 @@ class AlongSent {
         return c
     }
 
-    /** Returns how many contiguous source packets ending at `last` exist in the ring. */
+    /** Returns how many contiguous source packets ending at `last` exist in the ring at or above `first`. */
     fun availableEndingAt(last: Long): Int {
         val r = ring ?: return 0
-        if (last < 0L || last >= nextN) return 0
+        if (last < firstN || last >= nextN) return 0
         val mask = (r.size - 1).toLong()
-        val limit = minOf(r.size, (last + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        val limit = minOf(r.size, (last - firstN + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
         var c = 0
         while (c < limit) {
             val num = last - c.toLong()
@@ -221,9 +232,14 @@ class AlongSent {
 
         val mask = (r.size - 1).toLong()
         var maxE = 0
-        val syms = arrayOfNulls<ByteArray>(picks.count)
+        var syms = scratchSyms
+        if (syms == null || syms.size < picks.count) {
+            syms = arrayOfNulls(picks.count)
+            scratchSyms = syms
+        }
         for (j in 0 until picks.count) {
             val srcN = last - picks.back[j].toLong()
+            if (srcN < firstN) return null
             val sl = r[(srcN and mask).toInt()]
             val data = if (sl.n == srcN) sl.data else null
             if (data == null) return null
@@ -234,11 +250,12 @@ class AlongSent {
         if (maxE < FECConstants.SYM_LEN_HDR) return null
 
         val coded = ByteArray(maxE)
-        val hdr = ByteArray(FECConstants.SYM_LEN_HDR)
+        val hdr = scratchHdr ?: ByteArray(FECConstants.SYM_LEN_HDR).also { scratchHdr = it }
         for (j in 0 until picks.count) {
             val c = picks.coeffs[j].toInt() and 0xFF
-            if (c == 0) continue
             val s = syms[j]!!
+            syms[j] = null // avoid retaining payload references in scratch array
+            if (c == 0) continue
             val sLen = s.size
             hdr[0] = (sLen ushr 8).toByte()
             hdr[1] = sLen.toByte()
@@ -250,10 +267,13 @@ class AlongSent {
         return how to coded
     }
 
-    /** Releases the ring buffer after idle timeout (`alongKeep = 400ms`). */
+    /** Releases the ring buffer and scratch arrays after idle timeout (`alongKeep = 400ms`, PR #77). */
     fun forget() {
         ring = null
         count = 0
+        firstN = nextN
+        scratchSyms = null
+        scratchHdr = null
     }
 }
 

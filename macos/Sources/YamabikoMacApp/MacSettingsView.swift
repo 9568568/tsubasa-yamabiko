@@ -8,7 +8,7 @@ struct MacSettingsView: View {
     @State private var showCustomRulesSheet = false
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.6"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.7"
     }
 
     private var customRuleCount: Int {

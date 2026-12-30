@@ -139,7 +139,7 @@ fn live_go_third_party_mesh_byte_for_byte_wire_parity() {
             via: false,
         }],
         wants: Vec::new(),
-        runs: "yamabiko 313.70".into(),
+        runs: "yamabiko 313.90".into(),
     }
     .sign(r_owner.net(), &r_founder);
     r_map.add(&r_rec_raw, now + Duration::from_secs(6)).unwrap();

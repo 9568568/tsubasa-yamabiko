@@ -573,7 +573,11 @@ impl Stripe {
     }
 }
 
-// MARK: - Receiver Store & Stripe Repair Sets (`stripe.go:835`)
+// MARK: - 64-Entry Block Receiver Store & Stripe Repair Sets (`v313.71`, `internal/stream/store.go`)
+
+pub const IN_BLOCK: usize = 64;
+const IN_SHIFT: u32 = 6;
+const IN_MASK: usize = IN_BLOCK - 1;
 
 #[derive(Default)]
 pub struct RecvSlot {
@@ -583,80 +587,324 @@ pub struct RecvSlot {
     pub index: usize,
 }
 
+pub type StreamRecvSlot = RecvSlot;
+
+pub struct RecvBlock {
+    pub slots: [RecvSlot; IN_BLOCK],
+    pub n: u8,
+    pub kept: u8,
+}
+
+impl Default for RecvBlock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecvBlock {
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| RecvSlot::default()),
+            n: 0,
+            kept: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for s in &mut self.slots {
+            s.got = false;
+            s.b = None;
+            s.first = 0;
+            s.index = 0;
+        }
+        self.n = 0;
+        self.kept = 0;
+    }
+}
+
+pub enum BlockEntry {
+    /// No packets recorded in this 64-packet block yet.
+    Empty,
+    /// All 64 packets arrived and no payload bytes remain held (`n == 64 && kept == 0`).
+    AllHere,
+    /// Partially filled block or completed block still holding payload bytes for FEC rebuild.
+    Partial(Box<RecvBlock>),
+}
+
+/// 64-entry block-indexed receiver store (`v313.71`): O(1) `(pn >> 6)` & `(pn & 63)` indexing,
+/// zero-byte `AllHere` sentinel collapse, and single reusable `spare` block to eliminate
+/// multi-MB Vec doubling spikes behind gaps.
 #[derive(Default)]
 pub struct RecvStore {
     pub base: u64,
-    pub slots: VecDeque<RecvSlot>,
+    block_base: u64,
+    blocks: VecDeque<BlockEntry>,
+    spare: Option<Box<RecvBlock>>,
     pub held: usize,
 }
+
+pub type StreamRecvStore = RecvStore;
 
 impl RecvStore {
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[inline]
+    fn recycle(&mut self, mut blk: Box<RecvBlock>) {
+        if self.spare.is_none() {
+            blk.clear();
+            self.spare = Some(blk);
+        }
+    }
+
+    #[inline]
+    fn take_block(&mut self) -> Box<RecvBlock> {
+        self.spare
+            .take()
+            .unwrap_or_else(|| Box::new(RecvBlock::new()))
+    }
+
+    fn trim_trailing_empty(&mut self) {
+        while matches!(self.blocks.back(), Some(BlockEntry::Empty)) {
+            self.blocks.pop_back();
+        }
+    }
+
     pub fn advance(&mut self, w: u64) {
         if w <= self.base {
             return;
         }
-        let n = ((w - self.base) as usize).min(self.slots.len());
-        for _ in 0..n {
-            if let Some(slot) = self.slots.pop_front() {
-                if let Some(b) = slot.b {
-                    self.held = self.held.saturating_sub(b.len());
+        let new_block_base = w >> IN_SHIFT;
+        let drop_blocks = (new_block_base.saturating_sub(self.block_base)) as usize;
+        let pop_n = drop_blocks.min(self.blocks.len());
+        for _ in 0..pop_n {
+            if let Some(BlockEntry::Partial(mut blk)) = self.blocks.pop_front() {
+                for s in &mut blk.slots {
+                    if let Some(b) = s.b.take() {
+                        self.held = self.held.saturating_sub(b.len());
+                    }
+                }
+                self.recycle(blk);
+            }
+        }
+        self.block_base = new_block_base;
+        self.base = w;
+
+        // Mark prefix slots `< (w & 63)` in the new leading block as permanently received and
+        // release any kept payload bytes below `w`, collapsing to `AllHere` if now complete.
+        let lead_off = (w as usize) & IN_MASK;
+        if lead_off > 0 && !self.blocks.is_empty() {
+            let mut collapse = false;
+            if let BlockEntry::Partial(ref mut blk) = self.blocks[0] {
+                for s in &mut blk.slots[..lead_off] {
+                    if let Some(b) = s.b.take() {
+                        self.held = self.held.saturating_sub(b.len());
+                        blk.kept = blk.kept.saturating_sub(1);
+                    }
+                    if !s.got {
+                        s.got = true;
+                        blk.n += 1;
+                    }
+                }
+                if (blk.n as usize) == IN_BLOCK && blk.kept == 0 {
+                    collapse = true;
+                }
+            }
+            if collapse {
+                if let BlockEntry::Partial(blk) =
+                    std::mem::replace(&mut self.blocks[0], BlockEntry::AllHere)
+                {
+                    self.recycle(blk);
                 }
             }
         }
-        self.base = w;
     }
 
     #[inline]
     pub fn got(&self, pn: u64) -> bool {
-        pn < self.base
-            || ((pn - self.base) < (self.slots.len() as u64)
-                && self.slots[(pn - self.base) as usize].got)
+        if pn < self.base {
+            return true;
+        }
+        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
+        match self.blocks.get(bi) {
+            None | Some(BlockEntry::Empty) => false,
+            Some(BlockEntry::AllHere) => true,
+            Some(BlockEntry::Partial(blk)) => blk.slots[(pn as usize) & IN_MASK].got,
+        }
     }
 
     pub fn put(&mut self, pn: u64, b: Option<Vec<u8>>, first: u64, index: usize) -> bool {
         if pn < self.base {
             return true;
         }
-        let i = pn - self.base;
-        if i >= MAX_RECV_SPAN {
+        if pn - self.base >= MAX_RECV_SPAN {
             return false;
         }
-        let idx = i as usize;
-        while self.slots.len() <= idx {
-            self.slots.push_back(RecvSlot::default());
+        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
+        while self.blocks.len() <= bi {
+            self.blocks.push_back(BlockEntry::Empty);
         }
-        if !self.slots[idx].got {
-            let blen = b.as_ref().map_or(0, |v| v.len());
-            self.slots[idx] = RecvSlot {
-                got: true,
-                b,
-                first,
-                index,
-            };
-            self.held += blen;
+        match self.blocks[bi] {
+            BlockEntry::AllHere => return true,
+            BlockEntry::Empty => {
+                let mut blk = self.take_block();
+                if bi == 0 {
+                    let lead = (self.base as usize) & IN_MASK;
+                    for s in &mut blk.slots[..lead] {
+                        s.got = true;
+                    }
+                    blk.n = lead as u8;
+                }
+                self.blocks[bi] = BlockEntry::Partial(blk);
+            }
+            BlockEntry::Partial(_) => {}
+        }
+
+        let mut collapse = false;
+        if let BlockEntry::Partial(ref mut blk) = self.blocks[bi] {
+            let si = (pn as usize) & IN_MASK;
+            if !blk.slots[si].got {
+                let blen = b.as_ref().map_or(0, |v| v.len());
+                let has_b = b.is_some();
+                blk.slots[si] = RecvSlot {
+                    got: true,
+                    b,
+                    first,
+                    index,
+                };
+                blk.n += 1;
+                if has_b {
+                    blk.kept += 1;
+                    self.held += blen;
+                }
+                if (blk.n as usize) == IN_BLOCK && blk.kept == 0 {
+                    collapse = true;
+                }
+            }
+        }
+        if collapse {
+            if let BlockEntry::Partial(blk) =
+                std::mem::replace(&mut self.blocks[bi], BlockEntry::AllHere)
+            {
+                self.recycle(blk);
+            }
         }
         true
     }
 
-    #[inline]
-    pub fn slot(&self, pn: u64) -> Option<&RecvSlot> {
-        if pn < self.base || (pn - self.base) >= (self.slots.len() as u64) {
-            return None;
+    /// Releases kept payload bytes belonging to stripe `set_first` across `set_first..=last`
+    /// and collapses any block whose 64 entries are all present with zero held bytes to `AllHere`.
+    pub fn whole(&mut self, set_first: u64, last: u64) {
+        let start = set_first.max(self.base);
+        let end = last.min(set_first.saturating_add(MAX_STRIPE_SPAN));
+        if start > end || self.blocks.is_empty() {
+            return;
         }
-        Some(&self.slots[(pn - self.base) as usize])
+        let b_start = ((start >> IN_SHIFT) - self.block_base) as usize;
+        let b_end = (((end >> IN_SHIFT) - self.block_base) as usize)
+            .min(self.blocks.len().saturating_sub(1));
+        for bi in b_start..=b_end {
+            let block_pn0 = (self.block_base + (bi as u64)) << IN_SHIFT;
+            let lo = start.saturating_sub(block_pn0) as usize;
+            let hi = (end - block_pn0).min(IN_MASK as u64) as usize;
+            let mut collapse = false;
+            if let BlockEntry::Partial(ref mut blk) = self.blocks[bi] {
+                for s in &mut blk.slots[lo..=hi] {
+                    if s.first == set_first {
+                        if let Some(b) = s.b.take() {
+                            self.held = self.held.saturating_sub(b.len());
+                            blk.kept = blk.kept.saturating_sub(1);
+                        }
+                    }
+                }
+                if (blk.n as usize) == IN_BLOCK && blk.kept == 0 {
+                    collapse = true;
+                }
+            }
+            if collapse {
+                if let BlockEntry::Partial(blk) =
+                    std::mem::replace(&mut self.blocks[bi], BlockEntry::AllHere)
+                {
+                    self.recycle(blk);
+                }
+            }
+        }
     }
 
     #[inline]
-    pub fn slot_mut(&mut self, pn: u64) -> Option<&mut RecvSlot> {
-        if pn < self.base || (pn - self.base) >= (self.slots.len() as u64) {
+    pub fn slot(&self, pn: u64) -> Option<&RecvSlot> {
+        if pn < self.base {
             return None;
         }
-        let idx = (pn - self.base) as usize;
-        Some(&mut self.slots[idx])
+        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
+        match self.blocks.get(bi) {
+            Some(BlockEntry::Partial(blk)) => Some(&blk.slots[(pn as usize) & IN_MASK]),
+            _ => None,
+        }
+    }
+
+    /// Reports whether the 64-entry block containing `pn` has collapsed to the zero-byte `AllHere` sentinel.
+    #[inline]
+    pub fn is_block_all_here(&self, pn: u64) -> bool {
+        if pn < self.base {
+            return true;
+        }
+        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
+        matches!(self.blocks.get(bi), Some(BlockEntry::AllHere))
+    }
+
+    #[inline]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub fn partial_block_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|e| matches!(e, BlockEntry::Partial(_)))
+            .count()
+    }
+
+    #[inline]
+    pub fn has_spare(&self) -> bool {
+        self.spare.is_some()
+    }
+
+    #[inline]
+    pub fn needs_rest(&self) -> bool {
+        self.spare.is_some()
+            || self.blocks.capacity() > 16
+            || (self.blocks.len() == 1
+                && self.held == 0
+                && match self.blocks.front() {
+                    Some(BlockEntry::Empty) => true,
+                    Some(BlockEntry::Partial(blk)) => {
+                        blk.kept == 0 && (blk.n as usize) <= ((self.base as usize) & IN_MASK)
+                    }
+                    _ => false,
+                })
+    }
+
+    /// Releases the reusable `spare` block, drops any empty/below-base leading block, and
+    /// trims/shrinks the outer block deque after idle.
+    pub fn rest(&mut self) {
+        self.spare = None;
+        self.trim_trailing_empty();
+        if self.blocks.len() == 1 && self.held == 0 {
+            let drop_lead = match self.blocks.front() {
+                Some(BlockEntry::Empty) => true,
+                Some(BlockEntry::Partial(blk)) => {
+                    blk.kept == 0 && (blk.n as usize) <= ((self.base as usize) & IN_MASK)
+                }
+                _ => false,
+            };
+            if drop_lead {
+                self.blocks.clear();
+            }
+        }
+        self.blocks.shrink_to_fit();
     }
 }
 

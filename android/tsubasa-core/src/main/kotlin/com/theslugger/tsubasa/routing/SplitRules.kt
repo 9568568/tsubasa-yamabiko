@@ -141,6 +141,32 @@ object SplitRules {
      */
     val proxyDomainSuffixes: List<String> = SplitRuleData.proxyDomainSuffixes.asList()
 
+    /**
+     * Local-network DNS suffixes matching upstream `yamabiko/internal/names/kept.go:Kept` (`v313.90`).
+     * Resolved locally unless overridden by an explicit custom `block`/`proxy` rule or matched first
+     * by Mesh `*.internal`.
+     */
+    val localNetworkSuffixes: Set<String> = setOf(
+        "lan",
+        "home",
+        "corp",
+        "local",
+        "intranet",
+        "private",
+        "localdomain",
+        "home.arpa"
+    )
+
+    fun isLocalNetworkDomain(rawHost: String): Boolean {
+        var host = rawHost.trim().lowercase()
+        while (host.endsWith('.')) host = host.dropLast(1)
+        if (host.isEmpty()) return false
+        for (suffix in localNetworkSuffixes) {
+            if (host == suffix || host.endsWith(".$suffix")) return true
+        }
+        return false
+    }
+
     // Reserved / non-public IPv4 blocks that must never appear in a downloaded direct-route table.
     private val reservedIPv4Ranges: List<IPv4CIDR> = listOf(
         IPv4CIDR(0x0000_0000L, 8),  // 0.0.0.0/8     ("this network" / default)
@@ -510,6 +536,11 @@ object SplitRules {
         }
         matchedDomainSuffix(host, directDomains)?.let { matched ->
             return RuleMatchResult(RoutingAction.DIRECT, "内置直连后缀 ($matched)")
+        }
+
+        // 6. Local-network suffixes (`names.Kept`, v313.90): always direct unless overridden above
+        if (isLocalNetworkDomain(host)) {
+            return RuleMatchResult(RoutingAction.DIRECT, "本地局域网域名")
         }
 
         return RuleMatchResult(null, "默认智能分流")

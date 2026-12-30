@@ -404,6 +404,33 @@ public final class SplitRules: @unchecked Sendable {
         throw lastError ?? NSError(domain: "SplitRules", code: 1, userInfo: [NSLocalizedDescriptionKey: "规则拉取失败，请检查网络"])
     }
 
+    /// v313.90 (`yamabiko/internal/names/kept.go:Kept`): reports whether `rawHost` belongs to a
+    /// private/local-network TLD that cannot exist on the public Internet (RFC 6762 Appendix G, RFC 8375).
+    /// Note: `.internal` is intentionally handled separately by the Mesh resolver first so Mesh `*.internal`
+    /// hosts resolve to Mesh IPs before falling back to local DNS.
+    public static func isLocalNetworkDomain(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty else { return false }
+        let last: Substring
+        let rest: Substring
+        if let dot = host.lastIndex(of: ".") {
+            rest = host[..<dot]
+            last = host[host.index(after: dot)...]
+        } else {
+            rest = ""
+            last = host[...]
+        }
+        switch last {
+        case "lan", "home", "corp", "local", "intranet", "private", "localdomain":
+            return true
+        case "arpa":
+            return rest == "home" || rest.hasSuffix(".home")
+        default:
+            return false
+        }
+    }
+
     /// Evaluates a hostname against unified rules + built-in suffix sets using upstream v313.70 specificity:
     /// `domain` (exact) > longest `suffix` (custom) > legacy custom overrides > `keyword` > built-in proxy/direct.
     public func evaluateDomain(_ rawHost: String) -> RuleMatchResult {

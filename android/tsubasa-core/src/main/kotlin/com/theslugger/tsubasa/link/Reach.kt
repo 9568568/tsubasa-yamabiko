@@ -23,6 +23,10 @@ class ReachProber {
         const val REACH_AGAIN_NANOS = 30_000_000_000L   // 30s
         const val REACH_MOST_NANOS = 600_000_000_000L   // 10m
         const val REACH_REST_NANOS = 1_000_000_000L     // 1s
+        const val REACH_DOUBT = 0.125                   // >12.5% loss triggers fast re-probe (PR #76)
+        const val REACH_SOON_MS = 250L                  // 250ms initial fast re-probe backoff
+        const val REACH_SOON_NANOS = REACH_SOON_MS * 1_000_000L
+        const val REACH_GUESS = 7                       // up to 7 fast re-probe attempts (250ms << 0..6)
         const val PROBE_BURST_COUNT = 10
     }
 
@@ -39,6 +43,8 @@ class ReachProber {
         var probeNums: LongArray = LongArray(0)
         var backoffNanos: Long = REACH_AGAIN_NANOS
         var nextProbeNanos: Long = 0L
+        var guesses: Int = 0
+        var again: Boolean = false
     }
 
     private val paths = Array(TsubasaCrypto.MAX_PATHS) { PathReach() }
@@ -56,6 +62,14 @@ class ReachProber {
     }
 
     fun isProbing(path: Int): Boolean = path in paths.indices && paths[path].probing
+
+    internal fun nextProbeDelayNanos(path: Int, nowNanos: Long): Long {
+        if (path !in paths.indices) return 0L
+        val next = paths[path].nextProbeNanos
+        return if (next == 0L) 0L else maxOf(0L, next - nowNanos)
+    }
+
+    internal fun guessesCount(path: Int): Int = if (path in paths.indices) paths[path].guesses else 0
 
     /**
      * Triggered when `LengthsDetector` reports `suspect > 0` or `drops > 0` on `path`.
@@ -90,6 +104,7 @@ class ReachProber {
         pr.ceiling = pr.under // Immediately throttle path to safe `under` during probing
         pr.whole = false
         pr.probing = true
+        pr.again = false
         return buildBurst(path, pr)
     }
 
@@ -110,7 +125,8 @@ class ReachProber {
         highNum: Long,
         came0: Long,
         came1: Long,
-        nowNanos: Long = System.nanoTime()
+        nowNanos: Long = System.nanoTime(),
+        loss: Double = 0.0
     ): Pair<Int, List<ProbeTask>> {
         if (path !in paths.indices) return 0 to emptyList()
         val pr = paths[path]
@@ -119,6 +135,23 @@ class ReachProber {
         // Wait until report covers at least the last probe
         val lastProbeNum = pr.probeNums.last()
         if (highNum < lastProbeNum) return 0 to emptyList()
+
+        // Lost-report retry guard (`waits && high >= asked && !again && high - tried[0].n > 127`):
+        // if the original FieldReport was lost and >127 packets scrolled past the 128-bit Came
+        // bitmap, re-emit the same burst once instead of misreading scrolled-off probes as blackholed.
+        if (!pr.again && (highNum - pr.probeNums[0]) > 127L) {
+            pr.again = true
+            val retryBurst = if (pr.whole) {
+                listOf(
+                    ProbeTask(path, pr.under, wantReport = false),
+                    ProbeTask(path, maxOf(pr.under, pr.baseLongest), wantReport = true)
+                )
+            } else {
+                buildBurst(path, pr)
+            }
+            return 0 to retryBurst
+        }
+        pr.again = false
 
         var most = 0
         var lowestMiss = Int.MAX_VALUE
@@ -140,6 +173,30 @@ class ReachProber {
         // Ignore misses shorter than or equal to the largest size that arrived
         val over = if (lowestMiss != Int.MAX_VALUE && lowestMiss > most) lowestMiss else pr.over
 
+        if (pr.whole) {
+            // Confirmation burst completed
+            pr.probing = false
+            val resolved = if (most > 0) most else pr.under
+            if (most <= pr.under && loss > REACH_DOUBT && pr.guesses < REACH_GUESS) {
+                // High random loss (>12.5%) likely dropped the confirmation probe: fast re-probe
+                // at `250ms << guesses` instead of staying stuck for 30s.
+                pr.ceiling = if (resolved >= pr.baseLongest) 0 else resolved
+                pr.nextProbeNanos = nowNanos + (REACH_SOON_NANOS shl pr.guesses)
+                pr.guesses += 1
+                return resolved to emptyList()
+            }
+            pr.ceiling = if (resolved >= pr.baseLongest) 0 else resolved
+            if (pr.ceiling == 0) {
+                pr.guesses = 0
+                pr.backoffNanos = REACH_AGAIN_NANOS
+                pr.nextProbeNanos = nowNanos + REACH_REST_NANOS
+            } else {
+                pr.nextProbeNanos = nowNanos + pr.backoffNanos
+                pr.backoffNanos = minOf(pr.backoffNanos * 2L, REACH_MOST_NANOS)
+            }
+            return resolved to emptyList()
+        }
+
         if (most == 0 && pr.under > REACH_MIN) {
             pr.under = maxOf(pr.under / 2, REACH_MIN)
             pr.ceiling = pr.under
@@ -153,20 +210,6 @@ class ReachProber {
             pr.nextProbeNanos = nowNanos + pr.backoffNanos
             pr.backoffNanos = minOf(pr.backoffNanos * 2L, REACH_MOST_NANOS)
             return pr.ceiling to emptyList()
-        }
-
-        if (pr.whole) {
-            // Confirmation burst completed
-            pr.probing = false
-            pr.ceiling = if (most >= pr.baseLongest) 0 else most
-            if (pr.ceiling == 0) {
-                pr.backoffNanos = REACH_AGAIN_NANOS
-                pr.nextProbeNanos = nowNanos + REACH_REST_NANOS
-            } else {
-                pr.nextProbeNanos = nowNanos + pr.backoffNanos
-                pr.backoffNanos = minOf(pr.backoffNanos * 2L, REACH_MOST_NANOS)
-            }
-            return most to emptyList()
         }
 
         pr.under = most
@@ -197,6 +240,7 @@ class ReachProber {
                 pr.over = maxOf(baseMaxWire, pr.ceiling)
                 pr.whole = false
                 pr.probing = true
+                pr.again = false
                 out.addAll(buildBurst(i, pr))
             }
         }

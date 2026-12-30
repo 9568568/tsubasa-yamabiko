@@ -17,6 +17,7 @@ data class TunnelConfig(
     val server: String,
     @SerialName("psk_hex") val pskHex: String,
     @SerialName("tun_addr") val tunAddr: String = "10.9.0.42/24",
+    @SerialName("tun_addr6") val tunAddr6: String = "",
     @SerialName("tun_mtu") val tunMTU: Int = 1280,
     val transport: String = "auto",
     @SerialName("tcp_sni") val tcpSNI: String = "",
@@ -46,20 +47,21 @@ data class TunnelConfig(
     @SerialName("custom_direct_domains") val customDirectDomains: List<String> = emptyList(),
     @SerialName("custom_proxy_domains") val customProxyDomains: List<String> = emptyList(),
     @SerialName("custom_rules") val customRules: List<String> = emptyList(),
-    val also: List<String> = emptyList()
+    val also: List<String> = emptyList(),
+    @SerialName("renew_flows") val renewFlows: Boolean = true
 ) {
     val isRuleMode: Boolean get() = !routingPolicy.equals("global", ignoreCase = true)
 
     override fun toString(): String =
-        "TunnelConfig(name=$name, server=$server, pskHex=***, tunAddr=$tunAddr, " +
+        "TunnelConfig(name=$name, server=$server, pskHex=***, tunAddr=$tunAddr, tunAddr6=$tunAddr6, " +
             "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
             "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
-            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, hello=$hello, " +
+            "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=${if (lookName.isNotBlank()) "<given>" else ""}, hello=$hello, " +
             "pqEnabled=$pqEnabled, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecMax=$fecMax, fecTarget=$fecTarget, " +
             "fecHARQ=$fecHARQ, reorder=$reorder, keepalive=$keepalive, dns=$dns, " +
             "maxWire=$maxWire, routingPolicy=$routingPolicy, strictPrivacyDNS=$strictPrivacyDNS, " +
-            "allowHTTP3=$allowHTTP3, customDirect=${customDirectDomains.size}, customProxy=${customProxyDomains.size}, customRules=${customRules.size}, also=$also)"
+            "allowHTTP3=$allowHTTP3, customDirect=${customDirectDomains.size}, customProxy=${customProxyDomains.size}, customRules=${customRules.size}, also=$also, renewFlows=$renewFlows)"
 }
 
 data class ServerEndpoint(val host: String, val port: Int) {

@@ -149,6 +149,8 @@ pub struct NodeConfig {
     pub password: String,
     #[serde(default)]
     pub tun_addr: String,
+    #[serde(default)]
+    pub tun_addr6: String,
     #[serde(default = "default_mtu")]
     pub tun_mtu: usize,
     #[serde(default = "default_transport")]
@@ -188,6 +190,8 @@ pub struct NodeConfig {
     #[serde(default)]
     pub look_name: String,
     #[serde(default = "default_true")]
+    pub renew_flows: bool,
+    #[serde(default = "default_true")]
     pub enable_pq: bool,
     #[serde(default)]
     pub fake_tcp_port: u16,
@@ -218,6 +222,7 @@ impl fmt::Debug for NodeConfig {
             .field("server", &self.server)
             .field("password", &"[REDACTED]")
             .field("tun_addr", &self.tun_addr)
+            .field("tun_addr6", &self.tun_addr6)
             .field("tun_mtu", &self.tun_mtu)
             .field("transport", &self.transport)
             .field("tcp_sni", &self.tcp_sni)
@@ -237,6 +242,7 @@ impl fmt::Debug for NodeConfig {
             .field("dns", &self.dns)
             .field("look", &self.look)
             .field("look_name", &self.look_name)
+            .field("renew_flows", &self.renew_flows)
             .field("enable_pq", &self.enable_pq)
             .field("fake_tcp_port", &self.fake_tcp_port)
             .field("also", &self.also)
@@ -258,6 +264,7 @@ impl NodeConfig {
             server: String::new(),
             password: String::new(),
             tun_addr: String::new(),
+            tun_addr6: String::new(),
             tun_mtu: 1280,
             transport: "auto".into(),
             tcp_sni: String::new(),
@@ -277,6 +284,7 @@ impl NodeConfig {
             dns: default_dns(),
             look: String::new(),
             look_name: String::new(),
+            renew_flows: true,
             enable_pq: true,
             fake_tcp_port: 0,
             also: String::new(),
@@ -484,6 +492,13 @@ impl NodeConfig {
                     }
                     "tun" | "ip" if !val.is_empty() => {
                         n.tun_addr = normalize_imported_tun_addr(val);
+                        n.tun_addr6 = crate::transport::parse_dual_stack_tun_addrs(val).1;
+                    }
+                    "renew" | "renew_flows" if !val.is_empty() => {
+                        n.renew_flows = !matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        );
                     }
                     "also" if !val.is_empty() => {
                         // Validate syntax immediately; port is optional (defaults to server port).
@@ -615,6 +630,7 @@ impl NodeConfig {
             server: self.server.clone(),
             psk_hex,
             tun_addr: addr,
+            tun_addr6: self.tun_addr6.clone(),
             tun_mtu: if self.tun_mtu > 0 { self.tun_mtu } else { 1280 },
             transport: self.transport.clone(),
             tcp_sni: self.tcp_sni.clone(),
@@ -641,6 +657,7 @@ impl NodeConfig {
             routing_policy: routing_policy.as_str().to_string(),
             look: self.look.clone(),
             look_name: self.look_name.clone(),
+            renew_flows: self.renew_flows,
             enable_pq: self.enable_pq,
             fake_tcp_port: self.fake_tcp_port,
             also: self.also.clone(),

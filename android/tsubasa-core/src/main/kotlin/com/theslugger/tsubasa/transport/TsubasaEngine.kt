@@ -8,6 +8,7 @@ import com.theslugger.tsubasa.fec.FECConstants
 import com.theslugger.tsubasa.fec.FECMath
 import com.theslugger.tsubasa.link.HARQConfig
 import com.theslugger.tsubasa.link.LinkEvent
+import com.theslugger.tsubasa.link.LinkFields
 import com.theslugger.tsubasa.link.PathEstimator
 import com.theslugger.tsubasa.link.ReorderBuffer
 import com.theslugger.tsubasa.link.SizeWindowCalibrator
@@ -66,7 +67,7 @@ class TsubasaEngine(
     private val sites: Sites = Sites.default
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.5.6-kotlin"
+        const val ENGINE_VERSION = "3.5.7-kotlin"
         const val LOOK_QUIC_MAX_WIRE = 1250
         internal const val PASSTHROUGH_RAW_MAX_IP = 1280
         private const val MAX_IN_FLIGHT_TX_BATCHES = 4
@@ -458,7 +459,9 @@ class TsubasaEngine(
             throw TsubasaEngineException("look=tls 仅适用于 TCP 流传输；UDP 请使用 look=quic")
         }
         val disguiseDesc = if (lookMode.isNotEmpty()) {
-            "look=$lookMode(${effectiveLookName.ifEmpty { "auto-29" }})"
+            val givenCount = Sites.givenNames(effectiveLookName).size
+            val label = if (givenCount > 0) "<given:$givenCount>" else "auto-29"
+            "look=$lookMode($label)"
         } else {
             "obfs=${if (cfg.obfsEnabled) cfg.obfsPrefix.ifEmpty { "auto" } else "off"}"
         }
@@ -603,6 +606,13 @@ class TsubasaEngine(
         get() = stateLock.withLock {
             if (!running || stopping) return@withLock false
             link?.hasCapability(TsubasaCrypto.CAP_ELSEWHERE) == true
+        }
+
+    /** Reports whether the active session negotiated `CapCredit` flow renewal credit (bit 28). */
+    val capCreditNegotiated: Boolean
+        get() = stateLock.withLock {
+            if (!running || stopping) return@withLock false
+            link?.hasCapability(TsubasaCrypto.CAP_CREDIT) == true
         }
 
     /** Returns the active cover SNI selected for `-look quic` / `-look tls`, or `""` when not looking. */
@@ -1351,9 +1361,10 @@ class TsubasaEngine(
         }
 
         if (cfg.look.equals("quic", ignoreCase = true)) {
-            if (effectiveLookName.isNotEmpty() && res.activeSite != effectiveLookName && curFailed >= Sites.SITE_TRIES) {
-                sites.refuse(effectiveLookName)
-                logger.log("look: nothing arrived behind $effectiveLookName -> refused for 24h, now using ${res.activeSite}")
+            val givenSites = Sites.givenNames(effectiveLookName)
+            if (givenSites.isNotEmpty() && !givenSites.any { it.equals(res.activeSite, ignoreCase = true) } && curFailed >= Sites.SITE_TRIES) {
+                for (g in givenSites) sites.refuse(g)
+                logger.log("look: nothing arrived behind ${Sites.said(givenSites.first(), effectiveLookName)} -> refused for 24h, now using ${Sites.said(res.activeSite, effectiveLookName)}")
             }
             val learnedSpare = res.session.sparePorts.filter { it in 1..65535 && it != ep.port }.distinct()
             val cachedPorts = if (learnedSpare.isEmpty() && res.canonicalServer.isNotEmpty()) {
@@ -1374,13 +1385,23 @@ class TsubasaEngine(
                 }
             }
             if (res.usedSparePort) {
-                logger.log("look: switched to spare port :${res.activePort} (site=${res.activeSite})")
+                logger.log("look: switched to spare port :${res.activePort} (site=${Sites.said(res.activeSite, effectiveLookName)})")
             }
         }
 
         val lk = res.link
         if (cfg.look.equals("quic", ignoreCase = true)) {
             lk.asOne()
+            // v313.90 renewFlows: zero-overhead noop when sites.far("quic") == 0 (healthy lines).
+            if (cfg.renewFlows) {
+                val limit = sites.far("quic")
+                for (p in 0 until res.wire.pathCount) {
+                    lk.flowBegins(p)
+                    if (limit > 0) {
+                        lk.setCredit(p, limit)
+                    }
+                }
+            }
         }
         val activeShaper = res.activeShaper
         if (cfg.fecEnabled) {
@@ -1494,13 +1515,15 @@ class TsubasaEngine(
         val cWaits = if (lk.hasCapability(TsubasaCrypto.CAP_WAITS)) "on" else "off"
         val cProbed = if (lk.hasCapability(TsubasaCrypto.CAP_PROBED)) "on" else "off"
         val cElsewhere = if (lk.hasCapability(TsubasaCrypto.CAP_ELSEWHERE)) "on" else "off"
+        val cCredit = if (lk.hasCapability(TsubasaCrypto.CAP_CREDIT)) "on" else "off"
         val disguiseLabel = if (cfg.look.isNotBlank()) {
-            val siteTag = if (res.activeSite.isNotEmpty()) ",site=${res.activeSite}" else ""
+            val siteDisplay = Sites.said(res.activeSite, effectiveLookName)
+            val siteTag = if (siteDisplay.isNotEmpty()) ",site=$siteDisplay" else ""
             "look=${cfg.look}(ov=${activeShaper?.overhead ?: 0}B$siteTag)"
         } else {
             "obfs=${if (wireShaper != null) "${cfg.obfsPrefix.ifEmpty { "auto" }}(ov=${activeShaper?.overhead ?: 0}B)" else "off"}"
         }
-        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack capAlong=$cAlong capWaits=$cWaits capProbed=$cProbed capElsewhere=$cElsewhere maxWire=${lk.outgoingMaxWire} streams=$streamDesc")
+        logger.log("UDP connected v${res.session.version} session=${lk.id} rtt=${res.rttMs}ms paths=${res.wire.pathCount} $disguiseLabel pq=$pqDesc cap312=$c312 capBack=$cBack capAlong=$cAlong capWaits=$cWaits capProbed=$cProbed capElsewhere=$cElsewhere capCredit=$cCredit maxWire=${lk.outgoingMaxWire} streams=$streamDesc")
         lk.encodeShapeCfg(savedWin, savedMaxWire)?.let { res.wire.send(it) }
         if (cfg.fecEnabled && cfg.fecHARQ && !lk.usesAlong) {
             val initFecCfg = if (prevLink != null) {
@@ -1561,6 +1584,14 @@ class TsubasaEngine(
                         streamLate = late
                         streamAnswers = ans
                     }
+                    if (cfg.renewFlows && cfg.look.equals("tls", ignoreCase = true)) {
+                        val carried = curLink.carried(0)
+                        if (carried >= Sites.FLOW_GOES_ON) {
+                            sites.goesOn("tls", carried.toInt())
+                        } else if (carried >= Sites.FLOW_LEAST) {
+                            sites.cut("tls", carried.toInt())
+                        }
+                    }
                 }
                 val immediate = ageNanos >= TCPTLSStream.RECONNECT_IMMEDIATE_THRESHOLD_NANOS
                 logger.log("TCP/TLS disconnected ($reason, age=${ageNanos / 1_000_000L}ms, immediate=$immediate)")
@@ -1573,6 +1604,11 @@ class TsubasaEngine(
         val lk = res.link
         if (cfg.tunAddr.isNotBlank()) {
             lk.sayAddrs(listOf(cfg.tunAddr))
+        }
+        if (cfg.renewFlows && cfg.look.equals("tls", ignoreCase = true)) {
+            lk.flowBegins(0)
+            val limit = sites.far("tls")
+            if (limit > 0) lk.setCredit(0, limit)
         }
         linkHolder.set(lk)
 
@@ -1608,7 +1644,12 @@ class TsubasaEngine(
         res.stream.startPulse(lk, TCPTLSStream.STREAM_BEAT_MS)
         res.stream.signalPulse()
         val pqDesc = if (lk.secured) "mlkem768" else "off"
-        val modeLabel = if (cfg.look.isNotBlank()) "look=${cfg.look}(${effectiveLookName.ifEmpty { "auto-29" }})" else "sni=${cfg.tcpSNI.ifEmpty { "none" }}"
+        val modeLabel = if (cfg.look.isNotBlank()) {
+            val givenCount = Sites.givenNames(effectiveLookName).size
+            "look=${cfg.look}(${if (givenCount > 0) "<given:$givenCount>" else "auto-29"})"
+        } else {
+            "sni=${cfg.tcpSNI.ifEmpty { "none" }}"
+        }
         logger.log("TCP/TLS connected v${res.session.version} session=${lk.id} $modeLabel pq=$pqDesc")
     }
 
@@ -1792,7 +1833,8 @@ class TsubasaEngine(
                     }
                 }
                 is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place,
-                is LinkEvent.MapData, is LinkEvent.Via, is LinkEvent.Have, is LinkEvent.From -> {
+                is LinkEvent.MapData, is LinkEvent.Via, is LinkEvent.Have, is LinkEvent.From,
+                is LinkEvent.Credit -> {
                     sawProgress = true
                 }
             }
@@ -2050,8 +2092,13 @@ class TsubasaEngine(
             stateLock.withLock { calibrator }?.look()
         }
 
-        // 4. Failover watchdog every 40 ticks (~1.0s)
-        if (tick % 40 == 0) onFailoverTick()
+        // 4. Failover watchdog & renewFlows check every 40 ticks (~1.0s; noop when flowCredit == 0)
+        if (tick % 40 == 0) {
+            if (cfg.renewFlows && cfg.look.equals("quic", ignoreCase = true) && tr.wire.hasLookFlows) {
+                checkRenewFlows(lk, tr.wire)
+            }
+            onFailoverTick()
+        }
 
         // 5. Legacy Adaptive FEC feedback every 80 ticks (~2.0s; disabled under CapAlong)
         val dataAge = (now - snap.lastDataNanos) * 1e-9
@@ -2240,6 +2287,36 @@ class TsubasaEngine(
         val doubtAnswered: Boolean = false
     )
 
+    /**
+     * Proactive QUIC look flow renewal when a firewall cut limit has been learned (`renewFlows`, v313.90).
+     * Zero-overhead noop on healthy lines where `sites.far("quic") == 0` and `lk.credit(p) == 0`.
+     */
+    private fun checkRenewFlows(lk: TsubasaLink, wire: UDPMultiPath) {
+        val farLimit = sites.far("quic")
+        val nPaths = wire.pathCount
+        for (p in 0 until nPaths) {
+            val curCredit = lk.credit(p)
+            if (curCredit == 0 && farLimit == 0) continue
+            val carried = lk.carried(p)
+            if (carried >= Sites.FLOW_GOES_ON) {
+                sites.goesOn("quic", carried.toInt())
+                if (curCredit > 0) {
+                    lk.setCredit(p, 0)
+                }
+                continue
+            }
+            if (curCredit == 0 && farLimit > 0) {
+                lk.setCredit(p, farLimit)
+                continue
+            }
+            val limit = if (curCredit > 0) curCredit else farLimit
+            val budget = LinkFields.spends(limit).toLong()
+            if (carried >= budget && wire.renewFlow(p)) {
+                logger.log("renewFlows: proactively rotated QUIC flow path=$p after $carried/$limit pkts")
+            }
+        }
+    }
+
     private fun onFailoverTick() {
         val now = System.nanoTime()
         val action: FailoverAction? = stateLock.withLock {
@@ -2261,6 +2338,12 @@ class TsubasaEngine(
             }
             val unheardSince = if (isLookQuic && altPorts.isNotEmpty()) lk.unheard(now) else null
             if (unheardSince != null) {
+                if (cfg.renewFlows) {
+                    val carried = lk.carried(0)
+                    if (carried >= Sites.FLOW_LEAST && carried < Sites.FLOW_GOES_ON) {
+                        sites.cut("quic", carried.toInt())
+                    }
+                }
                 val wallNow = System.currentTimeMillis()
                 val sinceWallMs = wallNow - maxOf(0L, (now - unheardSince) / 1_000_000L)
                 val arrivedNanos = lk.arrivedAtNanos()
@@ -2281,6 +2364,12 @@ class TsubasaEngine(
 
             var reason: String? = null
             if (lk.isSilent(now)) {
+                if (isLookQuic && cfg.renewFlows) {
+                    val carried = lk.carried(0)
+                    if (carried >= Sites.FLOW_LEAST && carried < Sites.FLOW_GOES_ON) {
+                        sites.cut("quic", carried.toInt())
+                    }
+                }
                 if (allDeadSinceNanos == null) allDeadSinceNanos = now
                 val since = allDeadSinceNanos!!
                 if ((now - since) * 1e-9 >= 4.0 || !lk.isMultipath) {
@@ -2368,7 +2457,8 @@ class TsubasaEngine(
                     { primaryFailedAfterSpareWin ->
                         if (primaryFailedAfterSpareWin && (doubtAnswered || sites.again(doubtSite))) {
                             sites.refuse(doubtSite)
-                            logger.log("look: nothing arrives behind hello for $doubtSite -> refused for 24h")
+                            val effGiven = snap.cfg.lookName.trim().ifEmpty { snap.cfg.tcpSNI.trim() }
+                            logger.log("look: nothing arrives behind hello for ${Sites.said(doubtSite, effGiven)} -> refused for 24h")
                         }
                         sites.doubts("")
                     }

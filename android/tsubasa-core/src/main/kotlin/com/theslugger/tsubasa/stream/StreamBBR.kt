@@ -167,7 +167,10 @@ data class CCView(
     val passes: Int = 0,
     val drops: Int = 0,
     val steady: Boolean = false,
-    val soughtNanos: Long = 0L
+    val soughtNanos: Long = 0L,
+    // v313.90 flow credit (`CapCredit`, bit 28)
+    val scarce: Boolean = false,
+    val left: Int = 0
 ) {
     val srttSeconds: Double get() = srttNanos * 1e-9
     val rttvarSeconds: Double get() = rttvarNanos * 1e-9

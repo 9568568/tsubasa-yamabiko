@@ -143,7 +143,7 @@ final class DaemonController: @unchecked Sendable {
         }
         self.mesh = MeshManager(
             rootURL: meshRoot,
-            runsName: "yamabiko 313.70",
+            runsName: "yamabiko 313.90",
             bindInterfaceIndex: { UTUNDevice.physicalInterfaceIndex() },
             onChanged: { [weak self] in
                 self?.opQueue.async {

@@ -64,11 +64,19 @@ object TsubasaCrypto {
     const val CAP_ANY_CUT: Long = 1L shl 20
     const val CAP_PROBED: Long = 1L shl 21
     const val CAP_ELSEWHERE: Long = 1L shl 22
+    const val CAP_NAMED: Long = 1L shl 23
+    const val CAP_THIRDS: Long = 1L shl 24
+    const val CAP_BRIEF: Long = 1L shl 25
+    const val CAP_RUNS: Long = 1L shl 26
+    const val CAP_OUTSIDERS: Long = 1L shl 27
+    const val CAP_CREDIT: Long = 1L shl 28
 
     const val CAPABILITIES: Long =
         CAP_PQ or CAP_STREAM or CAP_DATAGRAM or CAP_310 or CAP_BACK or CAP_312 or
             CAP_TWO_KEYS or CAP_WAITS or CAP_DATAGRAM_PACKET or CAP_ANY_CUT or
-            CAP_PROBED or CAP_ELSEWHERE
+            CAP_PROBED or CAP_ELSEWHERE or CAP_CREDIT
+
+    const val ALL_CAPABILITIES: Long = CAPABILITIES
 
     internal const val PUB_SIZE = 32
     internal const val NONCE_SIZE = 12
@@ -528,6 +536,15 @@ class TsubasaSession internal constructor(
     fun hasCapability(cap: Long): Boolean = (caps and cap) == cap
 
     fun peerAnnounced(cap: Long): Boolean = (peerCaps and cap) != 0L
+
+    /** Returns the next outgoing 56-bit packet number to be sealed on `path` in the active key phase. */
+    fun nextSendNumber(path: Int = 0): Long {
+        if (path !in 0 until TsubasaCrypto.MAX_PATHS) return 0L
+        return lock.withLock {
+            val ph = if (upgraded) 1 else 0
+            sendNum[ph][path]
+        }
+    }
 
     /**
      * Counts the peer's packets admitted across all paths and both key phases,

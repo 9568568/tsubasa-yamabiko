@@ -39,6 +39,7 @@ internal class StreamLane(val id: Int) {
     var path: PathEstimator? = null
     var pv: CCView = CCView()
     var pvInFlight: Int = 0
+    var pvLeft: Int = 0
     var pvSinceNanos: Long = 0L
     var changes: Long = 0L
     var fated: Long = 0L

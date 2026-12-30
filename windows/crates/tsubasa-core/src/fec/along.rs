@@ -221,11 +221,13 @@ struct SentSlot {
 /// Interleaved streaming FEC sender ring (`fec.Sent`, `internal/fec/along.go`).
 pub struct AlongSent {
     ring: Vec<SentSlot>,
+    first: u64,
     next: u64,
     last_repair_at: u64,
     seed_id: u8,
     has_repaired: bool,
     last_add: Option<Instant>,
+    coded_scratch: Vec<u8>,
 }
 
 impl Default for AlongSent {
@@ -238,11 +240,28 @@ impl AlongSent {
     pub fn new() -> Self {
         Self {
             ring: Vec::new(),
+            first: 0,
             next: 0,
             last_repair_at: 0,
             seed_id: 0,
             has_repaired: false,
             last_add: None,
+            coded_scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> u64 {
+        self.first
+    }
+
+    /// Advances the earliest repairable source sequence past `n` (`first = max(first, n + 1)`),
+    /// skipping older oversized sources that exceed a shrunk path MTU (`PR #80/#81`).
+    #[inline]
+    pub fn pass(&mut self, n: u64) {
+        let next_first = n.saturating_add(1);
+        if next_first > self.first {
+            self.first = next_first;
         }
     }
 
@@ -307,19 +326,25 @@ impl AlongSent {
         num
     }
 
-    /// Releases the ring buffer after idle (`AlongSent.Forget`).
+    /// Releases the ring buffer and scratch buffers after idle (`AlongSent.Forget`, PR #77).
     pub fn forget(&mut self) {
         self.ring.clear();
         self.ring.shrink_to_fit();
+        self.coded_scratch.clear();
+        self.coded_scratch.shrink_to_fit();
     }
 
-    /// Counts how many newest consecutive sources have timestamp `>= cutoff`.
+    /// Counts how many newest consecutive sources (`>= first`) have timestamp `>= cutoff`.
     pub fn since(&self, cutoff: Instant) -> usize {
-        if self.ring.is_empty() || self.next == 0 {
+        if self.ring.is_empty() || self.next <= self.first {
             return 0;
         }
         let mask = self.ring.len() - 1;
-        let max_scan = self.ring.len().min(self.next as usize).min(ALONG_MAX_REACH);
+        let max_scan = self
+            .ring
+            .len()
+            .min((self.next - self.first) as usize)
+            .min(ALONG_MAX_REACH);
         let mut count = 0usize;
         for back in 0..max_scan {
             let num = self.next - 1 - (back as u64);
@@ -356,10 +381,10 @@ impl AlongSent {
         share: f64,
         reads: usize,
     ) -> Option<(u16, Vec<u8>)> {
-        if self.ring.is_empty() || k == 0 {
+        if self.ring.is_empty() || k == 0 || last < self.first {
             return None;
         }
-        let avail = (last + 1).min(self.ring.len() as u64) as usize;
+        let avail = (last - self.first + 1).min(self.ring.len() as u64) as usize;
         let req_k = k.min(avail).min(ALONG_MAX_REACH);
         if req_k == 0 {
             return None;
@@ -381,7 +406,7 @@ impl AlongSent {
         let mask = self.ring.len() - 1;
         let mut max_e = 0usize;
         for &b in &back {
-            if (b as u64) > last {
+            if (b as u64) > last - self.first {
                 return None;
             }
             let num = last - (b as u64);
@@ -395,18 +420,23 @@ impl AlongSent {
             return None;
         }
 
-        let mut coded = vec![0u8; max_e];
+        self.coded_scratch.clear();
+        self.coded_scratch.resize(max_e, 0);
         for (&b, &c) in back.iter().zip(coeffs.iter()) {
             let num = last - (b as u64);
             let slot = &self.ring[(num as usize) & mask];
             let slen = slot.data.len();
             let hdr = (slen as u16).to_be_bytes();
-            gf_add_mul(&mut coded[..SYM_LEN_HDR], &hdr, c);
+            gf_add_mul(&mut self.coded_scratch[..SYM_LEN_HDR], &hdr, c);
             if slen > 0 {
-                gf_add_mul(&mut coded[SYM_LEN_HDR..SYM_LEN_HDR + slen], &slot.data, c);
+                gf_add_mul(
+                    &mut self.coded_scratch[SYM_LEN_HDR..SYM_LEN_HDR + slen],
+                    &slot.data,
+                    c,
+                );
             }
         }
-        Some((how, coded))
+        Some((how, self.coded_scratch.clone()))
     }
 }
 

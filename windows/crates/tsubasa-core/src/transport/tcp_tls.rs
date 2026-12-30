@@ -2,7 +2,7 @@
 
 use crate::crypto::{
     TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312, CAP_ANY_CUT,
-    CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_TWO_KEYS, CAP_WAITS,
+    CAP_CREDIT, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_TWO_KEYS, CAP_WAITS,
 };
 use crate::link::{jittered_duration, LinkEvent, TsubasaLink};
 use crate::mimic::{ordered_site_names, MimicError, MimicTlsStream};
@@ -234,7 +234,8 @@ impl TCPTLSStream {
             | CAP_DATAGRAM_PACKET
             | CAP_ANY_CUT
             | CAP_PROBED
-            | CAP_ELSEWHERE;
+            | CAP_ELSEWHERE
+            | CAP_CREDIT;
         let hs_start = Instant::now();
         let (mimic_io, session) = tokio::time::timeout(
             Self::HS_TIMEOUT,
@@ -337,7 +338,8 @@ impl TCPTLSStream {
             | CAP_DATAGRAM_PACKET
             | CAP_ANY_CUT
             | CAP_PROBED
-            | CAP_ELSEWHERE;
+            | CAP_ELSEWHERE
+            | CAP_CREDIT;
         let initiator = TsubasaInitiator::new(psk, caps)
             .map_err(|e| TsubasaEngineError::HandshakeFailed(e.to_string()))?;
         let hello = initiator

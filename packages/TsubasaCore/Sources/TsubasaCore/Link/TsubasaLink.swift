@@ -390,6 +390,33 @@ public final class TsubasaLink: @unchecked Sendable {
         var hasAny: Bool = false
     }
 
+    /// v313.90 `link/flow.go`: per-path flow packet credit & carried counters (`CapCredit`, bit 28).
+    public static let onTrialCredit: Int = 1
+    public static let creditMost: Int = 0xFFFF
+    public static let creditKept: Int = 4
+
+    /// Packets an end may send on a flow with `credit` total both-way packets (`link.Spends`, v313.90).
+    @inline(__always)
+    public static func spends(credit: Int) -> Int {
+        guard credit > 0 else { return 0 }
+        return max((credit - max(credit / 5, creditKept)) / 2, 1)
+    }
+
+    struct FlowSlot {
+        var credit: Int = 0
+        var outNum: UInt64 = 0
+        var inPkts: UInt64 = 0
+        var had: UInt64 = 0
+        var settled: Bool = false
+        var has: UInt64 = 0
+        var came: UInt64 = 0
+        var prior: UInt64 = 0
+    }
+
+    struct FlowState {
+        var slots: [FlowSlot] = [FlowSlot](repeating: FlowSlot(), count: TsubasaCrypto.maxPaths)
+    }
+
     public let session: TsubasaSession
     let epoch: ContinuousClock.Instant = .now
     let estimators: [PathEstimator]
@@ -407,6 +434,7 @@ public final class TsubasaLink: @unchecked Sendable {
     let onReportLock = OSAllocatedUnfairLock(initialState: ReportCallbackBox())
     let alongLock = OSAllocatedUnfairLock<AlongLinkState?>(initialState: nil)
     let reachLock = OSAllocatedUnfairLock<ReachState>(initialState: ReachState())
+    let flowLock = OSAllocatedUnfairLock<FlowState>(initialState: FlowState())
     private let meshCallbacksLock = OSAllocatedUnfairLock(initialState: MeshCallbacksBox())
     private let pq: PQState?
 
@@ -855,9 +883,161 @@ public final class TsubasaLink: @unchecked Sendable {
             if !sentNums.isEmpty {
                 let recorded = sentNums
                 reachLock.withLock { $0.reach.recordSentProbes(path: job.path, sent: recorded, now: now) }
+                // v313.90 (`link/reach.go:357`): exclude intentional oversize probes from weather loss.
+                alongLock.withLock { $0?.fates.pass(path: job.path) }
             }
         }
         return out
+    }
+
+    // MARK: - v313.90 Per-Flow Packet Credit (`CapCredit`, bit 28, `FieldCredit = 0x1a`)
+
+    /// Opens a fresh flow epoch on `path` without resetting measured path RTT/BDP (`link/flow.go:flowBegins`).
+    public func flowBegins(path: UInt8) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        let outNum = session.sealedCount(path: path)
+        let (inPkts, ended): (UInt64, Bool) = recvLock.withLock { st in
+            let p = st.paths[idx].pkts
+            let missing = st.paths[idx].inbound.skip()
+            return (p, missing)
+        }
+        let credit = flowLock.withLock { st -> Int in
+            st.slots[idx].prior = st.slots[idx].had
+            st.slots[idx].came = inPkts >= st.slots[idx].inPkts ? (inPkts - st.slots[idx].inPkts) : 0
+            st.slots[idx].outNum = outNum
+            st.slots[idx].inPkts = inPkts
+            st.slots[idx].had = st.slots[idx].has
+            st.slots[idx].settled = false
+            return st.slots[idx].credit
+        }
+        if ended {
+            estimators[idx].skipOutage()
+        }
+        if credit > 0 {
+            lendFlowCredit(path: path)
+        }
+    }
+
+    func flowTold(path: UInt8, ctr: UInt64, packets: UInt64) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        let num = ctr & TsubasaCrypto.numberMask
+        flowLock.withLock { st in
+            if packets > st.slots[idx].has {
+                st.slots[idx].has = packets
+            }
+            if !st.slots[idx].settled && num >= st.slots[idx].outNum {
+                let delta = num - st.slots[idx].outNum + 1
+                let prior = packets >= delta ? (packets - delta) : 0
+                if prior > st.slots[idx].had {
+                    st.slots[idx].had = prior
+                }
+                st.slots[idx].settled = true
+            }
+        }
+    }
+
+    /// Both-way packets carried on the current flow of `path` (`link.Carried`, v313.90).
+    public func carried(path: UInt8) -> Int {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return 0 }
+        let inPkts = recvLock.withLock { $0.paths[idx].pkts }
+        return flowLock.withLock { st in
+            var n = inPkts >= st.slots[idx].inPkts ? (inPkts - st.slots[idx].inPkts) : 0
+            if st.slots[idx].settled && st.slots[idx].has > st.slots[idx].had {
+                n &+= (st.slots[idx].has - st.slots[idx].had)
+            }
+            return Int(min(n, UInt64(Int.max)))
+        }
+    }
+
+    /// Both-way packets carried by the previous flow before `flowBegins(path:)` (`link.LastFlow`).
+    public func previousFlowCarried(path: UInt8) -> Int {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return 0 }
+        return flowLock.withLock { st in
+            let s = st.slots[idx]
+            let outDelta = s.had >= s.prior ? (s.had - s.prior) : 0
+            return Int(min(s.came &+ outDelta, UInt64(Int.max)))
+        }
+    }
+
+    /// Sets `path`'s per-flow both-way packet credit (`0` = uncapped) and declares `FieldCredit (0x1a)` if `CapCredit` is negotiated.
+    @discardableResult
+    public func setCredit(path: UInt8, credit rawCredit: Int) -> Bool {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return false }
+        let credit = min(max(0, rawCredit), Self.creditMost)
+        let changed = flowLock.withLock { st -> Bool in
+            if st.slots[idx].credit == credit { return false }
+            st.slots[idx].credit = credit
+            return true
+        }
+        guard changed else { return false }
+        lendFlowCredit(path: path)
+        guard session.hasCapability(TsubasaCrypto.capCredit) else { return true }
+        let v: [UInt8] = flowLock.withLock { st in
+            var buf: [UInt8] = []
+            for i in 0..<st.slots.count where st.slots[i].credit > 0 {
+                buf.append(UInt8(i))
+                FrameCodec.appendBE16(&buf, UInt16(st.slots[i].credit))
+            }
+            return buf
+        }
+        return ctl.declare(tag: FrameCodec.fieldCredit, val: v)
+    }
+
+    /// Encodes a standalone `FieldCredit (0x1a)` declaration datagram if changed.
+    public func encodeCredit(path: UInt8, credit: Int) -> Data? {
+        guard setCredit(path: path, credit: credit) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    /// Current flow credit for `path` (`0` = uncapped).
+    public func credit(for path: UInt8) -> Int {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return 0 }
+        return flowLock.withLock { $0.slots[idx].credit }
+    }
+
+    func credited(_ v: Data) {
+        var parsed = [Int](repeating: 0, count: TsubasaCrypto.maxPaths)
+        var pos = v.startIndex
+        while pos + 3 <= v.endIndex {
+            let p = Int(v[pos])
+            let n = Int(FrameCodec.readBE16(v, pos + 1))
+            if p < TsubasaCrypto.maxPaths {
+                parsed[p] = n
+            }
+            pos += 3
+        }
+        let immutableParsed = parsed
+        let changedPaths: [UInt8] = flowLock.withLock { st in
+            var out: [UInt8] = []
+            for i in 0..<TsubasaCrypto.maxPaths {
+                if st.slots[i].credit != immutableParsed[i] {
+                    st.slots[i].credit = immutableParsed[i]
+                    out.append(UInt8(i))
+                }
+            }
+            return out
+        }
+        for p in changedPaths {
+            lendFlowCredit(path: p)
+        }
+    }
+
+    private func lendFlowCredit(path: UInt8) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        let (outNum, credit) = flowLock.withLock { ($0.slots[idx].outNum, $0.slots[idx].credit) }
+        let share = credit > 0 ? Self.spends(credit: credit) : 0
+        estimators[idx].lend(from: outNum, n: share)
+        let cbs = onReportLock.withLock { $0.callbacks }
+        for cb in cbs {
+            cb()
+        }
     }
 
     /// Frees idle per-path CC ring buffers (`cc.Estimator.Rest`, v313.05).
@@ -875,11 +1055,19 @@ public final class TsubasaLink: @unchecked Sendable {
         if isPQPending {
             throw TsubasaLinkError.notReady
         }
-        let (chunks, isShort) = try Self.planned(
+        let shortHdr = streamHdrLen(for: token)
+        var (chunks, isShort) = try Self.planned(
             params: streamParams(hdr: FrameCodec.streamHdr),
-            shortHdr: streamHdrLen(for: token),
+            shortHdr: shortHdr,
             length: packet.count
         )
+        if chunks.count != 1 || chunks[0].isFrag {
+            // v313.90 (`link/link.go:1093`): packet was cut before a temporary PMTU drop; retry at `longest`
+            // so streams never stall behind a false 508B probe answer.
+            var fullParams = streamParams(hdr: FrameCodec.streamHdr)
+            fullParams.maxWire = paramsLock.withLock { $0.baseMaxWire }
+            (chunks, isShort) = try Self.planned(params: fullParams, shortHdr: shortHdr, length: packet.count)
+        }
         guard chunks.count == 1, !chunks[0].isFrag else {
             throw FrameError.outOfBounds
         }
@@ -913,7 +1101,8 @@ public final class TsubasaLink: @unchecked Sendable {
 
         if canFastBatch {
             let useShort = shortHdr < FrameCodec.streamHdr
-            let maxBody = baseParams.maxWire - baseParams.overhead - (useShort ? shortHdr : FrameCodec.streamHdr)
+            let longestMaxWire = paramsLock.withLock { $0.baseMaxWire }
+            let maxBody = max(baseParams.maxWire, longestMaxWire) - baseParams.overhead - (useShort ? shortHdr : FrameCodec.streamHdr)
             var plains: [Data] = []
             var kinds: [CCSendKind] = []
             plains.reserveCapacity(packets.count)
@@ -962,8 +1151,14 @@ public final class TsubasaLink: @unchecked Sendable {
         var noted = false
         var out: [Data] = []
         out.reserveCapacity(packets.count)
+        var fullParams = baseParams
+        fullParams.maxWire = paramsLock.withLock { $0.baseMaxWire }
         for (i, pkt) in packets.enumerated() {
-            guard let (chunks, isShort) = try? Self.planned(params: baseParams, shortHdr: shortHdr, length: pkt.count),
+            var plannedRes = try? Self.planned(params: baseParams, shortHdr: shortHdr, length: pkt.count)
+            if plannedRes == nil || plannedRes!.chunks.count != 1 || plannedRes!.chunks[0].isFrag {
+                plannedRes = try? Self.planned(params: fullParams, shortHdr: shortHdr, length: pkt.count)
+            }
+            guard let (chunks, isShort) = plannedRes,
                   chunks.count == 1, !chunks[0].isFrag else {
                 continue
             }
@@ -1385,13 +1580,21 @@ public final class TsubasaLink: @unchecked Sendable {
                 wantReports(AlongLinkState.reportsEverySec)
             }
             let active = pathSet.activeIDs()
+            let effMaxWire = effectiveMaxWire()
+            let around = paramsLock.withLock { aroundLocked($0) }
             let now: ContinuousClock.Instant = .now
             let frames: [Data] = alongLock.withLock { along in
                 guard let along else { return finalInners }
                 var out: [Data] = []
                 out.reserveCapacity(finalInners.count + 2)
                 for inner in finalInners {
-                    let (built, _) = along.encodeSource(inner: inner, activePaths: active, now: now)
+                    let (built, _) = along.encodeSource(
+                        inner: inner,
+                        activePaths: active,
+                        maxWire: effMaxWire,
+                        overhead: around,
+                        now: now
+                    )
                     out.append(contentsOf: built)
                 }
                 return out
@@ -1437,8 +1640,12 @@ public final class TsubasaLink: @unchecked Sendable {
         guard ps.fecOn else { return [] }
         if isAlongFEC {
             let active = pathSet.activeIDs()
+            let effMaxWire = effectiveMaxWire()
+            let around = paramsLock.withLock { aroundLocked($0) }
             let now: ContinuousClock.Instant = .now
-            let repairs = alongLock.withLock { $0?.flush(activePaths: active, now: now) ?? [] }
+            let repairs = alongLock.withLock {
+                $0?.flush(activePaths: active, maxWire: effMaxWire, overhead: around, now: now) ?? []
+            }
             return repairs.map { sealAsWithCounter(path: pathSet.pick(), payload: $0, flags: 0, traffic: true, kind: .unsaid).wire }
         }
         let plains: [Data] = sendLock.withLock { st in
@@ -1585,8 +1792,12 @@ public final class TsubasaLink: @unchecked Sendable {
     public func answerNack(_ entries: [NackEntry]) -> [Data] {
         if isAlongFEC {
             let active = pathSet.activeIDs()
+            let effMaxWire = effectiveMaxWire()
+            let around = paramsLock.withLock { aroundLocked($0) }
             let now: ContinuousClock.Instant = .now
-            let repairs = alongLock.withLock { $0?.answerLots(entries, activePaths: active, now: now) ?? [] }
+            let repairs = alongLock.withLock {
+                $0?.answerLots(entries, activePaths: active, maxWire: effMaxWire, overhead: around, now: now) ?? []
+            }
             return repairs.map { sealAsWithCounter(path: pathSet.pick(), payload: $0, flags: 0, traffic: true, kind: .unsaid).wire }
         }
         let ps = paramsLock.withLock { $0 }

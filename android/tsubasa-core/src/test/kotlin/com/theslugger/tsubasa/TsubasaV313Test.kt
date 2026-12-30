@@ -89,10 +89,17 @@ class TsubasaV313Test {
         assertEquals(1L shl 20, TsubasaCrypto.CAP_ANY_CUT)
         assertEquals(1L shl 21, TsubasaCrypto.CAP_PROBED)
         assertEquals(1L shl 22, TsubasaCrypto.CAP_ELSEWHERE)
+        assertEquals(1L shl 23, TsubasaCrypto.CAP_NAMED)
+        assertEquals(1L shl 24, TsubasaCrypto.CAP_THIRDS)
+        assertEquals(1L shl 25, TsubasaCrypto.CAP_BRIEF)
+        assertEquals(1L shl 26, TsubasaCrypto.CAP_RUNS)
+        assertEquals(1L shl 27, TsubasaCrypto.CAP_OUTSIDERS)
+        assertEquals(1L shl 28, TsubasaCrypto.CAP_CREDIT)
 
-        // Exact default capability bitmask (v313.33 includes CAP_ELSEWHERE bit 22; CapAlong excluded by default)
-        assertEquals(0x007D_9199L, TsubasaCrypto.CAPABILITIES)
-        assertEquals(0x007F_9199L, TsubasaCrypto.CAPABILITIES or TsubasaCrypto.CAP_ALONG)
+        // Exact default capability bitmask (v313.90 includes CAP_ELSEWHERE bit 22 + CAP_CREDIT bit 28; CapAlong excluded by default)
+        assertEquals(0x107D_9199L, TsubasaCrypto.CAPABILITIES)
+        assertEquals(0x107D_9199L, TsubasaCrypto.ALL_CAPABILITIES)
+        assertEquals(0x107F_9199L, TsubasaCrypto.CAPABILITIES or TsubasaCrypto.CAP_ALONG)
         assertFalse((TsubasaCrypto.CAPABILITIES and TsubasaCrypto.CAP_ALONG) != 0L)
 
         // Handshake with <=312.25 server (0x0000_9199) negotiates cleanly without bits 16..21

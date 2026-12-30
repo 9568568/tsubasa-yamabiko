@@ -886,7 +886,7 @@ public final class MeshRuntime: @unchecked Sendable {
     public init(
         dir: MeshDir,
         map: MeshMap,
-        runsName: String = "yamabiko 313.70",
+        runsName: String = "yamabiko 313.90",
         findEnabled: Bool = true,
         advertiseSeen: Bool = true,
         seldom: Bool = false,
@@ -2795,6 +2795,17 @@ public final class MeshRuntime: @unchecked Sendable {
         attachAndRunWholeStream(peerID: peerID, box: box, stream: stream)
     }
 
+    /// When enabled (default `true` on iOS, `false` on macOS where kernel utun replies natively),
+    /// synthesizes an RFC 792 ICMP Echo Reply (type 0) directly in userspace for allowed ICMP Echo Requests
+    /// addressed to this node's Mesh IP so `ping <ios-node>.internal` succeeds reliably inside `NEPacketTunnelProvider`.
+    public var synthesizeICMPEchoReply: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
     /// Validates & delivers a connectionless IPv4 packet (e.g., ICMP Echo Request/Reply) received on `"ip:"` (`relay/adapter.go:tookWhole`).
     private func deliverWholePacket(from peerID: MeshID, rawPacket: Data) {
         var pkt = rawPacket
@@ -2833,10 +2844,69 @@ public final class MeshRuntime: @unchecked Sendable {
             return (meIn, st.adapterIP, byRule || byAnswer)
         }
         guard allowed else { return }
+        if synthesizeICMPEchoReply, let meInside, dst == meInside, proto == 1,
+           let reply = Self.synthesizeICMPEchoReplyPacket(for: pkt)
+        {
+            sendWholePacket(to: peerID, packet: reply)
+            return
+        }
         if let meInside, dst == meInside {
             MeshWireHelpers.rewriteIPv4Address(in: &pkt, offset: 16, newIP: adapterIP)
         }
         onWholePacket?(pkt)
+    }
+
+    /// Builds an RFC 792 IPv4 ICMP Echo Reply (type 0) for an unfragmented IPv4 ICMP Echo Request (type 8, code 0).
+    public static func synthesizeICMPEchoReplyPacket(for request: Data) -> Data? {
+        guard request.count >= 28 else { return nil }
+        let base = request.startIndex
+        guard (request[base] >> 4) == 4, request[base + 9] == 1 else { return nil }
+        let frag = ((UInt16(request[base + 6]) << 8) | UInt16(request[base + 7])) & 0x3FFF
+        guard frag == 0 else { return nil }
+        let ihl = Int(request[base] & 0x0F) * 4
+        guard ihl >= 20, request.count >= ihl + 8 else { return nil }
+        let totalLen = Int((UInt16(request[base + 2]) << 8) | UInt16(request[base + 3]))
+        guard totalLen >= ihl + 8, totalLen <= request.count else { return nil }
+        // ICMP Echo Request: type == 8, code == 0
+        guard request[base + ihl] == 8, request[base + ihl + 1] == 0 else { return nil }
+
+        var out = [UInt8](request[base..<(base + totalLen)])
+        // Swap src (12..15) and dst (16..19) IPv4 addresses
+        for i in 0..<4 {
+            let tmp = out[12 + i]
+            out[12 + i] = out[16 + i]
+            out[16 + i] = tmp
+        }
+        out[8] = 64 // fresh TTL
+        // Recompute IPv4 header checksum
+        out[10] = 0; out[11] = 0
+        let ipCsum = ipv4OnesComplementChecksum(out, offset: 0, length: ihl)
+        out[10] = UInt8(ipCsum >> 8)
+        out[11] = UInt8(ipCsum & 0xFF)
+        // Flip ICMP type 8 -> 0 (Echo Reply) and recompute ICMP checksum
+        out[ihl] = 0
+        out[ihl + 2] = 0; out[ihl + 3] = 0
+        let icmpCsum = ipv4OnesComplementChecksum(out, offset: ihl, length: totalLen - ihl)
+        out[ihl + 2] = UInt8(icmpCsum >> 8)
+        out[ihl + 3] = UInt8(icmpCsum & 0xFF)
+        return Data(out)
+    }
+
+    private static func ipv4OnesComplementChecksum(_ buf: [UInt8], offset: Int, length: Int) -> UInt16 {
+        var sum: UInt32 = 0
+        var i = offset
+        let end = offset + length
+        while i + 1 < end {
+            sum &+= (UInt32(buf[i]) << 8) | UInt32(buf[i + 1])
+            i += 2
+        }
+        if i < end {
+            sum &+= UInt32(buf[i]) << 8
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) &+ (sum >> 16)
+        }
+        return ~UInt16(truncatingIfNeeded: sum)
     }
 
     private func bridgeTCPStream(stream: TsubasaStream, host: String, port: UInt16) {
@@ -3448,7 +3518,7 @@ public final class MeshManager: @unchecked Sendable {
 
     public init(
         rootURL: URL,
-        runsName: String = "yamabiko 313.70",
+        runsName: String = "yamabiko 313.90",
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         canUseDHTNow: (@Sendable () -> Bool)? = nil,
         onChanged: (@Sendable () -> Void)? = nil

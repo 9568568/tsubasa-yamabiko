@@ -195,7 +195,7 @@ final class MacAppState {
             legacyProxy: config.customProxyDomains
         )
         if !FileManager.default.isExecutableFile(atPath: Self.daemonInstallPath) {
-            let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.70")
+            let fallbackMesh = MeshManager(rootURL: dir, runsName: "yamabiko 313.90")
             fallbackMesh.loadAndStart()
             self.localMeshManager = fallbackMesh
             self.meshStatus = fallbackMesh.statusSnapshot()

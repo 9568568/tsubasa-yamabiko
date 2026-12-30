@@ -20,6 +20,7 @@ data class NodeConfig(
     val server: String = "",
     val password: String = "",
     @SerialName("tun_addr") val tunAddr: String = "",
+    @SerialName("tun_addr6") val tunAddr6: String = "",
     @SerialName("tun_mtu") val tunMTU: Int = 1280,
     val transport: String = "auto",
     @SerialName("tcp_sni") val tcpSNI: String = "",
@@ -42,7 +43,8 @@ data class NodeConfig(
     val reorder: Boolean = true,
     val keepalive: String = "15s",
     val dns: List<String> = listOf("1.1.1.1", "8.8.8.8"),
-    val also: List<String> = emptyList()
+    val also: List<String> = emptyList(),
+    @SerialName("renew_flows") val renewFlows: Boolean = true
 ) {
     val isMimicMode: Boolean
         get() = look.equals("quic", ignoreCase = true) || look.equals("tls", ignoreCase = true)
@@ -90,13 +92,13 @@ data class NodeConfig(
         }
 
     override fun toString(): String =
-        "NodeConfig(id=$id, name=$name, server=$server, password=***, tunAddr=$tunAddr, " +
+        "NodeConfig(id=$id, name=$name, server=$server, password=***, tunAddr=$tunAddr, tunAddr6=$tunAddr6, " +
             "tunMTU=$tunMTU, transport=$transport, tcpSNI=$tcpSNI, tcpInsecure=$tcpInsecure, " +
             "portHop=$portHop, portHopInterval=$portHopInterval, paths=$paths, " +
             "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, hello=$hello, " +
             "pqEnabled=$pqEnabled, fakeTCPPort=$fakeTCPPort, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecTarget=$fecTarget, fecHARQ=$fecHARQ, " +
-            "reorder=$reorder, keepalive=$keepalive, dns=$dns, also=$also)"
+            "reorder=$reorder, keepalive=$keepalive, dns=$dns, also=$also, renewFlows=$renewFlows)"
 
     /** Lossless `tsubasa://` share URI interoperable across iOS, macOS, Windows, and Android Yamabiko clients. */
     val shareURI: String
@@ -134,7 +136,9 @@ data class NodeConfig(
             val ft = fakeTCPPort.trim()
             if (ft.isNotEmpty()) params.add("faketcp=${URLEncoder.encode(ft, "UTF-8")}")
             val tun = tunAddr.trim()
-            if (tun.isNotEmpty()) params.add("tun=${URLEncoder.encode(tun, "UTF-8")}")
+            val tun6 = tunAddr6.trim()
+            val combinedTun = listOf(tun, tun6).filter { it.isNotEmpty() }.joinToString(",")
+            if (combinedTun.isNotEmpty()) params.add("tun=${URLEncoder.encode(combinedTun, "UTF-8")}")
             val cleanAlso = also.map { it.trim() }.filter { it.isNotEmpty() }
             if (cleanAlso.isNotEmpty()) params.add("also=${URLEncoder.encode(cleanAlso.joinToString(","), "UTF-8")}")
             if (paths in 1..8 && paths != 4) params.add("paths=$paths")
@@ -176,6 +180,7 @@ data class NodeConfig(
             server = server,
             pskHex = pskHex,
             tunAddr = effTun,
+            tunAddr6 = tunAddr6.trim(),
             tunMTU = if (tunMTU in 1200..1500) tunMTU else 1280,
             transport = effTransport,
             tcpSNI = if (effLook.isNotEmpty()) effLookName else tcpSNI,
@@ -205,7 +210,8 @@ data class NodeConfig(
             customDirectDomains = customDirectDomains,
             customProxyDomains = customProxyDomains,
             customRules = customRules,
-            also = also.map { it.trim() }.filter { it.isNotEmpty() }
+            also = also.map { it.trim() }.filter { it.isNotEmpty() },
+            renewFlows = renewFlows
         )
     }
 
@@ -232,6 +238,120 @@ data class NodeConfig(
                 }
             }
             return ""
+        }
+
+        /**
+         * Extracts the IPv6 CIDR from a single or comma-separated dual-stack `ip=`/`tun=` parameter
+         * (e.g. `10.9.0.0/24,fd09::/64` -> `fd09::<random>/64`, or `fd09::2/64` -> `fd09::2/64`).
+         */
+        fun extractIPv6TunAddr(raw: String): String {
+            for (part in raw.split(',')) {
+                val token = part.trim()
+                if (token.isEmpty() || !token.contains(':')) continue
+                val ipPart = token.substringBefore('/').trim()
+                if (parseIPv6Bytes(ipPart) != null) {
+                    return resolveSubnetTunAddr6(token)
+                }
+            }
+            return ""
+        }
+
+        /**
+         * Resolves a masked IPv6 prefix (host bits == 0, e.g. `fd09::/64`) to a concrete random
+         * host address in the same prefix, leaving concrete host addresses (e.g. `fd09::2/64`) untouched.
+         */
+        fun resolveSubnetTunAddr6(raw: String): String {
+            val s = raw.trim()
+            val slash = s.indexOf('/')
+            if (slash <= 0) return s
+            val ipStr = s.substring(0, slash).trim()
+            val bits = s.substring(slash + 1).trim().toIntOrNull() ?: return s
+            if (bits !in 8..126) return s
+            val bytes = parseIPv6Bytes(ipStr) ?: return s
+            // Check whether all host bits (bits..127) are zero.
+            var hasHostBit = false
+            for (b in bits until 128) {
+                val byteIdx = b ushr 3
+                val bitMask = 1 shl (7 - (b and 7))
+                if ((bytes[byteIdx].toInt() and bitMask) != 0) {
+                    hasHostBit = true
+                    break
+                }
+            }
+            if (hasHostBit) return s
+            // Fill host bits with a random non-zero host identifier.
+            val out = bytes.copyOf()
+            val rand = ByteArray(16)
+            Random.nextBytes(rand)
+            var anySet = false
+            for (b in bits until 128) {
+                val byteIdx = b ushr 3
+                val bitMask = 1 shl (7 - (b and 7))
+                if ((rand[byteIdx].toInt() and bitMask) != 0) {
+                    out[byteIdx] = (out[byteIdx].toInt() or bitMask).toByte()
+                    anySet = true
+                }
+            }
+            if (!anySet) {
+                out[15] = (out[15].toInt() or 1).toByte()
+            }
+            return "${formatIPv6(out)}/$bits"
+        }
+
+        private fun parseIPv6Bytes(raw: String): ByteArray? {
+            val s = raw.trim()
+            if (s.isEmpty() || !s.contains(':')) return null
+            for (ch in s) {
+                val ok = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
+                if (!ok) return null
+            }
+            return try {
+                val addr = java.net.InetAddress.getByName(s)
+                if (addr is java.net.Inet6Address) addr.address else null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun formatIPv6(bytes: ByteArray): String {
+            val groups = IntArray(8) { i ->
+                ((bytes[2 * i].toInt() and 0xFF) shl 8) or (bytes[2 * i + 1].toInt() and 0xFF)
+            }
+            // RFC 5952 longest run of >= 2 zero groups compressed to "::".
+            var bestStart = -1
+            var bestLen = 0
+            var curStart = -1
+            var curLen = 0
+            for (i in 0 until 8) {
+                if (groups[i] == 0) {
+                    if (curStart < 0) curStart = i
+                    curLen += 1
+                    if (curLen > bestLen) {
+                        bestStart = curStart
+                        bestLen = curLen
+                    }
+                } else {
+                    curStart = -1
+                    curLen = 0
+                }
+            }
+            if (bestLen < 2) {
+                bestStart = -1
+                bestLen = 0
+            }
+            val sb = StringBuilder(39)
+            var i = 0
+            while (i < 8) {
+                if (i == bestStart) {
+                    sb.append("::")
+                    i += bestLen
+                } else {
+                    if (sb.isNotEmpty() && sb[sb.length - 1] != ':') sb.append(':')
+                    sb.append(Integer.toHexString(groups[i]))
+                    i += 1
+                }
+            }
+            return sb.toString()
         }
 
         /**
@@ -358,6 +478,7 @@ data class NodeConfig(
                 var sni = ""
                 var hop: String? = null
                 var tunAddr = ""
+                var tunAddr6 = ""
                 var fakeTCPPort = ""
                 var paths = 4
                 val alsoList = ArrayList<String>()
@@ -404,6 +525,7 @@ data class NodeConfig(
                             "hop" -> hop = if (v.equals("none", true) || v.equals("off", true)) "" else v
                             "tun", "ip" -> if (v.isNotEmpty()) {
                                 tunAddr = extractIPv4TunAddr(v)
+                                tunAddr6 = extractIPv6TunAddr(v)
                             }
                             "also" -> if (v.isNotEmpty()) {
                                 for (part in v.split(',')) {
@@ -445,6 +567,7 @@ data class NodeConfig(
                     server = serverStr,
                     password = pw,
                     tunAddr = tunAddr,
+                    tunAddr6 = tunAddr6,
                     transport = transport,
                     tcpSNI = if (look.isNotEmpty()) resolvedLookName else sni,
                     tcpInsecure = false,

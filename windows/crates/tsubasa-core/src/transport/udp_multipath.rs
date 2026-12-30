@@ -2,8 +2,8 @@
 
 use crate::crypto::{
     packet_path, PathJoin, TsubasaCryptoError, TsubasaInitiator, TsubasaSession, CAP_310, CAP_312,
-    CAP_ALONG, CAP_ANY_CUT, CAP_BACK, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ,
-    CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS,
+    CAP_ALONG, CAP_ANY_CUT, CAP_BACK, CAP_CREDIT, CAP_DATAGRAM, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE,
+    CAP_PQ, CAP_PROBED, CAP_STREAM, CAP_TWO_KEYS, CAP_WAITS,
 };
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
 use crate::mimic::{
@@ -14,7 +14,7 @@ use crate::transport::{RingLogger, ServerEndpoint, TsubasaEngineError};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -298,7 +298,8 @@ fn v313_udp_caps(
         | CAP_DATAGRAM_PACKET
         | CAP_ANY_CUT
         | CAP_PROBED
-        | CAP_ELSEWHERE;
+        | CAP_ELSEWHERE
+        | CAP_CREDIT;
     if allow_cap_along {
         caps |= CAP_ALONG;
     }
@@ -466,6 +467,7 @@ pub struct UDPMultiPath {
     sites: Arc<SitePool>,
     peer_elsewhere: bool,
     nth: usize,
+    renew_cursor: AtomicUsize,
     cap_312: bool,
     cap_back: bool,
     allow_cap_along: bool,
@@ -1689,6 +1691,7 @@ impl UDPMultiPath {
             sites: Arc::clone(&sites),
             peer_elsewhere,
             nth,
+            renew_cursor: AtomicUsize::new(nth.wrapping_add(1)),
             cap_312,
             cap_back,
             allow_cap_along,
@@ -1792,8 +1795,149 @@ impl UDPMultiPath {
         Some(sock)
     }
 
+    /// Seamlessly renews a QUIC look flow on `path` with a fresh ephemeral local UDP socket and
+    /// rotated SNI (`tsubasa v313.90` `renew_flows`) without tearing down `StreamConn`.
+    /// Returns `true` when renewal was initiated.
+    pub fn renew_path(&self, path: u8, new_site: Option<String>) -> bool {
+        if !self.look_quic {
+            return false;
+        }
+        let idx = path as usize;
+        let slot = {
+            let st = self.state.lock();
+            if st.closed || idx >= st.slots.len() {
+                return false;
+            }
+            Arc::clone(&st.slots[idx])
+        };
+        if slot.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = self.renew_cursor.fetch_add(1, Ordering::Relaxed);
+        let picked_site = new_site.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+            self.sites.site_for_path(
+                &self.look_name,
+                &self.psk,
+                &self.server_key,
+                "",
+                step,
+                path,
+                self.peer_elsewhere,
+            )
+        });
+        if self.cap_back {
+            return self.come_back_with_site(&slot, path, Some(picked_site));
+        }
+
+        // Non-CapBack QUIC look fallback: make-before-break path-join on a fresh UDP socket,
+        // keeping the old slot draining for 2s so in-flight packets arrive cleanly.
+        let remote = SocketAddr::new(slot.remote_ip, slot.port);
+        let Some(std_sock) = Self::bind_connected_std(remote) else {
+            return false;
+        };
+        let new_sock = {
+            let _guard = self.rt.enter();
+            match UdpSocket::from_std(std_sock) {
+                Ok(s) => {
+                    set_udp_buffers(&s);
+                    if !remote.is_ipv6() {
+                        set_udp_df(&s, false);
+                    }
+                    Arc::new(s)
+                }
+                Err(_) => return false,
+            }
+        };
+        let psk = self.psk.clone();
+        let sites = Arc::clone(&self.sites);
+        let shaper = self.shaper.clone();
+        let state = Arc::clone(&self.state);
+        let on_batch = Arc::clone(&self.on_batch);
+        let on_gone = self.on_session_gone.clone();
+        let rt = self.rt.clone();
+        let sid = self.session_id;
+        let cap_312 = self.cap_312;
+        let allow_along = self.allow_cap_along;
+        let one_key = self.one_key;
+        let hs_rtt = self.hs_rtt;
+        self.rt.spawn(async move {
+            let pj_timeout = (hs_rtt * 2 + Duration::from_millis(300))
+                .clamp(Duration::from_millis(300), Duration::from_millis(2500));
+            let state_c = Arc::clone(&state);
+            let cancel_fn: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || state_c.lock().closed);
+            sites.note_hello_sent(remote, &picked_site);
+            if Self::perform_look_quic_handshake(
+                &new_sock,
+                &psk,
+                &picked_site,
+                Some(PathJoin {
+                    sid,
+                    path,
+                    back: false,
+                }),
+                cap_312,
+                false,
+                allow_along,
+                one_key,
+                pj_timeout,
+                &cancel_fn,
+            )
+            .await
+            .is_ok()
+            {
+                sites.note_hello_answered(remote, &picked_site);
+            }
+            if remote.is_ipv6() {
+                set_udp_df(&new_sock, true);
+            }
+            let new_slot = Arc::new(Slot::new(
+                new_sock,
+                remote.ip(),
+                remote.port(),
+                shaper,
+                picked_site,
+            ));
+            Self::spawn_reader(
+                &rt,
+                Arc::clone(&new_slot),
+                Arc::clone(&sites),
+                on_batch,
+                on_gone,
+            );
+            let swapped_old = {
+                let mut st = state.lock();
+                if st.closed || idx >= st.slots.len() {
+                    new_slot.closed.store(true, Ordering::Release);
+                    new_slot.retire_socket();
+                    return;
+                }
+                let prev = std::mem::replace(&mut st.slots[idx], new_slot);
+                st.draining.push(Arc::clone(&prev));
+                prev
+            };
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            swapped_old.closed.store(true, Ordering::Release);
+            swapped_old.retire_socket();
+            state
+                .lock()
+                .draining
+                .retain(|s| !Arc::ptr_eq(s, &swapped_old));
+        });
+        true
+    }
+
     /// Opens a fresh returning QUIC flow with fake PSK/early_data hello and per-flow CID (`CapBack`).
     fn come_back(&self, slot: &Arc<Slot>, path: u8) -> bool {
+        self.come_back_with_site(slot, path, None)
+    }
+
+    fn come_back_with_site(
+        &self,
+        slot: &Arc<Slot>,
+        path: u8,
+        override_site: Option<String>,
+    ) -> bool {
         if !self.cap_back || !self.look_quic || slot.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -1814,16 +1958,20 @@ impl UDPMultiPath {
                 Err(_) => return false,
             }
         };
-        let cur_site = slot.site_name.lock().clone();
-        let flow_site = self.sites.site_for_path(
-            &self.look_name,
-            &self.psk,
-            &self.server_key,
-            &cur_site,
-            self.nth,
-            path,
-            self.peer_elsewhere,
-        );
+        let flow_site = if let Some(s) = override_site.filter(|s| !s.trim().is_empty()) {
+            s
+        } else {
+            let cur_site = slot.site_name.lock().clone();
+            self.sites.site_for_path(
+                &self.look_name,
+                &self.psk,
+                &self.server_key,
+                &cur_site,
+                self.nth,
+                path,
+                self.peer_elsewhere,
+            )
+        };
         let caps = v313_udp_caps(true, self.cap_312, true, self.allow_cap_along);
         let Ok((hs, flight)) = MimicClientHandshake::start_with_options(
             &self.psk,

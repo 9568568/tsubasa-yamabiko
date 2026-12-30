@@ -130,6 +130,9 @@ public final class AlongSent {
 
     private var ring: [Slot] = []
     private var nextNum: UInt64 = 0
+    /// v313.90 (`internal/fec/along.go:Pass`, PR #80/#81): sources <= `firstNum - 1` are excluded from repairs
+    /// (e.g. oversized packets sent before a smaller path MTU was discovered).
+    private var firstNum: UInt64 = 0
     private var haveCount: Int = 0
     private var lastRepairN: UInt64 = UInt64.max
     private var seedID: Int = 0
@@ -139,8 +142,17 @@ public final class AlongSent {
     public init() {}
 
     public var count: Int { haveCount }
+    public var next: UInt64 { nextNum }
     public var lastAdded: UInt64? { nextNum > 0 ? (nextNum - 1) : nil }
     public var lastActivity: ContinuousClock.Instant? { lastAddAt }
+
+    /// Excludes sources up to and including `n` from future streaming repairs (`fec.Sent.Pass`, v313.90).
+    public func pass(_ n: UInt64) {
+        let floor = n &+ 1
+        if floor > firstNum {
+            firstNum = floor
+        }
+    }
 
     /// Appends one source inner frame and returns its monotonically increasing 64-bit source number.
     @discardableResult
@@ -184,10 +196,11 @@ public final class AlongSent {
 
     /// Emits one streaming repair covering up to `k` sources ending at `last`.
     public func repair(last: UInt64, k rawK: Int, share: Double, reads: Double) -> (how: UInt16, coded: Data)? {
-        guard !ring.isEmpty, rawK > 0 else { return nil }
+        guard !ring.isEmpty, rawK > 0, last >= firstNum else { return nil }
         let mask = UInt64(ring.count - 1)
-        // Determine how many contiguous sources ending at `last` are actually held in the ring.
-        let maxAvail = min(rawK, ring.count, Int(min(last &+ 1, UInt64(ring.count))))
+        // Determine how many contiguous sources ending at `last` (and >= `firstNum`) are actually held in the ring.
+        let allowedSpan = Int(min(last &- firstNum &+ 1, UInt64(ring.count)))
+        let maxAvail = min(rawK, ring.count, allowedSpan)
         var avail = 0
         while avail < maxAvail {
             let n = last &- UInt64(avail)
@@ -252,11 +265,12 @@ public final class AlongSent {
         return (how, out)
     }
 
-    /// Drops retained source ring after idle timeout (`alongKeep = 400ms`).
+    /// Drops retained source ring & scratch buffers after idle timeout (`alongKeep = 400ms`, PR #77).
     public func forget(now: ContinuousClock.Instant = .now) {
         guard !ring.isEmpty, let last = lastAddAt else { return }
         if durationSeconds(now - last) >= Self.keepForSeconds {
             ring.removeAll(keepingCapacity: false)
+            picks = AlongPicks()
             haveCount = 0
         }
     }

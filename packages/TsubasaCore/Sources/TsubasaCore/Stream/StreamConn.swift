@@ -279,6 +279,8 @@ public final class TsubasaStream: @unchecked Sendable {
     var finAcked: Bool = false
     var fed: Bool = false
     var writeBackpressured: Bool = false
+    /// v313.90 (`internal/stream/stream.go:asked`): something was sent on this stream since the far end last replied.
+    var asked: Bool = false
     var peerMax: UInt64
     var peerTold: Bool = false
     /// `sendNext` when the peer last spoke of this stream via `fMaxData` (paused-stream fix).
@@ -365,6 +367,11 @@ public final class TsubasaStream: @unchecked Sendable {
 
     // MARK: - Blocking API
 
+    @inline(__always)
+    private func effectiveSendLimit() -> Int {
+        conn?.currentSendShare ?? sendBufferLimit
+    }
+
     public func write(_ data: Data) throws {
         guard !data.isEmpty else { return }
         var offset = 0
@@ -373,7 +380,7 @@ public final class TsubasaStream: @unchecked Sendable {
             var targetConn: StreamConn?
             var shouldSignal = false
             cond.lock()
-            while streamErr == nil && !writeClosed && sendQ.count >= sendBufferLimit {
+            while streamErr == nil && !writeClosed && sendQ.count >= effectiveSendLimit() {
                 waiterCount += 1
                 cond.wait()
                 waiterCount -= 1
@@ -391,7 +398,7 @@ public final class TsubasaStream: @unchecked Sendable {
                 cond.unlock()
                 throw StreamError.closed
             }
-            let room = max(0, sendBufferLimit - sendQ.count)
+            let room = max(0, effectiveSendLimit() - sendQ.count)
             let take = min(room, total - offset)
             if take > 0 {
                 let had = sendQ.count
@@ -544,7 +551,7 @@ public final class TsubasaStream: @unchecked Sendable {
         cond.lock()
         defer { cond.unlock() }
         if streamErr != nil || writeClosed { return 0 }
-        let cap = max(0, sendBufferLimit - sendQ.count)
+        let cap = max(0, effectiveSendLimit() - sendQ.count)
         if cap == 0 {
             writeBackpressured = true
         }
@@ -566,11 +573,12 @@ public final class TsubasaStream: @unchecked Sendable {
             cond.unlock()
             return -1
         }
-        let room = max(0, sendBufferLimit - sendQ.count)
-        let take = min(room, data.count)
-        if take < data.count || sendQ.count + take >= sendBufferLimit {
+        let limit = effectiveSendLimit()
+        let room = max(0, limit - sendQ.count)
+        if room < data.count || sendQ.count + min(room, data.count) >= limit {
             writeBackpressured = true
         }
+        let take = min(room, data.count)
         if take > 0 {
             let had = sendQ.count
             if take == data.count {
@@ -630,7 +638,7 @@ public final class TsubasaStream: @unchecked Sendable {
             result = .wouldBlock
         }
         let remRead = readQ.count
-        let writeCap = (streamErr != nil || writeClosed) ? 0 : max(0, sendBufferLimit - sendQ.count)
+        let writeCap = (streamErr != nil || writeClosed) ? 0 : max(0, effectiveSendLimit() - sendQ.count)
         if writeCap == 0 && streamErr == nil && !writeClosed {
             writeBackpressured = true
         }
@@ -789,6 +797,17 @@ public final class TsubasaStream: @unchecked Sendable {
         writeClosed && !cutRequested
     }
 
+    /// v313.90 PR #83 (`internal/stream/stream.go:owes`): reports whether this stream has bytes,
+    /// its opening, or its FIN to send — independent of peer flow-control windows so idle-scan skipping
+    /// can never starve a stream waiting on `fMaxData`.
+    func owesLocked() -> Bool {
+        !resetSent && !resetRecv && (sendQ.count > 0 || (local && !openSent) || (finQueuedLocked() && !finSent))
+    }
+
+    var queuedSendBytesLocked: Int {
+        sendQ.count
+    }
+
     func hasSendableLocked(left: UInt64) -> Bool {
         if resetSent || resetRecv || wantReset { return false }
         if local && !openSent { return true }
@@ -817,7 +836,7 @@ public final class TsubasaStream: @unchecked Sendable {
         fed = false
         signalWaitersLocked()
         var obs: (@Sendable () -> Void)? = nil
-        if writeBackpressured && sendQ.count < sendBufferLimit {
+        if writeBackpressured && sendQ.count < effectiveSendLimit() {
             writeBackpressured = false
             obs = observer
         }
@@ -1060,6 +1079,13 @@ public final class StreamConn: @unchecked Sendable {
     private static let pacingQuantumSec: Double = 0.001
     private static let minPacketBytes = 256
     private static let noPacketPollSec: Double = 0.020
+    /// v313.90 (`internal/stream/conn.go`): 1-RTT receive-only stall detection constants.
+    /// Bounded strictly by `lullMostSec (2s)` so idle connections remain 0 Hz with zero standby wakeups.
+    private static let lullAsked = 4
+    private static let lullMostSec: Double = 2.0
+    private static let minFullPacket = 1000
+    /// Minimum per-stream shared send buffer floor when many concurrent streams upload simultaneously (`queueChunk = 32 KiB`).
+    private static let minSharedSendBuffer = 32 << 10
 
     private struct CtrlFrame {
         let type: StreamFrameType
@@ -1173,6 +1199,12 @@ public final class StreamConn: @unchecked Sendable {
 
     private struct SharedState {
         var streams: [UInt64: TsubasaStream] = [:]
+        /// PR #89: cached flat list reused across turns (appended on open, compacted only on reap/close)
+        /// eliminating per-turn `Array(streams.values)` hash iteration & allocation.
+        var allStreams: [TsubasaStream] = []
+        /// v313.90 shared send buffer per active uploading stream (1 stream = full `cfg.sendBuffer`;
+        /// N concurrent uploading streams share `cfg.sendBuffer / N`, floored at 32 KiB).
+        var sendShare: Int = 8 << 20
         var nextID: UInt64
         var peerWindow: UInt64 = StreamConfig.protocolInitialStreamWindow
         var closed: Bool = false
@@ -1248,6 +1280,12 @@ public final class StreamConn: @unchecked Sendable {
     private var lastRecv: ContinuousClock.Instant = .now
     private var lastSendAt: ContinuousClock.Instant = .now
     private var pingDue: Bool = false
+    /// PR #83: true once all streams were scanned and none owed anything, until the next signal/write/open.
+    private var still: Bool = false
+    /// v313.90 receive-only stall detection: `lull` in PTO units (`0` = inactive), `asking` streams awaiting answer, `longestInbound` data packet size.
+    private var lull: Int = 0
+    private var asking: Int = 0
+    private var longestInbound: Int = 0
     private var armedTimerTarget: ContinuousClock.Instant?
     private var armedTimerDisarmed: Bool = true
     private var lastPublishAt: ContinuousClock.Instant?
@@ -1353,7 +1391,7 @@ public final class StreamConn: @unchecked Sendable {
         let initialPath = config.path()
         self.path = initialPath
         self.sharedLock = OSAllocatedUnfairLock(
-            initialState: SharedState(nextID: config.client ? 1 : 2)
+            initialState: SharedState(sendShare: config.sendBuffer, nextID: config.client ? 1 : 2)
         )
 
         self.pv = initialPath.view()
@@ -1384,6 +1422,7 @@ public final class StreamConn: @unchecked Sendable {
     public var isClient: Bool { cfg.client }
     public var isClosed: Bool { sharedLock.withLock { $0.closed } }
     public var openStreamCount: Int { sharedLock.withLock { $0.streams.count } }
+    public var currentSendShare: Int { sharedLock.withLock { $0.sendShare } }
     public var stats: StreamStats { sharedLock.withLock { $0.stats } }
 
     /// Builds an immediate standalone `fGone (0x0F)` farewell packet (`stream.Farewell`, v313.05).
@@ -1438,6 +1477,8 @@ public final class StreamConn: @unchecked Sendable {
             self.rxFrames.removeAll(keepingCapacity: false)
             self.rebuiltFrames.removeAll(keepingCapacity: false)
             self.earlyDatagrams.removeAll(keepingCapacity: false)
+            self.recvAdvance(self.store.whole())
+            self.store.rest()
             let cutoff = now - .seconds(60)
             self.forgotten = self.forgotten.filter { $0.value.at >= cutoff }
             self.path.rest(now: now)
@@ -1492,7 +1533,7 @@ public final class StreamConn: @unchecked Sendable {
                     self.sets.removeAll(keepingCapacity: false)
                 }
             }
-            let activeStreams = self.sharedLock.withLock { Array($0.streams.values) }
+            let activeStreams = self.sharedLock.withLock { $0.allStreams }
             for s in activeStreams {
                 s.trimIdleMemory()
             }
@@ -1578,6 +1619,7 @@ public final class StreamConn: @unchecked Sendable {
             st.lastActivityAt = .now
             let stream = TsubasaStream(conn: self, id: id, addr: addr, local: true, initialPeerWindow: st.peerWindow)
             st.streams[id] = stream
+            st.allStreams.append(stream)
             return stream
         }
         signal()
@@ -1708,8 +1750,9 @@ public final class StreamConn: @unchecked Sendable {
             st.closed = true
             st.timerDisarmed = true
             st.dgOut.removeAll()
-            let list = Array(st.streams.values)
+            let list = st.allStreams
             st.streams.removeAll()
+            st.allStreams.removeAll()
             return list
         }
         acceptCond.lock()
@@ -1869,7 +1912,8 @@ public final class StreamConn: @unchecked Sendable {
 
     private func step(inbound: [(path: UInt8, data: Data)], kind: TurnKind) {
         let now: ContinuousClock.Instant = .now
-        let (closed, gotPing, gotReap) = sharedLock.withLock { st -> (Bool, Bool, Bool) in
+        let (closed, gotPing, gotReap, wasWoken) = sharedLock.withLock { st -> (Bool, Bool, Bool, Bool) in
+            let w = st.wakePending
             if kind != .packet {
                 st.wakePending = false
             }
@@ -1880,7 +1924,7 @@ public final class StreamConn: @unchecked Sendable {
             st.pingPending = false
             let rp = st.reapPending
             st.reapPending = false
-            return (st.closed, p, rp)
+            return (st.closed, p, rp, w)
         }
         if closed {
             deadlineTimer?.cancel()
@@ -1894,8 +1938,11 @@ public final class StreamConn: @unchecked Sendable {
         case .timer: timerTurns &+= 1
         case .signal: signalTurns &+= 1
         }
+        if kind == .signal || wasWoken {
+            still = false
+        }
         if gotPing { pingDue = true }
-        if gotReap { needReap = true }
+        if gotReap { needReap = true; still = false }
 
         var notifyByStream: [UInt64: @Sendable () -> Void] = [:]
         var wakeStreams: [UInt64: TsubasaStream] = [:]
@@ -2159,8 +2206,37 @@ public final class StreamConn: @unchecked Sendable {
             return
         }
         onFrames(body, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
+        expects(packetSize: packet.count, frames: body)
         if isMember && !sets.isEmpty {
             setsOnData(first: of, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
+        }
+    }
+
+    /// v313.90 (`internal/stream/conn.go:expects`): shortens silence before a probe ping when a full-size
+    /// non-FIN stream packet arrived (more response data expected) or while requests are awaiting answers.
+    private func expects(packetSize: Int, frames: ArraySlice<StreamWireFrame>) {
+        for f in frames where f.type == .stream {
+            if packetSize > longestInbound { longestInbound = packetSize }
+            lull = 0
+            if packetSize >= max((longestInbound * 15) / 16, Self.minFullPacket) && !f.fin {
+                lull = 1
+            } else if asking > 0 {
+                lull = Self.lullAsked
+            }
+        }
+    }
+
+    /// Notes whether local bytes were sent on `s` since the peer last replied on `s` (caller holds `s.cond`).
+    private func asksLocked(_ s: TsubasaStream, isAsking: Bool) {
+        if s.asked == isAsking { return }
+        s.asked = isAsking
+        if !isAsking {
+            asking = max(0, asking - 1)
+        } else {
+            asking += 1
+            if lull == 0 {
+                lull = Self.lullAsked
+            }
         }
     }
 
@@ -2230,6 +2306,9 @@ public final class StreamConn: @unchecked Sendable {
 
             case .stream:
                 if let s = peerStream(for: f.id, now: now) {
+                    if !f.data.isEmpty {
+                        s.withLock { asksLocked(s, isAsking: false) }
+                    }
                     let connGrace = max(StreamConfig.protocolInitialConnWindow, cfg.connWindow) - cfg.connWindow
                     let connLimit = connRecvMax &+ connGrace
                     let connRemaining = connLimit > connRecvd ? (connLimit - connRecvd) : 0
@@ -2345,6 +2424,7 @@ public final class StreamConn: @unchecked Sendable {
             if peerOpenCount >= maxStreams { return nil }
             let created = TsubasaStream(conn: self, id: id, addr: "", local: false, initialPeerWindow: st.peerWindow)
             st.streams[id] = created
+            st.allStreams.append(created)
             return created
         }
     }
@@ -2373,7 +2453,7 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func allStreamsSnapshot() -> [TsubasaStream] {
-        sharedLock.withLock { Array($0.streams.values) }
+        sharedLock.withLock { $0.allStreams }
     }
 
     // MARK: - Receiver Stripe Repair & Rebuild
@@ -2985,7 +3065,7 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func stripeAhead(_ s: SenderStripe, conf: Double) {
-        guard cfg.tailRepair, !s.done, s.got < s.k else { return }
+        guard cfg.tailRepair, !s.done, s.got < s.k, !pv.scarce else { return }
         stripeAim(s, conf: conf, ahead: true)
     }
 
@@ -3195,7 +3275,25 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func keepsAlive() -> Bool {
-        cfg.keepaliveSeconds > 0 && listed == 0 && openStreamCount > 0
+        pingAt() != nil
+    }
+
+    /// v313.90 (`internal/stream/conn.go:pingAt`): returns the next keepalive or bounded receive-only
+    /// stall-detection probe instant, or `nil` when idle/no streams open (preserving 0 Hz sleep).
+    private func pingAt() -> ContinuousClock.Instant? {
+        guard !pingDue && listed == 0 && openStreamCount > 0 else { return nil }
+        var at: ContinuousClock.Instant? = nil
+        if cfg.keepaliveSeconds > 0 {
+            at = lastSendAt + streamDurationFromSeconds(cfg.keepaliveSeconds)
+        }
+        if cfg.client && lull > 0 {
+            let since = lastRecv > lastSendAt ? lastRecv : lastSendAt
+            let soon = since + streamDurationFromSeconds(Double(lull) * ptoSeconds())
+            if at == nil || soon < at! {
+                at = soon
+            }
+        }
+        return at
     }
 
     private func onTimers(now: ContinuousClock.Instant) {
@@ -3204,8 +3302,14 @@ public final class StreamConn: @unchecked Sendable {
             close()
             return
         }
-        if keepsAlive() && !pingDue && durationSeconds(now - lastSendAt) >= cfg.keepaliveSeconds {
+        if let at = pingAt(), now >= at {
             pingDue = true
+            if lull > 0 {
+                lull *= 2
+                if Double(lull) * ptoSeconds() > Self.lullMostSec {
+                    lull = 0
+                }
+            }
         }
         if listed > 0, let le = lastEliciting, durationSeconds(now - le) >= ptoSeconds() {
             ptoCount = min(ptoCount + 1, 10)
@@ -3238,9 +3342,7 @@ public final class StreamConn: @unchecked Sendable {
         if cfg.idleTimeoutSeconds > 0 {
             consider(lastRecv + streamDurationFromSeconds(cfg.idleTimeoutSeconds + 0.005))
         }
-        if keepsAlive() {
-            consider(lastSendAt + streamDurationFromSeconds(cfg.keepaliveSeconds))
-        }
+        consider(pingAt())
         consider(quietDue)
         consider(markDue)
         if listed > 0, let le = lastEliciting {
@@ -3296,6 +3398,9 @@ public final class StreamConn: @unchecked Sendable {
     }
 
     private func windowOpen(size: Int) -> Bool {
+        if pv.scarce && pv.left <= 0 {
+            return false
+        }
         var w = pv.window
         if let first = supply.first, first.tail, !pv.probeRTT {
             w *= 2
@@ -3306,15 +3411,35 @@ public final class StreamConn: @unchecked Sendable {
         return pv.inFlight + size + cfg.overhead <= w
     }
 
+    /// PR #83 (`internal/stream/conn.go:anyStream`): short-circuits O(N) idle-stream scans once all
+    /// streams are known to owe nothing, until the next signal/write/open clears `still`.
+    private func anyStream(
+        streamsSnapshot: [TsubasaStream]? = nil,
+        _ predicate: (TsubasaStream) -> Bool
+    ) -> Bool {
+        if still && !sharedLock.withLock({ $0.wakePending }) {
+            return false
+        }
+        let ss = streamsSnapshot ?? allStreamsSnapshot()
+        var allIdle = true
+        for s in ss {
+            let (hit, owes) = s.withLock { (predicate(s), s.owesLocked()) }
+            if owes { allIdle = false }
+            if hit {
+                still = false
+                return true
+            }
+        }
+        still = allIdle
+        return false
+    }
+
     private func hasUnsent(streamsSnapshot: [TsubasaStream]? = nil) -> Bool {
         if !supply.isEmpty { return true }
         if sharedLock.withLock({ !$0.dgOut.isEmpty }) { return true }
-        let ss = streamsSnapshot ?? allStreamsSnapshot()
-        for s in ss {
-            let u = s.withLock { !s.resetSent && !s.resetRecv && s.sendNext < s.finOffLocked() }
-            if u { return true }
+        return anyStream(streamsSnapshot: streamsSnapshot) { s in
+            !s.resetSent && !s.resetRecv && s.queuedSendBytesLocked > 0
         }
-        return false
     }
 
     private func reporting() {
@@ -3336,11 +3461,9 @@ public final class StreamConn: @unchecked Sendable {
         if !ctrl.isEmpty || probesDue > 0 || pingDue || !supply.isEmpty { return true }
         if sharedLock.withLock({ !$0.dgOut.isEmpty }) { return true }
         let left = creditLeft()
-        let ss = streamsSnapshot ?? allStreamsSnapshot()
-        for s in ss {
-            if s.withLock({ s.hasSendableLocked(left: left) }) { return true }
+        return anyStream(streamsSnapshot: streamsSnapshot) { s in
+            s.hasSendableLocked(left: left)
         }
-        return false
     }
 
     private func queueAckFrequency() {
@@ -3367,6 +3490,7 @@ public final class StreamConn: @unchecked Sendable {
         let ss = streamsSnapshot ?? allStreamsSnapshot()
         var consumedSum: UInt64 = 0
         var resets: [(TsubasaStream, UInt8)] = []
+        var filling = 0
 
         for s in ss {
             s.withLock {
@@ -3380,7 +3504,11 @@ public final class StreamConn: @unchecked Sendable {
                 }
                 consumedSum &+= s.consumedTotalLocked()
                 if !s.resetSent && !s.resetRecv {
-                    backlog &+= (s.finOffLocked() &- s.sendNext)
+                    let queued = s.queuedSendBytesLocked
+                    backlog &+= UInt64(queued)
+                    if queued > 0 {
+                        filling += 1
+                    }
                 }
                 s.readerPaceLocked(now: now, rttSeconds: rtt)
                 s.step = renew
@@ -3392,6 +3520,11 @@ public final class StreamConn: @unchecked Sendable {
                 }
             }
         }
+        // v313.90 shared send buffer without single-stream BDP regression:
+        // 1 uploading stream keeps full `cfg.sendBuffer` (4 MiB iOS / 8 MiB macOS);
+        // N concurrent uploading streams share `cfg.sendBuffer / N` (floored at 32 KiB).
+        let newShare = max(cfg.sendBuffer / max(filling, 1), min(cfg.sendBuffer, Self.minSharedSendBuffer))
+        sharedLock.withLock { $0.sendShare = newShare }
         for (s, code) in resets {
             resetStream(s, code: code)
         }
@@ -3672,6 +3805,9 @@ public final class StreamConn: @unchecked Sendable {
         listed += pktLen
         let wire = pktLen + cfg.overhead
         pv.inFlight += wire
+        if pv.scarce {
+            pv.left -= 1
+        }
         if haste.on {
             haste.sent(size: wire, data: carries && rep == nil, now: now)
         }
@@ -3793,6 +3929,9 @@ public final class StreamConn: @unchecked Sendable {
 
         fillDatagrams(into: &b, maxPacket: maxPacket, frames: &frames)
 
+        if still && !sharedLock.withLock({ $0.wakePending }) {
+            return
+        }
         let ss = streamsSnapshot ?? allStreamsSnapshot()
         let n = ss.count
         guard n > 0 else { return }
@@ -3881,6 +4020,7 @@ public final class StreamConn: @unchecked Sendable {
                     off = s.sendNext
                     takeLen = min(end - s.sendNext, UInt64(room))
                     connSent &+= takeLen
+                    asksLocked(s, isAsking: true)
                     newData = true
                 }
                 if s.finQueuedLocked() && off &+ takeLen == fo {
@@ -3923,7 +4063,13 @@ public final class StreamConn: @unchecked Sendable {
         var delta: UInt64 = 0
         var toRemove: [(id: UInt64, high: UInt64)] = []
         for s in snapshot {
-            let (done, c, h) = s.withLock { (s.finishedLocked(), s.consumedTotalLocked(), s.recvHigh) }
+            let (done, c, h) = s.withLock { () -> (Bool, UInt64, UInt64) in
+                let fin = s.finishedLocked()
+                if fin {
+                    asksLocked(s, isAsking: false)
+                }
+                return (fin, s.consumedTotalLocked(), s.recvHigh)
+            }
             if done {
                 delta &+= c
                 toRemove.append((s.id, h))
@@ -3933,6 +4079,7 @@ public final class StreamConn: @unchecked Sendable {
         let removed = toRemove
         sharedLock.withLock { st in
             for item in removed { st.streams.removeValue(forKey: item.id) }
+            st.allStreams.removeAll { st.streams[$0.id] == nil }
         }
         for item in removed {
             forgetStream(id: item.id, high: item.high, now: now)

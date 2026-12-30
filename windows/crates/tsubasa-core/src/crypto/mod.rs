@@ -57,7 +57,13 @@ pub const CAP_DATAGRAM_PACKET: u64 = 1 << 19;
 pub const CAP_ANY_CUT: u64 = 1 << 20;
 pub const CAP_PROBED: u64 = 1 << 21;
 pub const CAP_ELSEWHERE: u64 = 1 << 22;
-/// Default capabilities (`0x007D_9199`); `CAP_ALONG` is added explicitly when FEC is enabled.
+pub const CAP_NAMED: u64 = 1 << 23;
+pub const CAP_THIRDS: u64 = 1 << 24;
+pub const CAP_BRIEF: u64 = 1 << 25;
+pub const CAP_RUNS: u64 = 1 << 26;
+pub const CAP_OUTSIDERS: u64 = 1 << 27;
+pub const CAP_CREDIT: u64 = 1 << 28;
+/// Default capabilities (`0x107D_9199`); `CAP_ALONG` is added explicitly when FEC is enabled.
 pub const CAPABILITIES: u64 = CAP_PQ
     | CAP_STREAM
     | CAP_DATAGRAM
@@ -69,7 +75,8 @@ pub const CAPABILITIES: u64 = CAP_PQ
     | CAP_DATAGRAM_PACKET
     | CAP_ANY_CUT
     | CAP_PROBED
-    | CAP_ELSEWHERE;
+    | CAP_ELSEWHERE
+    | CAP_CREDIT;
 
 const SHORT_NUMBERS: u64 = 1 << 24;
 
@@ -618,6 +625,16 @@ impl TsubasaSession {
     /// Works identically for both 12B headers and 8B `Cap312` short headers.
     pub fn seal_with_ctr(&self, path: u8, plaintext: &[u8]) -> (Vec<u8>, u64) {
         self.seal_inner(path, false, plaintext)
+    }
+
+    /// Returns the full 64-bit counter that the next packet sealed on `path` under the active
+    /// key phase will receive (`phase_bit | path_bits | send_num`).
+    pub fn next_ctr(&self, path: u8) -> u64 {
+        let p = (path as usize).min(MAX_PATHS - 1);
+        let st = self.state.lock();
+        let ph = usize::from(st.upgraded);
+        let num = st.send_num[ph][p];
+        ((ph as u64) << 63) | ((p as u64) << PATH_SHIFT) | num
     }
 
     /// Seals a frame under phase 0 (initial handshake keys) on path 0, even after `upgrade()`.

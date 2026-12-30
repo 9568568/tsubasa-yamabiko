@@ -514,6 +514,10 @@ extension TsubasaLink {
             }
             return []
 
+        case FrameCodec.fieldCredit:
+            credited(v)
+            return []
+
         case FrameCodec.fieldHave:
             guard v.count >= 12 else { return [] }
             let digest = Data(v[base..<(base + 8)])
@@ -535,6 +539,7 @@ extension TsubasaLink {
 
     private func reported(_ a: AckPayload, now: ContinuousClock.Instant, wake: Bool) {
         guard Int(a.path) < TsubasaCrypto.maxPaths else { return }
+        flowTold(path: a.path, ctr: a.ctr, packets: a.packets)
         if !isTimed {
             pathSet.clearAsked(path: a.path)
             return
@@ -569,8 +574,9 @@ extension TsubasaLink {
                 )
             }
         }
-        // CapProbed PMTU evaluation & blackhole signal handling (`link/reach.go`, v313.05).
+        // CapProbed PMTU evaluation & blackhole signal handling (`link/reach.go`, v313.90).
         let (baseMW, obfsOv) = paramsLock.withLock { ($0.baseMaxWire, $0.obfsOverhead) }
+        let (pathLoss, _) = est.loss()
         var ceilingChanged = false
         if a.hasCame || sample.suspect > 0 || sample.vanished > 0 {
             let probed = session.hasCapability(TsubasaCrypto.capProbed)
@@ -583,6 +589,7 @@ extension TsubasaLink {
                         came0: a.came0,
                         came1: a.came1,
                         baseMaxWire: baseMW,
+                        loss: pathLoss,
                         now: now
                     )
                     if upd != nil { changed = true }

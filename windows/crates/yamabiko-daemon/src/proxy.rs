@@ -787,12 +787,23 @@ impl LocalProxyServer {
             };
         }
 
-        // 2. Localhost / LAN hostnames
+        // 2. Localhost / LAN hostnames (explicit user `block`/`proxy` rules take precedence in Rule Mode)
         let lower = host.to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") {
             return StreamDecision::Direct(Ipv4Addr::LOCALHOST);
         }
-        if lower.ends_with(".local") || lower.ends_with(".lan") || !lower.contains('.') {
+        let rules = SplitRules::shared();
+        let host_action = if rule_mode {
+            rules.evaluate_host(&lower, port)
+        } else {
+            None
+        };
+        if host_action == Some(RoutingAction::Block) {
+            return StreamDecision::Blocked;
+        }
+        if (tsubasa_core::is_local_network_domain(&lower) || !lower.contains('.'))
+            && host_action != Some(RoutingAction::Proxy)
+        {
             return match resolve_system_ipv4(&lower).await {
                 Some(ip) => StreamDecision::Direct(ip),
                 None => StreamDecision::Proxy,
@@ -805,8 +816,7 @@ impl LocalProxyServer {
         }
 
         // 4. Unified rule evaluation (`domain` > longest `suffix` > legacy > `keyword` > `port` > built-in)
-        let rules = SplitRules::shared();
-        match rules.evaluate_host(&lower, port) {
+        match host_action {
             Some(RoutingAction::Block) => return StreamDecision::Blocked,
             Some(RoutingAction::Proxy) => return StreamDecision::Proxy,
             Some(RoutingAction::Direct) => {
@@ -902,19 +912,13 @@ impl LocalProxyServer {
             return Ok(TargetDecision::Tunnel(ip));
         }
 
-        // 2. Localhost / LAN (.local, .lan, single-label)
+        // 2. Localhost / LAN hostnames (explicit user `block`/`proxy` rules take precedence in Rule Mode)
         let lower = host.to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") {
             return Ok(TargetDecision::Direct(Ipv4Addr::LOCALHOST));
         }
-        if lower.ends_with(".local") || lower.ends_with(".lan") || !lower.contains('.') {
-            if let Some(ip) = resolve_system_ipv4(&lower).await {
-                return Ok(TargetDecision::Direct(ip));
-            }
-            return Err(format!("本地主机解析失败: {host}"));
-        }
 
-        // 3. Rule Mode explicit block check
+        // 3. Rule Mode explicit rule check
         let host_action = if rule_mode {
             rules.evaluate_host(&lower, port)
         } else {
@@ -922,6 +926,14 @@ impl LocalProxyServer {
         };
         if host_action == Some(RoutingAction::Block) {
             return Ok(TargetDecision::Blocked);
+        }
+        if (tsubasa_core::is_local_network_domain(&lower) || !lower.contains('.'))
+            && host_action != Some(RoutingAction::Proxy)
+        {
+            if let Some(ip) = resolve_system_ipv4(&lower).await {
+                return Ok(TargetDecision::Direct(ip));
+            }
+            return Err(format!("本地主机解析失败: {host}"));
         }
 
         // 4. Cache check

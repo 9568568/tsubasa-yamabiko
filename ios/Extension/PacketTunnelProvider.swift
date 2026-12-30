@@ -129,7 +129,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let root = appSupport.appendingPathComponent("YamabikoMesh", isDirectory: true)
         let mgr = MeshManager(
             rootURL: root,
-            runsName: "yamabiko-ios 313.70",
+            runsName: "yamabiko-ios 313.90",
             bindInterfaceIndex: { [weak self] in
                 self?.activePhysicalIfIndexLock.withLock { $0 }
             },

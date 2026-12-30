@@ -14,6 +14,8 @@ pub struct TunnelConfig {
     pub psk_hex: String,
     #[serde(default = "default_tun_addr")]
     pub tun_addr: String,
+    #[serde(default)]
+    pub tun_addr6: String,
     #[serde(default = "default_tun_mtu")]
     pub tun_mtu: usize,
     #[serde(default = "default_transport")]
@@ -59,6 +61,8 @@ pub struct TunnelConfig {
     #[serde(default)]
     pub look_name: String,
     #[serde(default = "default_true")]
+    pub renew_flows: bool,
+    #[serde(default = "default_true")]
     pub enable_pq: bool,
     #[serde(default)]
     pub fake_tcp_port: u16,
@@ -99,6 +103,7 @@ impl fmt::Debug for TunnelConfig {
             .field("server", &self.server)
             .field("psk_hex", &"[REDACTED]")
             .field("tun_addr", &self.tun_addr)
+            .field("tun_addr6", &self.tun_addr6)
             .field("tun_mtu", &self.tun_mtu)
             .field("transport", &self.transport)
             .field("tcp_sni", &self.tcp_sni)
@@ -121,6 +126,7 @@ impl fmt::Debug for TunnelConfig {
             .field("routing_policy", &self.routing_policy)
             .field("look", &self.look)
             .field("look_name", &self.look_name)
+            .field("renew_flows", &self.renew_flows)
             .field("enable_pq", &self.enable_pq)
             .field("fake_tcp_port", &self.fake_tcp_port)
             .field("also", &self.also)
@@ -309,6 +315,78 @@ pub fn parse_port_range(raw: &str) -> Result<Option<(u16, u16)>, TsubasaEngineEr
         ));
     }
     Ok(Some((lo, hi)))
+}
+
+/// Parses single- or dual-stack `ip=` / `tun=` CIDR strings such as
+/// `"10.9.0.0/24,fd09::/64"` or `"10.9.0.2/24,fd09::2/64"` into `(ipv4_cidr, ipv6_cidr)`
+/// (`tsubasa v313.90`).
+///
+/// When a network prefix with all-zero host bits is provided (e.g. `10.9.0.0/24` or
+/// `fd09::/64`), a valid random host address within that prefix is selected (never `.0`/`.1`
+/// or broadcast). Explicit host CIDRs (e.g. `10.9.0.2/24`, `fd09::2/64`) are preserved verbatim.
+pub fn parse_dual_stack_tun_addrs(raw: &str) -> (String, String) {
+    let mut v4 = String::new();
+    let mut v6 = String::new();
+    for part in raw.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((ip_str, pref_str)) = item.split_once('/') else {
+            continue;
+        };
+        let ip_str = ip_str.trim();
+        let Ok(pref) = pref_str.trim().parse::<u8>() else {
+            continue;
+        };
+        if v4.is_empty() {
+            if let Ok(addr4) = ip_str.parse::<std::net::Ipv4Addr>() {
+                if pref <= 32 {
+                    let ip_u32 = u32::from(addr4);
+                    if (8..=29).contains(&pref) {
+                        let mask = !0u32 << (32 - pref);
+                        if (ip_u32 & !mask) == 0 {
+                            let size: u32 = 1u32 << (32 - pref);
+                            let from = 64u32.min(size / 2).max(2);
+                            let span = size.saturating_sub(1).saturating_sub(from).max(1);
+                            let offset = from + (rand::random::<u32>() % span);
+                            let picked = std::net::Ipv4Addr::from(ip_u32 + offset);
+                            v4 = format!("{picked}/{pref}");
+                            continue;
+                        }
+                    }
+                    v4 = format!("{addr4}/{pref}");
+                    continue;
+                }
+            }
+        }
+        if v6.is_empty() {
+            if let Ok(addr6) = ip_str.parse::<std::net::Ipv6Addr>() {
+                if pref <= 128 {
+                    let ip_u128 = u128::from(addr6);
+                    if pref <= 120 {
+                        let host_bits = 128 - (pref as u32);
+                        let host_mask: u128 = if host_bits >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << host_bits) - 1
+                        };
+                        if (ip_u128 & host_mask) == 0 {
+                            let mut rnd = (rand::random::<u128>() & host_mask) | 2u128;
+                            if (rnd & host_mask) == host_mask {
+                                rnd &= !1u128;
+                            }
+                            let picked = std::net::Ipv6Addr::from(ip_u128 | (rnd & host_mask));
+                            v6 = format!("{picked}/{pref}");
+                            continue;
+                        }
+                    }
+                    v6 = format!("{addr6}/{pref}");
+                }
+            }
+        }
+    }
+    (v4, v6)
 }
 
 pub fn parse_duration_seconds(raw: &str, default_secs: f64) -> f64 {

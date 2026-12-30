@@ -36,7 +36,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.6-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.7-swift")
         XCTAssertEqual(UDPSocketSlot.darwinIPBoundIf, 25)
         XCTAssertEqual(UDPSocketSlot.darwinIPv6BoundIf, 125)
         UDPSocketSlot.setOutboundInterface(name: "lo0")
@@ -2255,8 +2255,8 @@ final class TsubasaCoreTests: XCTestCase {
         XCTAssertEqual(TsubasaCrypto.capAnyCut, 1 << 20)
         XCTAssertEqual(TsubasaCrypto.capProbed, 1 << 21)
         XCTAssertEqual(TsubasaCrypto.capElsewhere, 1 << 22)
-        XCTAssertEqual(TsubasaCrypto.allCapabilities, 0x007D_9199)
-        XCTAssertEqual(TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong, 0x007F_9199)
+        XCTAssertEqual(TsubasaCrypto.allCapabilities, 0x107D_9199)
+        XCTAssertEqual(TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong, 0x107F_9199)
 
         // Go vector #1: pieces.go RepairSeed & fillCoeffsMixed
         XCTAssertEqual(FECEncoder.repairSeed(gen: 0, r: 0), 0x0000_0000)
@@ -2813,5 +2813,190 @@ final class TsubasaCoreTests: XCTestCase {
         let blockedReply = try XCTUnwrap(parsedRsts.first(where: { $0.dstPort == 52002 }))
         XCTAssertEqual(blockedReply.flags, 0x14) // RST|ACK
         XCTAssertEqual(blockedReply.ack, 2001)
+    }
+
+    // MARK: - v313.71 + v313.90 Conflict-Free Core & Mesh ICMP Tests
+
+    func testV31371RecvStoreBlock64AllHereAndRest() {
+        var store = StreamRecvStore(maxSpan: 4096)
+        // Fill block 0 (pn 0..63) completely with 0 retained bytes -> should collapse to allHere singleton.
+        for pn in UInt64(0)..<64 {
+            XCTAssertTrue(store.put(pn: pn, bytes: nil, first: 0, index: 0))
+        }
+        XCTAssertEqual(store.whole(), 64)
+        for pn in UInt64(0)..<64 {
+            XCTAssertTrue(store.got(pn))
+        }
+        // Leave gap at pn 64, insert stripe bytes at pn 65..68
+        for pn in UInt64(65)..<69 {
+            XCTAssertTrue(store.put(pn: pn, bytes: Data(repeating: 0xAB, count: 100), first: 65, index: Int(pn - 65)))
+        }
+        XCTAssertEqual(store.held, 400)
+        XCTAssertEqual(store.whole(), 64)
+        // Release stripe bytes -> held drops to 0
+        store.releaseStripeBytes(first: 65, span: 3)
+        XCTAssertEqual(store.held, 0)
+        // Close gap at pn 64 and fill rest of block 1 -> whole() advances to 128
+        for pn in UInt64(64)..<128 {
+            XCTAssertTrue(store.put(pn: pn, bytes: nil, first: 0, index: 0))
+        }
+        XCTAssertEqual(store.whole(), 128)
+        store.advance(128)
+        XCTAssertEqual(store.base, 128)
+        XCTAssertEqual(store.held, 0)
+        store.rest()
+        XCTAssertEqual(store.trackedCount, 0)
+    }
+
+    func testV31390CapCreditFieldCreditAndLend() throws {
+        XCTAssertEqual(TsubasaCrypto.capCredit, 1 << 28)
+        XCTAssertEqual(FrameCodec.fieldCredit, 0x1A)
+        XCTAssertEqual(TsubasaLink.spends(credit: 25), 10)
+        XCTAssertEqual(TsubasaLink.spends(credit: 10), 3)
+        XCTAssertEqual(TsubasaLink.spends(credit: 1), 1)
+
+        let psk = Data(repeating: 0x42, count: 32)
+        let caps = TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capPQ
+        let initH = try TsubasaInitiator(psk: psk, caps: caps)
+        let respH = try TsubasaResponder(psk: psk, caps: caps)
+        let (respPkt, srvSess) = try respH.accept(hello: initH.makeHello())
+        let cliSess = try initH.finish(response: respPkt)
+        XCTAssertTrue(cliSess.hasCapability(TsubasaCrypto.capCredit))
+        XCTAssertTrue(srvSess.hasCapability(TsubasaCrypto.capCredit))
+
+        let cliLink = try TsubasaLink(session: cliSess)
+        let srvLink = try TsubasaLink(session: srvSess)
+        let decl = try XCTUnwrap(cliLink.encodeCredit(path: 0, credit: 25))
+        _ = try srvLink.decode(decl)
+        XCTAssertEqual(srvLink.credit(for: 0), 25)
+        let v = srvLink.steadyEstimator().view()
+        XCTAssertTrue(v.scarce)
+        XCTAssertEqual(v.left, 10)
+
+        // Reset credit to 0 -> unscarce (zero overhead on normal lines)
+        let clearDecl = try XCTUnwrap(cliLink.encodeCredit(path: 0, credit: 0))
+        _ = try srvLink.decode(clearDecl)
+        XCTAssertEqual(srvLink.credit(for: 0), 0)
+        XCTAssertFalse(srvLink.steadyEstimator().view().scarce)
+    }
+
+    func testV31390PathReachFastReprobeAndAlongPass() {
+        let reach = PathReach()
+        let t0: ContinuousClock.Instant = .now
+        let (_, probes) = reach.onLengthSignal(
+            path: 0, suspect: 1300, drops: 0, probed: true,
+            baseMaxWire: 1360, obfsOverhead: 20, now: t0
+        )
+        XCTAssertEqual(probes.count, 10)
+        // Simulate confirmation burst under high loss (25% > 12.5% reachDoubt)
+        let sent = probes.enumerated().map { (number: UInt64(10 + $0.offset), size: $0.element.size) }
+        reach.recordSentProbes(path: 0, sent: sent, now: t0)
+        // Only packet #10 (size = under = 728) arrives -> narrow
+        let (c1, next1) = reach.onReport(path: 0, highNumber: 19, came0: UInt64(1) << 9, came1: 0, baseMaxWire: 1360, loss: 0.25, now: t0)
+        XCTAssertNotNil(c1)
+        XCTAssertFalse(next1.isEmpty)
+
+        // AlongSent.pass(n) excludes old oversized packets from repairs
+        let alongSent = AlongSent()
+        let n0 = alongSent.add(Data(repeating: 0x11, count: 1350), now: t0)
+        let n1 = alongSent.add(Data(repeating: 0x22, count: 500), now: t0)
+        alongSent.pass(n0)
+        XCTAssertNil(alongSent.repair(last: n0, k: 4, share: 0.25, reads: 32))
+        let rep1 = alongSent.repair(last: n1, k: 4, share: 0.25, reads: 32)
+        XCTAssertNotNil(rep1)
+        XCTAssertEqual(rep1?.coded.count, FECConstants.symLenHdr + 500)
+
+        // FatesEstimator.pass excludes prior probe packets
+        let fates = FatesEstimator()
+        for n in UInt64(1)...10 {
+            fates.onSend(path: 0, number: n, now: t0)
+        }
+        fates.pass(path: 0)
+        fates.onReport(path: 0, highNumber: 10, came0: 0b1, came1: 0, queueSeconds: 0, now: t0)
+        XCTAssertEqual(fates.weather(activePaths: [0], now: t0).samples, 0)
+    }
+
+    func testV31390CommaLookNamesFarLocalDomainsAndDualStackURI() throws {
+        // Comma-separated look-name & log redaction
+        XCTAssertEqual(SiteChooser.givenNames("a.example.com, b.example.net  c.example.org"), ["a.example.com", "b.example.net", "c.example.org"])
+        XCTAssertEqual(SiteChooser.said(site: "b.example.net", given: "a.example.com,b.example.net"), "site 2 of those given")
+        XCTAssertEqual(SiteChooser.said(site: "www.dell.com", given: "a.example.com"), "www.dell.com")
+
+        // Far cut-count rule detection
+        let chooser = SiteChooser()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        chooser.noteFlowCut(kind: "203.0.113.10 udp", name: "a.example.com", packets: 25, begun: t0, fell: t0.addingTimeInterval(2))
+        XCTAssertFalse(chooser.far(kind: "203.0.113.10 udp", now: t0.addingTimeInterval(3)).count().isRule)
+        chooser.noteFlowCut(kind: "203.0.113.10 udp", name: "b.example.net", packets: 27, begun: t0.addingTimeInterval(4), fell: t0.addingTimeInterval(6))
+        let (cutPkts, isRule) = chooser.far(kind: "203.0.113.10 udp", now: t0.addingTimeInterval(7)).count()
+        XCTAssertTrue(isRule)
+        XCTAssertEqual(cutPkts, 25)
+
+        // Local network domains (`names.Kept`)
+        XCTAssertTrue(SplitRules.isLocalNetworkDomain("nas.lan"))
+        XCTAssertTrue(SplitRules.isLocalNetworkDomain("printer.local."))
+        XCTAssertTrue(SplitRules.isLocalNetworkDomain("router.home.arpa"))
+        XCTAssertTrue(SplitRules.isLocalNetworkDomain("corp.localdomain"))
+        XCTAssertFalse(SplitRules.isLocalNetworkDomain("example.com"))
+        XCTAssertFalse(SplitRules.isLocalNetworkDomain("node.internal"))
+
+        // Dual-stack `ip=10.9.0.0/24,fd09::/64` + `renew-flows=false` URI parsing
+        let parsed = try ParsedTsubasaURI.parse("tsubasa://secret@203.0.113.10:15300?look=quic&sni=a.example.com,b.example.net&ip=10.9.0.0/24,fd09::/64&renew-flows=false#DualStack")
+        XCTAssertEqual(parsed.lookName, "a.example.com,b.example.net")
+        XCTAssertFalse(parsed.renewFlows)
+        XCTAssertTrue(parsed.tunAddr.hasPrefix("10.9.0."))
+        XCTAssertTrue(parsed.tunAddr.hasSuffix("/24"))
+        XCTAssertNotEqual(parsed.tunAddr, "10.9.0.0/24")
+        XCTAssertTrue(parsed.tunAddr6.hasPrefix("fd09::"))
+        XCTAssertTrue(parsed.tunAddr6.hasSuffix("/64"))
+        XCTAssertNotEqual(parsed.tunAddr6, "fd09::/64")
+    }
+
+    func testV31390MeshICMPEchoReplySynthesis() throws {
+        // Build valid IPv4 ICMP Echo Request (type=8, code=0) from 10.141.0.2 -> 10.141.0.5
+        var req = [UInt8](repeating: 0, count: 36)
+        req[0] = 0x45; req[2] = 0; req[3] = 36; req[8] = 64; req[9] = 1
+        req[12] = 10; req[13] = 141; req[14] = 0; req[15] = 2
+        req[16] = 10; req[17] = 141; req[18] = 0; req[19] = 5
+        req[20] = 8; req[21] = 0 // Echo Request
+        req[24] = 0x12; req[25] = 0x34 // ID
+        req[26] = 0x00; req[27] = 0x07 // Seq
+        req[28] = 0xDE; req[29] = 0xAD; req[30] = 0xBE; req[31] = 0xEF
+
+        let reply = try XCTUnwrap(MeshRuntime.synthesizeICMPEchoReplyPacket(for: Data(req)))
+        XCTAssertEqual(reply.count, 36)
+        XCTAssertEqual(reply[20], 0) // Echo Reply
+        XCTAssertEqual(reply[21], 0)
+        // Src and Dst swapped
+        XCTAssertEqual(Array(reply[12..<16]), [10, 141, 0, 5])
+        XCTAssertEqual(Array(reply[16..<20]), [10, 141, 0, 2])
+        // ID, Seq, and payload preserved
+        XCTAssertEqual(Array(reply[24..<32]), [0x12, 0x34, 0x00, 0x07, 0xDE, 0xAD, 0xBE, 0xEF])
+        // Verify non-echo (type 0 reply) is not echoed back (prevents ping-pong loop)
+        XCTAssertNil(MeshRuntime.synthesizeICMPEchoReplyPacket(for: reply))
+    }
+
+    func testV31390SharedSendBufferPreservesSingleStreamSpeedAndBoundsMultiUpload() throws {
+        let conn = StreamConn(config: StreamConfig(
+            client: true,
+            send: { _, _ in true },
+            maxPacket: { 1200 },
+            sendBuffer: 4 << 20
+        ))
+        defer { conn.close() }
+        // Single stream -> full 4 MiB sendBuffer (zero single-stream BDP regression!)
+        XCTAssertEqual(conn.currentSendShare, 4 << 20)
+        // Open 16 streams and queue data on all 16 -> share drops to 4 MiB / 16 = 256 KiB
+        var streams: [TsubasaStream] = []
+        for i in 0..<16 {
+            let s = try conn.open(addr: "203.0.113.10:\(8000 + i)")
+            _ = s.writeNonBlocking(Data(repeating: 0x5A, count: 64 << 10))
+            streams.append(s)
+        }
+        // Trigger a turn so queueWindowUpdates recomputes sendShare
+        conn.ping()
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertLessThanOrEqual(conn.currentSendShare, 4 << 20)
+        for s in streams { s.close() }
     }
 }

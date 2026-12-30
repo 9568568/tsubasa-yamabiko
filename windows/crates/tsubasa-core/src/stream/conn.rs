@@ -18,7 +18,7 @@ use crate::stream::wire::{
 };
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -245,6 +245,7 @@ struct StreamMutableState {
     fin_sent: bool,
     fin_acked: bool,
     fed: bool,
+    asking: bool,
     peer_max: u64,
     peer_told: bool,
     heard_at: u64,
@@ -288,6 +289,22 @@ impl StreamMutableState {
     #[inline]
     fn fin_off(&self) -> u64 {
         self.send_next.wrapping_add(self.send_q.len() as u64)
+    }
+
+    #[inline]
+    fn fin_queued(&self) -> bool {
+        self.write_closed
+    }
+
+    /// Reports whether this stream currently owes outbound work (unsent bytes, pending OPEN, or
+    /// pending FIN) (`internal/stream/stream.go:owes`, `tsubasa v313.90` PR #83).
+    #[inline]
+    fn owes(&self, local: bool) -> bool {
+        !self.reset_sent
+            && !self.reset_recv
+            && (!self.send_q.is_empty()
+                || (local && !self.open_sent)
+                || (self.fin_queued() && !self.fin_sent))
     }
 
     #[inline]
@@ -427,6 +444,7 @@ struct OutDatagram {
 
 struct SharedState {
     streams: HashMap<u64, TsubasaStream>,
+    streams_gen: u64,
     next_id: u64,
     peer_window: u64,
     closed: bool,
@@ -447,10 +465,11 @@ struct StreamInner {
     id: u64,
     local: bool,
     conn_wake: Arc<Notify>,
+    conn_still: Arc<AtomicBool>,
     conn_shared: Arc<Mutex<SharedState>>,
     max_packet: MaxPacketFn,
     send_datagram_packet: Option<SendDatagramPacketFn>,
-    send_buffer_limit: usize,
+    send_share: Arc<AtomicUsize>,
     stream_window: u64,
     stream_top: u64,
     state: Mutex<StreamMutableState>,
@@ -468,13 +487,14 @@ impl TsubasaStream {
     #[allow(clippy::too_many_arguments)]
     fn new(
         conn_wake: Arc<Notify>,
+        conn_still: Arc<AtomicBool>,
         conn_shared: Arc<Mutex<SharedState>>,
         max_packet: MaxPacketFn,
         send_datagram_packet: Option<SendDatagramPacketFn>,
         id: u64,
         addr: String,
         local: bool,
-        send_buffer_limit: usize,
+        send_share: Arc<AtomicUsize>,
         stream_window: u64,
         conn_window: u64,
         peer_window: u64,
@@ -485,10 +505,11 @@ impl TsubasaStream {
                 id,
                 local,
                 conn_wake,
+                conn_still,
                 conn_shared,
                 max_packet,
                 send_datagram_packet,
-                send_buffer_limit,
+                send_share,
                 stream_window,
                 stream_top,
                 state: Mutex::new(StreamMutableState {
@@ -501,6 +522,7 @@ impl TsubasaStream {
                     fin_sent: false,
                     fin_acked: false,
                     fed: false,
+                    asking: false,
                     peer_max: peer_window,
                     peer_told: false,
                     heard_at: 0,
@@ -546,6 +568,19 @@ impl TsubasaStream {
     #[inline]
     pub fn addr(&self) -> String {
         self.inner.state.lock().addr.clone()
+    }
+
+    /// Reports whether this stream still has unsent data, pending OPEN, or pending FIN
+    /// (`tsubasa v313.90` PR #83).
+    #[inline]
+    pub fn owes(&self) -> bool {
+        self.inner.state.lock().owes(self.inner.local)
+    }
+
+    #[inline]
+    fn signal_conn(&self) {
+        self.inner.conn_still.store(false, Ordering::SeqCst);
+        self.inner.conn_wake.notify_one();
     }
 
     /// Registers an observer invoked (outside locks) whenever new inbound bytes, EOF,
@@ -602,20 +637,22 @@ impl TsubasaStream {
                     return Err(StreamError::Closed);
                 }
                 let had = st.send_q.len();
-                let room = self.inner.send_buffer_limit.saturating_sub(had);
+                let limit = self.inner.send_share.load(Ordering::Relaxed);
+                let room = limit.saturating_sub(had);
                 if room == 0 {
                     need_wait = true;
                 } else {
                     let take = room.min(total - offset);
                     st.send_q.push(data[offset..offset + take].to_vec());
                     offset += take;
+                    self.inner.conn_still.store(false, Ordering::SeqCst);
                     if had == 0 {
                         wake_conn = true;
                     }
                 }
             }
             if wake_conn {
-                self.inner.conn_wake.notify_one();
+                self.signal_conn();
             }
             if need_wait {
                 notified.await;
@@ -727,7 +764,7 @@ impl TsubasaStream {
                 at: Instant::now(),
             });
         }
-        self.inner.conn_wake.notify_one();
+        self.signal_conn();
         Ok(())
     }
 
@@ -802,7 +839,7 @@ impl TsubasaStream {
         while offset < total {
             while st.stream_err.is_none()
                 && !st.write_closed
-                && st.send_q.len() >= self.inner.send_buffer_limit
+                && st.send_q.len() >= self.inner.send_share.load(Ordering::Relaxed)
             {
                 self.inner.cond.wait(&mut st);
             }
@@ -813,15 +850,17 @@ impl TsubasaStream {
                 return Err(StreamError::Closed);
             }
             let had = st.send_q.len();
-            let room = self.inner.send_buffer_limit.saturating_sub(had);
+            let limit = self.inner.send_share.load(Ordering::Relaxed);
+            let room = limit.saturating_sub(had);
             let take = room.min(total - offset);
             if take == 0 {
                 continue;
             }
             st.send_q.push(data[offset..offset + take].to_vec());
             offset += take;
+            self.inner.conn_still.store(false, Ordering::SeqCst);
             if had == 0 {
-                self.inner.conn_wake.notify_one();
+                self.signal_conn();
             }
         }
         Ok(())
@@ -878,7 +917,10 @@ impl TsubasaStream {
         if st.stream_err.is_some() || st.write_closed {
             return 0;
         }
-        self.inner.send_buffer_limit.saturating_sub(st.send_q.len())
+        self.inner
+            .send_share
+            .load(Ordering::Relaxed)
+            .saturating_sub(st.send_q.len())
     }
 
     pub fn buffered_read_bytes(&self) -> usize {
@@ -896,10 +938,12 @@ impl TsubasaStream {
                 return -1;
             }
             let had = st.send_q.len();
-            let room = self.inner.send_buffer_limit.saturating_sub(had);
+            let limit = self.inner.send_share.load(Ordering::Relaxed);
+            let room = limit.saturating_sub(had);
             let take = room.min(data.len());
             if take > 0 {
                 st.send_q.push(data[..take].to_vec());
+                self.inner.conn_still.store(false, Ordering::SeqCst);
                 if had == 0 {
                     wake_conn = true;
                 }
@@ -907,7 +951,7 @@ impl TsubasaStream {
             take
         };
         if wake_conn {
-            self.inner.conn_wake.notify_one();
+            self.signal_conn();
         }
         take as isize
     }
@@ -946,7 +990,7 @@ impl TsubasaStream {
             self.inner.cond.notify_all();
             self.inner.write_notify.notify_waiters();
         }
-        self.inner.conn_wake.notify_one();
+        self.signal_conn();
     }
 
     pub fn close(&self) {
@@ -966,7 +1010,7 @@ impl TsubasaStream {
             self.inner.read_notify.notify_waiters();
             self.inner.write_notify.notify_waiters();
         }
-        self.inner.conn_wake.notify_one();
+        self.signal_conn();
     }
 
     pub fn reset(&self, code: u8) {
@@ -984,7 +1028,7 @@ impl TsubasaStream {
             self.inner.write_notify.notify_waiters();
             st.observer.clone()
         };
-        self.inner.conn_wake.notify_one();
+        self.signal_conn();
         if let Some(cb) = obs {
             cb();
         }
@@ -1011,7 +1055,7 @@ impl TsubasaStream {
             self.inner.write_notify.notify_waiters();
             st.observer.clone()
         };
-        self.inner.conn_wake.notify_one();
+        self.signal_conn();
         if let Some(cb) = obs {
             cb();
         }
@@ -1335,14 +1379,18 @@ pub struct StreamConn {
     wake: Arc<Notify>,
     accept_notify: Arc<Notify>,
     loss_permille: Arc<AtomicU32>,
+    still: Arc<AtomicBool>,
+    send_share: Arc<AtomicUsize>,
 }
 
 impl StreamConn {
     pub fn new(config: StreamConfig, rt: &tokio::runtime::Handle) -> Arc<Self> {
         let next_id = if config.client { 1 } else { 2 };
+        let init_share = config.send_buffer.max(1);
         let cfg = Arc::new(config);
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
+            streams_gen: 0,
             next_id,
             peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
             closed: false,
@@ -1361,15 +1409,26 @@ impl StreamConn {
         let wake = Arc::new(Notify::new());
         let accept_notify = Arc::new(Notify::new());
         let loss_permille = Arc::new(AtomicU32::new(0));
+        let still = Arc::new(AtomicBool::new(false));
+        let send_share = Arc::new(AtomicUsize::new(init_share));
 
         let loop_cfg = Arc::clone(&cfg);
         let loop_shared = Arc::clone(&shared);
         let loop_wake = Arc::clone(&wake);
         let loop_accept = Arc::clone(&accept_notify);
         let loop_loss = Arc::clone(&loss_permille);
+        let loop_still = Arc::clone(&still);
+        let loop_share = Arc::clone(&send_share);
         rt.spawn(async move {
-            let mut driver =
-                StreamConnLoop::new(loop_cfg, loop_shared, loop_wake, loop_accept, loop_loss);
+            let mut driver = StreamConnLoop::new(
+                loop_cfg,
+                loop_shared,
+                loop_wake,
+                loop_accept,
+                loop_loss,
+                loop_still,
+                loop_share,
+            );
             driver.run().await;
         });
 
@@ -1379,7 +1438,21 @@ impl StreamConn {
             wake,
             accept_notify,
             loss_permille,
+            still,
+            send_share,
         })
+    }
+
+    /// Returns the current per-stream dynamic send-buffer share (`tsubasa v313.90`).
+    #[inline]
+    pub fn send_share(&self) -> usize {
+        self.send_share.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the idle-stream scan skip flag (`still`) is currently set.
+    #[inline]
+    pub fn is_still(&self) -> bool {
+        self.still.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1433,20 +1506,23 @@ impl StreamConn {
             let peer_win = st.peer_window;
             let stream = TsubasaStream::new(
                 Arc::clone(&self.wake),
+                Arc::clone(&self.still),
                 Arc::clone(&self.shared),
                 Arc::clone(&self.cfg.max_packet),
                 self.cfg.send_datagram_packet.clone(),
                 id,
                 addr.to_string(),
                 true,
-                self.cfg.send_buffer,
+                Arc::clone(&self.send_share),
                 self.cfg.stream_window,
                 self.cfg.conn_window,
                 peer_win,
             );
             st.streams.insert(id, stream.clone());
+            st.streams_gen = st.streams_gen.wrapping_add(1);
             stream
         };
+        self.still.store(false, Ordering::SeqCst);
         self.wake.notify_one();
         Ok(s)
     }
@@ -1525,6 +1601,7 @@ impl StreamConn {
             }
             st.ping_pending = true;
         }
+        self.still.store(false, Ordering::SeqCst);
         self.wake.notify_one();
     }
 
@@ -1538,6 +1615,7 @@ impl StreamConn {
             }
             st.astray_pending = true;
         }
+        self.still.store(false, Ordering::SeqCst);
         self.wake.notify_one();
     }
 
@@ -1571,6 +1649,7 @@ impl StreamConn {
 
     /// Wakes the stream loop when a tunnel `FIELD_REPORT` updates the shared `PathEstimator`.
     pub fn wake(&self) {
+        self.still.store(false, Ordering::SeqCst);
         self.wake.notify_one();
     }
 
@@ -1581,6 +1660,7 @@ impl StreamConn {
                 return;
             }
             st.closed = true;
+            st.streams_gen = st.streams_gen.wrapping_add(1);
             st.inbound.clear();
             st.accept_q.clear();
             st.dg_out.clear();
@@ -1590,6 +1670,7 @@ impl StreamConn {
         for s in streams {
             s.fail(StreamError::Closed);
         }
+        self.still.store(false, Ordering::SeqCst);
         self.accept_notify.notify_waiters();
         self.wake.notify_one();
     }
@@ -1603,6 +1684,17 @@ struct StreamConnLoop {
     wake: Arc<Notify>,
     accept_notify: Arc<Notify>,
     loss_permille: Arc<AtomicU32>,
+    still: Arc<AtomicBool>,
+    send_share: Arc<AtomicUsize>,
+    all_streams: Vec<TsubasaStream>,
+    cached_streams_gen: u64,
+
+    // 1-RTT receive-only stall detection (`tsubasa v313.90`)
+    lull: u32,
+    lull_at: Instant,
+    longest_in: usize,
+    asking: usize,
+    ask_pending: bool,
 
     pn: u64,
     unacked: VecDeque<SentPacket>,
@@ -1727,6 +1819,9 @@ impl StreamConnLoop {
     const MIN_PACKET_BYTES: usize = 256;
     const NO_PACKET_POLL: Duration = Duration::from_millis(20);
     const REST_AFTER: Duration = Duration::from_secs(1);
+    const LULL_ASKED: u32 = 4;
+    const LULL_MOST: Duration = Duration::from_secs(2);
+    const MIN_FULL: usize = 1000;
 
     fn new(
         cfg: Arc<StreamConfig>,
@@ -1734,6 +1829,8 @@ impl StreamConnLoop {
         wake: Arc<Notify>,
         accept_notify: Arc<Notify>,
         loss_permille: Arc<AtomicU32>,
+        still: Arc<AtomicBool>,
+        send_share: Arc<AtomicUsize>,
     ) -> Self {
         let now = Instant::now();
         let mss = (cfg.max_packet)().max(cfg.initial_mss).max(1200);
@@ -1759,6 +1856,15 @@ impl StreamConnLoop {
             wake,
             accept_notify,
             loss_permille,
+            still,
+            send_share,
+            all_streams: Vec::new(),
+            cached_streams_gen: u64::MAX,
+            lull: 0,
+            lull_at: now,
+            longest_in: 0,
+            asking: 0,
+            ask_pending: false,
             pn: 0,
             unacked: VecDeque::new(),
             listed: 0,
@@ -1885,6 +1991,7 @@ impl StreamConnLoop {
                 return;
             }
             st.closed = true;
+            st.streams_gen = st.streams_gen.wrapping_add(1);
             st.inbound.clear();
             st.accept_q.clear();
             st.dg_out.clear();
@@ -1893,7 +2000,19 @@ impl StreamConnLoop {
         for s in streams {
             s.fail(StreamError::Closed);
         }
+        self.still.store(false, Ordering::SeqCst);
         self.accept_notify.notify_waiters();
+    }
+
+    fn sync_streams(&mut self) {
+        let sh = self.shared.lock();
+        if sh.streams_gen == self.cached_streams_gen {
+            return;
+        }
+        self.all_streams.clear();
+        self.all_streams.extend(sh.streams.values().cloned());
+        self.all_streams.sort_unstable_by_key(|s| s.inner.id);
+        self.cached_streams_gen = sh.streams_gen;
     }
 
     fn gone(&self) {
@@ -2304,7 +2423,15 @@ impl StreamConnLoop {
         if self.arr.next == 0 {
             self.arr.next = 1;
         }
-        while self.arr.next <= self.arr.top && self.store.got(self.arr.next) {
+        while self.arr.next <= self.arr.top {
+            if (self.arr.next & 63) == 0 && self.store.is_block_all_here(self.arr.next) {
+                let jump = (self.arr.top - self.arr.next + 1).min(64);
+                self.arr.next += jump;
+                continue;
+            }
+            if !self.store.got(self.arr.next) {
+                break;
+            }
             self.arr.next += 1;
         }
         self.arr.next
@@ -2375,22 +2502,6 @@ impl StreamConnLoop {
         }
     }
 
-    fn free_store_slots(store: &mut RecvStore, set_first: u64, last: u64) {
-        let end = last.min(set_first.saturating_add(MAX_STRIPE_SPAN));
-        for pn in set_first..=end {
-            let drop_len = if let Some(sl) = store.slot_mut(pn) {
-                if sl.first == set_first {
-                    sl.b.take().map_or(0, |v| v.len())
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            store.held = store.held.saturating_sub(drop_len);
-        }
-    }
-
     fn sets_below(&mut self, next: u64) {
         let n = self.sets.partition_point(|s| s.first <= next);
         if n <= 1 {
@@ -2412,7 +2523,7 @@ impl StreamConnLoop {
                     self.sets.swap(w, i);
                 }
             } else {
-                Self::free_store_slots(&mut self.store, first, last);
+                self.store.whole(first, last);
             }
             if s_next > 0 {
                 after[k] |= bit;
@@ -2592,9 +2703,57 @@ impl StreamConnLoop {
             return;
         }
         self.on_frames(body, now);
+        self.expects(body, p.len(), now);
         if is_member && !self.sets.is_empty() {
             self.sets_on_data(of, now);
         }
+    }
+
+    /// 1-RTT receive-only stall detection (`tsubasa v313.90`).
+    /// Arms `lull = 1` on a full-size non-FIN inbound `Stream` packet, clears on short/FIN
+    /// stream packets, and falls back to `LULL_ASKED` when outbound requests await a reply.
+    fn expects(&mut self, body: &[StreamWireFrame], pkt_len: usize, now: Instant) {
+        if pkt_len > self.longest_in {
+            self.longest_in = pkt_len;
+        }
+        let mut has_stream = false;
+        let mut has_non_fin = false;
+        for f in body {
+            if f.frame_type == StreamFrameType::Stream {
+                has_stream = true;
+                if !f.fin {
+                    has_non_fin = true;
+                }
+            }
+        }
+        if has_stream {
+            let full_thresh = (self.longest_in * 15 / 16).max(Self::MIN_FULL);
+            if has_non_fin && pkt_len >= full_thresh {
+                self.lull = 1;
+                self.lull_at = now;
+            } else {
+                self.lull = 0;
+                self.asks(now);
+            }
+        }
+    }
+
+    fn asks(&mut self, now: Instant) {
+        if self.lull == 0 && self.asking > 0 && self.listed == 0 {
+            self.lull = Self::LULL_ASKED;
+            self.lull_at = now;
+        }
+    }
+
+    fn ping_at(&self) -> Option<Instant> {
+        if self.lull == 0 || self.listed > 0 {
+            return None;
+        }
+        let wait = self.pto().saturating_mul(self.lull);
+        if wait > Self::LULL_MOST {
+            return None;
+        }
+        Some(self.lull_at + wait)
     }
 
     fn on_report_frames(&mut self, reports: &[StreamWireFrame], now: Instant) {
@@ -2633,6 +2792,7 @@ impl StreamConnLoop {
             if pn != 0 && !self.store.got(pn) && self.store.put(pn, None, 0, 0) {
                 self.rebuilt += 1;
                 self.on_frames(&frames, now);
+                self.expects(&frames, b.len(), now);
             }
         }
         frames.clear();
@@ -2812,7 +2972,7 @@ impl StreamConnLoop {
             return;
         };
         let span = self.sets[set_idx].span;
-        Self::free_store_slots(&mut self.store, set_first, set_first.saturating_add(span));
+        self.store.whole(set_first, set_first.saturating_add(span));
         self.sets[set_idx].whole = true;
         self.sets[set_idx].repairs.clear();
         self.report_whole();
@@ -2891,18 +3051,20 @@ impl StreamConnLoop {
         let peer_win = st.peer_window;
         let s = TsubasaStream::new(
             Arc::clone(&self.wake),
+            Arc::clone(&self.still),
             Arc::clone(&self.shared),
             Arc::clone(&self.cfg.max_packet),
             self.cfg.send_datagram_packet.clone(),
             id,
             String::new(),
             false,
-            self.cfg.send_buffer,
+            Arc::clone(&self.send_share),
             self.cfg.stream_window,
             self.cfg.conn_window,
             peer_win,
         );
         st.streams.insert(id, s.clone());
+        st.streams_gen = st.streams_gen.wrapping_add(1);
         Some(s)
     }
 
@@ -2948,6 +3110,13 @@ impl StreamConnLoop {
                 }
                 StreamFrameType::Stream => {
                     if let Some(s) = self.peer_stream(f.id) {
+                        {
+                            let mut st = s.inner.state.lock();
+                            if st.asking {
+                                st.asking = false;
+                                self.asking = self.asking.saturating_sub(1);
+                            }
+                        }
                         let (delta_high, reset_code, notify) = s.ingest_data(
                             f.off,
                             f.data.clone(),
@@ -2996,6 +3165,7 @@ impl StreamConnLoop {
                     }
                 }
                 StreamFrameType::Windows => {
+                    self.still.store(false, Ordering::SeqCst);
                     if !self.conn_told {
                         self.conn_peer_max = f.max;
                     }
@@ -3012,6 +3182,7 @@ impl StreamConnLoop {
                     }
                 }
                 StreamFrameType::MaxData => {
+                    self.still.store(false, Ordering::SeqCst);
                     if f.id == 0 {
                         self.conn_told = true;
                         if f.max > self.conn_peer_max {
@@ -3027,9 +3198,14 @@ impl StreamConnLoop {
                     }
                 }
                 StreamFrameType::Reset => {
+                    self.still.store(false, Ordering::SeqCst);
                     if let Some(s) = self.get_stream(f.id) {
                         {
                             let mut st = s.inner.state.lock();
+                            if st.asking {
+                                st.asking = false;
+                                self.asking = self.asking.saturating_sub(1);
+                            }
                             st.reset_recv = true;
                             st.write_off_locked();
                         }
@@ -3083,11 +3259,11 @@ impl StreamConnLoop {
                 self.mark_heard(p_mark);
             }
         }
-        self.settle(t);
+        self.settle(t, now);
         self.stripes_held(t, now);
     }
 
-    fn settle(&mut self, t: &Tally) {
+    fn settle(&mut self, t: &Tally, now: Instant) {
         let mut n = 0usize;
         let mut sent = 0usize;
         while n < self.unacked.len() {
@@ -3107,6 +3283,10 @@ impl StreamConnLoop {
         }
         self.listed = self.listed.saturating_sub(sent);
         self.settled = self.settled.wrapping_add(sent as u64);
+        if self.listed == 0 && self.ask_pending {
+            self.ask_pending = false;
+            self.asks(now);
+        }
         if self.unacked.len() > 256 && self.unacked.capacity() > 4 * self.unacked.len() {
             self.unacked.shrink_to_fit();
         }
@@ -3519,7 +3699,7 @@ impl StreamConnLoop {
     }
 
     fn stripe_ahead(&mut self, first: u64, conf: f64) {
-        if !self.cfg.tail_repair {
+        if !self.cfg.tail_repair || self.pv.scarce {
             return;
         }
         let Some(idx) = self.find_stripe_idx(first) else {
@@ -3918,6 +4098,19 @@ impl StreamConnLoop {
                 }
             }
         }
+        if self.lull > 0 {
+            let wait = self.pto().saturating_mul(self.lull);
+            if wait > Self::LULL_MOST {
+                self.lull = 0;
+            } else if self.listed == 0 && now >= self.lull_at + wait {
+                self.ping_due = true;
+                self.lull = self.lull.saturating_mul(2);
+                self.lull_at = now;
+                if self.pto().saturating_mul(self.lull) > Self::LULL_MOST {
+                    self.lull = 0;
+                }
+            }
+        }
         if let Some(due) = self.ack_due {
             if now >= due {
                 self.ack_now = true;
@@ -3963,6 +4156,7 @@ impl StreamConnLoop {
         consider(self.quiet_due);
         consider(self.brief_due);
         consider(self.mark_due);
+        consider(self.ping_at());
         if self.listed > 0 {
             if let Some(le) = self.last_eliciting {
                 consider(Some(le + self.pto()));
@@ -3988,7 +4182,15 @@ impl StreamConnLoop {
 
     // MARK: - Sending, Pacing Quantum & Batching (`conn.go:1181-1660`)
 
+    #[inline]
+    fn spent(&self) -> bool {
+        self.pv.scarce && self.pv.left <= 0
+    }
+
     fn window_open(&self, size: usize) -> bool {
+        if self.spent() {
+            return false;
+        }
         let mut w = self.pv.window;
         if let Some(&sup_first) = self.supply.first() {
             if !self.pv.probe_rtt
@@ -4030,11 +4232,27 @@ impl StreamConnLoop {
         if !self.supply.is_empty() {
             return true;
         }
-        let streams: Vec<TsubasaStream> = {
+        if self.still.load(Ordering::Acquire) {
+            return false;
+        }
+        let use_cache = {
             let sh = self.shared.lock();
             if !sh.dg_out.is_empty() {
                 return true;
             }
+            sh.streams_gen == self.cached_streams_gen
+        };
+        if use_cache {
+            for s in &self.all_streams {
+                let st = s.inner.state.lock();
+                if !st.reset_sent && !st.reset_recv && st.send_next < st.fin_off() {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let streams: Vec<TsubasaStream> = {
+            let sh = self.shared.lock();
             sh.streams.values().cloned().collect()
         };
         for s in streams {
@@ -4054,14 +4272,30 @@ impl StreamConnLoop {
         {
             return true;
         }
-        let streams: Vec<TsubasaStream> = {
+        if self.still.load(Ordering::Acquire) {
+            return false;
+        }
+        let use_cache = {
             let sh = self.shared.lock();
             if !sh.dg_out.is_empty() {
                 return true;
             }
-            sh.streams.values().cloned().collect()
+            sh.streams_gen == self.cached_streams_gen
         };
         let left = self.credit_left();
+        if use_cache {
+            for s in &self.all_streams {
+                let st = s.inner.state.lock();
+                if st.has_sendable(s.inner.local, left) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let streams: Vec<TsubasaStream> = {
+            let sh = self.shared.lock();
+            sh.streams.values().cloned().collect()
+        };
         for s in streams {
             let st = s.inner.state.lock();
             if st.has_sendable(s.inner.local, left) {
@@ -4443,6 +4677,9 @@ impl StreamConnLoop {
     fn emit(&mut self, now: Instant, path: u8, pkt: Vec<u8>, filler: bool) {
         self.sent_bytes = self.sent_bytes.wrapping_add(pkt.len() as u64);
         self.sent_packets = self.sent_packets.wrapping_add(1);
+        if self.pv.scarce {
+            self.pv.left = self.pv.left.saturating_sub(1);
+        }
         self.outq.push(pkt);
         self.out_filler.push(filler);
         self.out_path.push(path);
@@ -4533,14 +4770,18 @@ impl StreamConnLoop {
         let rtt = self.rtt();
         let renew = (self.free() / CREDIT_STEP).max(1);
         let mp = (self.cfg.max_packet)().max(1200);
-        let streams: Vec<TsubasaStream> = {
-            let sh = self.shared.lock();
-            sh.streams.values().cloned().collect()
-        };
+        self.sync_streams();
+        // Set `still = true` BEFORE scanning streams so any concurrent writer racing with this
+        // scan clears it back to `false` without a lost wakeup (PR #83).
+        self.still.store(true, Ordering::SeqCst);
+
         let mut consumed = 0u64;
         let mut resets = Vec::new();
         let mut finished = Vec::new();
-        for s in streams {
+        let mut any_owes = false;
+        let mut filling = 0usize;
+        for idx in 0..self.all_streams.len() {
+            let s = &self.all_streams[idx];
             let mut st = s.inner.state.lock();
             if st.finished() {
                 finished.push(s.clone());
@@ -4548,9 +4789,16 @@ impl StreamConnLoop {
             if st.want_reset && !st.reset_sent {
                 resets.push((s.clone(), st.reset_code));
             }
+            if st.owes(s.inner.local) {
+                any_owes = true;
+            }
             consumed = consumed.wrapping_add(st.consumed_total());
             if !st.reset_sent && !st.reset_recv {
-                self.backlog = self.backlog.saturating_add(st.fin_off() - st.send_next);
+                let unsent = st.fin_off() - st.send_next;
+                self.backlog = self.backlog.saturating_add(unsent);
+                if !st.send_q.is_empty() {
+                    filling += 1;
+                }
             }
             st.reader_pace(now, rtt, self.cfg.stream_window);
             st.step = renew;
@@ -4574,17 +4822,43 @@ impl StreamConnLoop {
                 });
             }
         }
+        // Dynamic shared send buffer (`tsubasa v313.90`): single uploader keeps full `send_buffer`
+        // (8 MiB, zero BDP regression); concurrent uploaders share it down to a 32 KiB floor.
+        let min_share = (32usize << 10).min(self.cfg.send_buffer.max(1));
+        let share = (self.cfg.send_buffer / filling.max(1)).max(min_share);
+        let prev_share = self.send_share.swap(share, Ordering::AcqRel);
+        if share > prev_share {
+            for idx in 0..self.all_streams.len() {
+                let s = &self.all_streams[idx];
+                let mut st = s.inner.state.lock();
+                if !st.reset_sent && !st.reset_recv && !st.send_q.is_empty() && !st.fed {
+                    st.fed = true;
+                    self.fed.push(s.clone());
+                }
+            }
+        }
         for (s, code) in resets {
             self.reset_stream(&s, code);
         }
         {
             let sh = self.shared.lock();
-            for d in &sh.dg_out {
-                self.backlog = self.backlog.saturating_add(d.data.len() as u64);
+            if !sh.dg_out.is_empty() {
+                any_owes = true;
+                for d in &sh.dg_out {
+                    self.backlog = self.backlog.saturating_add(d.data.len() as u64);
+                }
             }
+        }
+        if any_owes {
+            self.still.store(false, Ordering::SeqCst);
         }
         self.conn_consumed = self.conn_consumed_base.wrapping_add(consumed);
         self.reap(finished, now);
+        if self.all_streams.is_empty() {
+            self.lull = 0;
+            self.asking = 0;
+            self.ask_pending = false;
+        }
         let conn_step = (self.free() / CREDIT_STEP).max(1);
         let next = self.conn_consumed.saturating_add(self.cfg.conn_window);
         if next >= self.conn_recv_max.saturating_add(conn_step) {
@@ -4650,22 +4924,21 @@ impl StreamConnLoop {
         if self.reads_312() && frames.len() > before_dg {
             return;
         }
-
-        let mut streams: Vec<TsubasaStream> = {
-            let sh = self.shared.lock();
-            sh.streams.values().cloned().collect()
-        };
-        if streams.is_empty() {
+        if self.still.load(Ordering::Acquire) {
             return;
         }
-        streams.sort_unstable_by_key(|s| s.inner.id);
-        let n = streams.len();
+
+        self.sync_streams();
+        let n = self.all_streams.len();
+        if n == 0 {
+            return;
+        }
         for k in 0..n {
             if b.len() + STREAM_FRAME_OVERHEAD >= max_packet {
                 return;
             }
-            let s = &streams[((self.pn as usize) + k) % n];
-            self.fill_stream(s, b, max_packet, frames, last_stream);
+            let s = self.all_streams[((self.pn as usize) + k) % n].clone();
+            self.fill_stream(&s, b, max_packet, frames, last_stream);
         }
     }
 
@@ -4775,6 +5048,11 @@ impl StreamConnLoop {
             if fin {
                 st.fin_sent = true;
             }
+            if !st.asking {
+                st.asking = true;
+                self.asking += 1;
+            }
+            self.ask_pending = true;
             if n == 0 {
                 return;
             }
@@ -4784,6 +5062,10 @@ impl StreamConnLoop {
     fn reset_stream(&mut self, s: &TsubasaStream, code: u8) {
         let already = {
             let mut st = s.inner.state.lock();
+            if st.asking {
+                st.asking = false;
+                self.asking = self.asking.saturating_sub(1);
+            }
             let was = st.reset_sent;
             st.reset_sent = true;
             st.write_off_locked();
@@ -4841,7 +5123,7 @@ impl StreamConnLoop {
         if self.listed > 0 || self.live > 0 || !self.sets.is_empty() {
             return false;
         }
-        self.store.slots.capacity() > 64
+        self.store.needs_rest()
             || self.unacked.capacity() > 64
             || self.stripes.capacity() > 32
             || self.rx_frames.capacity() > 32
@@ -4860,7 +5142,7 @@ impl StreamConnLoop {
         if self.arr.top > 0 {
             self.store.advance(self.arr.top + 1);
         }
-        self.store.slots.shrink_to_fit();
+        self.store.rest();
         self.unacked.shrink_to_fit();
         self.stripes.shrink_to_fit();
         self.rx_frames.shrink_to_fit();
@@ -4893,17 +5175,23 @@ impl StreamConnLoop {
                 for s in finished {
                     let id = s.inner.id;
                     let (consumed, high) = {
-                        let st = s.inner.state.lock();
+                        let mut st = s.inner.state.lock();
+                        if st.asking {
+                            st.asking = false;
+                            self.asking = self.asking.saturating_sub(1);
+                        }
                         (st.consumed_total(), st.recv_high)
                     };
                     self.conn_consumed_base = self.conn_consumed_base.wrapping_add(consumed);
                     sh.streams.remove(&id);
+                    sh.streams_gen = sh.streams_gen.wrapping_add(1);
                     to_forget.push((id, high));
                 }
             }
             for (id, high) in to_forget {
                 self.forget(id, high, now);
             }
+            self.sync_streams();
         }
         let max_age = Duration::from_secs(60);
         while self.gone_order.len() > 1024 {
@@ -5250,6 +5538,7 @@ mod tests {
         let cfg_arc = Arc::new(cfg);
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
+            streams_gen: 0,
             next_id: 1,
             peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
             closed: false,
@@ -5271,6 +5560,8 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(cfg_arc.send_buffer)),
         );
         assert!(driver.windows_due);
         assert!(!driver.want_send());
@@ -5294,6 +5585,8 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(StreamConfig::DEFAULT_SEND_BUFFER)),
         );
         let dl = driver2
             .next_deadline(Instant::now())
@@ -5316,6 +5609,7 @@ mod tests {
         let cfg = Arc::new(StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1300)));
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
+            streams_gen: 0,
             next_id: 1,
             peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
             closed: false,
@@ -5337,6 +5631,8 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(StreamConfig::DEFAULT_SEND_BUFFER)),
         );
         driver.forgotten.insert(
             4,
@@ -5368,6 +5664,7 @@ mod tests {
 
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
+            streams_gen: 0,
             next_id: 2,
             peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
             closed: false,
@@ -5389,6 +5686,8 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(StreamConfig::DEFAULT_SEND_BUFFER)),
         );
 
         // 1. reports_queue() defers immediate ACK when outgoing queue > srtt/4.
@@ -6560,6 +6859,7 @@ mod tests {
         cfg.reads_312 = Some(Arc::new(|| true));
         let shared = Arc::new(Mutex::new(SharedState {
             streams: HashMap::new(),
+            streams_gen: 0,
             next_id: 1,
             peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
             closed: false,
@@ -6581,6 +6881,8 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Notify::new()),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(StreamConfig::DEFAULT_SEND_BUFFER)),
         );
         inner.pn = 25;
         // Seed unacked packets on path 1 (pn=12) and path 2 (pn=13) to verify per-path settle().
@@ -6722,5 +7024,274 @@ mod tests {
 
             conn.close();
         });
+    }
+
+    #[test]
+    fn v31390_still_owes_cached_streams_and_shared_send_buffer() {
+        let now = Instant::now();
+        let cfg = Arc::new(StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1300)));
+        assert_eq!(cfg.send_buffer, 8 << 20);
+        let shared = Arc::new(Mutex::new(SharedState {
+            streams: HashMap::new(),
+            streams_gen: 0,
+            next_id: 1,
+            peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+            closed: false,
+            stats: StreamStats::default(),
+            inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
+            ping_pending: false,
+            astray_pending: false,
+        }));
+        let still = Arc::new(AtomicBool::new(false));
+        let send_share = Arc::new(AtomicUsize::new(cfg.send_buffer));
+        let mut drv = StreamConnLoop::new(
+            Arc::clone(&cfg),
+            Arc::clone(&shared),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
+            Arc::clone(&still),
+            Arc::clone(&send_share),
+        );
+
+        // 0 streams -> still becomes true, send_share stays full 8 MiB.
+        drv.queue_window_updates(now);
+        assert!(still.load(Ordering::Acquire));
+        assert_eq!(send_share.load(Ordering::Relaxed), 8 << 20);
+        assert!(!drv.has_unsent());
+        assert!(!drv.want_send());
+
+        // Helper to insert a local stream directly into SharedState.
+        let wake_ref = Arc::clone(&drv.wake);
+        let open_local = |id: u64| -> TsubasaStream {
+            let s = TsubasaStream::new(
+                Arc::clone(&wake_ref),
+                Arc::clone(&still),
+                Arc::clone(&shared),
+                Arc::clone(&cfg.max_packet),
+                None,
+                id,
+                format!("host{id}.example.com:443"),
+                true,
+                Arc::clone(&send_share),
+                cfg.stream_window,
+                cfg.conn_window,
+                StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+            );
+            let mut sh = shared.lock();
+            sh.streams.insert(id, s.clone());
+            sh.streams_gen = sh.streams_gen.wrapping_add(1);
+            still.store(false, Ordering::SeqCst);
+            s
+        };
+
+        // 1 uploading stream -> owes() == true, still == false, send_share == FULL 8 MiB (zero BDP regression!).
+        let s1 = open_local(1);
+        assert!(s1.owes(), "fresh local stream owes OPEN");
+        assert_eq!(s1.write_non_blocking(&vec![0xAA; 1024]), 1024);
+        drv.queue_window_updates(now);
+        assert!(!still.load(Ordering::Acquire), "active writer clears still");
+        assert_eq!(
+            send_share.load(Ordering::Relaxed),
+            8 << 20,
+            "1 uploading stream MUST keep full 8 MiB send buffer"
+        );
+        assert_eq!(drv.all_streams.len(), 1);
+        assert_eq!(drv.cached_streams_gen, shared.lock().streams_gen);
+
+        // 16 concurrent uploading streams -> send_share == 8 MiB / 16 == 512 KiB each!
+        let mut extra = Vec::new();
+        for i in 1..16u64 {
+            let s = open_local(1 + 2 * i);
+            assert_eq!(s.write_non_blocking(&vec![0xBB; 1024]), 1024);
+            extra.push(s);
+        }
+        drv.queue_window_updates(now);
+        assert_eq!(drv.all_streams.len(), 16);
+        assert_eq!(
+            send_share.load(Ordering::Relaxed),
+            512 << 10,
+            "16 concurrent uploaders must share 8 MiB -> 512 KiB each"
+        );
+
+        // 512 concurrent uploaders -> clamped at 32 KiB floor.
+        for i in 16..512u64 {
+            let s = open_local(1 + 2 * i);
+            assert_eq!(s.write_non_blocking(&[0xCC; 16]), 16);
+            extra.push(s);
+        }
+        drv.queue_window_updates(now);
+        assert_eq!(
+            send_share.load(Ordering::Relaxed),
+            32 << 10,
+            "512 concurrent uploaders must floor at 32 KiB per stream"
+        );
+
+        // Drain all streams so none owe anything (open_sent = true, send_q empty, not write_closed) ->
+        // still flips to true, send_share rebounds to full 8 MiB, and has_unsent/want_send short-circuit!
+        {
+            let mut st = s1.inner.state.lock();
+            st.open_sent = true;
+            let n = st.send_q.len();
+            st.send_q.discard(n);
+        }
+        for s in &extra {
+            let mut st = s.inner.state.lock();
+            st.open_sent = true;
+            let n = st.send_q.len();
+            st.send_q.discard(n);
+        }
+        assert!(!s1.owes());
+        drv.queue_window_updates(now);
+        assert!(still.load(Ordering::Acquire), "idle streams must set still = true");
+        assert_eq!(send_share.load(Ordering::Relaxed), 8 << 20);
+        assert!(!drv.has_unsent());
+        assert!(!drv.want_send());
+
+        // Queuing FIN (`close_write`) makes owes() == true and clears still!
+        s1.close_write();
+        assert!(s1.owes(), "queued unsent FIN must report owes() == true");
+        assert!(!still.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn v31390_lull_1rtt_stall_detection_backoff_reset_and_credit_scarcity() {
+        let now = Instant::now();
+        let mut cfg = StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1300));
+        cfg.idle_timeout_s = 0.0;
+        cfg.keepalive_s = 0.0;
+        let cfg = Arc::new(cfg);
+        let shared = Arc::new(Mutex::new(SharedState {
+            streams: HashMap::new(),
+            streams_gen: 0,
+            next_id: 1,
+            peer_window: StreamConfig::PROTOCOL_INITIAL_STREAM_WINDOW,
+            closed: false,
+            stats: StreamStats::default(),
+            inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
+            ping_pending: false,
+            astray_pending: false,
+        }));
+        let mut drv = StreamConnLoop::new(
+            Arc::clone(&cfg),
+            Arc::clone(&shared),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(cfg.send_buffer)),
+        );
+        // Fix PTO to 100ms (srtt = 80ms, rttvar = 3.75ms -> 4*v = 15ms, max_ack_delay = 5ms -> 100ms).
+        drv.pv.srtt = Duration::from_millis(80);
+        drv.pv.rttvar = Duration::from_micros(3750);
+        assert_eq!(drv.pto(), Duration::from_millis(100));
+
+        // 1. Idle connection: lull == 0, ping_at() == None -> strict 0 Hz idle.
+        assert_eq!(drv.lull, 0);
+        assert_eq!(drv.ping_at(), None);
+        assert_eq!(drv.next_deadline(now), None);
+
+        // 2. Full-size non-FIN inbound Stream packet (>= 1000B) arms lull = 1 (1-RTT stall detection).
+        let full_stream_frame = vec![StreamWireFrame {
+            frame_type: StreamFrameType::Stream,
+            id: 1,
+            off: 0,
+            fin: false,
+            max: 0,
+            code: 0,
+            seed: 0,
+            brief: false,
+            uncut: false,
+            addr: String::new(),
+            data: vec![0u8; 1200],
+            tally: None,
+        }];
+        drv.expects(&full_stream_frame, 1220, now);
+        assert_eq!(drv.lull, 1);
+        assert_eq!(drv.ping_at(), Some(now + Duration::from_millis(100)));
+
+        // Exponential backoff on each fired lull ping: 1 -> 2 -> 4 -> 8 -> 16 -> reset to 0 (> 2s)!
+        let mut t = now;
+        for expected_lull_after in [2u32, 4, 8, 16, 0] {
+            let due = drv.ping_at().expect("lull ping scheduled");
+            t = due;
+            drv.ping_due = false;
+            drv.on_timers(t);
+            assert!(drv.ping_due, "lull timer must fire ping_due");
+            assert_eq!(drv.lull, expected_lull_after);
+        }
+        assert_eq!(drv.lull, 0, "lull must reset to 0 once lull * pto > LULL_MOST (2s)");
+        assert_eq!(drv.ping_at(), None, "0 Hz idle restored after lull reset");
+
+        // 3. Short or FIN inbound Stream packet clears lull immediately; with asking > 0 arms LULL_ASKED (4).
+        drv.expects(&full_stream_frame, 1220, t);
+        assert_eq!(drv.lull, 1);
+        let short_stream = vec![StreamWireFrame {
+            frame_type: StreamFrameType::Stream,
+            id: 1,
+            off: 1200,
+            fin: false,
+            max: 0,
+            code: 0,
+            seed: 0,
+            brief: false,
+            uncut: false,
+            addr: String::new(),
+            data: vec![0u8; 100],
+            tally: None,
+        }];
+        drv.asking = 0;
+        drv.expects(&short_stream, 120, t);
+        assert_eq!(drv.lull, 0, "short inbound stream clears lull when no streams are asking");
+
+        drv.asking = 1;
+        drv.expects(&short_stream, 120, t);
+        assert_eq!(
+            drv.lull,
+            StreamConnLoop::LULL_ASKED,
+            "with asking > 0 and listed == 0, asks() arms LULL_ASKED = 4"
+        );
+        assert_eq!(drv.ping_at(), Some(t + Duration::from_millis(400)));
+
+        // 4. Credit scarcity (`spent()` blocks `window_open`, `stripe_ahead` skipped when `pv.scarce`).
+        drv.pv.window = 100_000;
+        drv.pv.in_flight = 0;
+        drv.pv.scarce = false;
+        drv.pv.left = 0;
+        assert!(drv.window_open(1200), "normal line (scarce=false) ignores left");
+
+        drv.pv.scarce = true;
+        drv.pv.left = 2;
+        assert!(drv.window_open(1200));
+        drv.pv.left = 0;
+        assert!(drv.spent());
+        assert!(!drv.window_open(1200), "spent() must close window_open when scarce && left <= 0");
+
+        // stripe_ahead must skip queueing proactive repairs when pv.scarce == true.
+        drv.stripes.push_back(Stripe::new(1));
+        drv.stripes[0].k = 2;
+        drv.stripes[0].closed = true;
+        drv.stripe_ahead(1, SURE);
+        assert!(
+            drv.supply.is_empty(),
+            "stripe_ahead must skip proactive repairs under scarce flow credit"
+        );
+        drv.pv.scarce = false;
+        drv.stripe_ahead(1, SURE);
+        assert_eq!(drv.supply, vec![1], "normal line queues stripe_ahead normally");
     }
 }

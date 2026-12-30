@@ -183,93 +183,234 @@ struct StreamRecvSlot {
     var index: Int = 0
 }
 
+/// v313.71 64-entry block receive store (`internal/stream/stripe.go:recvStore`):
+/// - Blocks where nothing has arrived allocate `nil`.
+/// - Blocks where all 64 packets have arrived with 0 retained stripe bytes collapse to the shared
+///   zero-memory `allHere` sentinel, recycling the vacated block into `spare`.
+/// - Eliminates multi-megabyte flat-array doubling spikes behind packet-loss gaps on iOS (50 MiB Jetsam!).
 struct StreamRecvStore {
+    static let inBlock: UInt64 = 64
+
+    final class RecvBlock {
+        var slots: [StreamRecvSlot]
+        var got: Int = 0
+        var kept: Int = 0
+
+        init(allGot: Bool = false) {
+            if allGot {
+                self.slots = [StreamRecvSlot](repeating: StreamRecvSlot(got: true), count: Int(StreamRecvStore.inBlock))
+                self.got = Int(StreamRecvStore.inBlock)
+            } else {
+                self.slots = [StreamRecvSlot](repeating: StreamRecvSlot(), count: Int(StreamRecvStore.inBlock))
+            }
+        }
+
+        func clear() {
+            for i in 0..<slots.count {
+                slots[i] = StreamRecvSlot()
+            }
+            got = 0
+            kept = 0
+        }
+    }
+
+    private static let allHere = RecvBlock(allGot: true)
+
     private(set) var base: UInt64 = 0
     let maxSpan: UInt64
-    private var slots: [StreamRecvSlot] = []
-    private var slotsHead: Int = 0
+    private var blocks: [RecvBlock?] = []
+    private var blockHead: Int = 0
+    private var spare: RecvBlock? = nil
     private(set) var held: Int = 0
 
-    var trackedCount: Int { slots.count - slotsHead }
+    var trackedCount: Int { (blocks.count - blockHead) * Int(Self.inBlock) }
 
     init(maxSpan: Int) {
         self.maxSpan = UInt64(max(1024, maxSpan))
     }
 
-    mutating func advance(_ w: UInt64) {
-        guard w > base else { return }
-        let avail = UInt64(slots.count - slotsHead)
-        let n = Int(min(w - base, avail))
-        for k in 0..<n {
-            if let b = slots[slotsHead + k].bytes {
-                held -= b.count
-            }
-            slots[slotsHead + k] = StreamRecvSlot()
-        }
-        slotsHead += n
-        if slotsHead == slots.count {
-            slots.removeAll(keepingCapacity: true)
-            slotsHead = 0
-        } else if slotsHead >= 1024 && slotsHead >= slots.count - slotsHead {
-            slots.removeFirst(slotsHead)
-            slotsHead = 0
-        }
-        base = w
+    @inline(__always)
+    private func blockIndex(_ pn: UInt64) -> Int {
+        Int((pn >> 6) &- (base >> 6))
+    }
+
+    @inline(__always)
+    private func blockAt(_ offset: Int) -> RecvBlock? {
+        let idx = blockHead + offset
+        guard idx < blocks.count else { return nil }
+        return blocks[idx]
     }
 
     @inline(__always)
     func got(_ pn: UInt64) -> Bool {
         if pn < base { return true }
-        let off = pn - base
-        let avail = UInt64(slots.count - slotsHead)
-        return off < avail && slots[slotsHead + Int(off)].got
+        guard let bl = blockAt(blockIndex(pn)) else { return false }
+        if bl === Self.allHere { return true }
+        return bl.slots[Int(pn & 63)].got
+    }
+
+    @inline(__always)
+    func slot(_ pn: UInt64) -> StreamRecvSlot? {
+        if pn < base { return nil }
+        guard let bl = blockAt(blockIndex(pn)) else { return nil }
+        return bl.slots[Int(pn & 63)]
     }
 
     mutating func put(pn: UInt64, bytes: Data?, first: UInt64, index: Int) -> Bool {
         if pn < base {
             return true
         }
-        let off = pn - base
-        if off >= maxSpan {
+        if pn - base >= maxSpan {
             return false
         }
-        let i = Int(off)
-        while (slots.count - slotsHead) <= i {
-            slots.append(StreamRecvSlot())
+        let off = blockIndex(pn)
+        while (blocks.count - blockHead) <= off {
+            blocks.append(nil)
         }
-        if !slots[slotsHead + i].got {
-            slots[slotsHead + i] = StreamRecvSlot(got: true, bytes: bytes, first: first, index: index)
+        let idx = blockHead + off
+        let bl: RecvBlock
+        if let existing = blocks[idx] {
+            if existing === Self.allHere {
+                return true
+            }
+            bl = existing
+        } else {
+            if let s = spare {
+                spare = nil
+                bl = s
+            } else {
+                bl = RecvBlock()
+            }
+            blocks[idx] = bl
+        }
+        let sIdx = Int(pn & 63)
+        if !bl.slots[sIdx].got {
+            bl.slots[sIdx] = StreamRecvSlot(got: true, bytes: bytes, first: first, index: index)
+            bl.got += 1
             if let b = bytes {
+                bl.kept += 1
                 held += b.count
             }
+            tidy(absoluteIndex: idx)
         }
         return true
-    }
-
-    @inline(__always)
-    func slot(_ pn: UInt64) -> StreamRecvSlot? {
-        if pn < base { return nil }
-        let off = pn - base
-        let avail = UInt64(slots.count - slotsHead)
-        guard off < avail else { return nil }
-        return slots[slotsHead + Int(off)]
     }
 
     mutating func releaseStripeBytes(first: UInt64, span: UInt64) {
         let startPN = max(first, base)
         let endPN = first &+ span
         guard startPN <= endPN else { return }
-        let avail = UInt64(slots.count - slotsHead)
         var pn = startPN
         while pn <= endPN {
-            let off = pn - base
-            if off >= avail { break }
-            let idx = slotsHead + Int(off)
-            if slots[idx].first == first, let b = slots[idx].bytes {
+            let off = blockIndex(pn)
+            let idx = blockHead + off
+            if idx >= blocks.count { break }
+            guard let bl = blocks[idx], bl !== Self.allHere, bl.kept > 0 else {
+                // Skip entire block when empty, allHere, or 0 kept bytes
+                let blockEnd = pn | 63
+                if blockEnd == UInt64.max { break }
+                pn = blockEnd &+ 1
+                continue
+            }
+            let sIdx = Int(pn & 63)
+            if bl.slots[sIdx].first == first, let b = bl.slots[sIdx].bytes {
                 held -= b.count
-                slots[idx].bytes = nil
+                bl.slots[sIdx].bytes = nil
+                bl.kept -= 1
+                tidy(absoluteIndex: idx)
+            }
+            if pn == UInt64.max { break }
+            pn &+= 1
+        }
+    }
+
+    mutating func advance(_ w: UInt64) {
+        guard w > base else { return }
+        var pn = base
+        while pn < w {
+            let off = blockIndex(pn)
+            let idx = blockHead + off
+            if idx >= blocks.count { break }
+            guard let bl = blocks[idx], bl !== Self.allHere, bl.kept > 0 else {
+                let blockEnd = pn | 63
+                if blockEnd >= w - 1 { break }
+                pn = blockEnd &+ 1
+                continue
+            }
+            let sIdx = Int(pn & 63)
+            if let b = bl.slots[sIdx].bytes {
+                held -= b.count
+                bl.slots[sIdx].bytes = nil
+                bl.kept -= 1
             }
             pn &+= 1
+        }
+        let drop = min(blockIndex(w), blocks.count - blockHead)
+        if drop > 0 {
+            for k in 0..<drop {
+                if let bl = blocks[blockHead + k], bl !== Self.allHere, spare == nil {
+                    bl.clear()
+                    spare = bl
+                }
+                blocks[blockHead + k] = nil
+            }
+            blockHead += drop
+            if blockHead == blocks.count {
+                blocks.removeAll(keepingCapacity: true)
+                blockHead = 0
+            } else if blockHead >= 64 && blockHead >= blocks.count - blockHead {
+                blocks.removeFirst(blockHead)
+                blockHead = 0
+            }
+        }
+        base = w
+    }
+
+    /// First packet number >= `base` that has not arrived or still retains stripe bytes (`recvStore.whole`, v313.71).
+    func whole() -> UInt64 {
+        var pn = base
+        while true {
+            let off = blockIndex(pn)
+            guard let bl = blockAt(off) else { return pn }
+            if bl === Self.allHere {
+                pn = (pn | 63) &+ 1
+                continue
+            }
+            let sl = bl.slots[Int(pn & 63)]
+            if !sl.got || sl.bytes != nil {
+                return pn
+            }
+            pn &+= 1
+        }
+    }
+
+    /// Trims trailing empty blocks and drops `spare` when connection rests (`recvStore.rest`, v313.71).
+    mutating func rest() {
+        var lastNonNil = blockHead - 1
+        for i in stride(from: blocks.count - 1, through: blockHead, by: -1) {
+            if blocks[i] != nil {
+                lastNonNil = i
+                break
+            }
+        }
+        if lastNonNil < blockHead {
+            blocks.removeAll(keepingCapacity: false)
+            blockHead = 0
+        } else {
+            blocks = Array(blocks[blockHead...lastNonNil])
+            blockHead = 0
+        }
+        spare = nil
+    }
+
+    @inline(__always)
+    private mutating func tidy(absoluteIndex idx: Int) {
+        if let bl = blocks[idx], bl !== Self.allHere, bl.got == Int(Self.inBlock), bl.kept == 0 {
+            blocks[idx] = Self.allHere
+            if spare == nil {
+                bl.clear()
+                spare = bl
+            }
         }
     }
 }

@@ -155,6 +155,8 @@ struct PathFates {
     rested: Vec<u64>,
     gap_ema: Duration,
     last_send: Option<Instant>,
+    sent_num: u64,
+    has_sent: bool,
     judged: u64,
     have_judged: bool,
     at: Option<Instant>,
@@ -206,7 +208,22 @@ impl PathFates {
             }
         }
         self.last_send = Some(now);
+        if self.has_sent {
+            self.sent_num = self.sent_num.max(num);
+        } else {
+            self.sent_num = num;
+            self.has_sent = true;
+        }
         self.set_rested(num, is_rested);
+    }
+
+    /// Skips judging packets sent up to now (`judged = sent`), e.g. after emitting intentional
+    /// oversize PMTU probes so probe drops do not inflate streaming FEC loss.
+    fn pass(&mut self) {
+        if self.has_sent && (!self.have_judged || self.sent_num > self.judged) {
+            self.judged = self.sent_num;
+            self.have_judged = true;
+        }
     }
 
     fn report(&mut self, high_num: u64, came: [u64; 2], queue: Duration, now: Instant) {
@@ -296,6 +313,8 @@ pub struct Fates {
     paths: Vec<PathFates>,
 }
 
+pub type FatesEstimator = Fates;
+
 impl Default for Fates {
     fn default() -> Self {
         Self::new()
@@ -312,6 +331,13 @@ impl Fates {
     pub fn sent(&mut self, path: u8, num: u64, now: Instant) {
         if let Some(p) = self.paths.get_mut(path as usize) {
             p.sent(num, now);
+        }
+    }
+
+    /// Advances `judged = sent` on `path` so intentional oversize PMTU probes don't inflate loss.
+    pub fn pass(&mut self, path: u8) {
+        if let Some(p) = self.paths.get_mut(path as usize) {
+            p.pass();
         }
     }
 

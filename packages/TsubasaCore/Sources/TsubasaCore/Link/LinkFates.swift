@@ -76,6 +76,7 @@ public final class FatesEstimator {
     private struct PathFates {
         var rested: [UInt64] = [] // lazily allocated 4 KiB bitring
         var lastSendAt: ContinuousClock.Instant? = nil
+        var lastSentNum: UInt64 = 0
         var gapSec: Double = 0.005
         var judged: UInt64 = 0
         var haveJudged: Bool = false
@@ -106,6 +107,9 @@ public final class FatesEstimator {
             isRested = true
         }
         paths[idx].lastSendAt = now
+        if number > paths[idx].lastSentNum {
+            paths[idx].lastSentNum = number
+        }
         let slot = Int(number & UInt64(Self.ringBits - 1))
         let word = slot >> 6
         let bit = UInt64(1) << UInt64(slot & 63)
@@ -113,6 +117,17 @@ public final class FatesEstimator {
             paths[idx].rested[word] |= bit
         } else {
             paths[idx].rested[word] &= ~bit
+        }
+    }
+
+    /// Excludes all packets sent so far on `path` from future loss judgment (`link/fates.go:pass`, v313.90),
+    /// called immediately after emitting PMTU length probes so intentional oversize losses don't inflate weather loss.
+    public func pass(path: UInt8) {
+        let idx = Int(path)
+        guard idx < paths.count else { return }
+        if paths[idx].lastSentNum > paths[idx].judged || !paths[idx].haveJudged {
+            paths[idx].judged = paths[idx].lastSentNum
+            paths[idx].haveJudged = true
         }
     }
 
@@ -328,6 +343,8 @@ final class AlongLinkState {
     func encodeSource(
         inner: Data,
         activePaths: [UInt8],
+        maxWire: Int = 0,
+        overhead: Int = 0,
         now: ContinuousClock.Instant
     ) -> (frames: [Data], sourceNum: UInt64) {
         let n = sent.add(inner, now: now)
@@ -351,9 +368,8 @@ final class AlongLinkState {
         while credit >= 1.0 {
             credit -= 1.0
             let k = max(1, sent.since(now - streamDurationFromSeconds(Self.coverSec)))
-            if let rep = sent.repair(last: n, k: k, share: share, reads: reads) {
-                frames.append(FrameCodec.buildRepair(last: UInt16(truncatingIfNeeded: n), how: rep.how, coded: rep.coded))
-                repairsMade &+= 1
+            if let rep = emitRepair(last: n, k: k, share: share, maxWire: maxWire, overhead: overhead) {
+                frames.append(rep)
             } else {
                 break
             }
@@ -361,7 +377,22 @@ final class AlongLinkState {
         return (frames, n)
     }
 
-    func flush(activePaths: [UInt8], now: ContinuousClock.Instant) -> [Data] {
+    /// Emits a `TypeRepair` frame if its wire size fits within `maxWire` (`link/along.go:repairAlong`, v313.90 PR #80/#81).
+    /// When an oversized packet sent before a smaller path MTU was learned makes a repair too long, calls `sent.pass(last)`
+    /// and returns `nil` instead of emitting un-deliverable repairs repeatedly.
+    private func emitRepair(last: UInt64, k: Int, share effShare: Double, maxWire: Int, overhead: Int) -> Data? {
+        guard let rep = sent.repair(last: last, k: k, share: effShare, reads: reads) else {
+            return nil
+        }
+        if maxWire > 0 && overhead + FrameCodec.repairHdr + rep.coded.count > maxWire {
+            sent.pass(last)
+            return nil
+        }
+        repairsMade &+= 1
+        return FrameCodec.buildRepair(last: UInt16(truncatingIfNeeded: last), how: rep.how, coded: rep.coded)
+    }
+
+    func flush(activePaths: [UInt8], maxWire: Int = 0, overhead: Int = 0, now: ContinuousClock.Instant) -> [Data] {
         var out: [Data] = []
         if openRun, let lastAt = lastSourceAt, let lastN = sent.lastAdded {
             let waitSec: Double
@@ -382,9 +413,8 @@ final class AlongLinkState {
                         let miss = min(0.002 * Double(j), 0.01)
                         let need = FECMath.enough(loss: w.loss, clump: w.clump, k: j, miss: miss)
                         while emitted < need && emitted < Self.atOnceMax {
-                            if let rep = sent.repair(last: lastN, k: j, share: max(share, 0.25), reads: reads) {
-                                out.append(FrameCodec.buildRepair(last: UInt16(truncatingIfNeeded: lastN), how: rep.how, coded: rep.coded))
-                                repairsMade &+= 1
+                            if let rep = emitRepair(last: lastN, k: j, share: max(share, 0.25), maxWire: maxWire, overhead: overhead) {
+                                out.append(rep)
                                 emitted += 1
                             } else {
                                 break
@@ -404,9 +434,8 @@ final class AlongLinkState {
         if let bDue = burstDueAt, now >= bDue {
             burstDueAt = nil
             let k = max(1, sent.since(now - streamDurationFromSeconds(Self.coverSec)))
-            if let rep = sent.repair(last: burstLastNum, k: k, share: max(share, 0.25), reads: reads) {
-                out.append(FrameCodec.buildRepair(last: UInt16(truncatingIfNeeded: burstLastNum), how: rep.how, coded: rep.coded))
-                repairsMade &+= 1
+            if let rep = emitRepair(last: burstLastNum, k: k, share: max(share, 0.25), maxWire: maxWire, overhead: overhead) {
+                out.append(rep)
             }
         }
 
@@ -481,7 +510,7 @@ final class AlongLinkState {
     }
 
     /// Answers incoming `CapAlong` lot-format `TypeNack (0x0D)` entries using HARQ token budget.
-    func answerLots(_ entries: [NackEntry], activePaths: [UInt8], now: ContinuousClock.Instant) -> [Data] {
+    func answerLots(_ entries: [NackEntry], activePaths: [UInt8], maxWire: Int = 0, overhead: Int = 0, now: ContinuousClock.Instant) -> [Data] {
         guard let newest = sent.lastAdded else { return [] }
         let w = fates.weather(activePaths: activePaths, now: now)
         var out: [Data] = []
@@ -505,11 +534,10 @@ final class AlongLinkState {
             hasAnsweredLot = true
             answeredLot = lot
             for _ in 0..<want {
-                if let rep = sent.repair(last: targetLast, k: span, share: max(share, 0.25), reads: reads) {
-                    out.append(FrameCodec.buildRepair(last: last16, how: rep.how, coded: rep.coded))
+                if let rep = emitRepair(last: targetLast, k: span, share: max(share, 0.25), maxWire: maxWire, overhead: overhead) {
+                    out.append(rep)
                     harqTokens -= 1.0
                     harqAnswered &+= 1
-                    repairsMade &+= 1
                 } else {
                     break
                 }

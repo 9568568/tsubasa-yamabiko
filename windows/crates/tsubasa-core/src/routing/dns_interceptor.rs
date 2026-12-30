@@ -264,6 +264,27 @@ impl PacketDNSInterceptor {
             return;
         }
 
+        // 1.5. Local-network domains (`.lan`, `.home`, `.corp`, `.local`, `.intranet`, `.private`,
+        //      `.localdomain`, `.home.arpa` — upstream `names.Kept()`): bypass remote tunnel DNS
+        //      and resolve locally only, unless overridden by an explicit user `block`/`proxy` rule.
+        if crate::routing::is_local_network_domain(&qname)
+            && SplitRules::shared().evaluate_domain(&qname).action
+                == Some(crate::routing::RoutingAction::Direct)
+        {
+            let me = Arc::clone(self);
+            let dns_vec = dns.to_vec();
+            self.rt.spawn(async move {
+                if let Some(resp) = me.query_domestic_dns(&dns_vec).await {
+                    let ip = Self::build_ipv4_udp(me.virtual_dns_ip, 53, src_ip, src_port, &resp);
+                    (me.deliver_to_tun)(vec![ip]);
+                } else if let Some(empty) = Self::build_empty_noerror(&dns_vec) {
+                    let ip = Self::build_ipv4_udp(me.virtual_dns_ip, 53, src_ip, src_port, &empty);
+                    (me.deliver_to_tun)(vec![ip]);
+                }
+            });
+            return;
+        }
+
         // Fast empty NOERROR for AAAA (28), and (when enabled, default true) SVCB (64) / HTTPS (65)
         // matching Apple & Android: avoids IPv6 leaks/stalls and keeps web traffic on BBR streams.
         if qtype == 28 || (self.suppress_https_svcb() && (qtype == 64 || qtype == 65)) {

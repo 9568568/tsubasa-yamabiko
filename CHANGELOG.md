@@ -10,6 +10,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.7] - 2026-12-30
+
+### Adopted Upstream `tsubasa v313.71` & `v313.90` (`fbb9523`) Across Server & All 4 Native Clients (Zero Regressions)
+- **Server (`313.90-yamabiko`)**: Upgraded `third_party/tsubasa` and `scripts/install-node.sh` to upstream `v313.90` (`fbb9523e5a17727e9043501cdb4fe4652e0b4130`), bringing `CapCredit` (bit 28) / `FieldCredit (0x1a)` proactive in-session QUIC look flow renewal, 3-bucket `trialGate` (`bare`/`veiled`/`looking`), `memory/system_*.go` OS memory sensing, `internal/fec` AVX2/PPC64x LUT acceleration, and `-renew-flows` CLI flag while preserving triple-stack TCP/TLS + HTTPS masquerade + Fake-TCP overlays.
+- **Chunked 64-Entry `StreamRecvStore` (`v313.71`) & Conflict-Free Shared `SendBuffer`**:
+  - Replaced flat reassembly arrays across Swift, Kotlin, and Rust with 64-entry `RecvBlock` chunks (`allHere` shared singleton + single reusable `spare` block + `whole()`/`rest()`), slashing worst-case memory fragmentation without slowing sequential throughput.
+  - Shared each platform's tuned `SendBuffer` dynamically across active uploading streams (`max(cfg.sendBuffer / max(filling, 1), 32 KiB)`), keeping full `4 MiB` (iOS) / `8 MiB` (desktop) single-stream BDP speed while preventing OOM under high concurrent uploads.
+- **Zero-Allocation Idle Scanning, Bounded 1-RTT `lull` Stall Recovery & `CapCredit` Flow Renewal (`v313.90`)**:
+  - Adopted `PR #83`/`#89` cached stream lists + `owes()` + `still` short-circuiting so receive-only speedtests skip scanning idle streams per packet.
+  - Added bounded 1-RTT receive-only stall detection (`lull`, capped at `2s`, resetting strictly to `0` on idle so 0 Hz battery quiescence & Android Doze sleep remain 100% intact).
+  - Implemented `CapCredit` (`1 << 28`) + `FieldCredit (0x1A)` + `PathEstimator.lend(from, n)` + `renewFlows` (`Far` cut-count tracking, `flowGoesOn = 800`, zero overhead on healthy links) and comma-separated custom `look-name` with log redaction (`said()`).
+  - Adopted `Along` FEC & PMTU `Reach` fixes (`PR #76–#81`): `reachDoubt = 1/8` fast re-probe (`250ms << guesses`), lost-report retry, `Fates.pass` on probes, `AlongSent.pass` + scratch zeroing, oversized repair drop, and `encodeStream` ceiling fallback.
+- **Local Network DNS, Dual-Stack `ip=v4,v6` & iOS LAN Mesh / ICMP Fixes**:
+  - Routed local-network suffixes (`.lan`, `.home`, `.corp`, `.local`, `.intranet`, `.private`, `.localdomain`, `.home.arpa`) directly to OS/LAN DNS across all 4 clients (honoring Mesh `*.internal` and explicit custom `block`/`proxy` rules first).
+  - Added masked dual-stack `ip=10.9.0.0/24,fd09::/64` parsing with matched host offset and Android IPv4->IPv6 fallback for IPv6-only networks.
+  - Added `NSLocalNetworkUsageDescription` to `ios/App/Info.plist` so iOS discovers LAN Mesh peers over Wi-Fi without requiring cellular fallback, and added userspace RFC 792 ICMP Echo Reply synthesis in `MeshRuntime` on iOS (`#if os(iOS)`) so macOS/Linux/Windows peers can `ping` iOS Mesh nodes.
+
+---
+
+## [3.5.6] - 2026-12-29
+
+### Added & Improved
+- **Upstream `tsubasa v313.70` Alignment (`a871558`)**: Expanded `CapElsewhere` to 29 Akamai look sites, added `Place.Moves` & `Lost` Mesh diagnostics, `Refuse` peer reason propagation, and instant stale-TCP `RST` on tunnel teardown across all 4 clients.
+- **Unified Routing Rules Engine (`domain` / `suffix` / `keyword` / `cidr` / `port` -> `direct` / `proxy` / `block`)**: Shared across macOS, iOS, Windows, and Android with interactive rule editors and live rule match tester.
+- **Pure-Native Android High-Speed & 0 Hz Doze Overhaul**: Added 35 KB C99 ARMv8 NEON GF(2^8) FEC accelerator (`libtsubasa_gf.so`), raised Android TUN MTU to `4064 B`, added Doze-aware 0 Hz idle quiescence, and preserved the `508 KB` Binder route guard + proxy-whitelist per-app routing.
+
+---
+
 ## [3.5.5] - 2026-12-29
 
 ### Fixed (Full Upstream `tsubasa v313.33` Mesh Alignment Across macOS, iOS, Windows & Android)

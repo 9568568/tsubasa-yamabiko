@@ -2,26 +2,26 @@
 
 > [中文版 (docs/server-setup-guide.md)](server-setup-guide.md) · [Back to README](../README.md)
 >
-> **Target audience**: Operators running **Yamabiko `v3.5.0`** (unofficial native iOS / macOS / Android / Windows clients) who want to deploy a self-hosted Linux VPS running **`tsubasa-tun` `313.33-yamabiko` (Wire Protocol v2)** — unified single script supporting one-click full-featured defaults (UDP port-hop + TCP `:15300` auto-detect + auto Fake-TCP + `-firewall`), an interactive menu (`yamabiko-node`), and headless Agent `--yes`/`--apply`/`--json` automation.
+> **Target audience**: Operators running **Yamabiko `v3.5.7`** (unofficial native iOS / macOS / Android / Windows clients) who want to deploy a self-hosted Linux VPS running **`tsubasa-tun` `313.90-yamabiko` (Wire Protocol v2)** — unified single script supporting one-click full-featured defaults (UDP port-hop + TCP `:15300` auto-detect + auto Fake-TCP + `-firewall`), an interactive menu (`yamabiko-node`), and headless Agent `--yes`/`--apply`/`--json` automation.
 >
-> **Upstream Attribution & Noncommercial License Notice**: The server binary is built from [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.33`, commit `58b7241`) and is governed by the **PolyForm Noncommercial License 1.0.0** (source-available, **not** an OSI-approved open-source license; commercial use requires a separate license from `AFK-in-RL`). This repository is an independent, unofficial client project and is not affiliated with or endorsed by `AFK-in-RL`. During installation, `scripts/install-node.sh` installs the upstream `LICENSE` and `NOTICE` files to `/usr/local/share/doc/tsubasa/{LICENSE,NOTICE}`.
+> **Upstream Attribution & Noncommercial License Notice**: The server binary is built from [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) (`v313.90`, commit `fbb9523`) and is governed by the **PolyForm Noncommercial License 1.0.0** (source-available, **not** an OSI-approved open-source license; commercial use requires a separate license from `AFK-in-RL`). This repository is an independent, unofficial client project and is not affiliated with or endorsed by `AFK-in-RL`. During installation, `scripts/install-node.sh` installs the upstream `LICENSE` and `NOTICE` files to `/usr/local/share/doc/tsubasa/{LICENSE,NOTICE}`.
 
 ---
 
-## Protocol Baseline: Wire Protocol v2 (`313.33-yamabiko`)
+## Protocol Baseline: Wire Protocol v2 (`313.90-yamabiko`)
 
 > [!IMPORTANT]
 > **All Yamabiko Wire v2 clients strictly enforce Wire Protocol v2 (`min=2, max=2`) and refuse connections to legacy Wire Protocol v1 servers (`v1.0.0-rc.*`, `1.2.x`, `30x`).**
 >
-> - **Fresh installs**: Running `install-node.sh` (or `yamabiko-node`) deploys **`313.33-yamabiko`** (Wire Protocol v2) directly.
+> - **Fresh installs**: Running `install-node.sh` (or `yamabiko-node`) deploys **`313.90-yamabiko`** (Wire Protocol v2) directly.
 > - **Upgrading an existing `>=313.05` Wire v2 server**: Run `sudo yamabiko-node --upgrade` — when flags and unit settings are unchanged, the script automatically performs a **~0.2 s zero-downtime `systemctl reload`** (`anew` + `Hold()`/`GoOn()`) without dropping active sessions.
 > - **Upgrading an existing Wire v1 server**: `--upgrade` includes a built-in safety guardrail that aborts cross-generation `v1 -> v2` upgrades so legacy clients are not disconnected unexpectedly. Once your clients are updated, opt in explicitly:
 >   ```bash
 >   sudo ./yamabiko-node-install.sh --upgrade --allow-protocol-upgrade
 >   ```
 
-### What `313.33-yamabiko` Enables
-- **Upstream `AFK-in-RL/tsubasa v313.33` Wire v2 engine**: `CapElsewhere` multi-path distinct SNIs, hybrid reply spare ports (`fieldSpare=6`), built-in 16-site SNI rotation (`look=quic`/`look=tls` without explicit `sni=`), 1-RTT Post-Quantum **`CapPQ` (FIPS 203 ML-KEM-768 + X25519 `InPieces`)**, continuous sliding-window **`CapAlong` streaming UDP FEC**, compact **`Cap312`** multi-path stream striping + `brief` interactive stripes, 24-hour **`CapWaits` + `KeepOver`** session retention, **`CapBack`** 0-RTT resume, BBR `back`/`unheard` upload-download separation, active PMTU probing (`CapProbed`), and Linux `recvmmsg`/`sendmmsg` + UDP GSO batching.
+### What `313.90-yamabiko` Enables
+- **Upstream `AFK-in-RL/tsubasa v313.90` Wire v2 engine**: `CapCredit` (bit 28) proactive in-session QUIC look flow renewal (`-renew-flows`), `CapElsewhere` 29-site Akamai SNI rotation & comma-separated custom `look-name`, 3-bucket `trialGate` DoS protection, 64-entry chunked `RecvStore`, `PR #83/#89` idle-stream scan skip & bounded 1-RTT `lull` stall recovery, `PR #76–#81` Along FEC/PMTU fixes, 1-RTT Post-Quantum **`CapPQ` (FIPS 203 ML-KEM-768 + X25519 `InPieces`)**, continuous sliding-window **`CapAlong` streaming UDP FEC**, compact **`Cap312`** multi-path stream striping + `brief` interactive stripes, 24-hour **`CapWaits` + `KeepOver`** session retention, **`CapBack`** 0-RTT resume, BBR `back`/`unheard` upload-download separation, active PMTU probing (`CapProbed`), and Linux `recvmmsg`/`sendmmsg` + UDP GSO batching.
 - **Simultaneous Multi-Disguise Auto-Detection on `:15300` (`--look auto`, default)**:
   - **UDP (`15000-15999 -> :15300`)**: Simultaneously serves Chrome 159 `look=quic`, legacy `-obfs` (`quic`/`dtls`/`tls`/`none`), and plain Wire v2 clients on a single port, dynamically mirroring SNIs.
   - **TCP (`:15300`, preserved triple-stack mobile fallback)**: A single raw TCP listener inspects the first TLS record (`StreamTLS` + `AcceptTLS`) and seamlessly routes **Chrome 159 `look=tls`** (zero-cert REALITY-style mimicry), **standard `TCP/TLS`** (`CapPQ` / `obfs=tls` / CA-verified or self-signed TLS), and **unauthenticated active HTTPS probes** (bounded HTTP masquerade) simultaneously — keeping sandboxed iOS (`NEPacketTunnelProvider`) and non-root Android (`VpnService`) connected even when UDP is blocked.
@@ -124,7 +124,7 @@ sudo ./yamabiko-node-install.sh --no-hop --port 15300
 
 > **Built-in installer security hardening**:
 > - Strict regex validation of CLI arguments (rejecting whitespace, newlines, shell metacharacters, and `..` path traversal).
-> - Pinned upstream `AFK-in-RL/tsubasa` `v313.33` commit SHA (`58b7241`) verification, official Go tarball SHA-256 verification against `go.dev/dl/?mode=json`, and `GOTOOLCHAIN=local`.
+> - Pinned upstream `AFK-in-RL/tsubasa` `v313.90` commit SHA (`fbb9523`) verification, official Go tarball SHA-256 verification against `go.dev/dl/?mode=json`, and `GOTOOLCHAIN=local`.
 > - `mktemp -d` (`0700`) temporary directories with `EXIT` cleanup; `umask 077` + `0700` `/etc/tsubasa` and `/etc/tsubasa/tls` before generating keys or writing `/etc/tsubasa/tun.env` (`0600`).
 > - When **UFW** is active, opens UDP/TCP inbound ports **and** adds `ufw route allow in on tsub0 out on <WAN_IF>` (preventing silent blackholing when UFW's default `FORWARD` policy is `DROP`).
 > - Installs `/usr/local/share/doc/tsubasa/LICENSE` and `/usr/local/share/doc/tsubasa/NOTICE`.
@@ -143,7 +143,7 @@ sudo ./yamabiko-node-install.sh --uninstall   # Clean removal of services, nft/U
 
 ## 3. Building from Source / Cross-Compiling (Advanced)
 
-This repository vendors `313.33-yamabiko` under `third_party/tsubasa/` (requires **Go `1.27.5+`**; `install-node.sh` fetches `go1.27.5` automatically if absent).
+This repository vendors `313.90-yamabiko` under `third_party/tsubasa/` (requires **Go `1.27.5+`**; `install-node.sh` fetches `go1.27.5` automatically if absent).
 
 ### 3.1 Cross-Compile Locally & Install via `--binary`
 
@@ -278,7 +278,7 @@ tsubasa://<PSK>@<VPS_IP_1>:15300?look=quic&sni=www.fastly.com&also=<VPS_IP_2>:15
 ## 6. Troubleshooting
 
 1. **Handshake failure or protocol mismatch**
-   - Run `/usr/local/bin/tsubasa-tun -version` and confirm `wire protocol 2` (`313.33-yamabiko`). Wire v1 servers cannot talk to Yamabiko Wire v2 clients.
+   - Run `/usr/local/bin/tsubasa-tun -version` and confirm `wire protocol 2` (`313.90-yamabiko`). Wire v1 servers cannot talk to Yamabiko Wire v2 clients.
    - Verify the client password matches `TSUBASA_PASSWORD` in `/etc/tsubasa/tun.env`.
 2. **Connected, but no internet egress**
    - Verify `sysctl net.ipv4.ip_forward` equals `1`.
@@ -289,7 +289,7 @@ tsubasa://<PSK>@<VPS_IP_1>:15300?look=quic&sni=www.fastly.com&also=<VPS_IP_2>:15
    - Check that `iifname` in `nft list table inet tsubasa_hop` matches `ip -4 route show default` (override with `--wan-if <iface>` if needed).
    - Tail live logs with `journalctl -u tsubasa-tun -f`.
 4. **TCP `:15300` fallback with `look=tls` vs standard `TCP/TLS`**
-   - On `313.33-yamabiko` (`--look auto`), a single `:15300` TCP socket serves both Chrome 159 `look=tls` clients and standard `TCP/TLS` clients concurrently while sending active HTTPS probes to `-tcp-masquerade`. Ensure `--sni` / `--look-site` is reachable from your VPS if you use `--look quic`.
+   - On `313.90-yamabiko` (`--look auto`), a single `:15300` TCP socket serves both Chrome 159 `look=tls` clients and standard `TCP/TLS` clients concurrently while sending active HTTPS probes to `-tcp-masquerade`. Ensure `--sni` / `--look-site` is reachable from your VPS if you use `--look quic`.
 5. **Checking active transport & security badges**
    - **`UDP+BBR`**: Wire v2 `-streams` + `CapAlong` streaming UDP FEC negotiated (Chrome 159 `look=quic`, `obfs`, or plain).
    - **`TCP/TLS`**: UDP blocked or severely degraded; client fell back automatically to `:15300` (using Chrome 159 `look=tls` or standard `TCP/TLS`).

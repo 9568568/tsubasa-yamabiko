@@ -24,9 +24,29 @@ pub const FIELD_PLACE: u8 = 0x16;
 pub const FIELD_EVERY: u8 = 0x17;
 pub const FIELD_HAVE: u8 = 0x18;
 pub const FIELD_FROM: u8 = 0x19;
+pub const FIELD_CREDIT: u8 = 0x1a;
 
 pub const FIELD_DECL_LO: u8 = 0x10;
-pub const FIELD_DECL_HI: u8 = 0x19;
+pub const FIELD_DECL_HI: u8 = FIELD_CREDIT;
+
+/// `CapCredit` (`FIELD_CREDIT = 0x1a`) trial credit constant (`ON_TRIAL = 1`).
+pub const ON_TRIAL: u16 = 1;
+
+/// Computes per-direction packet budget from a flow's cut-off credit (`v313.90`):
+/// `max((credit - max(credit / 5, 4)) / 2, 1)`.
+#[inline]
+pub fn spends(credit: u16) -> u16 {
+    let c = credit as i32;
+    let margin = (c / 5).max(4);
+    ((c - margin) / 2).max(1) as u16
+}
+
+/// Per-path packet credit entry carried inside `FIELD_CREDIT` (`0x1a`): `path: u8 | packets: u16 BE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreditEntry {
+    pub path: u8,
+    pub packets: u16,
+}
 
 /// `TypeVia` (`0x12`) routing flags (`v313` mesh blind relay).
 pub const VIA_TO_MAKER: u8 = 1 << 0;
@@ -459,6 +479,37 @@ impl FrameCodec {
                 btl_bw_kbps: read_be32(val, o + 5),
                 win_lo: read_be16(val, o + 9),
                 win_hi: read_be16(val, o + 11),
+            });
+        }
+        Ok(out)
+    }
+
+    pub const CREDIT_ENTRY_LEN: usize = 3;
+
+    /// Encodes `FIELD_CREDIT` (`0x1a`) entries (`n × (path: u8 | packets: u16 BE)`).
+    pub fn encode_credit(entries: &[CreditEntry]) -> Vec<u8> {
+        let max_entries = 253 / Self::CREDIT_ENTRY_LEN;
+        let take = entries.len().min(max_entries);
+        let mut out = Vec::with_capacity(take * Self::CREDIT_ENTRY_LEN);
+        for &e in &entries[..take] {
+            out.push(e.path);
+            out.extend_from_slice(&e.packets.to_be_bytes());
+        }
+        out
+    }
+
+    /// Decodes `FIELD_CREDIT` (`0x1a`) entries (`n × (path: u8 | packets: u16 BE)`).
+    pub fn parse_credit(val: &[u8]) -> Result<Vec<CreditEntry>, FrameError> {
+        if !val.len().is_multiple_of(Self::CREDIT_ENTRY_LEN) {
+            return Err(FrameError::MalformedFields);
+        }
+        let n = val.len() / Self::CREDIT_ENTRY_LEN;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let o = i * Self::CREDIT_ENTRY_LEN;
+            out.push(CreditEntry {
+                path: val[o],
+                packets: read_be16(val, o + 1),
             });
         }
         Ok(out)

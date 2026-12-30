@@ -2,6 +2,7 @@
 
 package com.theslugger.tsubasa.link
 
+import com.theslugger.tsubasa.crypto.TsubasaCrypto
 import com.theslugger.tsubasa.stream.CCResume
 import com.theslugger.tsubasa.stream.CCView
 import com.theslugger.tsubasa.stream.StreamBBR
@@ -233,6 +234,12 @@ class PathEstimator(
     private var newestCtr: Long = 0L
     private var firstReport: Boolean = true
 
+    // v313.90 per-flow packet credit (`CapCredit`, bit 28)
+    private var lentFrom: Long = 0L
+    private var lentTotal: Int = 0
+    private var lastSentNum: Long = 0L
+    private var hasSentNum: Boolean = false
+
     private var lossSent: Double = 0.0
     private var lossRecv: Double = 0.0
     private var lossCountedTotal: Double = 0.0
@@ -341,6 +348,11 @@ class PathEstimator(
             if (java.lang.Long.compareUnsigned(ctr, newestCtr) > 0) {
                 newestCtr = ctr
             }
+            val num = ctr and TsubasaCrypto.NUMBER_MASK
+            if (!hasSentNum || num > lastSentNum) {
+                lastSentNum = num
+                hasSentNum = true
+            }
             var slot = curSent[(ctr and (curSent.size - 1).toLong()).toInt()]
             val maxRingForCwnd = maxOf(SEND_RING, minOf(MAX_SEND_RING, (2L * r.cwnd().toLong() / maxOf(256, r.mss)).toInt()))
             if (slot.set && !slot.told && slot.sum > ackSumBytes && curSent.size < maxRingForCwnd) {
@@ -361,6 +373,21 @@ class PathEstimator(
     /** Caps packets longer than `n` from being counted against path loss (prevents MTU blackhole poisoning). */
     fun longest(n: Int) = lock.withLock {
         longestCap = maxOf(0, n)
+    }
+
+    /**
+     * Sets a per-flow outgoing packet allowance of `n` packets starting at packet number `from`
+     * (`CapCredit`, v313.90). Pass `n <= 0` for unlimited flows (`scarce = false`, zero hot-path cost).
+     */
+    fun lend(from: Long, n: Int) = lock.withLock {
+        changesCounter.incrementAndGet()
+        if (n <= 0) {
+            lentFrom = 0L
+            lentTotal = 0
+        } else {
+            lentFrom = maxOf(0L, from)
+            lentTotal = n
+        }
     }
 
     /** Frees `sent` & `tags` ring memory after `5s` idle (`cc/cc.go:Rest`). */
@@ -781,6 +808,13 @@ class PathEstimator(
             val osi = sentAtLocked(oldestCtr)
             if (osi != null) epochNanos + osi.atNanos else 0L
         } else 0L
+        val isScarce = lentTotal > 0
+        val leftPkts = if (isScarce) {
+            val used = if (hasSentNum && lastSentNum >= lentFrom) (lastSentNum - lentFrom + 1L) else 0L
+            maxOf(0L, lentTotal.toLong() - used).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } else {
+            0
+        }
         CCView(
             srttNanos = srttNanos,
             rttvarNanos = rttvarNanos,
@@ -825,7 +859,9 @@ class PathEstimator(
             passes = lengths?.passes ?: 0,
             drops = lengths?.drops ?: 0,
             steady = r.mode == StreamBBR.Mode.PROBE_BW,
-            soughtNanos = r.soughtNanos
+            soughtNanos = r.soughtNanos,
+            scarce = isScarce,
+            left = leftPkts
         )
     }
 
@@ -925,9 +961,12 @@ class PathEstimator(
     fun btlBwBytesPerSec(): Double = lock.withLock { rate.bandwidth }
 }
 
+typealias CCTally = InboundTally
+
 /**
  * Inbound packet loss tally matching `cc.Tally` (`cc.go:581-619`):
- * tracks the loss of packets received on a path over `lossTau = 15s`.
+ * tracks the loss of packets received on a path over `lossTau = 15s`, with [skip]
+ * to undo an outage/flow-cut loss gap without poisoning path loss statistics.
  */
 class InboundTally(private val minLossPackets: Double = PathEstimator.MIN_LOSS_PACKETS) {
     companion object {
@@ -942,6 +981,7 @@ class InboundTally(private val minLossPackets: Double = PathEstimator.MIN_LOSS_P
     private var lastSent: Long = 0L
     private var lastRecv: Long = 0L
     private var have: Boolean = false
+    private var gap: Double = 0.0
 
     fun add(sentTotal: Long, recvTotal: Long, nowNanos: Long = System.nanoTime()) {
         if (hasAt) {
@@ -949,6 +989,7 @@ class InboundTally(private val minLossPackets: Double = PathEstimator.MIN_LOSS_P
             val decay = exp(-dt / LOSS_TAU_SECONDS)
             sent *= decay
             recv *= decay
+            gap *= decay
         }
         atNanos = nowNanos
         hasAt = true
@@ -958,10 +999,28 @@ class InboundTally(private val minLossPackets: Double = PathEstimator.MIN_LOSS_P
             sent += dSent
             recv += dRecv
             countedTotal += dSent
+            gap = maxOf(dSent - dRecv, 0.0)
+        } else {
+            gap = 0.0
         }
         lastSent = sentTotal
         lastRecv = recvTotal
         have = true
+    }
+
+    /**
+     * Undoes the loss gap (`gap = max(of - came, 0)`) from the most recent [add] (e.g. a flow cut
+     * or outage), subtracts `gap` from `sent` and `counted`, clears `have = false`, and returns
+     * `true` iff `gap > 0`.
+     */
+    fun skip(): Boolean {
+        val g = gap
+        gap = 0.0
+        have = false
+        if (g <= 0.0) return false
+        sent = maxOf(sent - g, recv)
+        countedTotal = maxOf(countedTotal - g, 0.0)
+        return true
     }
 
     data class LossResult(val loss: Double, val n: Double, val ok: Boolean)
@@ -982,5 +1041,6 @@ class InboundTally(private val minLossPackets: Double = PathEstimator.MIN_LOSS_P
         lastSent = 0L
         lastRecv = 0L
         have = false
+        gap = 0.0
     }
 }

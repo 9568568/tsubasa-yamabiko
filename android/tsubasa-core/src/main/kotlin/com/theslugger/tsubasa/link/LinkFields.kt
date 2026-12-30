@@ -19,6 +19,12 @@ data class HopStatus(
     val win: DropWindow
 )
 
+/** Per-path flow packet credit entry carried by `FieldCredit (0x1a)` (`path u8 | packets u16 BE`). */
+data class PathCredit(
+    val path: Int,
+    val packets: Int
+)
+
 /**
  * Wire Protocol v2 piggybacked TLV fields state machine matching `tsubasa/link/fields.go`.
  *
@@ -30,7 +36,10 @@ data class HopStatus(
  */
 class LinkFields {
     companion object {
-        const val N_DECL = (FrameCodec.FIELD_DECL_HI - FrameCodec.FIELD_DECL_LO) + 1 // 10 (0x10..0x19)
+        const val N_DECL = (FrameCodec.FIELD_DECL_HI - FrameCodec.FIELD_DECL_LO) + 1 // 11 (0x10..0x1A)
+
+        const val ON_TRIAL: Int = 1
+        const val CREDIT_ENTRY_LEN: Int = 3
 
         const val DUE_SEEN = 1 shl 0
         const val DUE_DECL = 1 shl 1
@@ -38,6 +47,42 @@ class LinkFields {
         const val DUE_HOPS = 1 shl 3
 
         private const val MIN_RETELL_NANOS = 20_000_000L
+
+        /**
+         * Packets each endpoint may spend on a credit-limited flow before renewal (`tsubasa/link/credit.go`):
+         * `max((credit - max(credit / 5, 4)) / 2, 1)`.
+         */
+        fun spends(credit: Int): Int = maxOf((credit - maxOf(credit / 5, 4)) / 2, 1)
+
+        /** Encodes `FieldCredit (0x1a)`: `n × (path u8 | packets u16 BE)`. */
+        fun encodeCredit(entries: List<PathCredit>): ByteArray {
+            if (entries.isEmpty()) return ByteArray(0)
+            val maxEntries = 253 / CREDIT_ENTRY_LEN
+            val count = minOf(entries.size, maxEntries)
+            val out = ByteArray(count * CREDIT_ENTRY_LEN)
+            for (i in 0 until count) {
+                val e = entries[i]
+                val off = i * CREDIT_ENTRY_LEN
+                out[off] = (e.path and 0xFF).toByte()
+                FrameCodec.putBE16(out, off + 1, e.packets.coerceIn(0, 0xFFFF))
+            }
+            return out
+        }
+
+        /** Decodes `FieldCredit (0x1a)`: `n × (path u8 | packets u16 BE)`. */
+        fun parseCredit(v: ByteArray): List<PathCredit> {
+            if (v.size < CREDIT_ENTRY_LEN) return emptyList()
+            val count = v.size / CREDIT_ENTRY_LEN
+            val out = ArrayList<PathCredit>(count)
+            var off = 0
+            while (off + CREDIT_ENTRY_LEN <= v.size) {
+                val path = v[off].toInt() and 0xFF
+                val packets = FrameCodec.readBE16(v, off + 1)
+                out.add(PathCredit(path, packets))
+                off += CREDIT_ENTRY_LEN
+            }
+            return out
+        }
 
         internal fun rfc1982Greater(ver: Int, prevVer: Int): Boolean =
             ((ver - prevVer).toShort()) > 0

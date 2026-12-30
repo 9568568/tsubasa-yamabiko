@@ -52,7 +52,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
-pub const MESH_RUNS_LABEL: &str = "yamabiko 313.70";
+pub const MESH_RUNS_LABEL: &str = "yamabiko 313.90";
 pub const NODE_KEEPALIVE: Duration = Duration::from_secs(10);
 pub const NODE_QUIET: Duration = Duration::from_secs(25);
 pub const NODE_DEAD_SILENT: Duration = Duration::from_secs(30);
@@ -3432,7 +3432,7 @@ mod v31370_runtime_tests {
                 false, // drive misses/losses deterministically in test without hitting public DHT
             )
             .expect("start runtime");
-            assert_eq!(runtime.runs_label(), "yamabiko 313.70");
+            assert_eq!(runtime.runs_label(), "yamabiko 313.90");
             // Enable map-level `finds` flag so `invite` is allowed without a static cert.at anchor.
             runtime.map().lock().set_finds(true);
 

@@ -48,7 +48,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
                 || (ruleMode && SplitRules.shared.isDirectPublicIPv4(networkOrder: literal))
             return isDirect ? literal : nil
         }
-        if host.hasSuffix(".local") || !host.contains(".") {
+        if SplitRules.isLocalNetworkDomain(host) || !host.contains(".") {
             return resolveSystemIPv4(host: host)
         }
         // Global mode: send domain straight to server in 1-RTT OPEN without any local DNS query!
@@ -132,8 +132,8 @@ final class TunnelDNSResolver: @unchecked Sendable {
             return ResolvedRoute(ip: literal, direct: isDirect)
         }
 
-        // mDNS (.local) or unqualified local hostnames: resolve via local OS resolver directly.
-        if host.hasSuffix(".local") || !host.contains(".") {
+        // Local-network suffixes (.lan, .home, .corp, .local, .home.arpa, etc.) or unqualified hostnames: resolve via local OS resolver directly.
+        if SplitRules.isLocalNetworkDomain(host) || !host.contains(".") {
             if let ip = resolveSystemIPv4(host: host) {
                 return ResolvedRoute(ip: ip, direct: true)
             }
@@ -276,7 +276,7 @@ final class TunnelDNSResolver: @unchecked Sendable {
         if host.withCString({ inet_pton(AF_INET, $0, &literal) == 1 }) {
             return literal
         }
-        if host.hasSuffix(".local") || !host.contains(".") {
+        if SplitRules.isLocalNetworkDomain(host) || !host.contains(".") {
             return resolveSystemIPv4(host: host)
         }
         for domDNS in SplitRules.domesticDNSServers {

@@ -34,7 +34,7 @@ use tsubasa_core::{
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.5.6-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.5.7-rust");
     assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MIN_PROTOCOL_VERSION, 2);
     let kernel = gf_kernel_name();
@@ -787,6 +787,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         server: format!("127.0.0.1:{port}"),
         psk_hex: psk_hex.clone(),
         tun_addr: "10.9.0.42/24".into(),
+        tun_addr6: String::new(),
         tun_mtu: 1280,
         transport: "udp".into(),
         tcp_sni: String::new(),
@@ -809,6 +810,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         routing_policy: "rule".into(),
         look: String::new(),
         look_name: String::new(),
+        renew_flows: true,
         hello_browser: false,
         enable_pq: true,
         fake_tcp_port: 0,
@@ -865,7 +867,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
-        assert_eq!(snap.version, "3.5.6-rust");
+        assert_eq!(snap.version, "3.5.7-rust");
         assert_eq!(snap.transport, "udp+bbr");
         assert!(streams_ok, "Wire v2 CAP_STREAM (1<<3) must be negotiated against Go v310.29");
         assert!(pq_ok && snap.pq_secured, "CapPQ (1<<7) ML-KEM-768 upgrade must complete on UDP");
@@ -1650,6 +1652,7 @@ async fn run_v320_live_interop(
         server: format!("127.0.0.1:{port}"),
         psk_hex: psk_hex.to_string(),
         tun_addr: "10.9.0.42/24".into(),
+        tun_addr6: String::new(),
         tun_mtu: 1280,
         transport: "udp".into(),
         tcp_sni: String::new(),
@@ -1672,6 +1675,7 @@ async fn run_v320_live_interop(
         routing_policy: "rule".into(),
         look: String::new(),
         look_name: String::new(),
+        renew_flows: true,
         hello_browser: false,
         enable_pq: true,
         fake_tcp_port: 0,

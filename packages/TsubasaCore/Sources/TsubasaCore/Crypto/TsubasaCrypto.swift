@@ -71,10 +71,19 @@ public enum TsubasaCrypto {
     public static let capProbed: UInt64 = 1 << 21
     /// v313.33 `CapElsewhere`: server shares spare ports (`fieldSpare = 6`) and answers per-flow look sites.
     public static let capElsewhere: UInt64 = 1 << 22
-    /// Default `crypto.Capabilities` (`0x007D_9199`); add `capAlong` (`0x007F_9199`) when FEC is enabled.
+    /// v313.43–v313.90 capability bits 23..28 (`crypto/crypto.go`).
+    public static let capNamed: UInt64 = 1 << 23
+    public static let capThirds: UInt64 = 1 << 24
+    public static let capBrief: UInt64 = 1 << 25
+    public static let capRuns: UInt64 = 1 << 26
+    public static let capOutsiders: UInt64 = 1 << 27
+    /// v313.90 `CapCredit`: per-flow packet credit (`FieldCredit = 0x1a`) and TCP-look returning flow (`PathJoin.Back`).
+    public static let capCredit: UInt64 = 1 << 28
+    /// Default `crypto.Capabilities`; add `capAlong` when FEC is enabled.
     public static let allCapabilities: UInt64 =
         capPQ | capStream | capDatagram | cap310 | capBack | cap312
         | capTwoKeys | capWaits | capDatagramPacket | capAnyCut | capProbed | capElsewhere
+        | capCredit
 
     static let pubSize = 32
     static let nonceSize = 12
@@ -494,6 +503,16 @@ public final class TsubasaSession: @unchecked Sendable {
     /// (needed under `Cap312` where the 8B short wire header only carries 24 low number bits).
     public func sealWithCounter(path: UInt8 = 0, plaintext: Data) -> (wire: Data, counter: UInt64) {
         sealInternal(path: path, initial: false, plaintext: plaintext)
+    }
+
+    /// Next packet number to be sealed on `path` (`crypto.Session.Sealed`, v313.90 `link/flow.go`).
+    public func sealedCount(path: UInt8 = 0) -> UInt64 {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return 0 }
+        return state.withLock { st in
+            let ph = st.upgraded ? 1 : 0
+            return st.sendNum[ph][idx]
+        }
     }
 
     /// Seals a frame under phase-0 keys on path 0, even after `upgrade(...)` has run

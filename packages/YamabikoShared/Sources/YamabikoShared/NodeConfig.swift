@@ -20,6 +20,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var obfsPrefix: String
     public var look: String
     public var lookName: String
+    public var renewFlows: Bool
     public var hello: String
     public var pqEnabled: Bool
     public var fakeTCPPort: Int
@@ -46,6 +47,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         case obfsPrefix = "obfs_prefix"
         case look
         case lookName = "look_name"
+        case renewFlows = "renew_flows"
         case hello
         case pqEnabled = "pq_enabled"
         case fakeTCPPort = "faketcp_port"
@@ -76,6 +78,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             obfsPrefix: "quic",
             look: "",
             lookName: "",
+            renewFlows: true,
             hello: "",
             pqEnabled: true,
             fakeTCPPort: 0,
@@ -108,6 +111,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         obfsPrefix: String = "quic",
         look: String = "",
         lookName: String = "",
+        renewFlows: Bool = true,
         hello: String = "",
         pqEnabled: Bool = true,
         fakeTCPPort: Int = 0,
@@ -137,6 +141,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.obfsPrefix = obfsPrefix
         self.look = look
         self.lookName = lookName
+        self.renewFlows = renewFlows
         self.hello = hello
         self.pqEnabled = pqEnabled
         self.fakeTCPPort = fakeTCPPort
@@ -171,6 +176,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
         look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
         lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        renewFlows = try c.decodeIfPresent(Bool.self, forKey: .renewFlows) ?? true
         hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
         pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
         fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
@@ -453,6 +459,13 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                             n.lookName = v
                             n.tcpInsecure = false
                         }
+                    case "renew_flows", "renew-flows":
+                        let rv = v.lowercased()
+                        if rv == "0" || rv == "false" || rv == "off" || rv == "no" {
+                            n.renewFlows = false
+                        } else if rv == "1" || rv == "true" || rv == "on" || rv == "yes" {
+                            n.renewFlows = true
+                        }
                     case "hop":
                         if v.lowercased() == "none" || v.lowercased() == "off" {
                             n.portHop = ""
@@ -580,6 +593,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             obfsPrefix: obfsPrefix,
             look: look,
             lookName: effectiveLookName,
+            renewFlows: renewFlows,
             hello: hello,
             pqEnabled: pqEnabled,
             fakeTCPPort: fakeTCPPort,

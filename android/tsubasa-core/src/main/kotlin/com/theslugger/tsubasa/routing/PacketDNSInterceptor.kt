@@ -198,7 +198,8 @@ class PacketDNSInterceptor(
             return
         }
 
-        val isKnownDirect = SplitRules.isDirectDomain(qname)
+        val isLocalNetwork = SplitRules.isLocalNetworkDomain(qname)
+        val isKnownDirect = isLocalNetwork || SplitRules.isDirectDomain(qname)
         val key = PendingKey(parsed.srcIP, parsed.srcPort, txID)
 
         if (isKnownDirect) {
@@ -209,6 +210,12 @@ class PacketDNSInterceptor(
                     if (resp != null) {
                         cacheResponse(qname, qtype, resp)
                         deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, resp)))
+                    } else if (isLocalNetwork) {
+                        // v313.90 names.Kept: never leak local-network suffixes (.lan/.local/.home.arpa/...)
+                        // to remote public tunnel DNS; return NXDOMAIN when local resolver does not answer.
+                        buildNXDomainResponse(dns)?.let { nx ->
+                            deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, nx)))
+                        }
                     } else {
                         forwardInBandToRemote(parsed.srcIP, parsed.srcPort, txID, qname, qtype, dns, waitForDomestic = false)
                     }

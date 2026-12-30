@@ -168,9 +168,11 @@ public enum FrameCodec {
     // v313.05 Mesh declaration tags
     public static let fieldHave: UInt8 = 0x18
     public static let fieldFrom: UInt8 = 0x19
+    // v313.90 Flow packet credit declaration (`CapCredit`, bit 28): n × (path u8 | packets u16 BE)
+    public static let fieldCredit: UInt8 = 0x1A
 
     public static let fieldDeclLo: UInt8 = fieldFEC
-    public static let fieldDeclHi: UInt8 = fieldFrom
+    public static let fieldDeclHi: UInt8 = fieldCredit
 
     public static let hopLen = 13
     /// FieldReport value length: path(1) + ctr(8) + packets(8) + bytes(8) + recvAt(8) + hold(4) = 37B.

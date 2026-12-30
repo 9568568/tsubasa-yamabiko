@@ -66,6 +66,7 @@ sealed class LinkEvent {
     class Via(val nodeId: ByteArray, val how: Int, val datagram: ByteArray) : LinkEvent()
     class Have(val digest: ByteArray, val half: Long) : LinkEvent()
     class From(val addr: ByteArray, val port: Int) : LinkEvent()
+    class Credit(val credits: List<PathCredit>) : LinkEvent()
 }
 
 data class HARQConfig(
@@ -311,6 +312,7 @@ class TsubasaLink(
         var answeredLot: Int = 0
         var hasAnsweredLot: Boolean = false
         var harqTokens: Double = HARQ_BURST
+        var lastRepairAtNanos: Long = 0L
     }
 
     private var along: AlongState? = null
@@ -318,9 +320,18 @@ class TsubasaLink(
     private val paramsLock = ReentrantLock()
     private var params: SizingParams
     private var baseMaxWire = maxWire
+    private var origMaxWire = maxWire
     private var shortCap = 0
     private var fecOn = false
     private var obfsOverhead = 0
+
+    // v313.90 per-path flow credit state (`CapCredit`, bit 28; `FieldCredit = 0x1a`)
+    private val creditLock = ReentrantLock()
+    private val localCredit = IntArray(TsubasaCrypto.MAX_PATHS)
+    private val peerCredit = IntArray(TsubasaCrypto.MAX_PATHS)
+    private val flowSentFrom = LongArray(TsubasaCrypto.MAX_PATHS)
+    private val flowRecvFrom = LongArray(TsubasaCrypto.MAX_PATHS)
+    private val flowHeard = BooleanArray(TsubasaCrypto.MAX_PATHS)
 
     private val sendLock = ReentrantLock()
     private var nextMsgID = 0
@@ -809,6 +820,7 @@ class TsubasaLink(
         if (maxBytes < ReachProber.REACH_MIN) return
         paramsLock.withLock {
             shortCap = if (shortCap > 0) minOf(shortCap, maxBytes) else maxBytes
+            if (origMaxWire > shortCap) origMaxWire = shortCap
             if (baseMaxWire > shortCap) {
                 val reserve = if (!fecOn) 0 else if (session.hasCapability(TsubasaCrypto.CAP_ALONG)) ALONG_FEC_MTU_RESERVE else FEC_MTU_RESERVE
                 val np = params.copy(maxWire = shortCap - reserve)
@@ -823,6 +835,102 @@ class TsubasaLink(
     /** Current outgoing wire payload ceiling (reflects [short], [fits], [setWindow], and [betweenNodes]). */
     val outgoingMaxWire: Int
         get() = paramsLock.withLock { baseMaxWire }
+
+    /** Pre-shrink configured wire ceiling (`link.longest()`), used by [encodeStream] fallback. */
+    fun longest(): Int = paramsLock.withLock {
+        val top = maxOf(baseMaxWire, origMaxWire)
+        if (shortCap > 0) minOf(top, shortCap) else top
+    }
+
+    // --- v313.90 Per-Path Flow Credit (`CapCredit`, bit 28 / `FieldCredit = 0x1a`) ---
+
+    private fun effectiveCreditLocked(path: Int): Int {
+        val loc = localCredit[path]
+        val peer = peerCredit[path]
+        return when {
+            loc > 0 && peer > 0 -> minOf(loc, peer)
+            loc > 0 -> loc
+            else -> peer
+        }
+    }
+
+    private fun applyLendLocked(path: Int) {
+        val eff = effectiveCreditLocked(path)
+        val allow = if (eff > 0) LinkFields.spends(eff) else 0
+        estimators[path].lend(flowSentFrom[path], allow)
+    }
+
+    /** Active packet credit limit on `path` (`0` = unlimited / normal line -> `scarce == false`). */
+    fun credit(path: Int): Int {
+        if (path !in 0 until TsubasaCrypto.MAX_PATHS) return 0
+        return creditLock.withLock { effectiveCreditLocked(path) }
+    }
+
+    /** Marks the start of a new underlying transport flow on `path`, resetting `carried` & lending credit. */
+    fun flowBegins(path: Int) {
+        if (path !in 0 until TsubasaCrypto.MAX_PATHS) return
+        val sentStart = session.nextSendNumber(path)
+        val recvStart = recvLock.withLock { recvPaths[path].pkts }
+        creditLock.withLock {
+            flowSentFrom[path] = sentStart
+            flowRecvFrom[path] = recvStart
+            flowHeard[path] = false
+            applyLendLocked(path)
+        }
+    }
+
+    /**
+     * Sets the local packet credit limit for `path` (`0` = unlimited) and declares `FieldCredit (0x1a)`
+     * when `CAP_CREDIT` is negotiated. Returns `true` if the declaration changed.
+     */
+    fun setCredit(path: Int, packets: Int): Boolean {
+        if (path !in 0 until TsubasaCrypto.MAX_PATHS) return false
+        val clamped = packets.coerceIn(0, 0xFFFF)
+        val entries = creditLock.withLock {
+            localCredit[path] = clamped
+            applyLendLocked(path)
+            val list = ArrayList<PathCredit>()
+            for (i in localCredit.indices) {
+                if (localCredit[i] > 0) list.add(PathCredit(i, localCredit[i]))
+            }
+            list
+        }
+        if (!session.hasCapability(TsubasaCrypto.CAP_CREDIT)) return false
+        return ctl.declare(FrameCodec.FIELD_CREDIT, LinkFields.encodeCredit(entries))
+    }
+
+    /** Handles an incoming `FieldCredit (0x1a)` declaration from the peer. */
+    internal fun onFieldCredit(body: ByteArray): List<LinkEvent> {
+        val entries = LinkFields.parseCredit(body)
+        creditLock.withLock {
+            peerCredit.fill(0)
+            for (e in entries) {
+                if (e.path in 0 until TsubasaCrypto.MAX_PATHS) {
+                    peerCredit[e.path] = e.packets.coerceIn(0, 0xFFFF)
+                }
+            }
+            for (i in peerCredit.indices) {
+                applyLendLocked(i)
+            }
+        }
+        return listOf(LinkEvent.Credit(entries))
+    }
+
+    /** Returns true once a peer `FieldReport` has acknowledged packets from the current flow on `path`. */
+    fun flowTold(path: Int): Boolean {
+        if (path !in 0 until TsubasaCrypto.MAX_PATHS) return false
+        return creditLock.withLock { flowHeard[path] }
+    }
+
+    /** Total packets carried (sent + received) by the current flow on `path` since [flowBegins]. */
+    fun carried(path: Int): Long {
+        if (path !in 0 until TsubasaCrypto.MAX_PATHS) return 0L
+        val curSent = session.nextSendNumber(path)
+        val curRecv = recvLock.withLock { recvPaths[path].pkts }
+        return creditLock.withLock {
+            maxOf(0L, curSent - flowSentFrom[path]) + maxOf(0L, curRecv - flowRecvFrom[path])
+        }
+    }
 
     /** Caps link `maxWire` to discovered path MTU `maxWireNew`, updating estimators & `FieldShape` (`link.Fits`). */
     fun fits(maxWireNew: Int): Boolean {
@@ -938,7 +1046,13 @@ class TsubasaLink(
         }
         reachLock.withLock {
             for ((path, lists) in byPath) {
-                reachProber.recordSent(path, lists.first.toLongArray(), lists.second.toIntArray())
+                val nums = lists.first.toLongArray()
+                reachProber.recordSent(path, nums, lists.second.toIntArray())
+                // PR #76/#78: advance Fates.judged past emitted PMTU probes so oversize probes
+                // never poison weather loss estimates.
+                if (nums.isNotEmpty()) {
+                    fates.pass(path, nums.last())
+                }
             }
         }
         return wires
@@ -964,9 +1078,19 @@ class TsubasaLink(
     fun encodeStream(token: Long, packet: ByteArray, filler: Boolean = false, path: Int = pathSet.pickSteady()): ByteArray {
         if (pqPending) throw LinkNotReadyException()
         val p = streamParams()
-        val (chunks, useShort) = planned(p, streamHdr(token), packet.size)
+        var (chunks, useShort) = planned(p, streamHdr(token), packet.size)
         if (chunks.size != 1 || chunks[0].isFrag) {
-            throw FrameException("frame: stream packet of ${packet.size} B does not fit one datagram")
+            // v313.90: if a pre-cut stream packet overflows a freshly shrunken baseMaxWire
+            // (e.g. during a false 508B probe), retry planning against `longest()` so streams never stall.
+            val fallbackMax = longest()
+            if (fallbackMax > p.maxWire) {
+                val retry = planned(p.copy(maxWire = fallbackMax), streamHdr(token), packet.size)
+                chunks = retry.first
+                useShort = retry.second
+            }
+            if (chunks.size != 1 || chunks[0].isFrag) {
+                throw FrameException("frame: stream packet of ${packet.size} B does not fit one datagram")
+            }
         }
         saidTokens.add(token)
         val plain = if (useShort) {
@@ -1096,6 +1220,7 @@ class TsubasaLink(
             rp.inTally.reset()
             rp.dataAtNanos = 0L
         }
+        flowBegins(path)
     }
 
     fun setCarry(n: Int) = pathSet.setCarry(n)
@@ -1108,6 +1233,7 @@ class TsubasaLink(
             val np = params.copy(win = win, maxWire = base - reserve)
             np.validate()
             baseMaxWire = base
+            if (base > origMaxWire) origMaxWire = base
             params = np
             for (est in estimators) est.sizes(base)
         }
@@ -1436,8 +1562,9 @@ class TsubasaLink(
                         a.credit -= 1.0
                         val k = maxOf(1, a.sent.since(now - ALONG_WINDOW_NANOS))
                         val rep = a.sent.repair(n, k, a.share, a.reads) ?: break
+                        val repPlain = tryBuildAlongRepairLocked(a, n, rep, ps, now) ?: continue
                         nRepairsMade += 1L
-                        out.add(buildAlongRepairPlain(n.toInt() and 0xFFFF, rep.first, rep.second, ps))
+                        out.add(repPlain)
                     }
                 }
                 out
@@ -1511,6 +1638,35 @@ class TsubasaLink(
         return FrameCodec.buildRepair(last16, how, coded, padTo)
     }
 
+    /**
+     * Guards Along repair emission against discovered path MTU (`arrives`, PR #80/#81) and records
+     * the burst-end repair timestamp ONLY when `last == next - 1` (PR #79).
+     */
+    private fun tryBuildAlongRepairLocked(
+        a: AlongState,
+        last: Long,
+        rep: Pair<Int, ByteArray>,
+        ps: ParamsSnapshot,
+        nowNanos: Long
+    ): ByteArray? {
+        val plain = buildAlongRepairPlain(last.toInt() and 0xFFFF, rep.first, rep.second, ps)
+        val wireLen = session.overhead + ps.obfsOverhead + plain.size
+        val ceil = reachProber.minCeiling()
+        val arrives = if (ceil > 0) minOf(ceil, ps.baseMaxWire) else ps.baseMaxWire
+        if (wireLen > arrives) {
+            a.sent.pass(last)
+            return null
+        }
+        if (last == a.sent.nextNum - 1L) {
+            a.lastRepairAtNanos = nowNanos
+        }
+        return plain
+    }
+
+    internal fun alongLastRepairAtNanos(): Long = sendLock.withLock { along?.lastRepairAtNanos ?: 0L }
+
+    internal fun alongFirstNum(): Long = sendLock.withLock { along?.sent?.firstNum ?: 0L }
+
     fun flush(): List<ByteArray> {
         val ps = paramsSnap()
         if (!ps.fecOn) return emptyList()
@@ -1542,22 +1698,25 @@ class TsubasaLink(
                         val need = FECMath.enough(w.loss, w.clump, j, minOf(0.002 * j.toDouble(), 0.01))
                         while (emitted < need && emitted < ALONG_AT_ONCE) {
                             val rep = a.sent.repair(lastN, j, maxOf(a.share, 0.25), a.reads) ?: break
+                            val repPlain = tryBuildAlongRepairLocked(a, lastN, rep, ps, now) ?: break
                             nRepairsMade += 1L
-                            out.add(buildAlongRepairPlain(lastN.toInt() and 0xFFFF, rep.first, rep.second, ps))
+                            out.add(repPlain)
                             emitted += 1
                         }
                         if (j == tailMax) break
                         j = minOf(j * 2, tailMax)
                     }
-                    if (FECMath.enough(w.loss, w.clump, 1, 0.002) > 0) {
+                    if (emitted > 0 && FECMath.enough(w.loss, w.clump, 1, 0.002) > 0) {
                         a.laterAtNanos = a.lastSendNanos + ALONG_LATER_NANOS
                     }
                 } else if (a.laterAtNanos != 0L && now >= a.laterAtNanos) {
                     a.laterAtNanos = 0L
                     val k = maxOf(1, a.sent.since(a.lastSendNanos - ALONG_WINDOW_NANOS))
                     a.sent.repair(lastN, k, maxOf(a.share, 0.25), a.reads)?.let { rep ->
-                        nRepairsMade += 1L
-                        out.add(buildAlongRepairPlain(lastN.toInt() and 0xFFFF, rep.first, rep.second, ps))
+                        tryBuildAlongRepairLocked(a, lastN, rep, ps, now)?.let { repPlain ->
+                            nRepairsMade += 1L
+                            out.add(repPlain)
+                        }
                     }
                 }
                 out
@@ -1764,10 +1923,12 @@ class TsubasaLink(
                     val diff = (((askedTo16 - curTop.toInt()) shl 16) shr 16).toLong()
                     val last = curTop + diff
                     if (last < 0L || last > curTop) continue
+                    val now = System.nanoTime()
                     var sentAny = 0
                     for (i in 0 until emitN) {
                         val rep = a.sent.repair(last, span, maxOf(a.share, 0.25), a.reads) ?: break
-                        out.add(buildAlongRepairPlain(last.toInt() and 0xFFFF, rep.first, rep.second, ps))
+                        val repPlain = tryBuildAlongRepairLocked(a, last, rep, ps, now) ?: break
+                        out.add(repPlain)
                         sentAny += 1
                     }
                     if (sentAny > 0) {
@@ -2199,6 +2360,7 @@ class TsubasaLink(
                 }
             }
         }
+        FrameCodec.FIELD_CREDIT -> onFieldCredit(v)
         else -> emptyList()
     }
 
@@ -2215,6 +2377,11 @@ class TsubasaLink(
         val by = PathSet.answerTimeNanos(est.view())
         val sampled = est.rttSamples()
         val num = TsubasaPacketHeader.parse(a.ctr).number
+        creditLock.withLock {
+            if (num >= flowSentFrom[a.path]) {
+                flowHeard[a.path] = true
+            }
+        }
         val sample = est.onAck(
             PathEstimator.AckReport(a.ctr, num, a.packets, a.bytes, a.recvAtMicros, a.holdMicros),
             nowNanos
@@ -2227,8 +2394,10 @@ class TsubasaLink(
                 fates.onReport(a.path, num, a.came0, a.came1, sample.queueNanos, nowNanos)
             }
             if (session.hasCapability(TsubasaCrypto.CAP_PROBED)) {
+                val (lossRate, lossOk) = est.loss()
+                val effLoss = if (lossOk) lossRate else est.view().ownLoss
                 val (newCeil, followUps) = reachLock.withLock {
-                    reachProber.answer(a.path, num, a.came0, a.came1, nowNanos)
+                    reachProber.answer(a.path, num, a.came0, a.came1, nowNanos, loss = effLoss)
                 }
                 if (newCeil > 0) {
                     est.longest(newCeil)

@@ -2046,7 +2046,12 @@ pub struct PathView {
     pub knee: f64,
     pub resume: &'static str,
     pub keep: Duration,
+    pub scarce: bool,
+    pub left: i32,
 }
+
+pub type CCView = PathView;
+pub type CCTally = LossTally;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SentTag {
@@ -2178,6 +2183,9 @@ struct EstimatorState {
     heard: Option<Instant>,
     oldest: u64,
     newest: u64,
+    has_sent: bool,
+    lent_from: u64,
+    lent_n: i32,
     first: bool,
 
     loss_sent: f64,
@@ -2260,6 +2268,9 @@ impl PathEstimator {
                 heard: None,
                 oldest: 0,
                 newest: 0,
+                has_sent: false,
+                lent_from: 0,
+                lent_n: 0,
                 first: true,
                 loss_sent: 0.0,
                 loss_recv: 0.0,
@@ -2300,6 +2311,22 @@ impl PathEstimator {
     pub fn longest(&self, n: usize) {
         let mut st = self.state.lock();
         st.longest = n;
+    }
+
+    /// Arms or clears per-flow packet credit (`cc.Estimator.Lend`, `v313.90`).
+    /// When `n > 0`, `PathView::scarce` is `true` and `PathView::left` reports remaining
+    /// packets (`max(n - (newest - from) - 1, 0)` once a packet `>= from` has been sent).
+    /// Passing `n <= 0` clears lending (`scarce = false`, `left = 0`).
+    pub fn lend(&self, from: u64, n: i32) {
+        let mut st = self.state.lock();
+        self.bump();
+        if n <= 0 {
+            st.lent_from = 0;
+            st.lent_n = 0;
+        } else {
+            st.lent_from = from;
+            st.lent_n = n;
+        }
     }
 
     /// Reclaims send/tag ring memory after `REST_AFTER` (5s) idle (`cc.Estimator.Rest`).
@@ -2427,7 +2454,12 @@ impl PathEstimator {
                 st.oldest = ctr;
             }
         }
-        st.newest = st.newest.max(ctr);
+        if st.has_sent {
+            st.newest = st.newest.max(ctr);
+        } else {
+            st.newest = ctr;
+            st.has_sent = true;
+        }
 
         let mut idx = (ctr as usize) & (st.sent.len() - 1);
         let inflight = st.sum.saturating_sub(st.ack_sum) as usize;
@@ -2814,6 +2846,17 @@ impl PathEstimator {
         } else {
             None
         };
+        let scarce = st.lent_n > 0;
+        let left = if !scarce {
+            0
+        } else if st.has_sent && st.newest >= st.lent_from {
+            let used = st.newest - st.lent_from;
+            ((st.lent_n as i64) - (used as i64) - 1)
+                .max(0)
+                .min(i32::MAX as i64) as i32
+        } else {
+            st.lent_n
+        };
         PathView {
             srtt: st.srtt,
             rttvar: st.rttvar,
@@ -2859,6 +2902,8 @@ impl PathEstimator {
             knee: r.knee,
             resume: r.cr.outcome,
             keep: r.keep(),
+            scarce,
+            left,
         }
     }
 
@@ -3159,6 +3204,7 @@ pub struct LossTally {
     sent: f64,
     recv: f64,
     counted: f64,
+    gap: f64,
     at: Option<Instant>,
     last_sent: u64,
     last_recv: u64,
@@ -3172,17 +3218,37 @@ impl LossTally {
             let decay = (-dt / LOSS_TAU_S).exp();
             self.sent *= decay;
             self.recv *= decay;
+            self.gap *= decay;
         }
         self.at = Some(now);
         if self.have && sent >= self.last_sent && recv >= self.last_recv {
-            let ds = (sent - self.last_sent) as f64;
-            self.sent += ds;
-            self.recv += (recv - self.last_recv) as f64;
-            self.counted += ds;
+            let of = (sent - self.last_sent) as f64;
+            let came = (recv - self.last_recv) as f64;
+            self.sent += of;
+            self.recv += came;
+            self.counted += of;
+            self.gap = (of - came).max(0.0);
+        } else {
+            self.gap = 0.0;
         }
         self.last_sent = sent;
         self.last_recv = recv;
         self.have = true;
+    }
+
+    /// Erases the most recent loss gap recorded on `add` (e.g. across a flow renewal / outage),
+    /// subtracting `gap` from `sent` and `counted` and resetting `have = false`.
+    /// Returns `true` iff `gap > 0`.
+    pub fn skip(&mut self) -> bool {
+        let g = self.gap;
+        self.gap = 0.0;
+        self.have = false;
+        if g <= 0.0 {
+            return false;
+        }
+        self.sent = (self.sent - g).max(self.recv);
+        self.counted = (self.counted - g).max(0.0);
+        true
     }
 
     pub fn loss(&self) -> (f64, f64, bool) {

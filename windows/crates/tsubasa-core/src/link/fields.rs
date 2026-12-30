@@ -89,13 +89,24 @@ impl LinkControl {
         }
     }
 
-    /// Declares `val` under declaration tag `0x10..=0x17`. Returns `true` if the value changed.
+    /// Declares `val` under declaration tag `0x10..=0x1a`. Returns `true` if the value changed.
     pub fn declare(&self, tag: u8, val: &[u8]) -> bool {
         if !(FIELD_DECL_LO..=FIELD_DECL_HI).contains(&tag) || val.len() > 253 {
             return false;
         }
         let mut c = self.inner.lock();
         Self::declare_locked(&mut c, &self.due, tag, val)
+    }
+
+    /// Reports whether our latest declaration for `tag` has been acknowledged by the peer (`FIELD_SEEN`),
+    /// or was never declared.
+    pub fn decl_seen(&self, tag: u8) -> bool {
+        if !(FIELD_DECL_LO..=FIELD_DECL_HI).contains(&tag) {
+            return true;
+        }
+        let c = self.inner.lock();
+        let d = &c.mine[(tag - FIELD_DECL_LO) as usize];
+        !d.said || d.seen
     }
 
     pub fn declare_locked(

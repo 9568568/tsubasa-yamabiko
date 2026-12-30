@@ -56,6 +56,94 @@ pub const SITE_KEPT: Duration = Duration::from_secs(5 * 60);
 /// Silence duration behind an answered hello treated as non-accidental (`relay/sites.go:siteLong`).
 pub const SITE_LONG: Duration = Duration::from_secs(30);
 
+/// Flow lifetime threshold (in datagrams) above which a flow is considered uncut (`tsubasa v313.90`).
+pub const FLOW_GOES_ON: u16 = 800;
+/// Minimum datagrams carried by a flow before an early death counts as a middlebox flow-cut (`tsubasa v313.90`).
+pub const FLOW_LEAST: u16 = 8;
+/// Minimum number of early-cut samples before `Far::far()` reports a learned cut limit (`tsubasa v313.90`).
+pub const CUTS_BELIEVED: usize = 2;
+/// Rolling window size of recent early-cut datagram counts kept per flow kind (`tsubasa v313.90`).
+pub const CUTS_KEPT: usize = 5;
+
+/// Splits a comma- and/or whitespace-separated `look_name` string into normalized,
+/// deduplicated SNI hostnames in input order (`tsubasa v313.90`).
+pub fn given_names(given: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in given.split(|c: char| c == ',' || c.is_whitespace()) {
+        let norm = raw.trim().trim_matches('.').to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|s| s == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Redacts any user-supplied cover site name in logs as `"(given site)"`,
+/// while keeping built-in 29-site pool names readable (`tsubasa v313.90`).
+pub fn said(name: &str, given: &str) -> String {
+    let norm = name.trim().trim_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return String::new();
+    }
+    if given_names(given).iter().any(|g| g == &norm) {
+        return "(given site)".to_string();
+    }
+    norm
+}
+
+/// Per-flow-kind rolling tracker for early flow-cut limits (`tsubasa v313.90`).
+///
+/// Tracks the last `CUTS_KEPT` (5) early cut counts (`FLOW_LEAST <= n < FLOW_GOES_ON`).
+/// Once at least `CUTS_BELIEVED` (2) cuts have been observed, `far()` returns the lower median.
+/// Any healthy flow carrying `>= FLOW_GOES_ON` (800) datagrams clears the cut history so normal
+/// lines incur zero flow rotation overhead (`far() == 0`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Far {
+    cuts: Vec<u16>,
+}
+
+impl Far {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a flow that went silent early after carrying `n` datagrams.
+    pub fn cut(&mut self, n: u16) {
+        if !(FLOW_LEAST..FLOW_GOES_ON).contains(&n) {
+            return;
+        }
+        if self.cuts.len() >= CUTS_KEPT {
+            self.cuts.remove(0);
+        }
+        self.cuts.push(n);
+    }
+
+    /// Records a flow that survived at least `FLOW_GOES_ON` datagrams, clearing early-cut memory.
+    pub fn goes_on(&mut self, n: u16) {
+        if n >= FLOW_GOES_ON {
+            self.cuts.clear();
+        }
+    }
+
+    /// Returns the learned early-cut datagram limit, or `0` when fewer than `CUTS_BELIEVED` cuts
+    /// have been observed (normal / healthy line).
+    pub fn far(&self) -> u16 {
+        if self.cuts.len() < CUTS_BELIEVED {
+            return 0;
+        }
+        let mut sorted = self.cuts.clone();
+        sorted.sort_unstable();
+        sorted[(sorted.len() - 1) / 2]
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.cuts.len()
+    }
+}
+
 /// Splits a `FIELD_PORTS` port list on the `0` sentinel into `(own_ports, spare_ports)`
 /// (`PROTOCOL.md §8.8`, `relay/dialports.go:portsOf`).
 pub fn split_ports_with_spare(said: &[u16]) -> (Vec<u16>, Vec<u16>) {
@@ -80,8 +168,8 @@ pub fn site_draw_key(psk: &[u8], server: &str, name: &str) -> [u8; 32] {
     key
 }
 
-/// Returns the deterministic 29-site ordering for `(psk, server)`, prepending `given`
-/// (deduplicated) if non-empty. Matches Go `relay/sites.go:names` byte-for-byte.
+/// Returns the deterministic 29-site ordering for `(psk, server)`, prepending any user-given
+/// comma/whitespace-separated names (deduplicated) if non-empty.
 pub fn ordered_site_names(given: &str, psk: &[u8], server: &str) -> Vec<String> {
     let mut keyed: Vec<([u8; 32], &'static str)> = SITE_NAMES
         .iter()
@@ -89,13 +177,13 @@ pub fn ordered_site_names(given: &str, psk: &[u8], server: &str) -> Vec<String> 
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let given = given.trim();
-    let mut all = Vec::with_capacity(SITE_NAMES.len() + usize::from(!given.is_empty()));
-    if !given.is_empty() {
-        all.push(given.to_string());
+    let givens = given_names(given);
+    let mut all = Vec::with_capacity(SITE_NAMES.len() + givens.len());
+    for g in &givens {
+        all.push(g.clone());
     }
     for (_, name) in keyed {
-        if name != given {
+        if !givens.iter().any(|g| g == name) {
             all.push(name.to_string());
         }
     }
@@ -124,13 +212,18 @@ struct SitePoolState {
     unanswered: HashMap<String, usize>,
     /// Per-server alternate-port rotation cursor (`dialPlan.turn`).
     turn: HashMap<String, usize>,
+    /// Per-flow-kind (e.g. `"quic"`, `"tls"`) early flow-cut tracking (`tsubasa v313.90`).
+    fars: HashMap<String, Far>,
 }
 
-/// Thread-safe 29-site SNI pool, 24h cut-off tracker, and spare-port planner (`relay/sites.go`).
+/// Thread-safe 29-site SNI pool, 24h cut-off tracker, flow-cut `Far` tracker, and spare-port planner.
 #[derive(Default)]
 pub struct SitePool {
     state: Mutex<SitePoolState>,
 }
+
+/// Upstream-aligned alias for [`SitePool`].
+pub type SiteChooser = SitePool;
 
 impl SitePool {
     pub fn new() -> Self {
@@ -187,9 +280,12 @@ impl SitePool {
             (st.cut.clone(), st.doubt.clone())
         };
         let is_off = |name: &str| cut.contains_key(name) || doubt.as_deref() == Some(name);
-        let given = given.trim();
-        if !given.is_empty() && !is_off(given) && unanswered < SITE_TRIES {
-            return vec![given.to_string()];
+        let givens = given_names(given);
+        if !givens.is_empty() && unanswered < SITE_TRIES.saturating_mul(givens.len()).max(SITE_TRIES) {
+            let active_given: Vec<String> = givens.into_iter().filter(|n| !is_off(n)).collect();
+            if !active_given.is_empty() {
+                return active_given;
+            }
         }
         let all = ordered_site_names(given, psk, server);
         let on: Vec<String> = all.iter().filter(|n| !is_off(n)).cloned().collect();
@@ -198,6 +294,33 @@ impl SitePool {
         } else {
             all
         }
+    }
+
+    /// Redacts user-given site names for log output (`tsubasa v313.90`).
+    pub fn said(&self, name: &str, given: &str) -> String {
+        said(name, given)
+    }
+
+    /// Records that a flow of `kind` (e.g. `"quic"` or `"tls"`) died early after carrying `n` datagrams.
+    pub fn cut(&self, kind: &str, n: u16) {
+        let mut st = self.state.lock();
+        st.fars.entry(kind.to_ascii_lowercase()).or_default().cut(n);
+    }
+
+    /// Records that a flow of `kind` survived at least `FLOW_GOES_ON` datagrams, clearing cut memory.
+    pub fn goes_on(&self, kind: &str, n: u16) {
+        let mut st = self.state.lock();
+        if let Some(f) = st.fars.get_mut(&kind.to_ascii_lowercase()) {
+            f.goes_on(n);
+        }
+    }
+
+    /// Returns the learned early-cut datagram limit for `kind`, or `0` on healthy lines.
+    pub fn far(&self, kind: &str) -> u16 {
+        let st = self.state.lock();
+        st.fars
+            .get(&kind.to_ascii_lowercase())
+            .map_or(0, Far::far)
     }
 
     /// Selects the SNI for a handshake attempt (`nth` = consecutive unanswered attempt index).

@@ -535,61 +535,215 @@ internal class RecvSlot(
     val index: Int
 )
 
-/** Receiver-side packet store at and above the peer's watermark (`stripe.go`). */
+/**
+ * 64-entry block-based receiver packet store (`v313.71`, `stream/stripe.go`):
+ * - Uses fixed `IN_BLOCK = 64`-entry blocks aligned to `pn ushr 6` (`pn / 64`).
+ * - Collapses completely-received zero-retained blocks into the shared immutable [ALL_HERE] singleton
+ *   and recycles vacated mutable blocks into a single reusable [spare] block to eliminate GC and
+ *   memory-doubling spikes behind packet-loss gaps on mobile.
+ * - Releases [spare] and idle block-table storage via [rest].
+ */
 internal class RecvStore(
     private val maxSpan: Int = StreamStripeConstants.MAX_RECV_SPAN
 ) {
+    companion object {
+        const val IN_BLOCK: Int = 64
+        private const val BLOCK_SHIFT: Int = 6
+        private const val BLOCK_MASK: Long = (IN_BLOCK - 1).toLong()
+
+        /** Shared immutable singleton block representing 64 arrived packets with 0 retained bytes. */
+        internal val ALL_HERE = RecvBlock(immutable = true).apply {
+            gotMask = -1L
+            retained = 0
+        }
+    }
+
+    internal class RecvBlock(val immutable: Boolean = false) {
+        var gotMask: Long = 0L
+        var retained: Int = 0
+        val slots: Array<RecvSlot?> = if (immutable) emptyArray() else arrayOfNulls(IN_BLOCK)
+
+        fun isWhole(): Boolean {
+            if (immutable) return true
+            if (gotMask != -1L) return false
+            if (retained == 0) return true
+            // Verify in case a caller cleared `sl.bytes = null` directly.
+            var count = 0
+            for (i in 0 until IN_BLOCK) {
+                if (slots[i]?.bytes != null) count += 1
+            }
+            retained = count
+            return count == 0
+        }
+
+        fun clearForReuse() {
+            if (immutable) return
+            gotMask = 0L
+            retained = 0
+            slots.fill(null)
+        }
+    }
+
     var base: Long = 0L
         private set
-    private val slots = ArrayList<RecvSlot?>()
-    private var head: Int = 0
+    private var firstBlock: Long = 0L
+    private val blocks = ArrayList<RecvBlock?>()
+    private var blocksHead: Int = 0
+    private var spare: RecvBlock? = null
     var held: Int = 0
         internal set
 
-    val trackedCount: Int get() = slots.size - head
+    val trackedCount: Int
+        get() {
+            val activeBlocks = blocks.size - blocksHead
+            return if (activeBlocks <= 0) 0 else activeBlocks * IN_BLOCK
+        }
+
+    internal val hasSpare: Boolean get() = spare != null
+    internal val blockTableSize: Int get() = blocks.size - blocksHead
+
+    private fun takeBlock(initialMask: Long): RecvBlock {
+        val b = spare?.also { spare = null } ?: RecvBlock()
+        b.gotMask = initialMask
+        b.retained = 0
+        return b
+    }
+
+    private fun recycleBlock(b: RecvBlock) {
+        if (b === ALL_HERE || b.immutable) return
+        b.clearForReuse()
+        if (spare == null) {
+            spare = b
+        }
+    }
+
+    private fun blockAtIndex(blockIdx: Long): RecvBlock? {
+        if (uLT(blockIdx, firstBlock)) return null
+        val off = (blockIdx - firstBlock).toInt()
+        val active = blocks.size - blocksHead
+        if (off < 0 || off >= active) return null
+        return blocks[blocksHead + off]
+    }
+
+    internal fun isBlockAllHere(pn: Long): Boolean {
+        if (uLT(pn, base)) return false
+        return blockAtIndex(pn ushr BLOCK_SHIFT) === ALL_HERE
+    }
 
     fun advance(w: Long) {
         if (uLE(w, base)) return
-        val avail = (slots.size - head).toLong()
-        val n = minOf(w - base, avail).toInt()
-        for (i in 0 until n) {
-            val sl = slots[head + i]
-            if (sl != null) {
-                held -= (sl.bytes?.size ?: 0)
-                slots[head + i] = null
+        val newFirstBlock = w ushr BLOCK_SHIFT
+        val oldFirstBlock = firstBlock
+        val active = blocks.size - blocksHead
+
+        if (uGT(newFirstBlock, oldFirstBlock)) {
+            val dropBlocksLong = newFirstBlock - oldFirstBlock
+            val drop = minOf(dropBlocksLong, active.toLong()).toInt()
+            for (i in 0 until drop) {
+                val blk = blocks[blocksHead + i]
+                if (blk != null && blk !== ALL_HERE) {
+                    for (j in 0 until IN_BLOCK) {
+                        val sl = blk.slots[j]
+                        if (sl != null) {
+                            val b = sl.bytes
+                            if (b != null) {
+                                held -= b.size
+                                sl.bytes = null
+                            }
+                            blk.slots[j] = null
+                        }
+                    }
+                    recycleBlock(blk)
+                }
+                blocks[blocksHead + i] = null
             }
+            blocksHead += drop
+            if (blocksHead >= blocks.size) {
+                blocks.clear()
+                blocksHead = 0
+                held = maxOf(0, held)
+            } else if (blocksHead >= 64 && blocksHead >= blocks.size - blocksHead) {
+                blocks.subList(0, blocksHead).clear()
+                blocksHead = 0
+            }
+            firstBlock = newFirstBlock
         }
-        head += n
-        if (head >= slots.size) {
-            slots.clear()
-            head = 0
-        } else if (head >= 256 && head >= slots.size - head) {
-            slots.subList(0, head).clear()
-            head = 0
+
+        // Free any slots below `w` inside the current leading block and mark them as arrived.
+        val tailOff = (w and BLOCK_MASK).toInt()
+        if (tailOff > 0 && blocksHead < blocks.size) {
+            val lead = blocks[blocksHead]
+            if (lead != null && lead !== ALL_HERE) {
+                val startOff = if (newFirstBlock == oldFirstBlock) (base and BLOCK_MASK).toInt() else 0
+                for (j in startOff until tailOff) {
+                    val sl = lead.slots[j]
+                    if (sl != null) {
+                        val b = sl.bytes
+                        if (b != null) {
+                            held -= b.size
+                            sl.bytes = null
+                            lead.retained = maxOf(0, lead.retained - 1)
+                        }
+                        lead.slots[j] = null
+                    }
+                }
+                lead.gotMask = lead.gotMask or ((1L shl tailOff) - 1L)
+                if (lead.isWhole()) {
+                    blocks[blocksHead] = ALL_HERE
+                    recycleBlock(lead)
+                }
+            }
         }
         base = w
     }
 
     fun got(pn: Long): Boolean {
         if (uLT(pn, base)) return true
-        val off = pn - base
-        val avail = (slots.size - head).toLong()
-        return uLT(off, avail) && slots[head + off.toInt()]?.got == true
+        val blk = blockAtIndex(pn ushr BLOCK_SHIFT) ?: return false
+        if (blk === ALL_HERE) return true
+        val off = (pn and BLOCK_MASK).toInt()
+        return (blk.gotMask and (1L shl off)) != 0L
     }
 
     fun put(pn: Long, bytes: ByteArray?, first: Long, index: Int): Boolean {
         if (uLT(pn, base)) return true
-        val off = pn - base
-        if (uGE(off, maxSpan.toLong())) return false
-        val idx = off.toInt()
-        while (slots.size - head <= idx) {
-            slots.add(null)
+        val spanOff = pn - base
+        if (uGE(spanOff, maxSpan.toLong())) return false
+        val blockIdx = pn ushr BLOCK_SHIFT
+        if (blocks.size == blocksHead) {
+            firstBlock = base ushr BLOCK_SHIFT
         }
-        val cur = slots[head + idx]
-        if (cur == null || !cur.got) {
-            slots[head + idx] = RecvSlot(got = true, bytes = bytes, first = first, index = index)
+        val bOff = (blockIdx - firstBlock).toInt()
+        while (blocks.size - blocksHead <= bOff) {
+            blocks.add(null)
+        }
+        val pos = blocksHead + bOff
+        var blk = blocks[pos]
+        if (blk === ALL_HERE) return true
+        if (blk == null) {
+            val initMask = if (blockIdx == firstBlock) {
+                val leadOff = (base and BLOCK_MASK).toInt()
+                if (leadOff == 0) 0L else (1L shl leadOff) - 1L
+            } else {
+                0L
+            }
+            blk = takeBlock(initMask)
+            blocks[pos] = blk
+        }
+        val slotOff = (pn and BLOCK_MASK).toInt()
+        val bit = 1L shl slotOff
+        if ((blk.gotMask and bit) == 0L) {
+            blk.gotMask = blk.gotMask or bit
             if (bytes != null) {
+                blk.slots[slotOff] = RecvSlot(got = true, bytes = bytes, first = first, index = index)
+                blk.retained += 1
                 held += bytes.size
+            } else if (first != 0L) {
+                blk.slots[slotOff] = RecvSlot(got = true, bytes = null, first = first, index = index)
+            }
+            if (blk.isWhole()) {
+                blocks[pos] = ALL_HERE
+                recycleBlock(blk)
             }
         }
         return true
@@ -597,10 +751,85 @@ internal class RecvStore(
 
     fun slot(pn: Long): RecvSlot? {
         if (uLT(pn, base)) return null
-        val off = pn - base
-        val avail = (slots.size - head).toLong()
-        if (uGE(off, avail)) return null
-        return slots[head + off.toInt()]
+        val blk = blockAtIndex(pn ushr BLOCK_SHIFT) ?: return null
+        if (blk === ALL_HERE) return null
+        return blk.slots[(pn and BLOCK_MASK).toInt()]
+    }
+
+    /** Frees retained payload bytes for `pn` if it belongs to stripe `expectedFirst`. */
+    fun freeBytes(pn: Long, expectedFirst: Long) {
+        if (uLT(pn, base)) return
+        val blk = blockAtIndex(pn ushr BLOCK_SHIFT) ?: return
+        if (blk === ALL_HERE) return
+        val slotOff = (pn and BLOCK_MASK).toInt()
+        val sl = blk.slots[slotOff] ?: return
+        if (sl.first == expectedFirst) {
+            val b = sl.bytes
+            if (b != null) {
+                held -= b.size
+                sl.bytes = null
+                blk.retained = maxOf(0, blk.retained - 1)
+            }
+            blk.slots[slotOff] = null
+        }
+    }
+
+    /** Collapses eligible blocks covering `[from, to]` into the shared [ALL_HERE] singleton. */
+    fun whole(from: Long, to: Long): Int {
+        if (blocksHead >= blocks.size || uLT(to, base)) return 0
+        val startBlock = maxOf(firstBlock, from ushr BLOCK_SHIFT)
+        val endBlock = to ushr BLOCK_SHIFT
+        val active = blocks.size - blocksHead
+        var collapsed = 0
+        var b = startBlock
+        while (uLE(b, endBlock)) {
+            val off = (b - firstBlock).toInt()
+            if (off >= active) break
+            if (off >= 0) {
+                val pos = blocksHead + off
+                val blk = blocks[pos]
+                if (blk != null && blk !== ALL_HERE && blk.isWhole()) {
+                    blocks[pos] = ALL_HERE
+                    recycleBlock(blk)
+                    collapsed += 1
+                }
+            }
+            if (b == endBlock) break
+            b += 1L
+        }
+        return collapsed
+    }
+
+    /** Collapses all eligible blocks into [ALL_HERE] and returns the total number of [ALL_HERE] blocks. */
+    fun whole(): Int {
+        var allHereCount = 0
+        for (pos in blocksHead until blocks.size) {
+            val blk = blocks[pos] ?: continue
+            if (blk === ALL_HERE) {
+                allHereCount += 1
+            } else if (blk.isWhole()) {
+                blocks[pos] = ALL_HERE
+                recycleBlock(blk)
+                allHereCount += 1
+            }
+        }
+        return allHereCount
+    }
+
+    /** Releases the reusable [spare] block and trims idle block-table memory when idle. */
+    fun rest() {
+        spare = null
+        while (blocks.size > blocksHead && blocks[blocks.size - 1] == null) {
+            blocks.removeAt(blocks.size - 1)
+        }
+        if (blocksHead >= blocks.size) {
+            blocks.clear()
+            blocksHead = 0
+            blocks.trimToSize()
+        } else if (blocksHead > 0) {
+            blocks.subList(0, blocksHead).clear()
+            blocksHead = 0
+        }
     }
 }
 

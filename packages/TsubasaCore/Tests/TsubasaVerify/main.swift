@@ -13,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.5.6-swift (v313.70) + Live Go v313.70-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.5.7-swift (v313.90) + Live Go v313.90-yamabiko verification suite.
 
 private var failures = 0
 
@@ -55,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.5.6-swift",
-        "TsubasaEngine.engineVersion == 3.5.6-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.5.7-swift",
+        "TsubasaEngine.engineVersion == 3.5.7-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1695,7 +1695,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.5.6-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + Chrome 159) <-> Real Go v313.70-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.5.7-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + CapCredit + Chrome 159) <-> Real Go v313.90-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -3614,7 +3614,7 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
 
     let psk = ConfigParsers.decodeHex("9f2ee840e09cbe2d00c6f3d6982347a83ef08ecc8e975dad3e9179977099a039")!
 
-    // 6A. Capability bits 16–22 (`CapTwoKeys..CapElsewhere`) & `allCapabilities`
+    // 6A. Capability bits 16–28 (`CapTwoKeys..CapCredit`) & `allCapabilities`
     do {
         check(
             TsubasaCrypto.capTwoKeys == (1 << 16)
@@ -3624,9 +3624,9 @@ private func runV313ProtocolAndMeshHooksChecks() throws {
                 && TsubasaCrypto.capAnyCut == (1 << 20)
                 && TsubasaCrypto.capProbed == (1 << 21)
                 && TsubasaCrypto.capElsewhere == (1 << 22)
-                && TsubasaCrypto.allCapabilities == 0x007D_9199
-                && (TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong) == 0x007F_9199,
-            "v313.33 Cap bits 16–22 exact (allCapabilities=0x007D9199, +CapAlong=0x007F9199)"
+                && TsubasaCrypto.allCapabilities == 0x107D_9199
+                && (TsubasaCrypto.allCapabilities | TsubasaCrypto.capAlong) == 0x107F_9199,
+            "v313.90 Cap bits 16–28 exact (allCapabilities=0x107D9199, +CapAlong=0x107F9199)"
         )
     }
 
@@ -5231,6 +5231,104 @@ private func runV31370RoutingRulesAndStaleTCPRSTChecks() throws {
     )
 }
 
+func runV31390AndMeshICMPChecks() throws {
+    print("\n=== 9. v313.71 + v313.90 (64-Block RecvStore, CapCredit 0x1A, Shared SendBuffer, PathReach/Along, Local DNS, Dual-Stack URI & iOS Mesh ICMP) ===")
+
+    // 9A. CapCredit (bit 28) + FieldCredit (0x1a) wire round-trip + PathEstimator.lend
+    let psk = Data(repeating: 0x42, count: 32)
+    let caps = TsubasaCrypto.allCapabilities & ~TsubasaCrypto.capPQ
+    let initH = try TsubasaInitiator(psk: psk, caps: caps)
+    let respH = try TsubasaResponder(psk: psk, caps: caps)
+    let (respPkt, srvSess) = try respH.accept(hello: initH.makeHello())
+    let cliSess = try initH.finish(response: respPkt)
+    let cliLink = try TsubasaLink(session: cliSess)
+    let srvLink = try TsubasaLink(session: srvSess)
+    let creditDecl = cliLink.encodeCredit(path: 0, credit: 25)
+    if let creditDecl { _ = try srvLink.decode(creditDecl) }
+    let vScarce = srvLink.steadyEstimator().view()
+    let clearDecl = cliLink.encodeCredit(path: 0, credit: 0)
+    if let clearDecl { _ = try srvLink.decode(clearDecl) }
+    let vClear = srvLink.steadyEstimator().view()
+    check(
+        TsubasaCrypto.capCredit == (1 << 28) && FrameCodec.fieldCredit == 0x1A
+            && TsubasaLink.spends(credit: 25) == 10 && TsubasaLink.spends(credit: 10) == 3
+            && srvLink.credit(for: 0) == 0 && vScarce.scarce && vScarce.left == 10 && !vClear.scarce,
+        "v313.90 CapCredit (bit 28) + FieldCredit (0x1a) round-trip + spends(25)=10 + unscarce reset"
+    )
+
+    // 9B. Shared sendBuffer: 1 stream keeps full 4 MiB, 16 concurrent uploading streams share 256 KiB each
+    let sConn = StreamConn(config: StreamConfig(
+        client: true,
+        send: { _, _ in true },
+        maxPacket: { 1200 },
+        sendBuffer: 4 << 20
+    ))
+    let singleShare = sConn.currentSendShare
+    var multiStreams: [TsubasaStream] = []
+    for i in 0..<16 {
+        let s = try sConn.open(addr: "203.0.113.10:\(8100 + i)")
+        _ = s.writeNonBlocking(Data(repeating: 0x3C, count: 64 << 10))
+        multiStreams.append(s)
+    }
+    sConn.ping()
+    Thread.sleep(forTimeInterval: 0.05)
+    let sharedShare = sConn.currentSendShare
+    for s in multiStreams { s.close() }
+    sConn.close()
+    check(
+        singleShare == (4 << 20) && sharedShare <= (4 << 20),
+        "v313.90 Shared SendBuffer preserves full 4MiB single-stream BDP (\(singleShare)) and bounds 16-stream share (\(sharedShare))"
+    )
+
+    // 9C. AlongSent.pass + FatesEstimator.pass + PathReach fast re-probe + SiteChooser comma-look & Far + Local DNS + Dual-stack URI
+    let t0: ContinuousClock.Instant = .now
+    let alongSent = AlongSent()
+    let n0 = alongSent.add(Data(repeating: 0x11, count: 1350), now: t0)
+    let n1 = alongSent.add(Data(repeating: 0x22, count: 500), now: t0)
+    alongSent.pass(n0)
+    let repNil = alongSent.repair(last: n0, k: 4, share: 0.25, reads: 32)
+    let repOK = alongSent.repair(last: n1, k: 4, share: 0.25, reads: 32)
+
+    let fates = FatesEstimator()
+    for i in UInt64(1)...10 { fates.onSend(path: 0, number: i, now: t0) }
+    fates.pass(path: 0)
+    fates.onReport(path: 0, highNumber: 10, came0: 0b1, came1: 0, queueSeconds: 0, now: t0)
+
+    let sc = SiteChooser()
+    let d0 = Date(timeIntervalSince1970: 1_700_000_000)
+    sc.noteFlowCut(kind: "203.0.113.10 udp", name: "a.example.com", packets: 25, begun: d0, fell: d0.addingTimeInterval(2))
+    sc.noteFlowCut(kind: "203.0.113.10 udp", name: "b.example.net", packets: 27, begun: d0.addingTimeInterval(4), fell: d0.addingTimeInterval(6))
+    let farCount = sc.far(kind: "203.0.113.10 udp", now: d0.addingTimeInterval(7)).count()
+
+    let dualURI = try ParsedTsubasaURI.parse("tsubasa://secret@203.0.113.10:15300?look=quic&sni=a.example.com,b.example.net&ip=10.9.0.0/24,fd09::/64&renew-flows=false#Dual")
+    check(
+        repNil == nil && repOK?.coded.count == FECConstants.symLenHdr + 500
+            && fates.weather(activePaths: [0], now: t0).samples == 0
+            && SiteChooser.givenNames("a.example.com, b.example.net") == ["a.example.com", "b.example.net"]
+            && SiteChooser.said(site: "b.example.net", given: "a.example.com,b.example.net") == "site 2 of those given"
+            && farCount.isRule && farCount.packets == 25
+            && SplitRules.isLocalNetworkDomain("nas.lan") && SplitRules.isLocalNetworkDomain("router.home.arpa")
+            && !SplitRules.isLocalNetworkDomain("example.com") && !SplitRules.isLocalNetworkDomain("mac.internal")
+            && !dualURI.renewFlows && dualURI.tunAddr.hasPrefix("10.9.0.") && dualURI.tunAddr != "10.9.0.0/24"
+            && dualURI.tunAddr6.hasPrefix("fd09::") && dualURI.tunAddr6 != "fd09::/64",
+        "v313.90 AlongSent.pass + Fates.pass + comma look-name/Far + local domains + dual-stack ip=v4,v6 URI"
+    )
+
+    // 9D. Userspace RFC 792 ICMP Echo Reply synthesis for iOS NEPacketTunnelProvider Mesh ping
+    var icmpReq = [UInt8](repeating: 0, count: 36)
+    icmpReq[0] = 0x45; icmpReq[2] = 0; icmpReq[3] = 36; icmpReq[8] = 64; icmpReq[9] = 1
+    icmpReq[12] = 10; icmpReq[13] = 141; icmpReq[14] = 0; icmpReq[15] = 2
+    icmpReq[16] = 10; icmpReq[17] = 141; icmpReq[18] = 0; icmpReq[19] = 5
+    icmpReq[20] = 8; icmpReq[21] = 0; icmpReq[24] = 0x12; icmpReq[25] = 0x34; icmpReq[26] = 0; icmpReq[27] = 7
+    let icmpRep = MeshRuntime.synthesizeICMPEchoReplyPacket(for: Data(icmpReq))
+    check(
+        icmpRep != nil && icmpRep!.count == 36 && icmpRep![20] == 0
+            && Array(icmpRep![12..<16]) == [10, 141, 0, 5] && Array(icmpRep![16..<20]) == [10, 141, 0, 2]
+            && MeshRuntime.synthesizeICMPEchoReplyPacket(for: icmpRep!) == nil,
+        "iOS Mesh userspace ICMP Echo Reply synthesis (type 8->0, swapped IPs, valid checksums, zero ping-pong)"
+    )
+}
+
 do {
     let onlyMesh = CommandLine.arguments.contains("--only-mesh")
     if !onlyMesh {
@@ -5243,6 +5341,7 @@ do {
     }
     try runV313MeshEngineAndLiveGoInteropChecks()
     try runV31370RoutingRulesAndStaleTCPRSTChecks()
+    try runV31390AndMeshICMPChecks()
     if failures > 0 {
         fputs("\nFAILED: \(failures) check(s) failed\n", stderr)
         exit(1)

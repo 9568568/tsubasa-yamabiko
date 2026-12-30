@@ -7,11 +7,16 @@ pub mod tally;
 pub mod tcp_bridge;
 pub mod wire;
 
-pub use bbr::{AckReport, LossTally, PacketKind, PathEstimator, PathView, StreamResume};
+pub use bbr::{
+    AckReport, CCTally, CCView, LossTally, PacketKind, PathEstimator, PathView, StreamResume,
+};
 pub use conn::{
     MaxPacketFn, NonBlockingReadResult, OwedFn, PathProviderFn, ReportingFn, SendBatchFn,
     SendDatagramPacketFn, SendPacketFn, StreamConfig, StreamConn, StreamError, StreamStats,
     TsubasaStream, MAX_DATAGRAMS_IN_BYTES, MAX_DATAGRAMS_YET_BYTES,
+};
+pub use stripe::{
+    BlockEntry, RecvBlock, RecvSlot, RecvStore, StreamRecvSlot, StreamRecvStore, IN_BLOCK,
 };
 pub use tcp_bridge::LocalTCPBridge;
 pub use wire::{

@@ -190,7 +190,7 @@ data class MeshRouteTarget(
  */
 class MeshRuntime(
     private val baseDir: File,
-    private val runsVersion: String = "yamabiko 313.70",
+    private val runsVersion: String = "yamabiko 313.90",
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
     private val log: ((String) -> Unit)? = null,
     private val onStateChanged: ((MeshSnapshot) -> Unit)? = null,
