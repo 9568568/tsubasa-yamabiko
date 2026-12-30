@@ -14,6 +14,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/tsubasa/subscribe"
 )
 
 const maxYamabikoMTU = 65535
@@ -22,7 +23,7 @@ const maxYamabikoMTU = 65535
 // start fail, without touching TUN devices, routes, DNS, or the network.
 func validateYamabikoDoc(d *conf.Doc) error {
 	arrayKeys := map[string]bool{
-		"server": true, "exits": true, "nodes": true, "dns": true,
+		"server": true, "server-ports": true, "exits": true, "nodes": true, "dns": true,
 		"route.direct": true, "route.rules": true,
 		"apps.direct": true, "apps.smart": true, "apps.proxy": true,
 		"subscription.nodes": true,
@@ -70,6 +71,9 @@ func validateYamabikoDoc(d *conf.Doc) error {
 	}
 	if paths < 1 || paths > crypto.MaxPaths {
 		return fmt.Errorf("paths must be 1 to %d, got %d", crypto.MaxPaths, paths)
+	}
+	if _, err := subscribe.ParsePorts(d.Strs("server-ports")); err != nil {
+		return fmt.Errorf("server-ports: %v", err)
 	}
 	if depth, err := docInt(d, "reorder-depth", 0); err != nil {
 		return err

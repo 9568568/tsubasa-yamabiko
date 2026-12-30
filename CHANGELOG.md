@@ -13,6 +13,20 @@ What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
 
+## 313.91 — 2026-12-30
+
+- **Russia's firewall lets a name through at UDP 443 and 8443, and at no other port**, as derpcrawler, on X, measured there. With
+  `server-ports = [443, 8443]` yamabiko goes to those two ports of its servers, to both, and to no other; when one is closed all goes
+  on by the other. The panel has it in Settings, Wire. The server stays as it is: on Linux it answers at every UDP port that no
+  program has, if the provider lets them in. In a node's link it is `ports=443,8443`.
+  ([What to do there](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#where-each-connection-is-cut-after-a-few-packets))
+- **A name that you give later is tried at once.** When it was known that connections are cut there, a new one had no turn for a day.
+  (Found by derpcrawler.)
+- **That they are cut is found out sooner, and from far away too.** Such a firewall stands at your door, and what the server says has
+  come all the way before it is counted. Measured so, by one route, the slowest request of the first seconds takes 0.5 s over 40 ms
+  there and back, for 2.1, 0.6 over 60 ms, for 2.4, and 1.9 over 200 ms, for 6.7; after that each takes what it does without a
+  firewall. With several routes to a server that far it holds now as well. A server of 313.90 does for all of it.
+
 ## 313.90 — 2026-12-30
 
 - **Made for Russia's firewall: where each connection has a few packets and then none, yamabiko goes on by one after another**,
@@ -22,7 +36,8 @@ the tsubasa **wire protocol version** and what each can do;
   name that gets through, which you have to know: `look-name` takes several, with commas, and one that works is found and
   remembered. The server is to be as new: with one of up to 313.71 most answers take one to three seconds.
   [Setups](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#where-each-connection-is-cut-after-a-few-packets) says
-  what to do there. Settings, Paths and sessions has a switch for it (`renew-flows`).
+  what to do there. Settings, Paths and sessions has a switch for it (`renew-flows`). (Measured there by derpcrawler, on X, who also
+  found that names which are cut were never given up.)
 - **A lane with several exits leaves one whose connections the network cuts** for one where they go on.
 - **Names of your own network open with the tunnel up**, on every system: those under `.lan`, `.home.arpa`, `.local` and the like
   are asked of its own resolver. A rule for them comes first.
