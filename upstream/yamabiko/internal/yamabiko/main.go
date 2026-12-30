@@ -61,7 +61,7 @@ var knownKeys = map[string]bool{
 	"cc.enabled":   true,
 	"cc.compete":   true, // read and not used: the panel wrote it into every file, until the rate control that had it was replaced
 	"obfs.enabled": true, "obfs.prefix": true,
-	"look": true, "look-name": true,
+	"look": true, "look-name": true, "server-ports": true,
 	"route.china-direct": true, "route.domestic": true, "route.direct": true, "route.rules": true, "route.refresh": true, "route.geosite": true, "route.ipv6": true, "route.split": true,
 	"dns":          true,
 	"apps.enabled": true, "apps.smart-dns": true,
@@ -201,7 +201,7 @@ func prepare(doc *conf.Doc, verbose bool) (*prepared, error) {
 		FEC:       relay.FECConfig{Enabled: doc.Bool("fec.enabled", false), MaxGen: doc.Int("fec.gen", 16), MinRedundancy: doc.Int("fec.min", 0), ResidualTarget: doc.Float("fec.target", 0), HARQ: doc.Bool("fec.harq", true)},
 		CC:        doc.Bool("cc.enabled", false),
 		Obfs:      doc.Bool("obfs.enabled", false), ObfsPrefix: doc.Str("obfs.prefix", ""),
-		Look: configLook(doc), LookName: configLookName(doc),
+		Look: configLook(doc), LookName: configLookName(doc), Ports: serverPorts(doc),
 		Reorder:     doc.Bool("reorder", true),
 		ReorderHold: doc.Dur("reorder-hold", 0), ReorderDepth: doc.Int("reorder-depth", 0),
 		Paths:     doc.Int("paths", 1),
@@ -1101,6 +1101,12 @@ func configLook(d *conf.Doc) string {
 	default:
 		return v
 	}
+}
+
+// serverPorts is the servers' ports that alone are gone to, none for any that they have.
+func serverPorts(d *conf.Doc) []uint16 {
+	ports, _ := subscribe.ParsePorts(d.Strs("server-ports"))
+	return ports
 }
 
 // configLookName is the server name the config's look asks for. Without a look

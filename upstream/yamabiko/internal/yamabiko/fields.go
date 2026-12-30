@@ -81,10 +81,11 @@ type cfgFields struct {
 	CCEnabled   bool           `json:"cc_enabled"`
 	ObfsEnabled bool           `json:"obfs_enabled"`
 	ObfsPrefix  string         `json:"obfs_prefix"`
-	Look        string         `json:"look"`      // "none", "quic" or "tls"
-	LookName    string         `json:"look_name"` // the server name the look asks for; "": chosen
-	LookCut     []string       `json:"look_cut"`  // to read: the names that are cut off on the way, and not asked for
-	Domestic    string         `json:"domestic"`  // route.domestic: a country's code, or "none"
+	Look        string         `json:"look"`                   // "none", "quic" or "tls"
+	LookName    string         `json:"look_name"`              // the server name the look asks for; "": chosen
+	ServerPorts []uint16       `json:"server_ports,omitempty"` // the servers' UDP ports that alone are gone to; none: any they have
+	LookCut     []string       `json:"look_cut"`               // to read: the names that are cut off on the way, and not asked for
+	Domestic    string         `json:"domestic"`               // route.domestic: a country's code, or "none"
 	Direct      []string       `json:"direct"`
 	RouteRules  []string       `json:"route_rules"`
 	// RouteIPv6 is "block" (refuse IPv6 while the tunnel is up; the default) or
@@ -209,6 +210,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		ObfsPrefix:     d.Str("obfs.prefix", ""),
 		Look:           lookField(d),
 		LookName:       strings.TrimSpace(d.Str("look-name", "")),
+		ServerPorts:    serverPorts(d),
 		Domestic:       home,
 		Direct:         d.Strs("route.direct"),
 		RouteRules:     ruleLines(d),
@@ -412,6 +414,9 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	if name := strings.TrimSpace(f.LookName); name != "" { // kept though the look is off, as a form keeps what was typed
 		fmt.Fprintf(&b, "look-name = %s\n", q(name))
+	}
+	if len(f.ServerPorts) > 0 {
+		fmt.Fprintf(&b, "server-ports = %s\n", strings.Join(strings.Fields(fmt.Sprint(f.ServerPorts)), ", "))
 	}
 	if f.Mode != "" {
 		fmt.Fprintf(&b, "mode = %s\n", q(f.Mode))
