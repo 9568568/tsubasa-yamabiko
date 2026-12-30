@@ -1,9 +1,9 @@
 #!/bin/bash
 set -e
-export JAVA_HOME=$HOME/workspace/tools/jdk-17.0.21.1+2
+export JAVA_HOME=$HOME/workspace/tools/jdk-21.0.12.1+1
 export PATH=$JAVA_HOME/bin:$PATH
 SDK=$HOME/workspace/tools/android-sdk
-BT=$SDK/build-tools/34.0.0
+BT=$SDK/build-tools/35.0.0
 AJAR=$SDK/platforms/android-34/android.jar
 cd $HOME/workspace/yamabiko-android
 rm -rf build && mkdir -p build/res build/gen build/classes build/dex build/lib/arm64-v8a build/lib/armeabi-v7a
@@ -41,6 +41,6 @@ if [ ! -f yamabiko.keystore ]; then
 fi
 mkdir -p $HOME/workspace/your_files/yamabiko
 $BT/apksigner sign --ks yamabiko.keystore --ks-pass pass:yamabiko123 --key-pass pass:yamabiko123 \
-  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v29.apk build/app-aligned.apk
+  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v30.apk build/app-aligned.apk
 echo BUILD_OK
-ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v29.apk
+ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v30.apk

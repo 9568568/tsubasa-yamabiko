@@ -15,6 +15,7 @@ import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.net.VpnService
 import android.os.Build
+import android.os.Debug
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import mobile.Mobile
@@ -131,6 +132,24 @@ class YamabikoVpnService : VpnService() {
         // 配置不启用 mesh，记录日志即可，不重建网卡。
         override fun changeSettings(settings: String) {
             DiagLog.log("核心 changeSettings（未启用 mesh，忽略）: ${settings.take(200)}")
+        }
+        // 313.90 新增：核心问系统还让本进程用多少内存（SetMemoryLimit 已删）。
+        // 安卓无 iOS 那种 50MB 硬限，沿用旧版 256MB 进程总预算：
+        // 剩余 = 256MB - 当前 PSS，下限 16MB。核心问得勤，缓存 1 秒。
+        @Volatile private var memLeftCache = 0L
+        @Volatile private var memLeftAtMs = 0L
+        override fun memoryLeft(): Long {
+            val now = System.currentTimeMillis()
+            if (now - memLeftAtMs < 1_000 && memLeftCache > 0) return memLeftCache
+            val pssBytes = try {
+                val mi = Debug.MemoryInfo()
+                Debug.getMemoryInfo(mi)
+                mi.totalPss.toLong() * 1024L
+            } catch (_: Exception) { 0L }
+            val left = (256L * 1024 * 1024 - pssBytes).coerceAtLeast(16L * 1024 * 1024)
+            memLeftCache = left
+            memLeftAtMs = now
+            return left
         }
     }
 
@@ -291,7 +310,7 @@ class YamabikoVpnService : VpnService() {
         if (config != rawConfig) { lastConfig = config; persistSession(config, serverLabel) }
         val gen = synchronized(lifecycleLock) { ++generation }
         try {
-            Mobile.setMemoryLimit(256L) // 313.43: 参数为 long
+            // 313.90: SetMemoryLimit 已删，内存预算经 flow.memoryLeft() 给核心
             val stateDir = File(filesDir, "state").apply { mkdirs() }.absolutePath
             // Start the core first: it handshakes with the server over the
             // physical network and tells us how to build the adapter.

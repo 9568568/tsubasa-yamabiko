@@ -36,11 +36,12 @@
 
 - v22（310.34-android22）：节点增加 look 选项（节点配置区+编辑弹窗「look quic 伪装」开关与 look 域名输入，默认 quic / www.intel.com、按节点保存，旧配置迁移默认 quic 且 obfs 置关、节点密码不丢）；look 与 obfs 互斥，开 look 自动关并禁用 obfs，连接配置顶层写 `look="quic"`/`look-name` 且 `[obfs] enabled=false`，关 look 不写 look、保留 look-name、obfs 按开关；订阅导出 look=quic&sni=<域名> 不带 obfs=tls（关 look 用扩展参数 nolook/lookName，桌面端忽略后按无 look 导入），JSON look/lookName 同步；仪表盘显示 look quic 标签，改当前连接节点 look/域名自动重连。streams 保持默认开。核心仍 v310.34；服务端须改 `-look quic -look-site www.intel.com:443` 并去掉 `-obfs`。同签名覆盖安装。测评见 docs/测评-v22.md
 - v29（313.43-android29）/ tv-v14（313.43-android-tv14）：核心升上游 v313.43（与 310/312/313 互通；streams 首次访问少一往返需两端同版，look 被掐 SNI 自动换端口/换名，多项安全修复）；适配 mobile TunnelControl 新返回类型 Answer{status,body}；默认 plain、look 域名 www.fastly.com、hello=browser、首次安装空列表不预置；同签名覆盖安装，旧节点与配置不丢。测评见 docs/测评-v29.md，真机项待实测。
+- v30（313.90-android30）/ tv-v15（313.90-android-tv15）：核心升上游 v313.90（与 310/312/313 互通；修 313.43 及以前知密码者可一包停服务端、无密码占内存/洪泛挡新客户端；look 被掐同会话换 flow 继续，局域网域名隧道内可解析，纯 IPv6 网络可启动）；适配 mobile 新接口 PacketFlow.MemoryLeft（SetMemoryLimit 已删，沿用 256MB 进程总预算）；默认 plain、look 域名 www.fastly.com、hello=browser、首次安装空列表不预置；同签名覆盖安装，旧节点与配置不丢。测评见 docs/测评-v30.md，真机项待实测。
 
 
 ## 桌面客户端（Windows/macOS/Linux）
 
-Release `desktop-313.43`：Windows amd64 为上游官方包（含 Flutter GUI 面板 yamabiko_gui.exe 与 wintun.dll，解压即用；未在 Windows 真机实测）；其余 darwin/arm64、darwin/amd64、linux/amd64、linux/arm64 为命令行客户端（无面板，交叉编译未实测，Linux amd64 已实测连通各服务端并确认 streams）。协议 v2，与 310/312/313 服务端互通；首次访问加速需服务端同为 313.43。GUI「订阅」对话框只接受订阅 URL；多行 tsubasa:// 在设置页节点列表粘贴（每行一条），或把 yamabiko.toml 放 exe 同目录。TUN 模式需管理员/root，SOCKS 模式免管理员。
+Release `desktop-313.90`：Windows amd64 为上游官方包（含 Flutter GUI 面板 yamabiko_gui.exe 与 wintun.dll，解压即用；未在 Windows 真机实测）；其余 darwin/arm64、darwin/amd64、linux/amd64、linux/arm64 为命令行客户端（无面板，交叉编译未实测，Linux amd64 已实测连通各服务端并确认 streams）。协议 v2，与 310/312/313 服务端互通；look 被掐换 flow 需服务端同为 313.90。GUI「订阅」对话框只接受订阅 URL；多行 tsubasa:// 在设置页节点列表粘贴（每行一条），或把 yamabiko.toml 放 exe 同目录。TUN 模式需管理员/root，SOCKS 模式免管理员。
 
 ## 快速开始
 
@@ -54,7 +55,7 @@ TSUBASA_PASSWORD=<你的密码> tsubasa-tun -mode server -tun-addr 10.9.0.1/24 -
 
 ## 服务端
 
-Release `server-313.43` 提供 tsubasa-tun 服务端（linux/amd64、linux/arm64、windows/amd64、darwin/arm64 为上游官方包，darwin/amd64 为源码交叉编译未实测），与客户端同版 313.43、协议 v2（与 310/312/313 互通），部署时加 -streams。Linux amd64 已逐台实测部署与出口，其余平台未真机实测。
+Release `server-313.90` 提供 tsubasa-tun 服务端（linux/amd64、linux/arm64、windows/amd64、darwin/arm64 为上游官方包，darwin/amd64 为源码交叉编译未实测），与客户端同版 313.90、协议 v2（与 310/312/313 互通），部署时加 -streams。Linux amd64 已逐台实测部署与出口，其余平台未真机实测。
 
 ## 许可证
 
@@ -62,7 +63,7 @@ tsubasa / yamabiko 上游为 PolyForm Noncommercial 1.0.0（源码可见、非�
 
 ## 上游源码（upstream/）
 
-`upstream/tsubasa/` 与 `upstream/yamabiko/` 为上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) 的 v313.43 源码，用 git subtree --squash 并入，保留上游 LICENSE（PolyForm Noncommercial 1.0.0）与 NOTICE。非商业使用免费，商用需向上游作者单独授权。
+`upstream/tsubasa/` 与 `upstream/yamabiko/` 为上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 与 [AFK-in-RL/yamabiko](https://github.com/AFK-in-RL/yamabiko) 的 v313.90 源码，用 git subtree --squash 并入，保留上游 LICENSE（PolyForm Noncommercial 1.0.0）与 NOTICE。非商业使用免费，商用需向上游作者单独授权。
 
 以后同步上游新版：
 
