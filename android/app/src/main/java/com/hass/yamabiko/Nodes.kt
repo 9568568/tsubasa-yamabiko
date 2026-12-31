@@ -5,9 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** 软件版本（与 AndroidManifest versionName 同步维护）。 */
-const val APP_VERSION = "v31"
-const val APP_VERSION_NAME = "313.91-android31"
-const val CORE_VERSION = "313.91"
+const val APP_VERSION = "v32"
+const val APP_VERSION_NAME = "314.03-android32"
+const val CORE_VERSION = "314.03"
 
 data class Node(
     var name: String,
