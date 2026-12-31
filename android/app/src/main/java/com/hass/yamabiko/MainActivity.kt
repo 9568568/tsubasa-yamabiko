@@ -94,6 +94,9 @@ class MainActivity : Activity() {
     private lateinit var updateStatusView: TextView
     private lateinit var autoUpdateSwitch: Switch
     private lateinit var autoSelectSwitch: Switch
+    private lateinit var failoverSwitch: Switch
+    private lateinit var diagPanelView: TextView
+    private var pendingExportText: String = ""
     @Volatile private var autoSelecting = false
 // ===== TV 版适配（tv-v1）：同一份代码，运行时检测电视 =====
 private var tvMode: Boolean? = null
@@ -198,6 +201,22 @@ background = rounded(cChip, 20)
 setPadding(dp(12), dp(5), dp(12), dp(5))
 layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
 rightMargin = dp(8); bottomMargin = dp(4)
+}
+}
+
+/** v33 节点模式徽标：plain 灰、obfs 橙、look 红底白字醒目（带域名）。 */
+private fun modeBadge(n: Node): TextView = TextView(this).apply {
+text = NodeModeLogic.badgeText(n.look, n.obfs, n.lookName)
+textSize = 12f
+typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+when (NodeModeLogic.modeOf(n.look, n.obfs)) {
+NodeMode.LOOK -> { setTextColor(Color.WHITE); background = rounded(cRed, 20) }
+NodeMode.OBFS -> { setTextColor(Color.rgb(230, 126, 0)); background = rounded(cChip, 20) }
+NodeMode.PLAIN -> { setTextColor(cTealDark); background = rounded(cTealLight, 20) }
+}
+setPadding(dp(12), dp(5), dp(12), dp(5))
+layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+rightMargin = dp(8); bottomMargin = dp(4); topMargin = dp(4)
 }
 }
 
@@ -568,22 +587,41 @@ proxy.addView(nodeBtnRow)
 // v26 自动选最快节点（可选项，默认关）：开时连接前并行测全部节点
 // 选延迟最低的连，断流自动切下一个最快可用节点（服务看门狗执行）。
 autoSelectSwitch = Switch(this).apply {
-text = "自动选最快节点（断流自动切换）"
+text = "自动选最快节点（只管连接前选优）"
 textSize = 15f; setTextColor(cInk)
 isChecked = prefs.getBoolean("autoSelectFastest", false)
 setOnCheckedChangeListener { _, checked ->
 prefs().edit().putBoolean("autoSelectFastest", checked)
 .remove("autoSelectSessionOff").apply()
 Toast.makeText(this@MainActivity,
-if (checked) "已开：连接前自动选最快，断流自动切换"
+if (checked) "已开：连接前自动选最快（断流切节点看故障转移开关）"
 else "已关：手动选哪个连哪个", Toast.LENGTH_SHORT).show()
 }
 layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
 topMargin = dp(8); bottomMargin = dp(4)}
 }
 proxy.addView(autoSelectSwitch)
-proxy.addView(note("默认关。开后点连接会先快速测全部节点延迟、选最快的连；" +
-"连接中断流会自动切到下一个最快可用节点。手动点选节点后本次不再自动切换，下次打开 App 恢复。"))
+proxy.addView(note("默认关。只管连接前：点连接先快速测全部节点延迟、选最快的连。" +
+"断流后切不切节点由下面故障转移开关管，两开关互不打架。"))
+failoverSwitch = Switch(this).apply {
+text = "故障转移（断流自动切 plain 节点）"
+textSize = 15f; setTextColor(cInk)
+isChecked = prefs.getBoolean("failoverEnabled", false)
+setOnCheckedChangeListener { _, checked ->
+prefs().edit().putBoolean("failoverEnabled", checked)
+.remove("autoSelectSessionOff").apply()
+Toast.makeText(this@MainActivity,
+if (checked) "已开：断流自动切下一个 plain 节点，坏节点拉黑冷却 10 分钟"
+else "已关：断流只重启当前节点", Toast.LENGTH_SHORT).show()
+}
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+topMargin = dp(8); bottomMargin = dp(4)}
+}
+proxy.addView(failoverSwitch)
+proxy.addView(note("默认关。开后看门狗经隧道探测判真断流（paths 全死或连续探测失败）时，" +
+"自动切下一个 plain 节点（其次 obfs，跳过 look），坏节点临时拉黑冷却 10 分钟。" +
+"手动点选节点后本次不再自动切，下次打开 App 恢复。"))
+proxy.addView(pillButton("一键批量旧 look 转 plain", filled = false) { convertLookBatch() })
 latencyBtn = pillButton("测试延迟（全部节点）", filled = false) { testLatencies()}
 proxy.addView(latencyBtn)
 val ioCard = card()
@@ -596,8 +634,12 @@ val ioRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
 ioRow2.addView(halfButton("导出订阅", filled = false) { exportSubscription()})
 ioRow2.addView(halfButton("当前节点链接", filled = false) { exportCurrentLink()})
 ioCard.addView(ioRow2)
+val ioRow3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL}
+ioRow3.addView(halfButton("导出 Bettbox YAML", filled = false) { exportMihomoYaml() })
+ioRow3.addView(halfButton("导出订阅文本", filled = false) { exportSubscription() })
+ioCard.addView(ioRow3)
 ioCard.addView(pillButton("局域网导入（电视推荐：手机浏览器打开地址粘贴）") { lanImportDialog() })
-ioCard.addView(note("导出含节点密码，勿外泄。导入自动识别 JSON、tsubasa:// 单条/多行订阅、base64 包裹订阅，追加到列表，同名自动改名。"))
+ioCard.addView(note("导出含节点密码，勿外泄（可复制/分享/存文件）。导入自动识别 JSON、tsubasa:// 单条/多行/混排文本、base64 包裹、Bettbox YAML；导入前确认框只显示节点名与服务器、隐藏密码，同服务器可选择替换旧节点。点 tsubasa:// 链接也可唤起本 App 导入。"))
 proxy.addView(ioCard)
 
 val cur = nodes.getOrNull(currentNode) ?: defaultNode("新节点1")
@@ -728,6 +770,18 @@ diagResult.visibility = View.VISIBLE
 runDiag(diagResult)
 })
 logCard.addView(diagResult)
+logCard.addView(cardTitle("诊断面板（脱敏，可复制发人）"))
+diagPanelView = TextView(this).apply {
+textSize = 13f; setTextColor(cInk); setLineSpacing(0f, 1.35f)
+layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+bottomMargin = dp(12)}
+}
+logCard.addView(diagPanelView)
+logCard.addView(pillButton("一键复制脱敏诊断", filled = false) {
+val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+cm.setPrimaryClip(ClipData.newPlainText("yamabiko-diag", diagPanelText()))
+Toast.makeText(this@MainActivity, "已复制脱敏诊断（无密码/地址）", Toast.LENGTH_SHORT).show()
+})
 settings.addView(logCard)
 
 
@@ -835,6 +889,31 @@ if (isTv()) { applyTvFocus(root); connectBtn.requestFocus() }
 handler.post(tick)
 refreshIps()
 maybeAutoCheckUpdate()
+handleDeepLink(intent)
+}
+
+override fun onNewIntent(intent: Intent) {
+super.onNewIntent(intent)
+setIntent(intent)
+handleDeepLink(intent)
+}
+
+/** v33 深链导入：tsubasa:// 链接唤起，确认框只显示节点名与服务器、
+ *  隐藏密码（confirmImport），确认后才落列表。 */
+private fun handleDeepLink(intent: Intent?) {
+try {
+val data = intent?.data ?: return
+if (!data.scheme.equals("tsubasa", ignoreCase = true)) return
+val link = data.toString()
+val node = ShareLink.parse(link)
+if (node == null) {
+Toast.makeText(this, "深链导入失败：链接无法识别", Toast.LENGTH_LONG).show()
+return
+}
+confirmImport(listOf(node.toNode()), 0, fromDeepLink = true)
+} catch (e: Exception) {
+Toast.makeText(this, "深链导入失败：${e.message}", Toast.LENGTH_LONG).show()
+}
 }
 
  private var tickCount = 0
@@ -906,6 +985,8 @@ trafficCumView.text = "代理 ↑ ${fmtBytes(up)} · ↓ ${fmtBytes(down)}\n" +
 lastUp = up; lastDown = down; lastTickMs = now
 if (running &&!wasRunning) refreshIps()
 wasRunning = running
+if (::diagPanelView.isInitialized && diagPanelView.isShown && tickCount % 2 == 0)
+diagPanelView.text = diagPanelText()
 // tv-v3：核心日志只在日志区展开可见时拉取（旧版每秒在主线程调 Go 并
 // 重排 20KB 文本，弱 CPU 电视上易卡界面）；TV 每 5 拍拉一次
 if (logView.isShown && (!isTv() || tickCount % 5 == 0)) {
@@ -1552,9 +1633,8 @@ dashNodeName.text = cur.name
 dashNodeServer.text = "${cur.server}:${cur.port}"
 dashNodeLabel.text = cur.name
 dashChips.removeAllViews()
+dashChips.addView(modeBadge(cur))
 dashChips.addView(chip("${cur.paths} 路并发"))
-if (cur.look == "quic") dashChips.addView(chip("look quic"))
-else if (cur.obfs) dashChips.addView(chip("obfs 混淆"))
 if (cur.fec) dashChips.addView(chip("FEC 纠错"))
 if (cur.streams) dashChips.addView(chip("streams"))
 dashChips.addView(chip(if (cur.chinaDirect) "国内直连" else "全局代理"))
@@ -1610,6 +1690,7 @@ text = n.name; textSize = 16f; setTextColor(cInk)
 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
 })
 col.addView(mutedText("${n.server}:${n.port}", 13f))
+col.addView(modeBadge(n))
 row.addView(col)
 val (label, color) = latencyLabel(n)
 row.addView(TextView(this).apply {
@@ -1935,63 +2016,227 @@ if (isTv()) applyTvFocus(nodeListView)
         }
         AlertDialog.Builder(this, dialogTheme())
             .setTitle("导入节点")
-            .setMessage("支持 JSON、tsubasa:// 单条或多行订阅、base64 包裹订阅；追加到节点列表，同名自动改名。")
+            .setMessage("支持 JSON、tsubasa:// 单条/多行/混排文本（说明文字里混链接也能抽）、base64 包裹、Bettbox YAML。导入前先确认，确认框隐藏密码。")
             .setView(input)
             .setPositiveButton("导入") { _, _ -> doImport(input.text.toString()) }
             .setNegativeButton("取消", null)
             .show()
     }
 
+    /** 导入入口：自动识别 JSON / Bettbox YAML / tsubasa:// 订阅（含混排），
+     *  解析后进确认框（隐藏密码），确认才落列表。 */
     private fun doImport(raw: String) {
         try {
             val text = raw.trim()
             if (text.isEmpty()) { Toast.makeText(this, "导入失败：内容为空", Toast.LENGTH_LONG).show(); return }
-            if (!text.startsWith("[") && !text.startsWith("{")) { doImportSubscription(text); return }
-            val arr: org.json.JSONArray = when {
-                text.startsWith("[") -> org.json.JSONArray(text)
+            when {
+                text.startsWith("[") || text.startsWith("{") -> {
+                    val arr: org.json.JSONArray = if (text.startsWith("["))
+                        org.json.JSONArray(text)
+                    else org.json.JSONObject(text).optJSONArray("nodes")
+                        ?: throw IllegalArgumentException("JSON 里没有 nodes 数组")
+                    val parsed = mutableListOf<Node>(); var skipped = 0
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i)
+                        if (o == null) { skipped++; continue }
+                        val n = Node.fromJson(o)
+                        if (n.server.isBlank()) { skipped++; continue }
+                        n.latencyMs = -1; n.latencyKind = ""
+                        parsed.add(n)
+                    }
+                    if (parsed.isEmpty()) {
+                        Toast.makeText(this, "导入失败：$skipped 条无效（缺服务器地址）",
+                            Toast.LENGTH_LONG).show(); return
+                    }
+                    confirmImport(parsed, skipped)
+                }
+                text.contains("type: tsubasa") || text.contains("type:tsubasa") -> {
+                    val parsed = MihomoYaml.parseProxies(text).map { it.toNode() }
+                    if (parsed.isEmpty()) {
+                        Toast.makeText(this, "导入失败：YAML 里没有可识别的 tsubasa 节点",
+                            Toast.LENGTH_LONG).show(); return
+                    }
+                    confirmImport(parsed, 0)
+                }
                 else -> {
-                    val o = org.json.JSONObject(text)
-                    o.optJSONArray("nodes") ?: throw IllegalArgumentException("JSON 里没有 nodes 数组")
+                    val (parsed, failed) = ShareLink.parseSubscription(text)
+                    if (parsed.isEmpty()) {
+                        Toast.makeText(this,
+                            "导入失败：没有可识别的 tsubasa:// 节点（失败 $failed 条）",
+                            Toast.LENGTH_LONG).show(); return
+                    }
+                    confirmImport(parsed.map { it.toNode() }, failed)
                 }
             }
-            if (arr.length() == 0) { Toast.makeText(this, "导入失败：没有节点", Toast.LENGTH_LONG).show(); return }
-            persistEditor()
-            var added = 0; var skipped = 0
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i)
-                if (o == null) { skipped++; continue }
-                val n = Node.fromJson(o)
-                if (n.server.isBlank()) { skipped++; continue }
-                var name = n.name.ifBlank { "导入节点" }
-                if (nodes.any { it.name == name }) {
-                    var k = 2
-                    while (nodes.any { it.name == "$name-$k" }) k++
-                    name = "$name-$k"
-                }
-                n.name = name
-                n.latencyMs = -1; n.latencyKind = ""
-                nodes.add(n); added++
-            }
-            if (added == 0) {
-                Toast.makeText(this, "导入失败：$skipped 条无效（缺服务器地址）", Toast.LENGTH_LONG).show(); return
-            }
-            if (currentNode !in nodes.indices && nodes.isNotEmpty()) { currentNode = 0; loadEditor() }
-            saveNodes(prefs(), nodes, currentNode)
-            refreshNodeList()
-            Toast.makeText(this, "已导入 $added 个节点" + if (skipped > 0) "，跳过 $skipped 条无效" else "",
-                Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
             Toast.makeText(this, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
+    /** v33 导入确认：只显示节点名/服务器/模式，密码隐藏不显示。
+     *  与已有节点同服务器（server+port）时给选择：替换旧节点（保留旧
+     *  延迟，密码用导入自带的）或全部追加；无重复直接确认导入。 */
+    private fun confirmImport(incoming: List<Node>, failed: Int, fromDeepLink: Boolean = false) {
+        try { persistEditor() } catch (_: Exception) {}
+        val existingKeys = nodes.map { NodeModeLogic.serverKey(it.server, it.port) }
+        val incomingKeys = incoming.map { NodeModeLogic.serverKey(it.server, it.port) }
+        val dup = ImportMergeLogic.duplicateCount(existingKeys, incomingKeys)
+        val lines = incoming.take(12).joinToString("\n") { n ->
+            "· ${n.name.ifBlank { "导入节点" }}  ${n.server}:${n.port}  " +
+                NodeModeLogic.badgeText(n.look, n.obfs, n.lookName)
+        } + if (incoming.size > 12) "\n…等共 ${incoming.size} 个" else ""
+        val msg = (if (fromDeepLink) "通过链接导入节点：\n" else "将导入 ${incoming.size} 个节点：\n") +
+            lines + "\n密码：••••••（已隐藏，导入节点自带）" +
+            if (failed > 0) "\n另有 $failed 条无法识别，将跳过。" else "" +
+            if (dup > 0) "\n其中 $dup 个与已有节点同服务器，可替换旧节点（保留延迟）或全部追加。" else ""
+        val builder = AlertDialog.Builder(this, dialogTheme())
+            .setTitle("确认导入")
+            .setMessage(msg)
+            .setNegativeButton("取消", null)
+        if (dup > 0) {
+            builder.setPositiveButton("替换同服务器旧节点") { _, _ ->
+                applyImport(incoming, failed, replaceSame = true)
+            }
+            builder.setNeutralButton("全部追加") { _, _ ->
+                applyImport(incoming, failed, replaceSame = false)
+            }
+        } else {
+            builder.setPositiveButton("导入") { _, _ ->
+                applyImport(incoming, failed, replaceSame = false)
+            }
+        }
+        builder.show()
+    }
+
+    /** 落导入：按 ImportMergeLogic 计划替换/追加；替换保留旧节点延迟，
+     *  追加同名自动改名。当前节点被替换且连接中则重连生效。 */
+    private fun applyImport(incoming: List<Node>, failed: Int, replaceSame: Boolean) {
+        val existingKeys = nodes.map { NodeModeLogic.serverKey(it.server, it.port) }
+        val incomingKeys = incoming.map { NodeModeLogic.serverKey(it.server, it.port) }
+        val plan = ImportMergeLogic.plan(existingKeys, incomingKeys, replaceSame)
+        var added = 0; var replaced = 0; var currentReplaced = false
+        for ((idx, n) in incoming.withIndex()) {
+            when (val action = plan[idx]) {
+                is ImportAction.Replace -> {
+                    val old = nodes[action.existingIndex]
+                    n.latencyMs = old.latencyMs; n.latencyKind = old.latencyKind
+                    if (n.name.isBlank()) n.name = old.name
+                    nodes[action.existingIndex] = n
+                    if (action.existingIndex == currentNode) currentReplaced = true
+                    replaced++
+                }
+                ImportAction.Append -> {
+                    var name = n.name.ifBlank { "导入节点" }
+                    if (nodes.any { it.name == name }) {
+                        var k = 2
+                        while (nodes.any { it.name == "$name-$k" }) k++
+                        name = "$name-$k"
+                    }
+                    n.name = name
+                    nodes.add(n); added++
+                }
+            }
+        }
+        if (currentNode !in nodes.indices && nodes.isNotEmpty()) currentNode = 0
+        loadEditor()
+        saveNodes(prefs(), nodes, currentNode)
+        refreshNodeList()
+        Toast.makeText(this,
+            "导入完成：新增 $added 个" +
+                (if (replaced > 0) "，替换同服务器 $replaced 个" else "") +
+                (if (failed > 0) "，跳过失败 $failed 条" else ""),
+            Toast.LENGTH_LONG).show()
+        if (currentReplaced && YamabikoVpnService.running) {
+            Toast.makeText(this, "当前节点已被替换，自动重连生效", Toast.LENGTH_SHORT).show()
+            startVpn()
+        }
+    }
+
+    /** v33 一键批量旧 look 转 plain：确认后全部 look 节点转 plain
+     *  （obfs 保持关、look 域名保留）；当前节点被转且连接中自动重连。 */
+    private fun convertLookBatch() {
+        try { persistEditor() } catch (_: Exception) {}
+        val lookNodes = nodes.filter { NodeModeLogic.isLook(it.look) }
+        if (lookNodes.isEmpty()) {
+            Toast.makeText(this, "没有 look 节点，无需转换", Toast.LENGTH_SHORT).show(); return
+        }
+        AlertDialog.Builder(this, dialogTheme())
+            .setTitle("批量转 plain")
+            .setMessage("把 ${lookNodes.size} 个 look 节点转成 plain？\n" +
+                lookNodes.take(10).joinToString("\n") { "· ${it.name}（${it.lookName}）" } +
+                "\n转后 obfs 保持关、look 域名保留，密码不变。" +
+                if (YamabikoVpnService.running &&
+                    nodes.getOrNull(currentNode)?.let { NodeModeLogic.isLook(it.look) } == true)
+                    "\n当前连接节点在其中，转完自动重连。" else "")
+            .setPositiveButton("全部转 plain") { _, _ ->
+                var changed = 0; var currentChanged = false
+                for ((i, n) in nodes.withIndex()) {
+                    if (NodeModeLogic.isLook(n.look)) {
+                        n.look = "none"; n.obfs = false; changed++
+                        if (i == currentNode) currentChanged = true
+                    }
+                }
+                loadEditor()
+                saveNodes(prefs(), nodes, currentNode)
+                refreshNodeList()
+                DiagLog.init(this); DiagLog.log("批量 look 转 plain：$changed 个")
+                Toast.makeText(this, "已把 $changed 个 look 节点转成 plain",
+                    Toast.LENGTH_LONG).show()
+                if (currentChanged && YamabikoVpnService.running) startVpn()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** v33 诊断面板脱敏文本：节点名+模式、paths、流量、出口、最近重连；
+     *  不含密码/服务器地址/完整链接。 */
+    private fun diagPanelText(): String {
+        val cur = nodes.getOrNull(currentNode)
+        val reasonAt = if (YamabikoVpnService.lastReconnectAtMs > 0)
+            java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date(YamabikoVpnService.lastReconnectAtMs)) else ""
+        return DiagPanelLogic.build(
+            appVersion = APP_VERSION, coreVersion = CORE_VERSION,
+            nodeName = cur?.name ?: "",
+            modeBadge = cur?.let { NodeModeLogic.badgeText(it.look, it.obfs, it.lookName) } ?: "—",
+            status = YamabikoVpnService.status,
+            pathsAlive = YamabikoVpnService.diagPathsAlive,
+            pathsTotal = YamabikoVpnService.diagPathsTotal,
+            probeOk = YamabikoVpnService.diagProbeOk,
+            upTotal = fmtBytes(YamabikoVpnService.upBytes.get()),
+            downTotal = fmtBytes(YamabikoVpnService.downBytes.get()),
+            upDelta = fmtBytes(YamabikoVpnService.diagUpDelta),
+            downDelta = fmtBytes(YamabikoVpnService.diagDownDelta),
+            exitIp = exitIp,
+            lastReconnectReason = YamabikoVpnService.lastReconnectReason,
+            lastReconnectAt = reasonAt,
+            autoFastest = prefs().getBoolean("autoSelectFastest", false),
+            failover = prefs().getBoolean("failoverEnabled", false),
+            blacklistedCount = YamabikoVpnService.blacklistedCount)
+    }
 
     /** 导出全部节点为 tsubasa:// 订阅文本（一行一条，与桌面端互通）。含密码。 */
     private fun exportSubscription() {
         try {
             persistEditor()
             val text = nodes.joinToString("\n") { ShareLink.encode(it.toShare()) }
-            showExportDialog("导出订阅（${nodes.size} 个节点）", text, "yamabiko-subscription")
+            showExportDialog("导出订阅（${nodes.size} 个节点）", text, "yamabiko-subscription", "yamabiko-subscription.txt")
+        } catch (e: Exception) {
+            Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** v33 导出 Bettbox/mihomo YAML（type: tsubasa + select/url-test/
+     *  fallback 策略组）。含密码，可复制/分享/存文件。 */
+    private fun exportMihomoYaml() {
+        if (nodes.isEmpty()) {
+            Toast.makeText(this, "暂无节点，先新增或导入", Toast.LENGTH_SHORT).show(); return
+        }
+        try {
+            persistEditor()
+            val text = MihomoYaml.export(nodes.map { it.toShare() })
+            showExportDialog("导出 Bettbox YAML（${nodes.size} 个节点）", text,
+                "yamabiko-bettbox-yaml", "yamabiko-bettbox.yaml")
         } catch (e: Exception) {
             Toast.makeText(this, "导出失败：${e.message}", Toast.LENGTH_LONG).show()
         }
@@ -2011,7 +2256,8 @@ if (isTv()) applyTvFocus(nodeListView)
         }
     }
 
-    private fun showExportDialog(title: String, text: String, clipLabel: String) {
+    private fun showExportDialog(title: String, text: String, clipLabel: String,
+                                 fileName: String = "yamabiko-export.txt") {
         val input = EditText(this).apply {
             setText(text); setSelectAllOnFocus(true)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -2034,36 +2280,21 @@ if (isTv()) applyTvFocus(nodeListView)
                 }
                 startActivity(Intent.createChooser(intent, "分享节点"))
             }
-            .setNegativeButton("关闭", null)
+            .setNegativeButton("存文件") { _, _ ->
+                pendingExportText = text
+                try {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TITLE, fileName)
+                    }
+                    startActivityForResult(intent, 42)
+                } catch (e: Exception) {
+                    Toast.makeText(this, "打开存文件失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
             .show()
     }
-
-    /** 导入 tsubasa:// 订阅文本：逐行解析，追加、同名改名，报成功/失败数。 */
-    private fun doImportSubscription(text: String) {
-        val (parsed, failed) = ShareLink.parseSubscription(text)
-        if (parsed.isEmpty()) {
-            Toast.makeText(this, "导入失败：没有可识别的 tsubasa:// 节点（失败 $failed 行）",
-                Toast.LENGTH_LONG).show(); return
-        }
-        persistEditor()
-        for (sn in parsed) {
-            val n = sn.toNode()
-            var name = n.name.ifBlank { "导入节点" }
-            if (nodes.any { it.name == name }) {
-                var k = 2
-                while (nodes.any { it.name == "$name-$k" }) k++
-                name = "$name-$k"
-            }
-            n.name = name
-            nodes.add(n)
-        }
-        if (currentNode !in nodes.indices && nodes.isNotEmpty()) { currentNode = 0; loadEditor() }
-        saveNodes(prefs(), nodes, currentNode)
-        refreshNodeList()
-        Toast.makeText(this, "已导入 ${parsed.size} 个节点" +
-            if (failed > 0) "，失败 $failed 行已跳过" else "", Toast.LENGTH_LONG).show()
-    }
-
 
     /** v15 仪表盘点节点：弹出节点选择（与代理页同风格的卡片列表），
      *  点选走现有 selectNode（连接中自动重连），取消不切换。 */
@@ -2116,6 +2347,7 @@ if (isTv()) applyTvFocus(nodeListView)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             })
             col.addView(mutedText("${n.server}:${n.port}", 13f))
+            col.addView(modeBadge(n))
             row.addView(col)
             val (label, color) = latencyLabel(n)
             row.addView(TextView(this).apply {
@@ -2310,9 +2542,10 @@ if (isTv()) applyTvFocus(nodeListView)
     }
 
     private fun selectNode(i: Int, restartIfRunning: Boolean, auto: Boolean = false) {
-        // v26：手动点选且自动开关开着 -> 本次会话不再自动切换（不打扰，
-        // 不关开关本身；下次打开 App 恢复）。自动选节点走 auto=true 不触发。
-        if (!auto && prefs().getBoolean("autoSelectFastest", false) &&
+        // v33：手动点选且任一自动开关开着 -> 本次会话不再自动选/切
+        // （不打扰，不关开关本身；下次打开 App 恢复）。自动选走 auto=true。
+        if (!auto && (prefs().getBoolean("autoSelectFastest", false) ||
+                prefs().getBoolean("failoverEnabled", false)) &&
             !prefs().getBoolean("autoSelectSessionOff", false)) {
             prefs().edit().putBoolean("autoSelectSessionOff", true).apply()
             Toast.makeText(this, "已手动选节点，本次不再自动切换", Toast.LENGTH_SHORT).show()
@@ -2472,8 +2705,9 @@ if (isTv()) applyTvFocus(nodeListView)
         }
         // v26：自动开关开且本次未手动选过 -> 连接前并行快速测全部节点，
         // 选最快的再连；关/手动过/单节点行为与 v25 完全一致。
-        if (prefs().getBoolean("autoSelectFastest", false) &&
-            !prefs().getBoolean("autoSelectSessionOff", false) &&
+        if (FailoverLogic.initialPickAllowed(
+                prefs().getBoolean("autoSelectFastest", false),
+                prefs().getBoolean("autoSelectSessionOff", false)) &&
             nodes.size > 1 && !YamabikoVpnService.running && !autoSelecting) {
             autoSelectThenConnect(); return
         }
@@ -2503,6 +2737,18 @@ if (isTv()) applyTvFocus(nodeListView)
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 1 && resultCode == RESULT_OK) startVpn()
+        if (requestCode == 42 && resultCode == RESULT_OK) {
+            val uri = data?.data
+            if (uri == null) return
+            try {
+                contentResolver.openOutputStream(uri)?.use {
+                    it.write(pendingExportText.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException("无法打开文件")
+                Toast.makeText(this, "已存文件（含密码，勿外泄）", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "存文件失败：${e.message}", Toast.LENGTH_LONG).show()
+            } finally { pendingExportText = "" }
+        }
     }
 
     private fun startVpn() {

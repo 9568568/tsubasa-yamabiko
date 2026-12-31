@@ -64,6 +64,7 @@ class YamabikoVpnService : VpnService() {
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var capRetryPending = false
     @Volatile private var restartStartedAtMs = 0L
+    @Volatile private var lastFailoverTriggered = false
 
     private fun isTv(): Boolean = try {
         packageName.endsWith(".tv") ||
@@ -112,6 +113,15 @@ class YamabikoVpnService : VpnService() {
         @Volatile var lanDirectActive: Boolean = true
         val upBytes = AtomicLong(0)
         val downBytes = AtomicLong(0)
+        // v33 诊断面板状态（看门狗每拍更新；只含状态不含密码/地址）
+        @Volatile var diagPathsAlive: Int = -1
+        @Volatile var diagPathsTotal: Int = 0
+        @Volatile var diagProbeOk: Int = -1 // -1 未探测 0 失败 1 成功
+        @Volatile var diagUpDelta: Long = 0
+        @Volatile var diagDownDelta: Long = 0
+        @Volatile var lastReconnectReason: String = ""
+        @Volatile var lastReconnectAtMs: Long = 0
+        @Volatile var blacklistedCount: Int = 0
     }
 
     private val flow = object : PacketFlow {
@@ -452,6 +462,7 @@ class YamabikoVpnService : VpnService() {
             val graceMs = if (tv) 20_000L else 60_000L
             val intervalMs = if (tv) 10_000L else 45_000L
             var lastDown = downBytes.get()
+            var lastUp = upBytes.get()
             var v6Snapshot = localGlobalIpv6()
             if (tv && v6Snapshot.isNotEmpty())
                 DiagLog.log("本地IPv6 ${v6Snapshot.joinToString(",")}")
@@ -475,8 +486,15 @@ class YamabikoVpnService : VpnService() {
                 val downNow = downBytes.get()
                 val downDelta = (downNow - lastDown).coerceAtLeast(0)
                 lastDown = downNow
+                val upNow = upBytes.get()
+                diagUpDelta = (upNow - lastUp).coerceAtLeast(0)
+                lastUp = upNow
+                diagDownDelta = downDelta
+                diagProbeOk = if (ok) 1 else 0
                 val paths = pathStats()
                 val dead = paths.count { it.dead }
+                diagPathsTotal = paths.size
+                diagPathsAlive = if (paths.isEmpty()) -1 else paths.size - dead
                 val summary = paths.joinToString(" ") {
                     "#${it.id}${if (it.dead) "死" else "活"} rtt=${it.rttMs}ms " +
                         "loss=${it.loss?.let { l -> "%.1f%%".format(l * 100) } ?: "-"} " +
@@ -498,6 +516,10 @@ class YamabikoVpnService : VpnService() {
                     if (WatchdogLogic.shouldRestartNow(
                             failStreak, dead, paths.size, downDelta)) {
                         val cfg = lastConfig ?: break
+                        // v33：记录本次是否满足真故障转移条件（paths 全死
+                        // 或连续探测失败），autoRestart 据此决定切不切节点
+                        lastFailoverTriggered = FailoverLogic.triggered(
+                            failStreak, dead, paths.size, downDelta)
                         autoRestart(cfg, if (failStreak >= 2) "检测到断流"
                             else "路径部分死亡提前自愈")
                         break
@@ -581,27 +603,35 @@ class YamabikoVpnService : VpnService() {
         } catch (_: Exception) { false }
     }
 
-    /** v26 断流自动切换：开关开、未手动选过、未超防抖上限时，
-     *  按节点延迟排序选下一个不在冷却期的候选，生成其配置并
-     *  更新当前节点/持久化会话；不满足任一条件返回 null
-     *  （调用方退回重启当前节点，行为与 v25 一致）。 */
-    private fun tryAutoSwitchConfig(): Pair<String, String>? {
+    /** v33 真故障转移：故障转移开关开、未手动选过、未超防抖上限时，
+     *  坏节点临时拉黑（冷却 10 分钟，持久化按 server:port 记），
+     *  优先切下一个 plain 节点（其次 obfs，跳过 look/冷却/超时）；
+     *  不满足任一条件返回 null（退回重启当前节点）。
+     *  两开关协调：自动选最快只管连接前选优，断流切节点只看故障
+     *  转移开关（FailoverLogic.disconnectSwitchAllowed）。 */
+    private fun tryAutoSwitchConfig(reason: String): Pair<String, String>? {
         return try {
             val prefs = getSharedPreferences("config", MODE_PRIVATE)
-            if (!prefs.getBoolean("autoSelectFastest", false)) return null
-            if (prefs.getBoolean("autoSelectSessionOff", false)) return null
+            if (!FailoverLogic.disconnectSwitchAllowed(
+                    prefs.getBoolean("failoverEnabled", false),
+                    prefs.getBoolean("autoSelectSessionOff", false))) return null
+            // 看门狗断流类：须满足真故障转移条件（paths 全死或连续
+            // 探测失败）才切；连接失败/隧道断开是节点不可达，直接切。
+            if ((reason.contains("断流") || reason.contains("路径")) &&
+                !lastFailoverTriggered) {
+                DiagLog.log("故障转移未触发（未达 paths 全死/连续探测失败），重启当前节点")
+                return null
+            }
             val now = System.currentTimeMillis()
             synchronized(autoSwitchTimes) {
                 autoSwitchTimes.removeAll { now - it > AutoSelectLogic.SWITCH_WINDOW_MS }
                 if (!AutoSelectLogic.allowSwitch(autoSwitchTimes, now)) {
-                    DiagLog.log("自动切换防抖：10分钟内已切 ${autoSwitchTimes.size} 次，只重启当前节点")
+                    DiagLog.log("故障转移防抖：10分钟内已切 ${autoSwitchTimes.size} 次，只重启当前节点")
                     return null
                 }
             }
             val (nodes, storedCurrent) = loadNodes(prefs)
             if (nodes.size <= 1) return null
-            // 当前节点：以存储下标为准，校验名字与连接标签一致，
-            // 不一致则按标签找（防下标漂移切错）。
             var current = storedCurrent
             if (current !in nodes.indices ||
                 !serverLabel.startsWith(nodes[current].name)) {
@@ -609,11 +639,22 @@ class YamabikoVpnService : VpnService() {
                 if (byLabel >= 0) current = byLabel
             }
             if (current !in nodes.indices) return null
+            // 坏节点拉黑：内存 + 持久化（按 server:port，重启 App 仍冷却）
             nodeFailedAtMs[current] = now
-            val next = AutoSelectLogic.nextAfterFailure(
-                nodes.map { it.latencyMs }, current, nodeFailedAtMs, now)
+            val blacklist = loadBlacklist(prefs, now).toMutableMap()
+            blacklist[NodeModeLogic.serverKey(nodes[current].server, nodes[current].port)] = now
+            saveBlacklist(prefs, blacklist, now)
+            val failedAtByIndex = nodes.indices.associateWith { i ->
+                val key = NodeModeLogic.serverKey(nodes[i].server, nodes[i].port)
+                maxOf(nodeFailedAtMs[i] ?: 0L, blacklist[key] ?: 0L)
+                    .takeIf { it > 0 }
+            }.filterValues { it != null }.mapValues { it.value!! }
+            blacklistedCount = blacklist.size
+            val next = FailoverLogic.pickNext(
+                nodes.map { NodeModeLogic.modeOf(it.look, it.obfs) },
+                nodes.map { it.latencyMs }, current, failedAtByIndex, now)
                 ?: run {
-                    DiagLog.log("自动切换无可用候选（全在冷却/超时），重启当前节点")
+                    DiagLog.log("故障转移无可用候选（plain/obfs 全在冷却/超时，look 不作目标），重启当前节点")
                     return null
                 }
             val target = nodes[next]
@@ -624,13 +665,36 @@ class YamabikoVpnService : VpnService() {
             lastConfig = cfg
             persistSession(cfg, serverLabel)
             saveNodes(prefs, nodes, next)
-            DiagLog.log("断流自动切换：${nodes[current].name} -> ${target.name}" +
-                "（延迟 ${target.latencyMs}ms）")
+            DiagLog.log("故障转移：${nodes[current].name} -> ${target.name}" +
+                "（模式 ${NodeModeLogic.badgeText(target.look, target.obfs, target.lookName)}，" +
+                "延迟 ${target.latencyMs}ms，坏节点拉黑冷却 10 分钟）")
             cfg to target.name
         } catch (e: Exception) {
-            DiagLog.log("自动切换失败，重启当前节点：$e")
+            DiagLog.log("故障转移失败，重启当前节点：$e")
             null
         }
+    }
+
+    /** 拉黑表持久化：key=server:port -> 失败时刻；过期条目读时清掉。 */
+    private fun loadBlacklist(
+        prefs: android.content.SharedPreferences, now: Long
+    ): Map<String, Long> {
+        val raw = prefs.getString("failoverBlacklist", "") ?: ""
+        return raw.lines().mapNotNull { line ->
+            val eq = line.lastIndexOf('=')
+            if (eq <= 0) null
+            else line.substring(eq + 1).toLongOrNull()?.let { line.substring(0, eq) to it }
+        }.filter { FailoverLogic.isBlacklisted(it.second, now) }.toMap()
+    }
+
+    private fun saveBlacklist(
+        prefs: android.content.SharedPreferences,
+        blacklist: Map<String, Long>, now: Long
+    ) {
+        val alive = blacklist.filter { FailoverLogic.isBlacklisted(it.value, now) }
+        blacklistedCount = alive.size
+        prefs.edit().putString("failoverBlacklist",
+            alive.entries.joinToString("\n") { "${it.key}=${it.value}" }).apply()
     }
 
     /** 自动重启：退避 2/5/10/20/30 秒，10 分钟内最多 5 次；
@@ -661,16 +725,18 @@ class YamabikoVpnService : VpnService() {
             attempt = autoRestartTimes.size
         }
         DiagLog.log("自动重连 第${attempt}次 原因=$reason")
+        lastReconnectReason = reason
+        lastReconnectAtMs = System.currentTimeMillis()
         val backoffMs = WatchdogLogic.backoffMs(attempt, isTv())
         restartStartedAtMs = System.currentTimeMillis()
-        // v26：自动开关开且本次未手动选过、且是断流类原因时，
-        // 切到下一个最快可用节点重连，而不是只重启同一节点；
-        // 网络变化/IPv6 变化是本地网络问题，仍重启当前节点。
+        // v33：故障转移开关开且本次未手动选过、且是断流类原因时，
+        // 切到下一个 plain 节点重连；网络变化/IPv6 变化是本地网络
+        // 问题，仍重启当前节点。自动选最快不再管断流切换。
         val switchCfg = if (reason.contains("断流") || reason.contains("路径") ||
             reason.contains("连接失败") || reason.contains("隧道断开"))
-            tryAutoSwitchConfig() else null
+            tryAutoSwitchConfig(reason) else null
         status = if (switchCfg != null)
-            "$reason，已自动切换到 ${switchCfg.second}，重连中…"
+            "$reason，已故障转移到 ${switchCfg.second}，重连中…"
         else "$reason，自动重连中（第 $attempt 次）…"
         try {
             getSystemService(NotificationManager::class.java)

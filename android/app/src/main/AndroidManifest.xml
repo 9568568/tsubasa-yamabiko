@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.hass.yamabiko"
-    android:versionCode="32"
-    android:versionName="314.03-android32">
+    android:versionCode="33"
+    android:versionName="314.03-android33">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- v12 看门狗监听底层网络变化 -->
@@ -20,10 +20,19 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application android:label="yamabiko" android:icon="@mipmap/ic_launcher_ya" android:roundIcon="@mipmap/ic_launcher_ya_round" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light">
-        <activity android:name=".MainActivity" android:exported="true">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- v33 深链唤起导入：浏览器/其它 App 点 tsubasa:// 链接唤起，
+                 确认框只显示节点名与服务器、隐藏密码，确认后才导入 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tsubasa" />
             </intent-filter>
         </activity>
         <service android:name=".YamabikoVpnService"

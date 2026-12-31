@@ -228,16 +228,57 @@ object ShareLink {
     }
 
     /**
-     * 解析订阅文本（多行链接，或 base64 包裹）。返回 成功节点 to 失败行数；
-     * 空行不计数，非 tsubasa:// 的非空行计失败。
+     * v33 混排容错：从任意文本里提取 tsubasa:// 链接。说明文字、YAML 行
+     * （如 "- tsubasa://..."）、Markdown 链接/代码块里混着的链接都能抽出；
+     * 链接以空白/引号/尖括号/方括号为界，尾随中英文标点剥掉（链接本体
+     * 百分号编码，不含这些字符）。顺序与出现顺序一致，不去重。
+     */
+    fun extractLinks(text: String): List<String> {
+        val out = mutableListOf<String>()
+        val lower = text.lowercase()
+        var from = 0
+        while (true) {
+            val start = lower.indexOf("tsubasa://", from)
+            if (start < 0) break
+            var end = start
+            while (end < text.length) {
+                val c = text[end]
+                if (c.isWhitespace() || c == '"' || c == '\'' || c == '<' || c == '>' ||
+                    c == '`' || c == '|' || c == '】' || c == '」') break
+                end++
+            }
+            var link = text.substring(start, end)
+            // 剥尾随标点（句号/逗号/括号等是说明文字的一部分，不是链接）
+            while (link.isNotEmpty() && link.last() in ".,;:!?。，；：！？、)）]】}》") {
+                // IPv6 方括号在链接中段，尾随 ] 只可能是包裹标点
+                link = link.dropLast(1)
+            }
+            if (link.length > "tsubasa://".length) out.add(link)
+            from = maxOf(end, start + 1)
+        }
+        return out
+    }
+
+    /**
+     * 解析订阅文本（多行链接、base64 包裹，或 v33 混排文本）。
+     * 返回 成功节点 to 失败数：混排时只数抽出的链接里解析失败的，
+     * 说明文字/YAML 行本身不计失败；完全没有链接时按旧口径逐行计。
      */
     fun parseSubscription(raw: String): Pair<List<ShareNode>, Int> {
         var text = raw.trim()
-        if (!text.contains("tsubasa://")) {
+        if (!text.contains("tsubasa://", ignoreCase = true)) {
             tryBase64(text)?.let { text = it }
         }
+        val links = extractLinks(text)
         val nodes = mutableListOf<ShareNode>()
         var failed = 0
+        if (links.isNotEmpty()) {
+            for (link in links) {
+                val n = parse(link)
+                if (n == null) failed++ else nodes.add(n)
+            }
+            return nodes to failed
+        }
         for (line in text.split('\n', '\r')) {
             val t = line.trim()
             if (t.isEmpty()) continue

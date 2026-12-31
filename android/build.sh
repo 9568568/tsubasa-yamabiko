@@ -25,7 +25,9 @@ $HOME/workspace/tools/kotlinc/bin/kotlinc -classpath $AJAR:aar/classes.jar:build
   build/src/DiagLog.kt \
   build/src/WatchdogLogic.kt \
   build/src/ConfigFallback.kt \
-  build/src/IpLeak.kt
+  build/src/IpLeak.kt \
+  build/src/V33Logic.kt \
+  build/src/MihomoYaml.kt
 # dex: app classes + gomobile classes + kotlin stdlib
 mkdir -p build/jarx && cd build/jarx && unzip -qo ../../aar/classes.jar && cd ../..
 $BT/d8 --min-api 26 --lib $AJAR --output build/dex \
@@ -41,6 +43,6 @@ if [ ! -f yamabiko.keystore ]; then
 fi
 mkdir -p $HOME/workspace/your_files/yamabiko
 $BT/apksigner sign --ks yamabiko.keystore --ks-pass pass:yamabiko123 --key-pass pass:yamabiko123 \
-  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v32.apk build/app-aligned.apk
+  --out $HOME/workspace/your_files/yamabiko/yamabiko-android-v33.apk build/app-aligned.apk
 echo BUILD_OK
-ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v32.apk
+ls -lh $HOME/workspace/your_files/yamabiko/yamabiko-android-v33.apk
