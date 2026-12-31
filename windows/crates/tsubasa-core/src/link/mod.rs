@@ -3620,6 +3620,43 @@ impl TsubasaLink {
             .snapshot(&self.estimators, &recv_counts, Instant::now())
     }
 
+    /// PR #98 single-allocation fast path for unfragmented short data frames when `!fec_on`:
+    /// builds `[wire_hdr][DataShort_hdr][app]` in one `Vec<u8>` and encrypts in place when no
+    /// piggybacked control fields are queued.
+    fn seal_data_short_fast(&self, path: u8, app: &[u8], seq: u32) -> Vec<u8> {
+        let timed = self.timed.load(Ordering::Acquire);
+        let needs_fields = !self.pq_pending()
+            && ((self.ctl.owed.load(Ordering::Acquire) & (1u32 << path)) != 0
+                || self.ctl.due.load(Ordering::Acquire) != 0);
+        if needs_fields {
+            return self.seal_as(path, FrameCodec::build_data_short(app, seq), 0, true, false);
+        }
+        let head = self.session.header_size();
+        let mut wire = Vec::with_capacity(head + FrameCodec::DATA_SHORT_HDR + app.len() + 16);
+        wire.resize(head, 0);
+        wire.push(FrameType::DataShort as u8);
+        wire.push((seq >> 16) as u8);
+        wire.push((seq >> 8) as u8);
+        wire.push(seq as u8);
+        wire.extend_from_slice(app);
+        let ctr = self.session.seal_in_place_with_ctr(path, &mut wire);
+        let now = if timed || self.along_active() {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        if let Some(ref mut a) = *self.along.lock() {
+            let num = TsubasaPacketHeader::parse(ctr).number;
+            a.fates.sent(path, num, now.unwrap_or_else(Instant::now));
+        }
+        if timed {
+            let at = now.unwrap_or_else(Instant::now);
+            self.estimators[path as usize].on_send_kind(ctr, wire.len(), at, PacketKind::Unsaid);
+            self.path_set.note_send(path, wire.len(), at);
+        }
+        wire
+    }
+
     // MARK: - Data & FEC Encode/Flush (NEVER emits v1 0x0C FECDATAR)
 
     pub fn encode(&self, app: &[u8]) -> Result<Vec<Vec<u8>>, FrameError> {
@@ -3650,6 +3687,12 @@ impl TsubasaLink {
             };
             (s, m)
         };
+
+        // PR #98 (`link/link.go:727`): single-alloc in-place fast path when `!fec_on` and short unfragmented data.
+        if !ps.fec_on && short && chunks.len() == 1 && !chunks[0].is_frag {
+            let path = self.path_set.pick();
+            return Ok(vec![self.seal_data_short_fast(path, app, seq)]);
+        }
 
         let mut inners = Vec::with_capacity(chunks.len());
         if chunks.len() == 1 && !chunks[0].is_frag {

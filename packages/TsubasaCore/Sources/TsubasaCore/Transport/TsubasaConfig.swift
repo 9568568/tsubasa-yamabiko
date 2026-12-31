@@ -10,6 +10,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
     public var name: String
     public var server: String
     public var also: [String]           // optional extra server addresses (`also=` multi-addr)
+    public var serverPorts: [UInt16]    // optional explicit server UDP ports (`ports=443,8443`, max 8, v313.91/v314.03)
     public var pskHex: String
     public var tunAddr: String
     public var tunAddr6: String         // optional IPv6 inner CIDR from dual-stack `ip=v4,v6` links (v313.90)
@@ -53,6 +54,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         case name
         case server
         case also
+        case serverPorts = "server_ports"
         case pskHex = "psk_hex"
         case tunAddr = "tun_addr"
         case tunAddr6 = "tun_addr6"
@@ -93,6 +95,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         name: String = "",
         server: String,
         also: [String] = [],
+        serverPorts: [UInt16] = [],
         pskHex: String,
         tunAddr: String = "10.9.0.42/24",
         tunAddr6: String = "",
@@ -131,6 +134,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         self.name = name
         self.server = server
         self.also = also
+        self.serverPorts = serverPorts
         self.pskHex = pskHex
         self.tunAddr = tunAddr
         self.tunAddr6 = tunAddr6
@@ -172,6 +176,7 @@ public struct TunnelConfig: Codable, Equatable, Sendable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         server = try c.decode(String.self, forKey: .server)
         also = try c.decodeIfPresent([String].self, forKey: .also) ?? []
+        serverPorts = try c.decodeIfPresent([UInt16].self, forKey: .serverPorts) ?? []
         pskHex = try c.decode(String.self, forKey: .pskHex)
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? "10.9.0.42/24"
         tunAddr6 = try c.decodeIfPresent(String.self, forKey: .tunAddr6) ?? ""
@@ -214,7 +219,7 @@ extension TunnelConfig: CustomStringConvertible, CustomDebugStringConvertible {
 
     public var debugDescription: String {
         let pskState = pskHex.isEmpty ? "<empty>" : "<redacted>"
-        return "TunnelConfig(name: \(name), server: \(server), also: \(also), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? (obfsPrefix.isEmpty ? "auto" : obfsPrefix) : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), hello: \(hello.isEmpty ? "auto" : hello), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled)(min=\(fecMin)), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), allowHTTP3: \(allowHTTP3))"
+        return "TunnelConfig(name: \(name), server: \(server), also: \(also), serverPorts: \(serverPorts), pskHex: \(pskState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(obfsEnabled ? (obfsPrefix.isEmpty ? "auto" : obfsPrefix) : "off"), look: \(look.isEmpty ? "off" : "\(look)(\(lookName))"), hello: \(hello.isEmpty ? "auto" : hello), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fec: \(fecEnabled)(min=\(fecMin)), routingPolicy: \(routingPolicy), strictPrivacyDNS: \(strictPrivacyDNS), allowHTTP3: \(allowHTTP3))"
     }
 }
 
@@ -283,6 +288,27 @@ public enum ConfigParsers {
         return out
     }
 
+    /// Upstream `v314.03` (`subscribe/subscribe.go:ParsePorts`): comma-separated unique UDP ports (`1..65535`, max 8).
+    public static let portsMost = 8
+
+    public static func parsePorts(_ raw: String) throws -> [UInt16] {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return [] }
+        var ports: [UInt16] = []
+        var seen = Set<UInt16>()
+        for part in s.split(separator: ",", omittingEmptySubsequences: false) {
+            let tok = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let p = UInt16(tok), p > 0, seen.insert(p).inserted else {
+                throw TsubasaEngineError.invalidConfig("ports must be unique numbers from 1 to 65535")
+            }
+            ports.append(p)
+        }
+        guard ports.count <= portsMost else {
+            throw TsubasaEngineError.invalidConfig("ports accepts at most \(portsMost) ports")
+        }
+        return ports
+    }
+
     public static func parsePortRange(_ raw: String) throws -> (lo: UInt16, hi: UInt16)? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty { return nil }
@@ -318,6 +344,7 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
     public var name: String
     public var server: String
     public var also: [String]
+    public var serverPorts: [UInt16]
     public var password: String
     public var tunAddr: String
     public var tunAddr6: String
@@ -337,6 +364,7 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
         name: String = "",
         server: String,
         also: [String] = [],
+        serverPorts: [UInt16] = [],
         password: String = "",
         tunAddr: String = "",
         tunAddr6: String = "",
@@ -355,6 +383,7 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
         self.name = name
         self.server = server
         self.also = also
+        self.serverPorts = serverPorts
         self.password = password
         self.tunAddr = tunAddr
         self.tunAddr6 = tunAddr6
@@ -479,6 +508,10 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
             case "also":
                 let extras = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 if !extras.isEmpty { out.also = extras }
+            case "ports":
+                if !v.isEmpty {
+                    out.serverPorts = try ConfigParsers.parsePorts(v)
+                }
             case "paths":
                 if let p = Int(v), p >= 1, p <= TsubasaCrypto.maxPaths { out.paths = p }
             case "via":
@@ -491,6 +524,9 @@ public struct ParsedTsubasaURI: Equatable, Sendable {
         }
         if out.look == "tls" && !sawTransport {
             out.transport = "tcp"
+        }
+        if !out.serverPorts.isEmpty && (out.transport == "tcp" || out.transport == "faketcp") {
+            throw TsubasaEngineError.invalidConfig("ports= is only supported for UDP / auto / faketcp-auto transports")
         }
         return out
     }

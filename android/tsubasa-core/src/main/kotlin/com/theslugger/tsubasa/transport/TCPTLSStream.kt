@@ -95,13 +95,17 @@ internal class TCPTLSStream private constructor(
             onMessage: (ByteArray) -> Unit,
             onDisconnect: (String) -> Unit,
             connectTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS,
-            sites: Sites = Sites.default
+            sites: Sites = Sites.default,
+            preResolvedIps: List<InetAddress> = emptyList(),
+            dnsResolver: ((String) -> List<InetAddress>)? = null,
+            ipCache: MutableMap<String, List<InetAddress>>? = null
         ): DialResult {
-            val all = try {
-                InetAddress.getAllByName(endpoint.host)
-            } catch (e: Exception) {
-                throw TsubasaEngineException("DNS 解析失败: ${endpoint.host}", e)
-            }
+            val all = HostResolver.resolve(
+                host = endpoint.host,
+                preResolved = preResolvedIps,
+                dnsResolver = dnsResolver,
+                ipCache = ipCache
+            )
             // Prefer IPv4 first, with automatic IPv6 fallback on IPv6-only mobile networks.
             val candidates = ArrayList<InetAddress>(all.size)
             all.firstOrNull { it is Inet4Address }?.let { candidates.add(it) }
@@ -112,9 +116,10 @@ internal class TCPTLSStream private constructor(
             for (addr in candidates) {
                 try {
                     if (look.isNotBlank()) {
+                        sites.lookRateLimiter.acquireBlocking()
                         val canonicalServer = Sites.formatAddrPort(addr, endpoint.port)
                         val given = lookName.trim().ifEmpty { sni.trim() }
-                        val effectiveName = sites.names(given, psk, canonicalServer, 0).first()
+                        val effectiveName = sites.namesForPort("tls", given, psk, canonicalServer, endpoint.port, 0).first()
                         return dialMimicTLS(
                             addr = addr,
                             port = endpoint.port,

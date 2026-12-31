@@ -25,6 +25,8 @@ class PacketDNSInterceptor(
     private val enforceBlockRules: Boolean = true,
     private val meshHostResolver: ((String) -> Long?)? = null,
     private val meshOnlyMode: Boolean = false,
+    bypassDomains: Set<String> = emptySet(),
+    private val physicalAddressResolver: ((String) -> List<InetAddress>)? = null,
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
     private val sendToTunnel: (ByteArray) -> Unit,
     private val deliverToTUN: (List<ByteArray>) -> Unit
@@ -46,6 +48,10 @@ class PacketDNSInterceptor(
 
     private val virtualDNSIP: Long = SplitRules.parseIPv4HostOrder(virtualDNS) ?: 0x0A09_00FEL
     private val remoteDNSIP: Long = SplitRules.parseIPv4HostOrder(remoteDNS) ?: 0x0101_0101L
+    private val normalizedBypassDomains: Set<String> = bypassDomains
+        .map { it.trim().lowercase().trimEnd('.') }
+        .filter { it.isNotEmpty() }
+        .toSet()
     private val domesticDNSAddrs: List<InetAddress> = domesticDNS.mapNotNull {
         try { InetAddress.getByName(it) } catch (_: Exception) { null }
     }.ifEmpty {
@@ -72,6 +78,12 @@ class PacketDNSInterceptor(
         }
         dnsExec.shutdownNow()
         timerExec.shutdownNow()
+    }
+
+    fun isBypassDomain(qname: String): Boolean {
+        if (normalizedBypassDomains.isEmpty()) return false
+        val clean = qname.trim().lowercase().trimEnd('.')
+        return clean.isNotEmpty() && normalizedBypassDomains.contains(clean)
     }
 
     /** Returns `true` if the packet was intercepted (handled as virtual DNS); `false` if it should go to tunnel. */
@@ -144,6 +156,48 @@ class PacketDNSInterceptor(
                 else -> buildEmptyNoErrorResponse(dns)
             } ?: return
             deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, reply)))
+            return
+        }
+
+        // Active VPN server domain bypass (v3.5.8): resolve directly via physical network / protected
+        // domestic DNS and NEVER forward into the tunnel (eliminates domain:port DNS deadlocks).
+        if (isBypassDomain(qname)) {
+            if (qtype == 28 || (suppressHTTPSSVCB && (qtype == 64 || qtype == 65))) {
+                val empty = buildEmptyNoErrorResponse(dns) ?: return
+                deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, empty)))
+                return
+            }
+            try {
+                dnsExec.execute {
+                    if (lock.withLock { stopped }) return@execute
+                    if (qtype == 1 && physicalAddressResolver != null) {
+                        val v4 = try {
+                            physicalAddressResolver.invoke(qname).firstOrNull { it.address.size == 4 }
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (v4 != null) {
+                            val b = v4.address
+                            val ip4 = ((b[0].toLong() and 0xFFL) shl 24) or
+                                ((b[1].toLong() and 0xFFL) shl 16) or
+                                ((b[2].toLong() and 0xFFL) shl 8) or
+                                (b[3].toLong() and 0xFFL)
+                            buildSyntheticAResponse(dns, ip4, ttlSeconds = MESH_HOST_TTL_SECONDS)?.let { synth ->
+                                deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, synth)))
+                                return@execute
+                            }
+                        }
+                    }
+                    val resp = queryDomesticDNS(dns, timeoutMs = 1500)
+                    if (resp != null) {
+                        deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, resp)))
+                    } else {
+                        buildServFailResponse(dns)?.let { sf ->
+                            deliverToTUN(listOf(buildIPv4UDP(virtualDNSIP, 53, parsed.srcIP, parsed.srcPort, sf)))
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
             return
         }
 
@@ -573,6 +627,23 @@ class PacketDNSInterceptor(
             resp[1] = req[1]
             resp[2] = 0x81.toByte() // QR=1, RD=1
             resp[3] = 0x83.toByte() // RA=1, RCODE=3 (NXDOMAIN)
+            resp[4] = 0x00
+            resp[5] = 0x01 // QDCOUNT=1
+            System.arraycopy(req, 12, resp, 12, total - 12)
+            return resp
+        }
+
+        /** Builds a valid RFC 1035 SERVFAIL response (`RCODE = 2`, `ANCOUNT = 0`). */
+        fun buildServFailResponse(req: ByteArray): ByteArray? {
+            if (req.size < 17) return null
+            val qEnd = skipDNSName(req, 12) ?: return null
+            val total = qEnd + 4
+            if (total > req.size) return null
+            val resp = ByteArray(total)
+            resp[0] = req[0]
+            resp[1] = req[1]
+            resp[2] = 0x81.toByte() // QR=1, RD=1
+            resp[3] = 0x82.toByte() // RA=1, RCODE=2 (SERVFAIL)
             resp[4] = 0x00
             resp[5] = 0x01 // QDCOUNT=1
             System.arraycopy(req, 12, resp, 12, total - 12)

@@ -22,7 +22,14 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.PortUnreachableException
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.channels.ClosedChannelException
+import java.nio.channels.ClosedSelectorException
+import java.nio.channels.DatagramChannel
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
@@ -63,17 +70,33 @@ internal interface UDPPathSlot {
 /**
  * Connected reader-thread UDP socket slot with optional `VpnService.protect` hook
  * and pluggable [WireShaper] (`Obfuscator` 17B, `ObfuscatorShort` 0B/5B, or Chrome 158 `MimicDataShaper` 9B/1B).
+ *
+ * Uses `DatagramChannel` + per-slot `Selector` when available:
+ * - Idle: blocks in kernel `epoll_wait` (`selector.select()`) at **0 Hz / 0% CPU**.
+ * - Active: drains up to **64 datagrams** per wake in a non-blocking `channel.read(bb)` burst
+ *   and dispatches [onDatagramBatch] ONCE per burst.
+ * - Cleanly falls back to blocking `DatagramSocket.receive()` if plain `DatagramSocket` was used.
  */
 internal class UDPSocketSlot(
     val socket: DatagramSocket,
     override val port: Int,
     override val pathIndex: Int,
     private val shaper: WireShaper?,
-    private val onDatagram: (ByteArray) -> Unit
+    private val onDatagramBatch: (List<ByteArray>) -> Unit
 ) : UDPPathSlot {
     private val closed = AtomicBoolean(false)
     private val remoteAddr: InetAddress? = socket.inetAddress
     private val remotePort: Int = socket.port
+    private val channel: DatagramChannel? = socket.channel
+    private val selector: Selector? = if (channel != null) {
+        try {
+            channel.configureBlocking(false)
+            Selector.open()
+        } catch (_: Exception) {
+            try { channel.configureBlocking(true) } catch (_: Exception) {}
+            null
+        }
+    } else null
     private val readerThread = Thread({ readLoop() }, "yamabiko-udp-rx-$pathIndex-$port").apply {
         isDaemon = true
         priority = Thread.MAX_PRIORITY - 1
@@ -84,8 +107,60 @@ internal class UDPSocketSlot(
     }
 
     private fun readLoop() {
+        val ch = channel
+        val sel = selector
+        if (ch != null && sel != null) {
+            try {
+                ch.register(sel, SelectionKey.OP_READ)
+                val rxBuf = ByteBuffer.allocate(4096)
+                val rxArr = rxBuf.array()
+                val batch = ArrayList<ByteArray>(RX_BURST_CAP)
+                while (!closed.get()) {
+                    try {
+                        val ready = sel.select()
+                        if (closed.get()) break
+                        if (ready > 0) sel.selectedKeys().clear()
+                        while (batch.size < RX_BURST_CAP && !closed.get()) {
+                            rxBuf.clear()
+                            val len = try {
+                                ch.read(rxBuf)
+                            } catch (_: PortUnreachableException) {
+                                continue
+                            }
+                            if (len <= 0) break
+                            val inner = if (shaper != null) {
+                                shaper.unwrap(rxArr, 0, len) ?: continue
+                            } else {
+                                rxArr.copyOf(len)
+                            }
+                            batch.add(inner)
+                        }
+                        if (batch.isNotEmpty()) {
+                            onDatagramBatch(batch)
+                            batch.clear()
+                        }
+                    } catch (_: ClosedChannelException) {
+                        break
+                    } catch (_: ClosedSelectorException) {
+                        break
+                    } catch (e: Exception) {
+                        if (closed.get()) break
+                        if (isMessageTooLong(e)) continue
+                    }
+                }
+                return
+            } catch (_: Exception) {
+                if (closed.get()) return
+                try { ch.configureBlocking(true) } catch (_: Exception) {}
+            } finally {
+                try { sel.close() } catch (_: Exception) {}
+            }
+        }
+
+        // Plain DatagramSocket blocking fallback
         val buf = ByteArray(4096)
         val pkt = DatagramPacket(buf, buf.size)
+        val single = ArrayList<ByteArray>(1)
         try {
             socket.soTimeout = 0
         } catch (_: Exception) {}
@@ -100,7 +175,10 @@ internal class UDPSocketSlot(
                 } else {
                     buf.copyOf(len)
                 }
-                onDatagram(inner)
+                single.clear()
+                single.add(inner)
+                onDatagramBatch(single)
+                single.clear()
             } catch (_: SocketTimeoutException) {
                 continue
             } catch (e: Exception) {
@@ -110,9 +188,23 @@ internal class UDPSocketSlot(
         }
     }
 
-    override fun send(sealed: ByteArray): Boolean {
-        if (closed.get()) return false
-        val wire = shaper?.wrap(sealed) ?: sealed
+    private fun writeWire(wire: ByteArray): Boolean {
+        val ch = channel
+        if (ch != null) {
+            val bb = ByteBuffer.wrap(wire)
+            for (attempt in 0 until 4) {
+                try {
+                    bb.rewind()
+                    val written = ch.write(bb)
+                    if (written > 0) return true
+                    if (attempt < 3) Thread.yield()
+                } catch (e: Exception) {
+                    if (isMessageTooLong(e) && attempt < 3) continue
+                    return false
+                }
+            }
+            return false
+        }
         val pkt = txPacketTL.get()
         pkt.setData(wire, 0, wire.size)
         if (remoteAddr != null && remotePort >= 0) {
@@ -131,8 +223,24 @@ internal class UDPSocketSlot(
         return false
     }
 
+    override fun send(sealed: ByteArray): Boolean {
+        if (closed.get()) return false
+        val wire = shaper?.wrap(sealed) ?: sealed
+        return writeWire(wire)
+    }
+
     override fun sendBatch(sealedList: List<ByteArray>): Boolean {
         if (closed.get()) return false
+        val ch = channel
+        if (ch != null) {
+            var allOk = true
+            for (i in sealedList.indices) {
+                if (closed.get()) return false
+                val wire = shaper?.wrap(sealedList[i]) ?: sealedList[i]
+                if (!writeWire(wire)) allOk = false
+            }
+            return allOk
+        }
         val pkt = txPacketTL.get()
         if (remoteAddr != null && remotePort >= 0) {
             pkt.address = remoteAddr
@@ -164,10 +272,14 @@ internal class UDPSocketSlot(
             try {
                 socket.close()
             } catch (_: Exception) {}
+            try {
+                selector?.wakeup()
+            } catch (_: Exception) {}
         }
     }
 
     companion object {
+        internal const val RX_BURST_CAP = 64
         private val EMPTY_TX_BUF = ByteArray(0)
         internal val txPacketTL: ThreadLocal<DatagramPacket> =
             ThreadLocal.withInitial { DatagramPacket(EMPTY_TX_BUF, 0) }
@@ -187,26 +299,57 @@ internal class UDPSocketSlot(
             }
         }
 
+        private fun configureUdpBuffers(sock: DatagramSocket) {
+            for (sz in intArrayOf(4 shl 20, 2 shl 20, 1 shl 20, 512 shl 10)) {
+                try {
+                    sock.receiveBufferSize = sz
+                    break
+                } catch (_: Exception) {}
+            }
+            for (sz in intArrayOf(4 shl 20, 2 shl 20, 1 shl 20, 512 shl 10)) {
+                try {
+                    sock.sendBufferSize = sz
+                    break
+                } catch (_: Exception) {}
+            }
+        }
+
         fun dialRaw(
             addr: InetAddress,
             port: Int,
             protector: ((DatagramSocket) -> Boolean)?
         ): DatagramSocket {
+            // Prefer DatagramChannel so slots can use Selector + 64-packet non-blocking RX burst draining
+            // while keeping 0 Hz kernel epoll_wait idle sleep. Fall back cleanly to plain DatagramSocket
+            // if DatagramChannel creation or VpnService.protect(channel.socket()) returns false or throws.
+            var ch: DatagramChannel? = null
+            try {
+                ch = DatagramChannel.open()
+                val sock = ch.socket()
+                val protectedOk = if (protector != null) {
+                    try {
+                        protector.invoke(sock)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                } else true
+                if (!protectedOk) {
+                    try { ch.close() } catch (_: Exception) {}
+                    ch = null
+                } else {
+                    configureUdpBuffers(sock)
+                    ch.connect(InetSocketAddress(addr, port))
+                    return sock
+                }
+            } catch (_: Throwable) {
+                try { ch?.close() } catch (_: Exception) {}
+                ch = null
+            }
+
             val sock = DatagramSocket()
             try {
                 protector?.invoke(sock)
-                for (sz in intArrayOf(4 shl 20, 2 shl 20, 1 shl 20, 512 shl 10)) {
-                    try {
-                        sock.receiveBufferSize = sz
-                        break
-                    } catch (_: Exception) {}
-                }
-                for (sz in intArrayOf(4 shl 20, 2 shl 20, 1 shl 20, 512 shl 10)) {
-                    try {
-                        sock.sendBufferSize = sz
-                        break
-                    } catch (_: Exception) {}
-                }
+                configureUdpBuffers(sock)
                 sock.connect(InetSocketAddress(addr, port))
                 return sock
             } catch (e: Exception) {
@@ -229,7 +372,7 @@ internal class UDPSocketSlot(
  */
 internal class LookFlowSlot(
     private val remoteAddr: InetAddress,
-    override val port: Int,
+    initialPort: Int,
     override val pathIndex: Int,
     private val psk: ByteArray,
     private val givenLookName: String,
@@ -243,15 +386,19 @@ internal class LookFlowSlot(
     private val sites: Sites,
     private val dialNth: Int,
     private val peerElsewhere: Boolean,
+    private val serverPorts: List<Int> = emptyList(),
     private val protector: ((DatagramSocket) -> Boolean)?,
     private val scheduler: ScheduledExecutorService,
-    private val onDatagram: (ByteArray) -> Unit,
+    private val onDatagramBatch: (List<ByteArray>) -> Unit,
     private val onSessionGone: ((TsubasaLink) -> Unit)?,
     private val onFlowBack: (() -> Unit)?,
     initialSocket: DatagramSocket?,
     initialShaper: MimicDataShaper?,
     initialSite: String = ""
 ) : UDPPathSlot {
+    @Volatile override var port: Int = initialPort
+        private set
+    private var portTurn: Int = maxOf(0, serverPorts.indexOf(initialPort))
     companion object {
         private const val MAX_HELD = 64
         private const val LOOK_RESEND_MS = 300L
@@ -261,21 +408,39 @@ internal class LookFlowSlot(
         val socket: DatagramSocket,
         val shaper: MimicDataShaper,
         val siteName: String,
+        val targetPort: Int,
         var hello: MimicClientHandshake? = null,
         var tries: Int = 0,
         val held: ArrayDeque<ByteArray> = ArrayDeque()
-    )
+    ) {
+        val channel: DatagramChannel? = socket.channel
+        @Volatile var ready: Boolean = (hello == null)
+        @Volatile var nonBlocking: Boolean = false
+
+        fun ensureNonBlocking(): Boolean {
+            val ch = channel ?: return false
+            if (nonBlocking) return true
+            return try {
+                ch.configureBlocking(false)
+                nonBlocking = true
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
 
     private val lock = ReentrantLock()
     private val closed = AtomicBoolean(false)
     private var sleeping = false
     private var resendFuture: ScheduledFuture<*>? = null
     private val cur = AtomicReference<LookConnState?>(null)
+    private val selector: Selector? = try { Selector.open() } catch (_: Exception) { null }
     private val lastWallMs = AtomicLong(0L)
     private val bornWallMs = AtomicLong(0L)
     private val waitingHello = AtomicBoolean(false)
     @Volatile private var currentSite: String = initialSite
-    private val targetAddrPort: String = Sites.formatAddrPort(remoteAddr, port)
+    private val targetAddrPort: String get() = Sites.formatAddrPort(remoteAddr, port)
 
     private val readerThread = Thread({ readLoop() }, "yamabiko-lookflow-rx-$pathIndex-$port").apply {
         isDaemon = true
@@ -289,7 +454,9 @@ internal class LookFlowSlot(
                 sites.siteOf(givenLookName, psk, canonicalServer, peerElsewhere, pathIndex, dialNth)
             }
             currentSite = resolved
-            cur.set(LookConnState(initialSocket, initialShaper, resolved))
+            val st = LookConnState(initialSocket, initialShaper, resolved, targetPort = initialPort)
+            st.ensureNonBlocking()
+            cur.set(st)
             lastWallMs.set(nowMs)
             bornWallMs.set(nowMs)
         } else {
@@ -324,33 +491,64 @@ internal class LookFlowSlot(
         return true
     }
 
-    private fun sendDatagram(sock: DatagramSocket, data: ByteArray): Boolean {
+    private fun sendDatagram(state: LookConnState, data: ByteArray): Boolean {
+        val ch = state.channel
+        if (ch != null) {
+            val bb = ByteBuffer.wrap(data)
+            for (attempt in 0 until 4) {
+                try {
+                    bb.rewind()
+                    val written = ch.write(bb)
+                    if (written > 0) return true
+                    if (attempt < 3) Thread.yield()
+                } catch (e: Exception) {
+                    if (UDPSocketSlot.isMessageTooLong(e) && attempt < 3) continue
+                    return false
+                }
+            }
+            return false
+        }
         val pkt = UDPSocketSlot.txPacketTL.get()
         pkt.setData(data, 0, data.size)
         pkt.address = remoteAddr
-        pkt.port = port
+        pkt.port = state.targetPort
         return try {
-            sock.send(pkt)
+            state.socket.send(pkt)
             true
         } catch (_: Exception) {
             false
         }
     }
 
-    private fun writeAll(sock: DatagramSocket, datagrams: List<ByteArray>): Boolean {
+    private fun writeAll(state: LookConnState, datagrams: List<ByteArray>): Boolean {
         for (d in datagrams) {
-            if (!sendDatagram(sock, d)) return false
+            if (!sendDatagram(state, d)) return false
         }
         return true
     }
 
-    private fun beginLocked(): Boolean {
+    private fun beginLocked(rotatePort: Boolean = false): Boolean {
+        // v314.03 look storm limiter: cap new look flow openings (~12/sec) so a silent low-latency server is never flooded.
+        if (!sites.lookRateLimiter.tryAcquire()) {
+            return false
+        }
+        if (rotatePort && serverPorts.size > 1) {
+            portTurn = (portTurn + 1) % serverPorts.size
+            port = serverPorts[portTurn]
+        }
+        val activePort = port
         val sock = try {
-            UDPSocketSlot.dialRaw(remoteAddr, port, protector)
+            UDPSocketSlot.dialRaw(remoteAddr, activePort, protector)
         } catch (_: Exception) {
             return false
         }
-        val site = sites.siteOf(givenLookName, psk, canonicalServer, peerElsewhere, pathIndex, dialNth, currentSite)
+        val candidates = sites.namesForPort("quic", givenLookName, psk, canonicalServer, activePort, 0)
+        val site = if (currentSite.isNotEmpty() && candidates.contains(currentSite)) {
+            currentSite
+        } else {
+            val effectivePath = if (peerElsewhere) maxOf(0, pathIndex) else 0
+            candidates[Math.floorMod(dialNth + effectivePath, candidates.size)]
+        }
         currentSite = site
         val oneKey = HelloCache.shouldUseOneKey(serverKey, hello)
         val (hs, flight) = try {
@@ -367,18 +565,20 @@ internal class LookFlowSlot(
             return false
         }
         val flowShaper = hs.shaper(short = session.hasCapability(TsubasaCrypto.CAP_312))
+        val nextState = LookConnState(sock, flowShaper, siteName = site, targetPort = activePort, hello = hs)
         sites.went(targetAddrPort, site)
-        if (!writeAll(sock, flight)) {
+        if (!writeAll(nextState, flight)) {
             hs.destroy()
             try { sock.close() } catch (_: Exception) {}
             return false
         }
-        val nextState = LookConnState(sock, flowShaper, siteName = site, hello = hs)
+        nextState.ensureNonBlocking()
         val prev = cur.getAndSet(nextState)
         if (prev != null) {
             prev.hello?.destroy()
             try { prev.socket.close() } catch (_: Exception) {}
         }
+        try { selector?.wakeup() } catch (_: Exception) {}
         val nowMs = System.currentTimeMillis()
         waitingHello.set(true)
         bornWallMs.set(nowMs)
@@ -404,7 +604,7 @@ internal class LookFlowSlot(
                         return@withLock
                     }
                     try {
-                        writeAll(state.socket, hs.resend())
+                        writeAll(state, hs.resend())
                     } catch (_: Exception) {}
                     scheduleResendLocked(state)
                 }
@@ -424,9 +624,10 @@ internal class LookFlowSlot(
             val pkt = state.held.removeFirst()
             try {
                 val wire = state.shaper.wrap(pkt)
-                sendDatagram(state.socket, wire)
+                sendDatagram(state, wire)
             } catch (_: Exception) {}
         }
+        state.ready = true
     }
 
     override fun setSleeping(sleeping: Boolean) {
@@ -445,8 +646,8 @@ internal class LookFlowSlot(
         }
     }
 
-    private fun comeBackLocked(): Boolean {
-        if (!beginLocked()) return false
+    private fun comeBackLocked(rotatePort: Boolean = false): Boolean {
+        if (!beginLocked(rotatePort)) return false
         link.pathBack(pathIndex)
         link.flowBegins(pathIndex)
         val ka = try {
@@ -460,7 +661,7 @@ internal class LookFlowSlot(
     override fun wake() {
         lock.withLock {
             if (!closed.get() && isOver()) {
-                comeBackLocked()
+                comeBackLocked(rotatePort = false)
             }
         }
     }
@@ -468,11 +669,23 @@ internal class LookFlowSlot(
     override fun renew(): Boolean {
         return lock.withLock {
             if (closed.get()) return@withLock false
-            comeBackLocked()
+            comeBackLocked(rotatePort = serverPorts.size > 1)
         }
     }
 
     override fun send(sealed: ByteArray): Boolean {
+        // Lock-free steady-state fast path: skips LookFlowSlot.lock across shaper.wrap + channel.write!
+        val fast = cur.get()
+        if (fast != null && fast.ready && !closed.get() && !isOver()) {
+            lastWallMs.set(System.currentTimeMillis())
+            val wire = try {
+                fast.shaper.wrap(sealed)
+            } catch (_: Exception) {
+                return false
+            }
+            if (sendDatagram(fast, wire)) return true
+            if (closed.get() || cur.get() === fast) return false
+        }
         return lock.withLock {
             if (closed.get()) return@withLock false
             if (!crossed()) {
@@ -484,13 +697,39 @@ internal class LookFlowSlot(
 
     override fun sendBatch(sealedList: List<ByteArray>): Boolean {
         if (sealedList.isEmpty()) return true
+        // Lock-free steady-state fast path: touches lastWallMs ONCE per burst & avoids RX/TX lock contention!
+        val fast = cur.get()
+        if (fast != null && fast.ready && !closed.get() && !isOver()) {
+            lastWallMs.set(System.currentTimeMillis())
+            var allOk = true
+            for (i in sealedList.indices) {
+                if (closed.get()) return false
+                val wire = try {
+                    fast.shaper.wrap(sealedList[i])
+                } catch (_: Exception) {
+                    allOk = false
+                    continue
+                }
+                if (!sendDatagram(fast, wire)) {
+                    if (cur.get() !== fast && !closed.get()) {
+                        return sendBatchLockedFrom(sealedList, i) && allOk
+                    }
+                    allOk = false
+                }
+            }
+            return allOk
+        }
+        return sendBatchLockedFrom(sealedList, 0)
+    }
+
+    private fun sendBatchLockedFrom(sealedList: List<ByteArray>, startIdx: Int): Boolean {
         return lock.withLock {
             if (closed.get()) return@withLock false
             if (!crossed()) {
                 if (!comeBackLocked()) return@withLock false
             }
             var allOk = true
-            for (i in sealedList.indices) {
+            for (i in startIdx until sealedList.size) {
                 if (!putLocked(sealedList[i])) allOk = false
             }
             allOk
@@ -504,7 +743,7 @@ internal class LookFlowSlot(
             hs == null -> {
                 try {
                     val wire = c.shaper.wrap(p)
-                    sendDatagram(c.socket, wire)
+                    sendDatagram(c, wire)
                 } catch (_: Exception) {
                     false
                 }
@@ -512,7 +751,7 @@ internal class LookFlowSlot(
             p.size + MimicDataShaper.DATA_OVERHEAD_CLIENT + MimicDataShaper.EARLY_OVERHEAD <= MimicClientHandshake.DEFAULT_DATAGRAM_SIZE -> {
                 try {
                     val early = hs.early(c.shaper, p)
-                    sendDatagram(c.socket, early)
+                    sendDatagram(c, early)
                 } catch (_: Exception) {
                     false
                 }
@@ -542,7 +781,7 @@ internal class LookFlowSlot(
                 sites.answered(targetAddrPort, state.siteName)
                 try {
                     val second = hs.secondFlight()
-                    if (second.isNotEmpty()) writeAll(state.socket, second)
+                    if (second.isNotEmpty()) writeAll(state, second)
                 } catch (_: Exception) {}
             }
             sessionGone = err || hs.gone
@@ -559,33 +798,128 @@ internal class LookFlowSlot(
     }
 
     private fun readLoop() {
-        val buf = ByteArray(4096)
-        val pkt = DatagramPacket(buf, buf.size)
-        while (!closed.get()) {
-            val c = cur.get()
-            if (c == null) {
-                try { Thread.sleep(20L) } catch (_: InterruptedException) { break }
-                continue
-            }
-            try {
-                c.socket.soTimeout = 0
-                pkt.length = buf.size
-                c.socket.receive(pkt)
-                val len = pkt.length
-                if (len <= 0) continue
-                crossed()
-                if ((buf[0].toInt() and 0x80) != 0) {
-                    hear(c, buf.copyOf(len))
+        val sel = selector
+        val rxBuf = ByteBuffer.allocate(4096)
+        val rxArr = rxBuf.array()
+        val pkt = DatagramPacket(rxArr, rxArr.size)
+        val batch = ArrayList<ByteArray>(UDPSocketSlot.RX_BURST_CAP)
+        var registeredState: LookConnState? = null
+        var registeredKey: SelectionKey? = null
+        var configuredBlockingSock: DatagramSocket? = null
+
+        try {
+            while (!closed.get()) {
+                val c = cur.get()
+                if (c == null) {
+                    if (registeredKey != null) {
+                        try { registeredKey.cancel() } catch (_: Exception) {}
+                        registeredKey = null
+                        registeredState = null
+                        try { sel?.selectNow() } catch (_: Exception) {}
+                    }
+                    if (sel != null) {
+                        try { sel.select() } catch (_: Exception) { break }
+                    } else {
+                        try { Thread.sleep(20L) } catch (_: InterruptedException) { break }
+                    }
                     continue
                 }
-                val inner = c.shaper.unwrap(buf, 0, len) ?: continue
-                onDatagram(inner)
-            } catch (_: SocketTimeoutException) {
-                continue
-            } catch (_: Exception) {
-                if (closed.get()) break
-                if (cur.get() !== c) continue
+
+                val ch = c.channel
+                if (sel != null && ch != null && c.ensureNonBlocking()) {
+                    if (registeredState !== c) {
+                        if (registeredKey != null) {
+                            try { registeredKey.cancel() } catch (_: Exception) {}
+                            registeredKey = null
+                            try { sel.selectNow() } catch (_: Exception) {}
+                        }
+                        registeredKey = try {
+                            ch.register(sel, SelectionKey.OP_READ)
+                        } catch (_: ClosedChannelException) {
+                            registeredState = null
+                            continue
+                        } catch (_: Exception) {
+                            registeredState = null
+                            null
+                        }
+                        registeredState = if (registeredKey != null) c else null
+                    }
+                    if (registeredKey != null) {
+                        try {
+                            val ready = sel.select()
+                            if (closed.get()) break
+                            if (ready > 0) sel.selectedKeys().clear()
+                            if (cur.get() !== c) continue
+
+                            var sawAny = false
+                            while (batch.size < UDPSocketSlot.RX_BURST_CAP && !closed.get()) {
+                                rxBuf.clear()
+                                val len = try {
+                                    ch.read(rxBuf)
+                                } catch (_: PortUnreachableException) {
+                                    continue
+                                }
+                                if (len <= 0) break
+                                sawAny = true
+                                if ((rxArr[0].toInt() and 0x80) != 0) {
+                                    if (batch.isNotEmpty()) {
+                                        crossed()
+                                        onDatagramBatch(batch)
+                                        batch.clear()
+                                    }
+                                    hear(c, rxArr.copyOf(len))
+                                    continue
+                                }
+                                val inner = c.shaper.unwrap(rxArr, 0, len) ?: continue
+                                batch.add(inner)
+                            }
+                            if (sawAny) crossed()
+                            if (batch.isNotEmpty()) {
+                                onDatagramBatch(batch)
+                                batch.clear()
+                            }
+                        } catch (_: ClosedChannelException) {
+                            registeredKey = null
+                            registeredState = null
+                        } catch (_: ClosedSelectorException) {
+                            break
+                        } catch (_: Exception) {
+                            if (closed.get()) break
+                            if (cur.get() !== c) continue
+                        }
+                        continue
+                    }
+                }
+
+                // Plain DatagramSocket fallback (sets soTimeout = 0 ONCE per socket, never per packet!)
+                try {
+                    if (configuredBlockingSock !== c.socket) {
+                        try { c.socket.soTimeout = 0 } catch (_: Exception) {}
+                        configuredBlockingSock = c.socket
+                    }
+                    pkt.length = rxArr.size
+                    c.socket.receive(pkt)
+                    val len = pkt.length
+                    if (len <= 0) continue
+                    crossed()
+                    if ((rxArr[0].toInt() and 0x80) != 0) {
+                        hear(c, rxArr.copyOf(len))
+                        continue
+                    }
+                    val inner = c.shaper.unwrap(rxArr, 0, len) ?: continue
+                    batch.clear()
+                    batch.add(inner)
+                    onDatagramBatch(batch)
+                    batch.clear()
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: Exception) {
+                    if (closed.get()) break
+                    if (cur.get() !== c) continue
+                }
             }
+        } finally {
+            try { sel?.close() } catch (_: Exception) {}
         }
     }
 
@@ -600,6 +934,7 @@ internal class LookFlowSlot(
                 old
             }
             try { c?.socket?.close() } catch (_: Exception) {}
+            try { selector?.wakeup() } catch (_: Exception) {}
         }
     }
 }
@@ -631,11 +966,12 @@ internal class UDPMultiPath private constructor(
     private val sites: Sites,
     private val dialNth: Int,
     private val peerElsewhere: Boolean,
+    private val serverPorts: List<Int>,
     private val initialRttNanos: Long,
     private val protector: ((DatagramSocket) -> Boolean)?,
     private val scheduler: ScheduledExecutorService,
     private val logger: RingLogger,
-    private val onDatagram: (ByteArray) -> Unit,
+    private val onDatagramBatch: (List<ByteArray>) -> Unit,
     private val onSessionGone: ((TsubasaLink) -> Unit)?,
     private val onFlowBack: (() -> Unit)?,
     val hasAlso: Boolean,
@@ -844,7 +1180,7 @@ internal class UDPMultiPath private constructor(
             val newSlot: UDPPathSlot = if (capBack && lookQuic) {
                 LookFlowSlot(
                     remoteAddr = baseAddr,
-                    port = newPort,
+                    initialPort = newPort,
                     pathIndex = targetPath,
                     psk = psk,
                     givenLookName = lookName,
@@ -858,9 +1194,10 @@ internal class UDPMultiPath private constructor(
                     sites = sites,
                     dialNth = dialNth,
                     peerElsewhere = peerElsewhere,
+                    serverPorts = serverPorts,
                     protector = protector,
                     scheduler = scheduler,
-                    onDatagram = onDatagram,
+                    onDatagramBatch = onDatagramBatch,
                     onSessionGone = onSessionGone,
                     onFlowBack = onFlowBack,
                     initialSocket = null,
@@ -888,7 +1225,7 @@ internal class UDPMultiPath private constructor(
                     } catch (_: Exception) {}
                     try { sock.soTimeout = 0 } catch (_: Exception) {}
                 }
-                val s = UDPSocketSlot(sock, newPort, targetPath, shaper, onDatagram)
+                val s = UDPSocketSlot(sock, newPort, targetPath, shaper, onDatagramBatch)
                 sock = null
                 s
             }
@@ -942,20 +1279,17 @@ internal class UDPMultiPath private constructor(
             val usedSparePort: Boolean = false
         )
 
-        private fun resolveCandidates(host: String): List<InetAddress> {
-            val all = try {
-                InetAddress.getAllByName(host)
-            } catch (e: Exception) {
-                throw TsubasaEngineException("DNS 解析失败: $host (${e.message})", e)
-            }
-            val v4 = all.filterIsInstance<Inet4Address>()
-            val v6 = all.filterIsInstance<Inet6Address>()
-            val ordered = ArrayList<InetAddress>(all.size)
-            for (a in v4) if (!ordered.contains(a)) ordered.add(a)
-            for (a in v6) if (!ordered.contains(a)) ordered.add(a)
-            for (a in all) if (!ordered.contains(a)) ordered.add(a)
-            return ordered
-        }
+        private fun resolveCandidates(
+            host: String,
+            preResolved: List<InetAddress> = emptyList(),
+            dnsResolver: ((String) -> List<InetAddress>)? = null,
+            ipCache: MutableMap<String, List<InetAddress>>? = null
+        ): List<InetAddress> = HostResolver.resolve(
+            host = host,
+            preResolved = preResolved,
+            dnsResolver = dnsResolver,
+            ipCache = ipCache
+        )
 
         /**
          * Selects the first reachable address family for `host` (IPv4 preferred, automatic IPv6 fallback
@@ -964,18 +1298,19 @@ internal class UDPMultiPath private constructor(
         private fun resolveReachableAddr(
             host: String,
             port: Int,
-            protector: ((DatagramSocket) -> Boolean)?
+            protector: ((DatagramSocket) -> Boolean)?,
+            preResolved: List<InetAddress> = emptyList(),
+            dnsResolver: ((String) -> List<InetAddress>)? = null,
+            ipCache: MutableMap<String, List<InetAddress>>? = null
         ): InetAddress {
-            val candidates = resolveCandidates(host)
+            val candidates = resolveCandidates(host, preResolved, dnsResolver, ipCache)
             if (candidates.size <= 1) return candidates.first()
-            var lastErr: Exception? = null
             for (cand in candidates) {
                 var probe: DatagramSocket? = null
                 try {
                     probe = UDPSocketSlot.dialRaw(cand, port, protector)
                     return cand
-                } catch (e: Exception) {
-                    lastErr = e
+                } catch (_: Exception) {
                 } finally {
                     try { probe?.close() } catch (_: Exception) {}
                 }
@@ -1001,6 +1336,11 @@ internal class UDPMultiPath private constructor(
             allowCapBack: Boolean = true,
             flowOverMs: Long = FLOW_OVER_MS,
             extraEndpoints: List<ServerEndpoint> = emptyList(),
+            serverPorts: List<Int> = emptyList(),
+            preResolvedIps: List<InetAddress> = emptyList(),
+            preResolvedAlsoIps: Map<String, List<InetAddress>> = emptyMap(),
+            dnsResolver: ((String) -> List<InetAddress>)? = null,
+            ipCache: MutableMap<String, List<InetAddress>>? = null,
             hopRange: IntRange?,
             hopIntervalSeconds: Double,
             timeoutSeconds: Double,
@@ -1010,6 +1350,7 @@ internal class UDPMultiPath private constructor(
             logger: RingLogger,
             makeLink: (TsubasaSession, Long, WireShaper?) -> TsubasaLink,
             onDatagram: (ByteArray) -> Unit,
+            onDatagramBatch: ((List<ByteArray>) -> Unit)? = null,
             onSessionGone: ((TsubasaLink) -> Unit)? = null,
             onFlowBack: (() -> Unit)? = null,
             sites: Sites = Sites.default,
@@ -1019,7 +1360,20 @@ internal class UDPMultiPath private constructor(
             besidePort: Int? = null,
             onRaceResolved: ((primaryFailedAfterSpareWin: Boolean) -> Unit)? = null
         ): DialResult {
-            val baseAddr = resolveReachableAddr(endpoint.host, endpoint.port, protector)
+            val effectiveBatch: (List<ByteArray>) -> Unit = onDatagramBatch ?: { batch ->
+                for (i in batch.indices) onDatagram(batch[i])
+            }
+            val configuredPorts = serverPorts.filter { it in 1..65535 }.distinct().take(ConfigParsers.MAX_SERVER_PORTS)
+            val effectiveHopRange = if (configuredPorts.isNotEmpty()) null else hopRange
+            val probePort = configuredPorts.firstOrNull() ?: endpoint.port
+            val baseAddr = resolveReachableAddr(
+                host = endpoint.host,
+                port = probePort,
+                protector = protector,
+                preResolved = preResolvedIps,
+                dnsResolver = dnsResolver,
+                ipCache = ipCache
+            )
             val canonicalServer = Sites.formatAddrPort(baseAddr, endpoint.port)
             val serverKey = "${endpoint.host}:${endpoint.port}"
             val isLookQuic = look.equals("quic", ignoreCase = true)
@@ -1029,7 +1383,15 @@ internal class UDPMultiPath private constructor(
             val resolvedAlso = ArrayList<Pair<InetAddress, Int>>()
             for (extra in extraEndpoints) {
                 try {
-                    val addr = resolveReachableAddr(extra.host, extra.port, protector)
+                    val preAlso = preResolvedAlsoIps[extra.host.trim().lowercase()].orEmpty()
+                    val addr = resolveReachableAddr(
+                        host = extra.host,
+                        port = extra.port,
+                        protector = protector,
+                        preResolved = preAlso,
+                        dnsResolver = dnsResolver,
+                        ipCache = ipCache
+                    )
                     if (addr == baseAddr && extra.port == endpoint.port) continue
                     if (resolvedAlso.none { it.first == addr && it.second == extra.port }) {
                         resolvedAlso.add(addr to extra.port)
@@ -1053,7 +1415,8 @@ internal class UDPMultiPath private constructor(
             if (isLookQuic && allowCapBack) announcedCaps = announcedCaps or TsubasaCrypto.CAP_BACK
 
             val requestedPaths = maxOf(1, minOf(paths, TsubasaCrypto.MAX_PATHS))
-            val totalPaths = maxOf(requestedPaths, minOf(1 + resolvedAlso.size, TsubasaCrypto.MAX_PATHS))
+            val heldTargets = maxOf(1, configuredPorts.size) + resolvedAlso.size
+            val totalPaths = maxOf(requestedPaths, minOf(heldTargets, TsubasaCrypto.MAX_PATHS))
 
             var winAddr: InetAddress = baseAddr
             var firstSock: DatagramSocket? = null
@@ -1067,21 +1430,17 @@ internal class UDPMultiPath private constructor(
 
             try {
                 if (isLookQuic) {
-                    val candidateNames = sites.names(trimmedLookName, psk, canonicalServer, unansweredLookHellos)
-                    val primarySite = candidateNames[Math.floorMod(dialNth, candidateNames.size)]
-                    val primaryPort = preferredPort?.takeIf { it in 1..65535 }
-                        ?: hopRange?.let { randomPort(it) }
-                        ?: endpoint.port
-                    val altPort = besidePort?.takeIf { it in 1..65535 && it != primaryPort }
-
-                    if (altPort != null) {
-                        val altSite = candidateNames[Math.floorMod(dialNth + 1, candidateNames.size)]
-                        val race = raceLookTwoPorts(
+                    if (!sites.lookRateLimiter.acquireBlocking(isCancelled)) {
+                        throw TsubasaEngineException("连接已取消")
+                    }
+                    if (configuredPorts.size > 1) {
+                        val targets = configuredPorts.mapIndexed { idx, p ->
+                            val portNames = sites.namesForPort("quic", trimmedLookName, psk, canonicalServer, p, unansweredLookHellos)
+                            Triple(p, portNames[Math.floorMod(dialNth + idx, portNames.size)], idx > 0)
+                        }
+                        val race = raceLookPorts(
                             baseAddr = baseAddr,
-                            primaryPort = primaryPort,
-                            primarySite = primarySite,
-                            sparePort = altPort,
-                            spareSite = altSite,
+                            targets = targets,
                             psk = psk,
                             sites = sites,
                             serverKey = serverKey,
@@ -1095,30 +1454,63 @@ internal class UDPMultiPath private constructor(
                         firstSock = race.socket
                         firstPort = race.port
                         chosenSite = race.site
-                        chosenNth = if (race.isSpare) dialNth + 1 else dialNth
+                        chosenNth = dialNth + race.targetIndex
                         usedSparePort = race.isSpare
                         session = race.session
                         rttNanos = race.rttNanos
                     } else {
-                        firstPort = primaryPort
-                        chosenSite = primarySite
-                        val sock = UDPSocketSlot.dialRaw(baseAddr, firstPort, protector)
-                        firstSock = sock
-                        val res = performMimicHandshake(
-                            sock = sock,
-                            psk = psk,
-                            serverName = primarySite,
-                            targetAddrPort = Sites.formatAddrPort(baseAddr, firstPort),
-                            sites = sites,
-                            serverKey = serverKey,
-                            hello = hello,
-                            caps = announcedCaps,
-                            timeoutSeconds = timeoutSeconds,
-                            isCancelled = isCancelled,
-                            pathJoin = null
-                        )
-                        session = res.first
-                        rttNanos = res.second
+                        val primaryPort = configuredPorts.firstOrNull()
+                            ?: preferredPort?.takeIf { it in 1..65535 }
+                            ?: effectiveHopRange?.let { randomPort(it) }
+                            ?: endpoint.port
+                        val candidateNames = sites.namesForPort("quic", trimmedLookName, psk, canonicalServer, primaryPort, unansweredLookHellos)
+                        val primarySite = candidateNames[Math.floorMod(dialNth, candidateNames.size)]
+                        val altPort = if (configuredPorts.isEmpty()) besidePort?.takeIf { it in 1..65535 && it != primaryPort } else null
+
+                        if (altPort != null) {
+                            val altNames = sites.namesForPort("quic", trimmedLookName, psk, canonicalServer, altPort, unansweredLookHellos)
+                            val altSite = altNames[Math.floorMod(dialNth + 1, altNames.size)]
+                            val race = raceLookPorts(
+                                baseAddr = baseAddr,
+                                targets = listOf(Triple(primaryPort, primarySite, false), Triple(altPort, altSite, true)),
+                                psk = psk,
+                                sites = sites,
+                                serverKey = serverKey,
+                                hello = hello,
+                                caps = announcedCaps,
+                                timeoutSeconds = timeoutSeconds,
+                                isCancelled = isCancelled,
+                                protector = protector,
+                                onRaceResolved = onRaceResolved
+                            )
+                            firstSock = race.socket
+                            firstPort = race.port
+                            chosenSite = race.site
+                            chosenNth = if (race.isSpare) dialNth + 1 else dialNth
+                            usedSparePort = race.isSpare
+                            session = race.session
+                            rttNanos = race.rttNanos
+                        } else {
+                            firstPort = primaryPort
+                            chosenSite = primarySite
+                            val sock = UDPSocketSlot.dialRaw(baseAddr, firstPort, protector)
+                            firstSock = sock
+                            val res = performMimicHandshake(
+                                sock = sock,
+                                psk = psk,
+                                serverName = primarySite,
+                                targetAddrPort = Sites.formatAddrPort(baseAddr, firstPort),
+                                sites = sites,
+                                serverKey = serverKey,
+                                hello = hello,
+                                caps = announcedCaps,
+                                timeoutSeconds = timeoutSeconds,
+                                isCancelled = isCancelled,
+                                pathJoin = null
+                            )
+                            session = res.first
+                            rttNanos = res.second
+                        }
                     }
                 } else if (pqEnabled && allowCap312) {
                     // v313.05 1-RTT PQ InPieces + 4-port racing (asksFrom=4, asksMost=8, askGap=4ms)
@@ -1126,8 +1518,9 @@ internal class UDPMultiPath private constructor(
                     val race = performRacedPiecesHandshake(
                         baseAddr = baseAddr,
                         basePort = endpoint.port,
+                        serverPorts = configuredPorts,
                         resolvedAlso = resolvedAlso,
-                        hopRange = hopRange,
+                        hopRange = effectiveHopRange,
                         psk = psk,
                         shaper = shaper,
                         caps = announcedCaps,
@@ -1143,17 +1536,40 @@ internal class UDPMultiPath private constructor(
                     firstPort = race.winPort
                     promotedRunners = race.runners
                 } else {
-                    firstPort = hopRange?.let { randomPort(it) } ?: endpoint.port
-                    val sock = UDPSocketSlot.dialRaw(baseAddr, firstPort, protector)
-                    firstSock = sock
-                    val res = performHandshake(
-                        sock = sock,
-                        psk = psk,
-                        shaper = shaper,
-                        caps = announcedCaps,
-                        timeoutSeconds = timeoutSeconds,
-                        isCancelled = isCancelled
-                    )
+                    val tryPorts = if (configuredPorts.isNotEmpty()) {
+                        configuredPorts
+                    } else {
+                        listOf(effectiveHopRange?.let { randomPort(it) } ?: endpoint.port)
+                    }
+                    var lastErr: Exception? = null
+                    var connectedSock: DatagramSocket? = null
+                    var connectedPort = tryPorts.first()
+                    var connectedRes: Pair<TsubasaSession, Long>? = null
+                    val perPortTimeout = if (tryPorts.size > 1) maxOf(1.5, timeoutSeconds / tryPorts.size) else timeoutSeconds
+                    for (p in tryPorts) {
+                        var s: DatagramSocket? = null
+                        try {
+                            s = UDPSocketSlot.dialRaw(baseAddr, p, protector)
+                            val r = performHandshake(
+                                sock = s,
+                                psk = psk,
+                                shaper = shaper,
+                                caps = announcedCaps,
+                                timeoutSeconds = perPortTimeout,
+                                isCancelled = isCancelled
+                            )
+                            connectedSock = s
+                            connectedPort = p
+                            connectedRes = r
+                            break
+                        } catch (e: Exception) {
+                            try { s?.close() } catch (_: Exception) {}
+                            lastErr = e
+                        }
+                    }
+                    val res = connectedRes ?: throw (lastErr ?: TsubasaEngineException("握手超时，服务器无响应"))
+                    firstPort = connectedPort
+                    firstSock = connectedSock
                     session = res.first
                     rttNanos = res.second
                 }
@@ -1206,12 +1622,22 @@ internal class UDPMultiPath private constructor(
                     }
                     promotedRunners.clear()
                     val extraTargets = ArrayList<Pair<InetAddress, Int>>(maxOf(0, totalPaths - 1))
+                    for (p in configuredPorts) {
+                        if (p == firstPort) continue
+                        if (extraTargets.size >= totalPaths - 1) break
+                        extraTargets.add(baseAddr to p)
+                    }
                     for (target in resolvedAlso) {
                         if (extraTargets.size >= totalPaths - 1) break
                         extraTargets.add(target)
                     }
+                    var portIdx = 0
                     while (extraTargets.size < totalPaths - 1) {
-                        val p = hopRange?.let { randomPort(it) } ?: firstPort
+                        val p = when {
+                            configuredPorts.isNotEmpty() -> configuredPorts[portIdx++ % configuredPorts.size]
+                            effectiveHopRange != null -> randomPort(effectiveHopRange)
+                            else -> firstPort
+                        }
                         extraTargets.add(baseAddr to p)
                     }
                     val path0Shaper = (activeShaper as? MimicDataShaper)
@@ -1219,7 +1645,7 @@ internal class UDPMultiPath private constructor(
                     slots.add(
                         LookFlowSlot(
                             remoteAddr = baseAddr,
-                            port = firstPort,
+                            initialPort = firstPort,
                             pathIndex = 0,
                             psk = psk.copyOf(),
                             givenLookName = trimmedLookName,
@@ -1233,9 +1659,10 @@ internal class UDPMultiPath private constructor(
                             sites = sites,
                             dialNth = chosenNth,
                             peerElsewhere = peerElsewhere,
+                            serverPorts = configuredPorts,
                             protector = protector,
                             scheduler = scheduler,
-                            onDatagram = onDatagram,
+                            onDatagramBatch = effectiveBatch,
                             onSessionGone = onSessionGone,
                             onFlowBack = onFlowBack,
                             initialSocket = winSock,
@@ -1250,7 +1677,7 @@ internal class UDPMultiPath private constructor(
                             slots.add(
                                 LookFlowSlot(
                                     remoteAddr = targetAddr,
-                                    port = targetPort,
+                                    initialPort = targetPort,
                                     pathIndex = pathIdx,
                                     psk = psk.copyOf(),
                                     givenLookName = trimmedLookName,
@@ -1264,9 +1691,10 @@ internal class UDPMultiPath private constructor(
                                     sites = sites,
                                     dialNth = chosenNth,
                                     peerElsewhere = peerElsewhere,
+                                    serverPorts = if (targetAddr == baseAddr) configuredPorts else emptyList(),
                                     protector = protector,
                                     scheduler = scheduler,
-                                    onDatagram = onDatagram,
+                                    onDatagramBatch = effectiveBatch,
                                     onSessionGone = onSessionGone,
                                     onFlowBack = onFlowBack,
                                     initialSocket = null,
@@ -1291,6 +1719,17 @@ internal class UDPMultiPath private constructor(
                     }
                     promotedRunners.clear()
 
+                    // Hold each remaining explicit `serverPorts` port from the start (`v313.91`).
+                    for (p in configuredPorts) {
+                        if (extraSocks.size >= totalPaths - 1) break
+                        if (p == firstPort || extraSocks.any { it.second == p }) continue
+                        try {
+                            val s = UDPSocketSlot.dialRaw(baseAddr, p, protector)
+                            extraSocks.add(Triple(s, p, nextPathIdx))
+                            nextPathIdx += 1
+                        } catch (_: Exception) {}
+                    }
+
                     // Dial any remaining paths (e.g. `also=` addresses or remaining requested paths).
                     for (target in resolvedAlso) {
                         if (extraSocks.size >= totalPaths - 1) break
@@ -1301,8 +1740,13 @@ internal class UDPMultiPath private constructor(
                             nextPathIdx += 1
                         } catch (_: Exception) {}
                     }
+                    var portIdx = 0
                     while (extraSocks.size < totalPaths - 1) {
-                        val p = hopRange?.let { randomPort(it) } ?: firstPort
+                        val p = when {
+                            configuredPorts.isNotEmpty() -> configuredPorts[portIdx++ % configuredPorts.size]
+                            effectiveHopRange != null -> randomPort(effectiveHopRange)
+                            else -> firstPort
+                        }
                         try {
                             val s = UDPSocketSlot.dialRaw(winAddr, p, protector)
                             extraSocks.add(Triple(s, p, nextPathIdx))
@@ -1353,15 +1797,15 @@ internal class UDPMultiPath private constructor(
                         latch.await((withinSec * 1000.0).toLong() + 500L, TimeUnit.MILLISECONDS)
                     }
 
-                    slots.add(UDPSocketSlot(winSock, firstPort, 0, activeShaper, onDatagram))
+                    slots.add(UDPSocketSlot(winSock, firstPort, 0, activeShaper, effectiveBatch))
                     for ((s, p, pathIdx) in extraSocks) {
-                        slots.add(UDPSocketSlot(s, p, pathIdx, activeShaper, onDatagram))
+                        slots.add(UDPSocketSlot(s, p, pathIdx, activeShaper, effectiveBatch))
                     }
                 }
 
                 val wire = UDPMultiPath(
                     baseAddr = winAddr,
-                    hopRange = hopRange,
+                    hopRange = effectiveHopRange,
                     hopIntervalSeconds = hopIntervalSeconds,
                     shaper = activeShaper,
                     lookQuic = isLookQuic,
@@ -1378,14 +1822,15 @@ internal class UDPMultiPath private constructor(
                     sites = sites,
                     dialNth = chosenNth,
                     peerElsewhere = peerElsewhere,
+                    serverPorts = configuredPorts,
                     initialRttNanos = rttNanos,
                     protector = protector,
                     scheduler = scheduler,
                     logger = logger,
-                    onDatagram = onDatagram,
+                    onDatagramBatch = effectiveBatch,
                     onSessionGone = onSessionGone,
                     onFlowBack = onFlowBack,
-                    hasAlso = resolvedAlso.isNotEmpty(),
+                    hasAlso = resolvedAlso.isNotEmpty() || configuredPorts.size > 1,
                     initialSlots = slots
                 )
                 return DialResult(
@@ -1461,6 +1906,7 @@ internal class UDPMultiPath private constructor(
         private fun performRacedPiecesHandshake(
             baseAddr: InetAddress,
             basePort: Int,
+            serverPorts: List<Int>,
             resolvedAlso: List<Pair<InetAddress, Int>>,
             hopRange: IntRange?,
             psk: ByteArray,
@@ -1472,7 +1918,11 @@ internal class UDPMultiPath private constructor(
             protector: ((DatagramSocket) -> Boolean)?
         ): RaceResult {
             val places = ArrayList<Pair<InetAddress, Int>>()
-            places.add(baseAddr to basePort)
+            if (serverPorts.isNotEmpty()) {
+                for (p in serverPorts) places.add(baseAddr to p)
+            } else {
+                places.add(baseAddr to basePort)
+            }
             for (p in resolvedAlso) {
                 if (places.none { it.first == p.first && it.second == p.second }) {
                     places.add(p)
@@ -1483,7 +1933,7 @@ internal class UDPMultiPath private constructor(
                 if (uniqueHosts.none { it == a }) uniqueHosts.add(a)
             }
             val hostStates = Array(uniqueHosts.size) { idx -> HostRaceState(idx, uniqueHosts[idx]) }
-            val askCount = minOf(ASKS_FROM * uniqueHosts.size, ASKS_MOST)
+            val askCount = maxOf(minOf(ASKS_FROM * uniqueHosts.size, ASKS_MOST), minOf(places.size, ASKS_MOST))
             val allSlots = ArrayList<AskSlot>(askCount)
             val stopReaders = AtomicBoolean(false)
             val rxQueue = LinkedBlockingQueue<Pair<Int, ByteArray>>()
@@ -1643,7 +2093,7 @@ internal class UDPMultiPath private constructor(
                                 }
                             }
                             for (kept in promotedSet) {
-                                try { kept.reader?.join(80L) } catch (_: InterruptedException) {}
+                                try { kept.reader?.join(200L) } catch (_: InterruptedException) {}
                                 try { kept.socket.soTimeout = 0 } catch (_: Exception) {}
                             }
                             for (h in hostStates) {
@@ -1772,21 +2222,19 @@ internal class UDPMultiPath private constructor(
             val port: Int,
             val site: String,
             val isSpare: Boolean,
+            val targetIndex: Int,
             val session: TsubasaSession,
             val rttNanos: Long
         )
 
         /**
-         * Races primary port + spare port in parallel with distinct cover SNIs (`relay/relay.go:dialServer`,
-         * `PROTOCOL.md` §8.8). If the spare port answers first and the primary port subsequently fails to
-         * answer, invokes [onPrimaryFailedAfterSpareWin] so the blocked SNI is refused for 24h.
+         * Races 2..N UDP ports in parallel with distinct cover SNIs (`relay/relay.go:dialServer`,
+         * `v313.91` multi-port `ports=` + `CapElsewhere`). First port to answer wins immediately;
+         * remaining attempts drain in background and close cleanly.
          */
-        private fun raceLookTwoPorts(
+        private fun raceLookPorts(
             baseAddr: InetAddress,
-            primaryPort: Int,
-            primarySite: String,
-            sparePort: Int,
-            spareSite: String,
+            targets: List<Triple<Int, String, Boolean>>,
             psk: ByteArray,
             sites: Sites,
             serverKey: String,
@@ -1797,10 +2245,12 @@ internal class UDPMultiPath private constructor(
             protector: ((DatagramSocket) -> Boolean)?,
             onRaceResolved: ((primaryFailedAfterSpareWin: Boolean) -> Unit)?
         ): LookRaceOutcome {
-            val results = LinkedBlockingQueue<Result<LookRaceOutcome>>(2)
-            val stopLoser = AtomicBoolean(false)
+            val n = targets.size
+            val results = LinkedBlockingQueue<Result<LookRaceOutcome>>(n)
+            val stopNonPrimary = AtomicBoolean(false)
 
-            fun launch(port: Int, site: String, isSpare: Boolean) {
+            for ((idx, triple) in targets.withIndex()) {
+                val (port, site, isSpare) = triple
                 Thread({
                     var sock: DatagramSocket? = null
                     try {
@@ -1815,10 +2265,10 @@ internal class UDPMultiPath private constructor(
                             hello = hello,
                             caps = caps,
                             timeoutSeconds = timeoutSeconds,
-                            isCancelled = { isCancelled() || (isSpare && stopLoser.get()) },
+                            isCancelled = { isCancelled() || (isSpare && stopNonPrimary.get()) },
                             pathJoin = null
                         )
-                        results.put(Result.success(LookRaceOutcome(sock, port, site, isSpare, sess, rtt)))
+                        results.put(Result.success(LookRaceOutcome(sock, port, site, isSpare, idx, sess, rtt)))
                     } catch (e: Exception) {
                         try { sock?.close() } catch (_: Exception) {}
                         results.put(Result.failure(e))
@@ -1829,42 +2279,49 @@ internal class UDPMultiPath private constructor(
                 }
             }
 
-            launch(primaryPort, primarySite, isSpare = false)
-            launch(sparePort, spareSite, isSpare = true)
-
-            val first = results.take()
-            if (first.isSuccess) {
-                val winner = first.getOrThrow()
-                if (!winner.isSpare) {
-                    stopLoser.set(true)
-                }
-                // Drain second attempt in background; close any duplicate socket & always signal resolution.
-                Thread({
-                    var primaryFailed = false
-                    try {
-                        val second = results.take()
-                        second.getOrNull()?.let { loser ->
-                            try { loser.socket.close() } catch (_: Exception) {}
-                        }
-                        primaryFailed = winner.isSpare && second.isFailure
-                    } catch (_: Exception) {
-                    } finally {
-                        onRaceResolved?.invoke(primaryFailed)
+            var firstErr: Throwable? = null
+            var primaryFailed = false
+            for (received in 0 until n) {
+                val r = results.take()
+                if (r.isSuccess) {
+                    val winner = r.getOrThrow()
+                    val remaining = n - received - 1
+                    if (!winner.isSpare) {
+                        stopNonPrimary.set(true)
                     }
-                }, "yamabiko-look-race-drain").apply {
-                    isDaemon = true
-                    start()
+                    if (remaining > 0) {
+                        val alreadyPrimaryFailed = primaryFailed
+                        Thread({
+                            var anyPrimaryFailed = alreadyPrimaryFailed
+                            try {
+                                for (k in 0 until remaining) {
+                                    val other = results.take()
+                                    val loser = other.getOrNull()
+                                    if (loser != null) {
+                                        try { loser.socket.close() } catch (_: Exception) {}
+                                    } else if (winner.isSpare) {
+                                        anyPrimaryFailed = true
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            } finally {
+                                onRaceResolved?.invoke(winner.isSpare && anyPrimaryFailed)
+                            }
+                        }, "yamabiko-look-race-drain").apply {
+                            isDaemon = true
+                            start()
+                        }
+                    } else {
+                        onRaceResolved?.invoke(winner.isSpare)
+                    }
+                    return winner
+                } else {
+                    if (firstErr == null) firstErr = r.exceptionOrNull()
+                    primaryFailed = true
                 }
-                return winner
-            }
-            val second = results.take()
-            if (second.isSuccess) {
-                val winner = second.getOrThrow()
-                onRaceResolved?.invoke(winner.isSpare)
-                return winner
             }
             onRaceResolved?.invoke(false)
-            throw (first.exceptionOrNull() ?: second.exceptionOrNull() ?: TsubasaEngineException("QUIC 拟态握手超时，服务器无响应"))
+            throw (firstErr ?: TsubasaEngineException("QUIC 拟态握手超时，服务器无响应"))
         }
 
         private fun performMimicHandshake(

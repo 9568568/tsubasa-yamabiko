@@ -575,8 +575,8 @@ impl Backend {
     pub fn save_custom_rules(self: &Arc<Self>, raw_text: String) -> Result<String, String> {
         let (valid, invalid) = SplitRules::parse_rules_text(&raw_text);
         if !invalid.is_empty() {
-            let first = &invalid[0];
-            let msg = format!("有 {} 行规则格式无效（如：{first}）", invalid.len());
+            // `tsubasa v314.03`: never echo raw config/rule lines in error messages.
+            let msg = format!("有 {} 行规则格式无效，请检查规则语法", invalid.len());
             self.show_toast(msg.clone());
             return Err(msg);
         }
@@ -814,6 +814,7 @@ impl Backend {
         node.name = node.name.trim().to_string();
         node.tcp_sni = node.tcp_sni.trim().to_string();
         node.port_hop = node.port_hop.trim().to_string();
+        node.ports = node.ports.trim().to_string();
         node.also = node.also.trim().to_string();
         node.look = node.look.trim().to_ascii_lowercase();
         node.look_name = node.look_name.trim().to_string();
@@ -847,6 +848,18 @@ impl Backend {
             node.obfs_prefix.clear();
         }
         parse_port_range(&node.port_hop).map_err(|e| e.to_string())?;
+        if !node.also.is_empty() {
+            tsubasa_core::parse_also_endpoints(&node.also, ep.port)?;
+        }
+        if !node.ports.is_empty() {
+            tsubasa_core::parse_ports(&node.ports)?;
+            if !matches!(node.transport.as_str(), "udp" | "auto" | "faketcp-auto") {
+                return Err(format!(
+                    "指定 UDP 端口 ports 仅适用于 UDP 传输通道（不支持 {}）",
+                    node.transport
+                ));
+            }
+        }
         if node.name.is_empty() {
             node.name = ep.host;
         }

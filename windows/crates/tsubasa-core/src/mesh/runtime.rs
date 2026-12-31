@@ -52,7 +52,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
-pub const MESH_RUNS_LABEL: &str = "yamabiko 313.90";
+pub const MESH_RUNS_LABEL: &str = "yamabiko 314.03";
+/// Exact upstream error text returned (`403 Forbidden`) when a remote `manage` peer tries to
+/// mutate mesh membership (`/v1/map`, `/v1/ask`, or `POST /v1/run` mesh write commands) (`v314.03`).
+pub const REMOTE_MUTATION_FORBIDDEN_ERROR: &str =
+    "who is in the network, and as what, is said at a machine that may (admit), and not by way of another";
 pub const NODE_KEEPALIVE: Duration = Duration::from_secs(10);
 pub const NODE_QUIET: Duration = Duration::from_secs(25);
 pub const NODE_DEAD_SILENT: Duration = Duration::from_secs(30);
@@ -230,8 +234,36 @@ pub fn agreed_reflexive(seen: &HashMap<NodeId, SocketAddr>) -> Option<SocketAddr
     }
 }
 
-pub fn is_open_ip(ip: IpAddr) -> bool {
+/// Cloud host metadata / link-local IMDS addresses (`relay/forhost.go:hostsOwn`, `tsubasa v314.03`):
+/// never reachable by clients or accepted as self-reported mesh endpoints.
+pub fn is_hosts_own(ip: IpAddr) -> bool {
     match unmap_ip(ip) {
+        IpAddr::V4(v4) => matches!(
+            v4.octets(),
+            [169, 254, 169, 254] // AWS / GCP / Azure / DigitalOcean / etc.
+                | [169, 254, 170, 2] // AWS ECS task metadata
+                | [169, 254, 170, 23] // AWS EKS pod identity
+                | [169, 254, 0, 23] // Tencent Cloud
+                | [100, 100, 100, 200] // Alibaba Cloud
+                | [168, 63, 129, 16] // Azure WireServer
+                | [192, 0, 0, 192] // Oracle Cloud IMDS
+        ),
+        IpAddr::V6(v6) => matches!(
+            v6.segments(),
+            [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] // AWS IPv6 IMDS fd00:ec2::254
+                | [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023] // AWS fd00:ec2::23
+                | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254] // GCP fd20:ce::254
+                | [0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 0x0001] // Akamai fd00:a9fe:a9fe::1
+        ),
+    }
+}
+
+pub fn is_open_ip(ip: IpAddr) -> bool {
+    let ip = unmap_ip(ip);
+    if is_hosts_own(ip) {
+        return false;
+    }
+    match ip {
         IpAddr::V4(v4) => {
             !v4.is_private()
                 && !v4.is_loopback()
@@ -249,6 +281,44 @@ pub fn is_open_ip(ip: IpAddr) -> bool {
                 && (v6.segments()[0] & 0xffc0) != 0xfe80
         }
     }
+}
+
+/// Returns external addresses where `node` is reachable (`relay/mesh.go:reachedAt`, `tsubasa v314.03`):
+/// owner-signed `node.cert.at` plus self-reported `node.said.at` filtered strictly by `is_open_ip`
+/// (rejecting private, CGNAT, link-local, loopback, and cloud metadata `hosts_own` addresses).
+pub fn reached_at(node: &MeshNode) -> Vec<SocketAddr> {
+    let mut to: Vec<SocketAddr> = node.cert.at.iter().copied().map(unmap_sockaddr).collect();
+    for p in &node.said.at {
+        let addr = unmap_sockaddr(p.addr);
+        if !p.seen && !p.near && is_open_ip(addr.ip()) && !to.contains(&addr) {
+            to.push(addr);
+        }
+    }
+    to
+}
+
+/// Reports whether a remote `manage` peer HTTP request over `tsubasa:` attempts to mutate mesh
+/// membership (`/v1/map`, `/v1/ask`, or `POST /v1/run` with `mesh` subcommands other than `show`)
+/// (`tsubasa v314.03`: `cmd/tsubasa-tun/control.go` & `settings.go`).
+pub fn is_forbidden_remote_keeper_request(method: &str, path: &str, body: &[u8]) -> bool {
+    let clean_path = path.split('?').next().unwrap_or(path);
+    if method.eq_ignore_ascii_case("POST")
+        && (clean_path == "/v1/map" || clean_path == "/v1/ask")
+    {
+        return true;
+    }
+    if method.eq_ignore_ascii_case("POST") && clean_path == "/v1/run" {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Some(args) = val.get("args").and_then(|v| v.as_array()) {
+                let first = args.first().and_then(|v| v.as_str()).unwrap_or("");
+                let second = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                if first == "mesh" && second != "show" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Builds an 8..=16 byte cryptographically random UDP knock packet (`relay/door.go:knock`).
@@ -1960,24 +2030,22 @@ impl MeshRuntime {
         };
 
         let node = self.map.lock().node(peer_id);
-        let reached = !node.cert.at.is_empty()
-            || node.said.at.iter().any(|p| !p.seen && !p.near);
+        let reached_list = reached_at(&node);
+        let reached = !reached_list.is_empty();
         let mine = self.my_outside_ips();
         let peer_outside = Self::outside_ips_of(&node);
         let same = peer_outside.iter().any(|ip| mine.contains(ip));
         let both_unknown_outside = mine.is_empty() && peer_outside.is_empty();
 
-        for a in &node.cert.at {
-            push_uniq(&mut direct_addrs, *a);
+        for a in reached_list {
+            push_uniq(&mut direct_addrs, a);
         }
         for p in &node.said.at {
             if p.near {
                 if same || both_unknown_outside || self.is_same_lan_subnet(p.addr.ip()) {
                     push_uniq(&mut near_addrs, p.addr);
                 }
-            } else if !p.seen {
-                push_uniq(&mut direct_addrs, p.addr);
-            } else if !reached {
+            } else if p.seen && !reached && !is_hosts_own(p.addr.ip()) {
                 push_uniq(&mut seen_addrs, p.addr);
             }
         }
@@ -1990,7 +2058,7 @@ impl MeshRuntime {
                     if same_wb || wb_both_unknown || self.is_same_lan_subnet(p.addr.ip()) {
                         push_uniq(&mut near_addrs, p.addr);
                     }
-                } else {
+                } else if !is_hosts_own(p.addr.ip()) {
                     push_uniq(&mut seen_addrs, p.addr);
                 }
             }
@@ -2612,6 +2680,10 @@ pub async fn handle_inbound_mesh_stream(
         stream.reset(1);
         return;
     };
+    if is_hosts_own(dst.ip()) {
+        stream.reset(RESET_NOT_GIVEN);
+        return;
+    }
     let allowed = {
         let m = map.lock();
         let me = m.node(m.self_id());
@@ -2638,6 +2710,8 @@ pub async fn handle_inbound_mesh_stream(
 async fn handle_default_keeper_stream(stream: TsubasaStream, began_iso: &str) {
     let mut req = Vec::with_capacity(512);
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
     while req.len() < 8192 {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -2646,8 +2720,24 @@ async fn handle_default_keeper_stream(stream: TsubasaStream, began_iso: &str) {
         match stream.read(4096, Some(rem)).await {
             Ok(chunk) if !chunk.is_empty() => {
                 req.extend_from_slice(&chunk);
-                if req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
+                if header_end.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr_txt = String::from_utf8_lossy(&req[..pos]);
+                        for line in hdr_txt.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(8192);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if req.len() >= end + content_len {
+                        break;
+                    }
                 }
             }
             _ => break,
@@ -2658,13 +2748,31 @@ async fn handle_default_keeper_stream(stream: TsubasaStream, began_iso: &str) {
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
+    let body = req
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| &req[p + 4..])
+        .unwrap_or(&[]);
+
+    // `tsubasa v314.03`: block remote `manage` peers from mutating mesh membership via
+    // `/v1/map`, `/v1/ask`, or `POST /v1/run` mesh write commands (`403 Forbidden`).
+    if is_forbidden_remote_keeper_request(method, path, body) {
+        let err_body = serde_json::json!({ "error": REMOTE_MUTATION_FORBIDDEN_ERROR }).to_string();
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        );
+        let _ = stream.write(resp.as_bytes()).await;
+        stream.close_write();
+        return;
+    }
 
     if method.eq_ignore_ascii_case("GET")
         && (path == "/v1/about" || path.starts_with("/v1/about?"))
     {
         let about = RemoteAbout {
             program: "yamabiko".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: MESH_RUNS_LABEL.into(),
             system: default_system_label(),
             began: began_iso.to_string(),
             on_trial: false,
@@ -3432,7 +3540,7 @@ mod v31370_runtime_tests {
                 false, // drive misses/losses deterministically in test without hitting public DHT
             )
             .expect("start runtime");
-            assert_eq!(runtime.runs_label(), "yamabiko 313.90");
+            assert_eq!(runtime.runs_label(), "yamabiko 314.03");
             // Enable map-level `finds` flag so `invite` is allowed without a static cert.at anchor.
             runtime.map().lock().set_finds(true);
 
@@ -3751,7 +3859,7 @@ mod v31370_runtime_tests {
                 .await
                 .expect("A -> B remote_about over tsubasa: stream");
             assert_eq!(about_b.program, "yamabiko");
-            assert_eq!(about_b.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(about_b.version, MESH_RUNS_LABEL);
             assert!(!about_b.system.is_empty());
             assert!(!about_b.on_trial);
 
@@ -3760,7 +3868,7 @@ mod v31370_runtime_tests {
                 .await
                 .expect("B -> A remote_about over tsubasa: stream");
             assert_eq!(about_a.program, "yamabiko");
-            assert_eq!(about_a.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(about_a.version, MESH_RUNS_LABEL);
 
             // 5. Verify `meet_addresses()` includes LAN `Near` addresses BEFORE public `Seen` addresses
             //    even when outside IPs are empty or mismatched on the same LAN /24!

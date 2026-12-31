@@ -21,6 +21,6 @@ pub use stripe::{
 pub use tcp_bridge::LocalTCPBridge;
 pub use wire::{
     encode_datagram_packet, parse_datagram_packet, too_long_quic_datagram, MeshDatagramCodec,
-    MeshDatagramReassembler, StreamWireCodec, DATAGRAM_PACKET_TAG, MESH_DGRAM_PIECE_HEAD,
-    RESET_NOT_GIVEN,
+    MeshDatagramReassembler, StreamWireCodec, DATAGRAM_PACKET_TAG, LAST_NUMBER,
+    MESH_DGRAM_PIECE_HEAD, RESET_NOT_GIVEN,
 };

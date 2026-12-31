@@ -89,7 +89,7 @@ class MeshHttpClient(
             val sb = StringBuilder(160)
             sb.append(method.uppercase()).append(' ').append(cleanPath).append(" HTTP/1.1\r\n")
             sb.append("Host: localhost\r\n")
-            sb.append("User-Agent: Yamabiko-Android/3.13.5\r\n")
+            sb.append("User-Agent: Yamabiko-Android/3.5.8\r\n")
             sb.append("Connection: close\r\n")
             if (body != null && body.isNotEmpty()) {
                 sb.append("Content-Type: ").append(contentType).append("\r\n")

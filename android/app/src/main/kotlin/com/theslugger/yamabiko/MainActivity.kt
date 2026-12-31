@@ -478,6 +478,10 @@ class MainActivity : ComponentActivity() {
                                     hello = node.hello,
                                     tcpSNI = node.tcpSNI,
                                     tcpInsecure = node.tcpInsecure,
+                                    serverPorts = if (node.ports.isNotBlank()) runCatching { NodeConfig.parsePorts(node.ports) }.getOrDefault(emptyList()) else emptyList(),
+                                    dnsResolver = YamabikoVpnService.activeInstance?.let { svc ->
+                                        { host -> svc.resolveViaPhysicalNetwork(host) }
+                                    },
                                     udpProtector = { sock -> YamabikoVpnService.activeInstance?.protect(sock) ?: true },
                                     tcpProtector = { sock -> YamabikoVpnService.activeInstance?.protect(sock) ?: true }
                                 )

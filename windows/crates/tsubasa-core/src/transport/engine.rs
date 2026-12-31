@@ -39,7 +39,7 @@ use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// `rc.3` clean-path FEC rest/widen state (`relay/calm.go`).
 #[derive(Default)]
@@ -379,7 +379,7 @@ pub struct TsubasaEngine {
 }
 
 impl TsubasaEngine {
-    pub const ENGINE_VERSION: &'static str = "3.5.7-rust";
+    pub const ENGINE_VERSION: &'static str = "3.5.8-rust";
 
     /// Matches upstream `third_party/tsubasa/relay/warn.go` (`FakeTCPWarning`):
     /// warns when Fake-TCP flows to a non-loopback address open with non-TLS/random-looking bytes.
@@ -1647,18 +1647,16 @@ impl TsubasaEngine {
         let allow_cap_back = look_quic;
         let one_key = self.hellos.one_key(&cfg.server, cfg.hello_browser);
 
-        // Resolve optional `also=` extra server addresses before dial so 4-port racing can use them.
-        let mut also_addrs = parse_also_endpoints(&cfg.also, endpoint.port).unwrap_or_default();
+        // Resolve optional `also=` extra server endpoints (preferring pre-resolved addresses
+        // computed before TUN activation, with cached-IP fallback for any domain hostnames).
+        let mut also_addrs = cfg.resolved_also_addrs.clone();
         if also_addrs.is_empty() && !cfg.also.trim().is_empty() {
-            for part in cfg.also.split(',') {
-                let item = part.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                if let Some(ep_extra) = ServerEndpoint::parse_with_default_port(item, endpoint.port)
-                {
+            if let Ok(extra_eps) = parse_also_endpoints(&cfg.also, endpoint.port) {
+                for ep_extra in extra_eps {
                     if let Ok(addr) = UDPMultiPath::resolve_endpoint(&ep_extra).await {
-                        also_addrs.push(addr);
+                        if !also_addrs.contains(&addr) {
+                            also_addrs.push(addr);
+                        }
                     }
                 }
             }
@@ -1672,8 +1670,10 @@ impl TsubasaEngine {
         if look_quic {
             self.hellos.note_sent(&cfg.server);
         }
-        let dial_res = UDPMultiPath::dial_path0_v313_with_sites(
+        let dial_res = UDPMultiPath::dial_path0_v314_with_sites(
             endpoint,
+            &cfg.resolved_server_ips,
+            &cfg.server_ports,
             psk,
             shaper.clone(),
             hop_range,
@@ -1814,10 +1814,11 @@ impl TsubasaEngine {
             None
         };
 
-        let wire = UDPMultiPath::start_multipath(
+        let wire = UDPMultiPath::start_multipath_v314(
             p0,
             link.id(),
             cfg.paths,
+            cfg.server_ports.clone(),
             also_addrs,
             active_shaper.clone(),
             hop_range,
@@ -2164,6 +2165,7 @@ impl TsubasaEngine {
 
         let params = FakeTcpDialParams {
             endpoint: fake_endpoint.clone(),
+            pre_resolved_ips: cfg.resolved_server_ips.clone(),
             psk: psk.to_vec(),
             look: cfg.look.trim().to_string(),
             look_name: eff_look_name,
@@ -2449,8 +2451,9 @@ impl TsubasaEngine {
         if has_look {
             self.hellos.note_sent(&cfg.server);
         }
-        let (link, stream, hs_rtt) = TCPTLSStream::dial_and_handshake_v313(
+        let (link, stream, hs_rtt) = TCPTLSStream::dial_and_handshake_v314(
             endpoint,
+            &cfg.resolved_server_ips,
             psk,
             &cfg.tcp_sni,
             cfg.tcp_insecure,
@@ -3282,7 +3285,9 @@ impl TsubasaEngine {
                     let pid = p as u8;
                     let carried = link.carried(pid);
                     if carried >= FLOW_GOES_ON as u64 {
-                        self.sites.goes_on("quic", FLOW_GOES_ON);
+                        let site = w.slot_site(pid);
+                        let port = w.slot_port(pid);
+                        self.sites.goes_on_at_port("quic", &site, port);
                         if link.credit(pid) > 0 {
                             link.set_credit(pid, 0);
                         }
@@ -3382,12 +3387,19 @@ impl TsubasaEngine {
                 return;
             };
             if cfg.renew_flows && cfg.is_look_quic() {
-                if let Some(ref l) = st.link {
+                if let (Some(ref l), ActiveTransport::Udp(ref w)) = (&st.link, &st.transport) {
                     let carried = l.carried(0).min(u16::MAX as u64) as u16;
+                    let site = w.slot_site(0);
+                    let port = w.slot_port(0);
+                    let fell = SystemTime::now();
+                    let begun = fell
+                        .checked_sub(now.saturating_duration_since(st.last_hs))
+                        .unwrap_or(fell);
                     if carried >= FLOW_GOES_ON {
-                        self.sites.goes_on("quic", carried);
+                        self.sites.goes_on_at_port_at("quic", &site, port, fell);
                     } else if carried >= FLOW_LEAST {
-                        self.sites.cut("quic", carried);
+                        self.sites
+                            .cut_at_port("quic", &site, port, carried, begun, fell);
                     }
                 }
             }
@@ -3587,7 +3599,20 @@ impl TsubasaEngine {
             if !is_faketcp && cfg.is_look_quic() {
                 if cfg.renew_flows {
                     let carried = link.carried(0).min(u16::MAX as u64) as u16;
-                    if carried >= FLOW_GOES_ON {
+                    if let ActiveTransport::Udp(ref w) = st.transport {
+                        let site = w.slot_site(0);
+                        let port = w.slot_port(0);
+                        let fell = SystemTime::now();
+                        let begun = fell
+                            .checked_sub(now.saturating_duration_since(st.last_hs))
+                            .unwrap_or(fell);
+                        if carried >= FLOW_GOES_ON {
+                            self.sites.goes_on_at_port_at("quic", &site, port, fell);
+                        } else if carried >= FLOW_LEAST {
+                            self.sites
+                                .cut_at_port("quic", &site, port, carried, begun, fell);
+                        }
+                    } else if carried >= FLOW_GOES_ON {
                         self.sites.goes_on("quic", carried);
                     } else if carried >= FLOW_LEAST {
                         self.sites.cut("quic", carried);
@@ -4210,6 +4235,9 @@ mod tests {
             enable_pq: false,
             fake_tcp_port: 0,
             also: String::new(),
+            server_ports: Vec::new(),
+            resolved_server_ips: Vec::new(),
+            resolved_also_addrs: Vec::new(),
             allow_http3: false,
             custom_rules: Vec::new(),
             custom_direct_domains: Vec::new(),

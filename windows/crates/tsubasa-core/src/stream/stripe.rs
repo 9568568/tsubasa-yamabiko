@@ -671,13 +671,20 @@ impl RecvStore {
         }
     }
 
+    /// Unsigned block index for `pn >= self.base` (`tsubasa v314.03`: avoids signed/usize wrap
+    /// before checking against `self.blocks.len() as u64`).
+    #[inline]
+    pub fn block(&self, pn: u64) -> u64 {
+        (pn >> IN_SHIFT) - self.block_base
+    }
+
     pub fn advance(&mut self, w: u64) {
         if w <= self.base {
             return;
         }
         let new_block_base = w >> IN_SHIFT;
-        let drop_blocks = (new_block_base.saturating_sub(self.block_base)) as usize;
-        let pop_n = drop_blocks.min(self.blocks.len());
+        let drop_blocks = new_block_base.saturating_sub(self.block_base);
+        let pop_n = drop_blocks.min(self.blocks.len() as u64) as usize;
         for _ in 0..pop_n {
             if let Some(BlockEntry::Partial(mut blk)) = self.blocks.pop_front() {
                 for s in &mut blk.slots {
@@ -726,8 +733,11 @@ impl RecvStore {
         if pn < self.base {
             return true;
         }
-        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
-        match self.blocks.get(bi) {
+        let bi_u64 = self.block(pn);
+        if bi_u64 >= self.blocks.len() as u64 {
+            return false;
+        }
+        match self.blocks.get(bi_u64 as usize) {
             None | Some(BlockEntry::Empty) => false,
             Some(BlockEntry::AllHere) => true,
             Some(BlockEntry::Partial(blk)) => blk.slots[(pn as usize) & IN_MASK].got,
@@ -741,7 +751,7 @@ impl RecvStore {
         if pn - self.base >= MAX_RECV_SPAN {
             return false;
         }
-        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
+        let bi = self.block(pn) as usize;
         while self.blocks.len() <= bi {
             self.blocks.push_back(BlockEntry::Empty);
         }
@@ -801,9 +811,14 @@ impl RecvStore {
         if start > end || self.blocks.is_empty() {
             return;
         }
-        let b_start = ((start >> IN_SHIFT) - self.block_base) as usize;
-        let b_end = (((end >> IN_SHIFT) - self.block_base) as usize)
-            .min(self.blocks.len().saturating_sub(1));
+        let b_start_u64 = self.block(start);
+        if b_start_u64 >= self.blocks.len() as u64 {
+            return;
+        }
+        let b_start = b_start_u64 as usize;
+        let b_end = self
+            .block(end)
+            .min((self.blocks.len() - 1) as u64) as usize;
         for bi in b_start..=b_end {
             let block_pn0 = (self.block_base + (bi as u64)) << IN_SHIFT;
             let lo = start.saturating_sub(block_pn0) as usize;
@@ -837,8 +852,11 @@ impl RecvStore {
         if pn < self.base {
             return None;
         }
-        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
-        match self.blocks.get(bi) {
+        let bi_u64 = self.block(pn);
+        if bi_u64 >= self.blocks.len() as u64 {
+            return None;
+        }
+        match self.blocks.get(bi_u64 as usize) {
             Some(BlockEntry::Partial(blk)) => Some(&blk.slots[(pn as usize) & IN_MASK]),
             _ => None,
         }
@@ -850,8 +868,11 @@ impl RecvStore {
         if pn < self.base {
             return true;
         }
-        let bi = ((pn >> IN_SHIFT) - self.block_base) as usize;
-        matches!(self.blocks.get(bi), Some(BlockEntry::AllHere))
+        let bi_u64 = self.block(pn);
+        if bi_u64 >= self.blocks.len() as u64 {
+            return false;
+        }
+        matches!(self.blocks.get(bi_u64 as usize), Some(BlockEntry::AllHere))
     }
 
     #[inline]
@@ -917,12 +938,17 @@ pub struct RecvRepair {
 pub struct RecvSet {
     pub first: u64,
     pub span: u64,
+    /// Highest packet number seen for this stripe on its primary path (`v314.03` PR #91/#92).
+    pub last: u64,
+    /// First packet number of the following stripe on the same path (`v314.03` PR #91/#92).
+    pub end: u64,
     pub k: usize,
     pub e: usize,
     pub got: usize,
     pub next: usize,
     pub path: u8,
     pub whole: bool,
+    pub bare: bool,
     pub brief: bool,
     pub uncut: bool,
     pub repairs: Vec<RecvRepair>,
@@ -933,12 +959,15 @@ impl RecvSet {
         Self {
             first,
             span: 0,
+            last: 0,
+            end: 0,
             k: 0,
             e: 0,
             got: 0,
             next: 0,
             path: 0,
             whole: false,
+            bare: false,
             brief: false,
             uncut: false,
             repairs: Vec::new(),

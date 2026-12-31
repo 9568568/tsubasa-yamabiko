@@ -41,7 +41,7 @@ public typealias FakeTCPDialer = @Sendable (
 /// - Apple NE lifecycle hooks: `handleNetworkPathChange()`, `handleSleep()`, `handleWake()`
 /// - Fixed-cap 120-line circular ring logger + `os.Logger`, split telemetry vs logs IPC
 public final class TsubasaEngine: @unchecked Sendable {
-    public static let engineVersion = "3.5.7-swift"
+    public static let engineVersion = "3.5.8-swift"
 
     /// Stream idle lifetime before lazily rotating a 0-stream `StreamConn` token (`CapWaits`, v313.05):
     /// `24h` when peer negotiated `CapWaits` (bit 18), `120s` (rotated at `110s`) for `<=312.25`.
@@ -1225,6 +1225,21 @@ public final class TsubasaEngine: @unchecked Sendable {
         ResolvedAddress.clearCache()
     }
 
+    /// Updates the pre-resolved server & `also` endpoints in place (e.g. after Wi-Fi <-> 5G or router
+    /// change re-resolves a domain-name server endpoint to a new IP / NAT64 prefix) before reconnecting.
+    public func updateResolvedEndpoints(server: String, also: [String]? = nil) {
+        guard let newEP = ServerEndpoint.parse(server) else { return }
+        stateLock.withLock { st in
+            guard st.running else { return }
+            st.endpoint = newEP
+            if var cfg = st.config {
+                cfg.server = server
+                if let also { cfg.also = also }
+                st.config = cfg
+            }
+        }
+    }
+
     /// Network path transition hook (Wi-Fi <-> 5G / Hotspot / Ethernet):
     /// seamlessly re-handshakes make-before-break without dropping the VPN interface.
     /// If a reconnect is already in flight on the old dead interface, bumps `pathGeneration`
@@ -1419,6 +1434,7 @@ public final class TsubasaEngine: @unchecked Sendable {
         let (link, wire, rttMs) = try UDPMultiPath.dialAndHandshake(
             endpoint: endpoint,
             extraEndpoints: extraEndpoints,
+            serverPorts: cfg.serverPorts,
             psk: psk,
             paths: cfg.paths,
             shaper: shaper,

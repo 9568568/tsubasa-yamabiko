@@ -1143,7 +1143,7 @@ class MeshProtocolTest {
             assertTrue(rt.seldom, "Android MeshRuntime must default seldom=true to save battery")
             rt.createNetwork("phone")
             val snapInit = rt.snapshot()
-            assertEquals("yamabiko 313.90", snapInit.peers.first { it.isSelf }.runs)
+            assertEquals("yamabiko 314.03", snapInit.peers.first { it.isSelf }.runs)
 
             // Add a second peer with no static At so DHT tracks it as missed
             val inst = assertNotNull(rt.ownerInstanceForTest())

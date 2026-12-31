@@ -3,12 +3,12 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner.svg" />
-  <img alt="Yamabiko — 面向 tsubasa v313.90 的全平台原生客户端与去中心化 Mesh 组网栈" src="docs/assets/banner.svg" width="100%" />
+  <img alt="Yamabiko — 面向 tsubasa v314.03 的全平台原生客户端与去中心化 Mesh 组网栈" src="docs/assets/banner.svg" width="100%" />
 </picture>
 
 <br />
 
-**面向 [`tsubasa`](https://github.com/AFK-in-RL/tsubasa) Wire Protocol v2（`313.90-yamabiko`）的全平台原生客户端（macOS · iOS · Android · Windows）、去中心化 `*.internal` Mesh 与加固 Linux 节点部署工具集。**
+**面向 [`tsubasa`](https://github.com/AFK-in-RL/tsubasa) Wire Protocol v2（`314.03-yamabiko`）的全平台原生客户端（macOS · iOS · Android · Windows）、去中心化 `*.internal` Mesh 与加固 Linux 节点部署工具集。**
 
 *Swift + C NEON/PMULL SIMD · Kotlin + C99 NEON FEC · Rust + GPUI —— 客户端零 Go 运行时 · 零 Electron / WebView · 零内置节点*
 
@@ -16,7 +16,7 @@
   <a href="https://github.com/theslugger/yamabiko-slugger/releases/latest"><img src="https://img.shields.io/github/v/release/theslugger/yamabiko-slugger?style=flat-square&color=008803&label=Release" alt="Latest Release" /></a>
   <a href="https://github.com/theslugger/yamabiko-slugger/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/theslugger/yamabiko-slugger/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20iOS%20%C2%B7%20Android%20%C2%B7%20Windows%20%C2%B7%20Linux-0071E3?style=flat-square" alt="Platforms" />
-  <img src="https://img.shields.io/badge/Protocol-tsubasa%20v313.90-00866B?style=flat-square" alt="Protocol tsubasa v313.90" />
+  <img src="https://img.shields.io/badge/Protocol-tsubasa%20v314.03-00866B?style=flat-square" alt="Protocol tsubasa v314.03" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-6A3D9A?style=flat-square" alt="PolyForm Noncommercial 1.0.0" /></a>
 </p>
 
@@ -42,7 +42,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>⚡ 三语言原生协议核（零 Go / 零 Electron）</strong><br />
-      采用 <strong>Swift + C ARMv8 <code>PMULL+EOR3</code> SIMD</strong>（Apple）、<strong>Kotlin + C99 NEON FEC</strong>（Android）与 <strong>Rust + GPUI</strong>（Windows）独立实现协议与 Mesh 引擎，并通过 Go <code>v313.90</code> 实测互通校验。
+      采用 <strong>Swift + C ARMv8 <code>PMULL+EOR3</code> SIMD</strong>（Apple）、<strong>Kotlin + C99 NEON FEC</strong>（Android）与 <strong>Rust + GPUI</strong>（Windows）独立实现协议与 Mesh 引擎，并通过 Go <code>v314.03</code> 实测互通校验。
     </td>
     <td width="50%" valign="top">
       <strong>📱 &lt;15 MiB iOS 内存工程预算</strong><br />
@@ -51,7 +51,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>🔐 <code>v313.90</code> 1-RTT 后量子 + <code>CapAlong</code> 流式 FEC + <code>CapCredit</code></strong><br />
+      <strong>🔐 <code>v314.03</code> 1-RTT 后量子 + <code>CapAlong</code> 流式 FEC + <code>CapCredit</code></strong><br />
       内置 FIPS 203 <strong>ML-KEM-768 + X25519</strong> 1-RTT <code>InPieces</code> 握手、连续滑动窗口流式 UDP FEC（<code>CapAlong</code>）、紧凑 <code>Cap312</code> 多路径条带化、会话内 QUIC 流续租（<code>CapCredit</code>）、24 小时空闲保持（<code>CapWaits</code> / <code>KeepOver</code>）与 <code>CapBack</code> 0-RTT 瞬间恢复。
     </td>
     <td width="50%" valign="top">
@@ -62,7 +62,7 @@
   <tr>
     <td width="50%" valign="top">
       <strong>🕸️ 去中心化原生 Mesh（<code>*.internal</code> 与 <code>Machines</code> 界面）</strong><br />
-      与 Go <code>v313.90</code> 逐比特兼容的 Mesh CRDT、Ed25519 证书与成对 X25519 密钥、只读 BitTorrent DHT 节点发现、严格单跳盲中继、作用域 <code>*.internal</code> DNS、二维码邀请/分享、<code>NAME.internal</code> / <code>BY&gt;NAME.internal</code> 出口及带 60 秒 <code>tryAfar</code> 回滚的远端 Linux 节点管理。
+      与 Go <code>v314.03</code> 逐比特兼容的 Mesh CRDT、Ed25519 证书与成对 X25519 密钥、只读 BitTorrent DHT 节点发现、严格单跳盲中继、作用域 <code>*.internal</code> DNS、二维码邀请/分享、<code>NAME.internal</code> / <code>BY&gt;NAME.internal</code> 出口及带 60 秒 <code>tryAfar</code> 回滚的远端 Linux 节点管理。
     </td>
     <td width="50%" valign="top">
       <strong>🛡️ 0.2 秒不断流热升级与泛洪防护</strong><br />
@@ -92,7 +92,7 @@ flowchart LR
     end
 
     subgraph Server["Linux 服务端与私有 Mesh"]
-        SRV["tsubasa-tun 313.90-yamabiko · 0.2s 热重载 · nftables 泛洪防护"]
+        SRV["tsubasa-tun 314.03-yamabiko · 0.2s 热重载 · nftables 泛洪防护"]
         MESH["*.internal 私有 Mesh · 作用域 DNS · Machines 界面 · 直连与单跳出口"]
     end
 
@@ -127,7 +127,7 @@ flowchart LR
 
 ## 一键部署服务端（单脚本三模合一：默认全功能 · 交互菜单 · Agent 无头模式）
 
-单一脚本 [`scripts/install-node.sh`](scripts/install-node.sh) 即可在任意 Linux VPS（Debian 12/13、Ubuntu 22.04/24.04、Rocky/Alma 9，`amd64` / `arm64`）上部署并长期运维 **`313.90-yamabiko`**，部署后自动注册快捷命令 `yamabiko-node`：
+单一脚本 [`scripts/install-node.sh`](scripts/install-node.sh) 即可在任意 Linux VPS（Debian 12/13、Ubuntu 22.04/24.04、Rocky/Alma 9，`amd64` / `arm64`）上部署并长期运维 **`314.03-yamabiko`**，部署后自动注册快捷命令 `yamabiko-node`：
 
 ```bash
 # 1. 一键默认全功能部署（UDP :15300 + 端口跳跃 + TCP/TLS 自动识别 + 自动 Fake-TCP :443/15301 + Fastly SNI + 防火墙）
@@ -142,8 +142,8 @@ sudo yamabiko-node --apply --faketcp-port 443 --sni www.fastly.com --json
 ```
 
 > [!TIP]
-> **开箱默认全功能 + 与官方原版 `v313.90` 双向兼容**
-> 单个 `tsubasa-tun` 进程默认同时开启 **UDP `15000-15999 → :15300`**、**TCP `:15300`** 并发自动识别（**Chrome 159 `look=quic`**、**`look=tls`**、**`obfs=tls`**、**明文 UDP** 与**标准 `TCP/TLS` + HTTPS 伪装**）、**Fake-TCP**（`:443` 空闲时自动占用 `:443`，冲突自动回退 `:15301`，默认非 Cloudflare 伪装站 **`www.fastly.com:443`**）与 **`-firewall`**（泛洪防护 + OpenNAT + CVE-2021-3773 端口隔离）。四端客户端现已完整兼容导入官方原版 `AFK-in-RL/tsubasa` `v313.90` 链接（含无 `sni=` 自动 29 站点轮换、逗号分隔自定义 `look-name`、`-peers` 导出行、双栈 `ip=` 与 Base64/多行批量订阅）。
+> **开箱默认全功能 + QUIC 优先默认链接 + 与官方原版 `v314.03` 双向兼容**
+> 单个 `tsubasa-tun` 进程默认同时开启 **UDP `15000-15999 → :15300`**、**TCP `:15300`** 并发自动识别（**Chrome 159 `look=quic`**、**`look=tls`**、**`obfs=tls`**、**明文 UDP** 与**标准 `TCP/TLS` + HTTPS 伪装**）、**Fake-TCP**（`:443` 空闲时自动占用 `:443`，冲突自动回退 `:15301`，默认非 Cloudflare 伪装站 **`www.fastly.com:443`**）与 **`-firewall`**（泛洪防护 + OpenNAT + CVE-2021-3773 端口隔离），默认导出 **`look=quic&hello=browser`** 链接（并支持 `--host <域名|IP>` 导出域名+端口链接）。四端客户端现已全面修复 `域名:端口` 解析，并完整兼容导入官方原版 `AFK-in-RL/tsubasa` `v314.03` 链接（含 `ports=` 多端口故障切换、无 `sni=` 自动 29 站点轮换、逗号分隔自定义 `look-name`、`-peers` 导出行、双栈 `ip=` 与 Base64/多行批量订阅）。
 
 ### 核心参数速查表
 
@@ -154,10 +154,11 @@ sudo yamabiko-node --apply --faketcp-port 443 --sni www.fastly.com --json
 | `--apply` | — | 秒级改配生效（复用现有二进制免重编 Go，一键开关 Fake-TCP / 切 SNI / 改端口 / 管 Mesh）。 |
 | `--json` | 关闭 | 在 `stdout` 输出纯净结构化 JSON（支持 `--yes` / `--apply` / `--upgrade` / `--show-link` / `--status`）。 |
 | `--faketcp-port <auto\|端口\|段\|none>` | `auto`（优先 `443`，次选 `15301`） | 在同一 TUN 上叠加内核态 Fake-TCP（支持单端口或 ≤64 端口段；`--no-faketcp` 或 `none` 关闭）。 |
+| `--host <域名\|IP\|auto>` | `auto`（公网 IP / `--domain`） | 写入分享链接的连接域名或 IP（支持全四端 `域名:端口` 解析与无死锁重连）。 |
 | `--sni <域名>` | `www.fastly.com` | 伪装 SNI 域名（同时作为自签证书 CN 及 `--look-site <域名>:443` 快捷方式，默认非 Cloudflare）。 |
-| `--look <模式>` | `auto`（`auto` \| `quic` \| `none`） | `auto` 在 `:15300` 同时兼容 `look=quic`、`look=tls`、`obfs=tls`、标准 `TCP/TLS` 与 HTTPS 伪装；`quic` 跳过本地证书。 |
+| `--look <模式>` | `auto`（`auto` \| `quic` \| `none`） | `auto` 在 `:15300` 同时兼容 `look=quic`、`look=tls`、`obfs=tls`、标准 `TCP/TLS` 与 HTTPS 伪装（默认导出 `look=quic&hello=browser`）；`quic` 跳过本地证书。 |
 | `--mesh <目录>` | 关闭（如 `/etc/tsubasa/mesh`） | 启用原生 Mesh（`--mesh-new`、`TSUBASA_MESH_JOIN=...`、可选 `--out NAME`）。 |
-| `--upgrade` / `--status` / `--show-link` / `--uninstall` | — | 0.2 秒热重载升级、查 `/v1/users` 与 `/v1/flows` 状态、输出三类链接（通用三栈 / Fake-TCP / 原版 `v313.90`）或完整卸载。 |
+| `--upgrade` / `--status` / `--show-link` / `--uninstall` | — | 0.2 秒热重载升级、查 `/v1/users` 与 `/v1/flows` 状态、输出三类链接（通用 QUIC / Fake-TCP / 原版 `v314.03`）或完整卸载。 |
 
 > 云安全组需放行：**UDP `15000-15999`**、**TCP `15300`**、**TCP `443`**（或自定义的 Fake-TCP 端口），以及 **TCP `80`**（仅 `--domain` 申请 Let's Encrypt 证书时）。完整服务端指南：**[docs/server-setup-guide.md](docs/server-setup-guide.md)**（[English Guide](docs/server-setup.md)）。
 
@@ -171,10 +172,10 @@ sudo yamabiko-node --apply --faketcp-port 443 --sni www.fastly.com --json
 
 | 平台 | 发布产物 | 系统与技术栈 | 安装与使用要点 |
 |---|---|---|---|
-| **macOS** | `Yamabiko-macOS-v3.5.7-arm64.dmg` | macOS `14.0+`（`arm64` / `x86_64`）· SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | 拖入 `/Applications`。若 Ad-Hoc 签名触发 Gatekeeper 警告，首次执行 `xattr -cr /Applications/Yamabiko.app`。支持代理、TUN、Root Fake-TCP（`SOCK_RAW` + BPF + 引用计数 `pf` 锚点）与 `/etc/resolver/internal` Mesh。 |
-| **Windows** | `Yamabiko-Windows-v3.5.7-x64-Setup.exe`<br />`Yamabiko-Windows-v3.5.7-x64-Portable.zip` | Windows `10 / 11 / Server`（`x64`）· Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | 内置官方 WHQL 签名 `wintun.dll` 0.14.1（SHA-256 校验）与 NRPT `.internal` Mesh DNS。**WinDivert 不内置说明**：可选 Fake-TCP 仅动态加载用户自备的官方 WHQL 签名 **WinDivert 2.2+**（将 `WinDivert.dll` + `WinDivert64.sys` 放在 `yamabiko-daemon.exe` 同目录；因 LGPLv3/GPLv2 许可绝不内置）。*反作弊提示：游玩 Vanguard、BattlEye、EAC、ACE 等内核反作弊游戏时请关闭 Fake-TCP。* |
-| **Android** | `Yamabiko-Android-v3.5.7.apk` | Android `8.0+`（`API 26–35`）· Kotlin/Compose M3 + `VpnService` + C99 NEON FEC（`libtsubasa_gf.so`） | 正式签名 Release APK，零 Go 运行时，内置 35 KB C99 NEON FEC 加速、4064 B 高速 TUN MTU、0 Hz 空闲/Doze 休眠、快捷开关磁贴、白名单分应用分流与 `addSearchDomain("internal")` Mesh。非 Root 沙盒自动使用 Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` 回落。 |
-| **iOS** | `Yamabiko-iOS-v3.5.7-unsigned.ipa` | iOS `17.0+`（`arm64`）· SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL（`<15 MiB`） | **TrollStore（巨魔）**：直接安装即可，打包已写入 `packet-tunnel-provider` 与 `TROLLTROLL` IPC 权限（实时速率、日志与控制通信开箱即用）。**付费证书自签（Feather / ESign / Sideloadly / Xcode）**：同时签名 `Yamabiko.app`（`<your.id>`）与 `PlugIns/PacketTunnel.appex`（`<your.id>.tunnel`）并启用 `Network Extensions (packet-tunnel-provider)`（运行期自动推导扩展 ID，无需硬编码 App Group）。*免费 7 天个人 Apple ID 无法签发网络扩展权限。* |
+| **macOS** | `Yamabiko-macOS-v3.5.8-arm64.dmg` | macOS `14.0+`（`arm64` / `x86_64`）· SwiftUI + `MenuBarExtra` + `YamabikoDaemon` + C NEON/PMULL | 拖入 `/Applications`。若 Ad-Hoc 签名触发 Gatekeeper 警告，首次执行 `xattr -cr /Applications/Yamabiko.app`。支持代理、TUN、Root Fake-TCP（`SOCK_RAW` + BPF + 引用计数 `pf` 锚点）与 `/etc/resolver/internal` Mesh。 |
+| **Windows** | `Yamabiko-Windows-v3.5.8-x64-Setup.exe`<br />`Yamabiko-Windows-v3.5.8-x64-Portable.zip` | Windows `10 / 11 / Server`（`x64`）· Rust + `gpui` + `yamabiko-daemon` + `YamabikoService` | 内置官方 WHQL 签名 `wintun.dll` 0.14.1（SHA-256 校验）与 NRPT `.internal` Mesh DNS。**WinDivert 不内置说明**：可选 Fake-TCP 仅动态加载用户自备的官方 WHQL 签名 **WinDivert 2.2+**（将 `WinDivert.dll` + `WinDivert64.sys` 放在 `yamabiko-daemon.exe` 同目录；因 LGPLv3/GPLv2 许可绝不内置）。*反作弊提示：游玩 Vanguard、BattlEye、EAC、ACE 等内核反作弊游戏时请关闭 Fake-TCP。* |
+| **Android** | `Yamabiko-Android-v3.5.8.apk` | Android `8.0+`（`API 26–35`）· Kotlin/Compose M3 + `VpnService` + C99 NEON FEC（`libtsubasa_gf.so`） | 正式签名 Release APK，零 Go 运行时，内置 35 KB C99 NEON FEC 加速、4064 B 高速 TUN MTU、0 Hz 空闲/Doze 休眠、快捷开关磁贴、白名单分应用分流与 `addSearchDomain("internal")` Mesh。非 Root 沙盒自动使用 Chrome 159 `look=quic` / `look=tls` + `TCP/TLS` 回落。 |
+| **iOS** | `Yamabiko-iOS-v3.5.8-unsigned.ipa` | iOS `17.0+`（`arm64`）· SwiftUI + `NEPacketTunnelProvider` + C NEON/PMULL（`<15 MiB`） | **TrollStore（巨魔）**：直接安装即可，打包已写入 `packet-tunnel-provider` 与 `TROLLTROLL` IPC 权限（实时速率、日志与控制通信开箱即用）。**付费证书自签（Feather / ESign / Sideloadly / Xcode）**：同时签名 `Yamabiko.app`（`<your.id>`）与 `PlugIns/PacketTunnel.appex`（`<your.id>.tunnel`）并启用 `Network Extensions (packet-tunnel-provider)`（运行期自动推导扩展 ID，无需硬编码 App Group）。*免费 7 天个人 Apple ID 无法签发网络扩展权限。* |
 
 *\*当前四端界面均为简体中文（`zh_CN`）；欢迎贡献英文及其他语言本地化 PR（见 [CONTRIBUTING.md](CONTRIBUTING.md)）。*
 

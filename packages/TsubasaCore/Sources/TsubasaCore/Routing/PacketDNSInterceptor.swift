@@ -57,6 +57,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
 
     private struct InternalResolverBox: Sendable {
         var resolver: (@Sendable (String) -> UInt32?)?
+        var bypassDomains: Set<String> = []
     }
 
     private let virtualDNSIP: UInt32
@@ -78,6 +79,7 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         domesticDNS: [String] = SplitRules.domesticDNSServers,
         strictPrivacyDNS: Bool = false,
         suppressHTTPSSVCB: Bool = true,
+        bypassDomains: [String] = [],
         internalResolver: (@Sendable (String) -> UInt32?)? = nil,
         bindDomesticSocket: (@Sendable (Int32) -> Void)? = nil,
         sendToTunnel: @escaping @Sendable (Data) -> Void,
@@ -89,7 +91,8 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
         self.domesticDNSIPs = parsedDom.isEmpty ? [0xDF05_0505, 0x771D_1D1D] : parsedDom
         self.strictPrivacyDNS = strictPrivacyDNS
         self.suppressHTTPSSVCB = suppressHTTPSSVCB
-        self.internalResolverLock = OSAllocatedUnfairLock(initialState: InternalResolverBox(resolver: internalResolver))
+        let normalizedBypass = Set(bypassDomains.map(Self.normalizeBypassDomain).filter { !$0.isEmpty })
+        self.internalResolverLock = OSAllocatedUnfairLock(initialState: InternalResolverBox(resolver: internalResolver, bypassDomains: normalizedBypass))
         self.bindDomesticSocket = bindDomesticSocket
         self.sendToTunnel = sendToTunnel
         self.deliverToTUN = deliverToTUN
@@ -98,6 +101,32 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
     /// Updates the dynamic `*.internal` (and bare single-label) Mesh host resolver live without recreating the interceptor.
     public func setInternalResolver(_ resolver: (@Sendable (String) -> UInt32?)?) {
         internalResolverLock.withLock { $0.resolver = resolver }
+    }
+
+    /// Updates VPN server / `also` domain names that MUST always resolve via direct physical DNS
+    /// (bypassing tunnel DNS, strictPrivacyDNS, and AAAA suppression) to prevent domain+port DNS deadlocks.
+    public func setBypassDomains(_ domains: [String]) {
+        let normalized = Set(domains.map(Self.normalizeBypassDomain).filter { !$0.isEmpty })
+        internalResolverLock.withLock { $0.bypassDomains = normalized }
+    }
+
+    public func isBypassDomain(_ raw: String) -> Bool {
+        let q = Self.normalizeBypassDomain(raw)
+        guard !q.isEmpty else { return false }
+        return internalResolverLock.withLock { $0.bypassDomains.contains(q) }
+    }
+
+    private static func normalizeBypassDomain(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while s.hasSuffix(".") { s.removeLast() }
+        if s.hasPrefix("[") && s.hasSuffix("]") {
+            s = String(s.dropFirst().dropLast())
+        }
+        // Skip IPv4/IPv6 literals — only domain names need DNS bypass.
+        if s.isEmpty || s.contains(":") || SplitRules.parseIPv4HostOrder(s) != nil {
+            return ""
+        }
+        return s
     }
 
     public func stop() {
@@ -240,6 +269,30 @@ public final class PacketDNSInterceptor: @unchecked Sendable {
                 }
                 return
             }
+        }
+
+        // Active VPN server & `also` domain bypass: ALWAYS resolve via direct physical/domestic DNS
+        // (even for AAAA or under strictPrivacyDNS) so server domain+port re-resolution NEVER deadlocks through utun.
+        if isBypassDomain(question.qname) {
+            dnsQueue.async { [weak self] in
+                guard let self, !self.stateLock.withLock({ $0.stopped }) else { return }
+                if let resp = self.queryDomesticDNS(query: dns, timeoutMs: 800) {
+                    let ipPkt = Self.buildIPv4UDP(
+                        srcIP: self.virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: resp
+                    )
+                    self.deliverToTUN([ipPkt])
+                } else if let empty = Self.buildEmptyNoErrorResponse(for: dns) {
+                    let ipPkt = Self.buildIPv4UDP(
+                        srcIP: self.virtualDNSIP, srcPort: 53,
+                        dstIP: parsed.srcIP, dstPort: parsed.srcPort,
+                        payload: empty
+                    )
+                    self.deliverToTUN([ipPkt])
+                }
+            }
+            return
         }
 
         // Unified rule `block`: return immediate NXDOMAIN (RCODE=3) without leaking any DNS query.

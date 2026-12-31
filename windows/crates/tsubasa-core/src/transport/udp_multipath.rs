@@ -7,14 +7,16 @@ use crate::crypto::{
 };
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
 use crate::mimic::{
-    MimicClientHandshake, MimicDataShaper, MimicError, SitePool, WireShaper, DATA_OVERHEAD_CLIENT,
-    DEFAULT_SHAPE, EARLY_OVERHEAD, SITE_TRIES,
+    LookFlowLimiter, MimicClientHandshake, MimicDataShaper, MimicError, SitePool, WireShaper,
+    DATA_OVERHEAD_CLIENT, DEFAULT_SHAPE, EARLY_OVERHEAD, SITE_TRIES,
 };
-use crate::transport::{RingLogger, ServerEndpoint, TsubasaEngineError};
+use crate::transport::{
+    resolve_endpoint_cached, HostIpCache, RingLogger, ServerEndpoint, TsubasaEngineError,
+};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -324,7 +326,7 @@ struct PendingBackHello {
 struct Slot {
     sock: Mutex<Option<Arc<UdpSocket>>>,
     remote_ip: IpAddr,
-    port: u16,
+    port: AtomicU16,
     shaper: Mutex<Option<Arc<dyn WireShaper>>>,
     site_name: Mutex<String>,
     last_activity_ns: AtomicU64,
@@ -345,7 +347,7 @@ impl Slot {
         Self {
             sock: Mutex::new(Some(sock)),
             remote_ip,
-            port,
+            port: AtomicU16::new(port),
             shaper: Mutex::new(shaper),
             site_name: Mutex::new(site_name),
             last_activity_ns: AtomicU64::new(unix_now_ns()),
@@ -354,6 +356,11 @@ impl Slot {
             closed: Arc::new(AtomicBool::new(false)),
             stop: Mutex::new(Arc::new(tokio::sync::Notify::new())),
         }
+    }
+
+    #[inline]
+    fn current_port(&self) -> u16 {
+        self.port.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -459,12 +466,14 @@ pub struct Path0Socket {
 pub struct UDPMultiPath {
     base_ip: IpAddr,
     base_port: u16,
+    server_ports: Vec<u16>,
     server_key: String,
     hop_range: Option<(u16, u16)>,
     shaper: Option<Arc<dyn WireShaper>>,
     look_quic: bool,
     look_name: String,
     sites: Arc<SitePool>,
+    flow_limiter: Arc<LookFlowLimiter>,
     peer_elsewhere: bool,
     nth: usize,
     renew_cursor: AtomicUsize,
@@ -486,21 +495,14 @@ impl UDPMultiPath {
     const LOOK_RESEND: Duration = Duration::from_millis(300);
 
     pub async fn resolve_endpoint(ep: &ServerEndpoint) -> Result<SocketAddr, TsubasaEngineError> {
-        let mut addrs = tokio::net::lookup_host((ep.host.as_str(), ep.port))
-            .await
-            .map_err(|e| TsubasaEngineError::DnsFailed(format!("{}:{}: {e}", ep.host, ep.port)))?;
-        let mut fallback = None;
-        for a in &mut addrs {
-            if a.is_ipv4() {
-                return Ok(a);
-            }
-            if fallback.is_none() {
-                fallback = Some(a);
-            }
-        }
-        fallback.ok_or_else(|| {
-            TsubasaEngineError::DnsFailed(format!("{}:{} 无解析结果", ep.host, ep.port))
-        })
+        Self::resolve_endpoint_with_ips(ep, &[]).await
+    }
+
+    pub async fn resolve_endpoint_with_ips(
+        ep: &ServerEndpoint,
+        pre_resolved: &[IpAddr],
+    ) -> Result<SocketAddr, TsubasaEngineError> {
+        resolve_endpoint_cached(ep, pre_resolved).await
     }
 
     async fn bind_connected(
@@ -628,17 +630,181 @@ impl UDPMultiPath {
         timeout_s: f64,
         cancel_check: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(TsubasaSession, Path0Socket), TsubasaEngineError> {
-        let resolved = Self::resolve_endpoint(endpoint).await?;
+        Self::dial_path0_v314_with_sites(
+            endpoint,
+            &[],
+            &[],
+            psk,
+            shaper,
+            hop_range,
+            enable_pq,
+            allow_cap312,
+            allow_cap_back,
+            allow_cap_along,
+            one_key,
+            max_paths,
+            also_addrs,
+            race_pieces,
+            look_quic,
+            look_name,
+            sites,
+            doubting,
+            timeout_s,
+            cancel_check,
+        )
+        .await
+    }
+
+    /// Full `v314.03` UDP path-0 dialer supporting pre-resolved server IPs (zero TUN DNS deadlock),
+    /// cached-IP reconnect fallback, explicit multi-port `server_ports` (`ports=443,8443`),
+    /// port-aware `SiteChooser` (`at_port` + `odd` guard band), and 4-port 1-RTT PQ racing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dial_path0_v314_with_sites(
+        endpoint: &ServerEndpoint,
+        pre_resolved_ips: &[IpAddr],
+        server_ports: &[u16],
+        psk: &[u8],
+        shaper: Option<Arc<dyn WireShaper>>,
+        hop_range: Option<(u16, u16)>,
+        enable_pq: bool,
+        allow_cap312: bool,
+        allow_cap_back: bool,
+        allow_cap_along: bool,
+        one_key: bool,
+        max_paths: usize,
+        also_addrs: &[SocketAddr],
+        race_pieces: bool,
+        look_quic: bool,
+        look_name: &str,
+        sites: Arc<SitePool>,
+        doubting: bool,
+        timeout_s: f64,
+        cancel_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(TsubasaSession, Path0Socket), TsubasaEngineError> {
+        let resolved = Self::resolve_endpoint_with_ips(endpoint, pre_resolved_ips).await?;
         let base_ip = resolved.ip();
-        let base_port = resolved.port();
-        let server_key = resolved.to_string();
+        let base_port = server_ports.first().copied().unwrap_or(resolved.port());
+        let server_key = SocketAddr::new(base_ip, resolved.port()).to_string();
         let within = Duration::from_secs_f64(timeout_s.max(1.0));
+        let eff_hop = if server_ports.is_empty() {
+            hop_range
+        } else {
+            None
+        };
 
         if look_quic {
             let unanswered = sites.unanswered_for(&server_key);
-            let primary_site = sites.pick_site(look_name, psk, &server_key, unanswered);
-            let first_port = Self::pick_initial_port(base_port, hop_range);
-            let alt_port = if doubting || unanswered >= SITE_TRIES {
+            // `v313.91` + `v314.03`: when `server_ports` lists multiple UDP ports, race ALL of
+            // them concurrently (`relay/relay.go:dialServer` `goesTo`) so a closed port holds nothing up.
+            if server_ports.len() > 1 {
+                let mut race_targets: Vec<(u16, String, usize, Arc<UdpSocket>)> =
+                    Vec::with_capacity(server_ports.len());
+                for (i, &port) in server_ports.iter().enumerate() {
+                    let list = sites.names_for_port(
+                        "quic",
+                        look_name,
+                        port,
+                        psk,
+                        &server_key,
+                        unanswered + i,
+                    );
+                    let site = list[(unanswered + i) % list.len()].clone();
+                    if let Ok(sock) =
+                        Self::bind_connected(SocketAddr::new(base_ip, port), !base_ip.is_ipv6())
+                            .await
+                    {
+                        sites.note_hello_sent(SocketAddr::new(base_ip, port), &site);
+                        race_targets.push((port, site, unanswered + i, sock));
+                    }
+                }
+                if race_targets.is_empty() {
+                    return Err(TsubasaEngineError::SocketFailed(
+                        "UDP bind: unable to open any server_ports socket".into(),
+                    ));
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::channel(race_targets.len());
+                let mut handles = Vec::with_capacity(race_targets.len());
+                for (idx, (port, site, nth_i, sock)) in race_targets.into_iter().enumerate() {
+                    let psk_c = psk.to_vec();
+                    let cancel_c = Arc::clone(&cancel_check);
+                    let tx_c = tx.clone();
+                    handles.push(tokio::spawn(async move {
+                        let res = Self::perform_look_quic_handshake(
+                            &sock,
+                            &psk_c,
+                            &site,
+                            None,
+                            allow_cap312,
+                            allow_cap_back,
+                            allow_cap_along,
+                            one_key,
+                            within,
+                            &cancel_c,
+                        )
+                        .await;
+                        let _ = tx_c.send((idx > 0, port, site, nth_i, sock, res)).await;
+                    }));
+                }
+                drop(tx);
+
+                let mut last_err = TsubasaEngineError::HandshakeTimeout;
+                let mut winner = None;
+                while let Some(item) = rx.recv().await {
+                    match item.5 {
+                        Ok((sess, rtt)) => {
+                            winner = Some((item.0, item.1, item.2, item.3, item.4, sess, rtt));
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                for h in handles {
+                    h.abort();
+                }
+                let Some((moved_to_spare, used_port, used_site, used_nth, used_sock, session, hs_rtt)) = winner else {
+                    sites.note_unanswered(&server_key);
+                    return Err(last_err);
+                };
+                if base_ip.is_ipv6() {
+                    set_udp_df(&used_sock, true);
+                }
+                HostIpCache::shared()
+                    .remember_addr(&endpoint.host, SocketAddr::new(base_ip, used_port));
+                sites.note_hello_answered(SocketAddr::new(base_ip, used_port), &used_site);
+                sites.note_answered_port(&server_key, used_port);
+                sites.reset_unanswered(&server_key);
+                let r_mtu = route_mtu(&used_sock, base_ip.is_ipv6());
+                return Ok((
+                    session,
+                    Path0Socket {
+                        sock: used_sock,
+                        first_port: used_port,
+                        base_ip,
+                        base_port,
+                        hs_rtt: hs_rtt.max(Duration::from_millis(1)),
+                        extra_socks: Vec::new(),
+                        route_mtu: r_mtu,
+                        allow_cap_along,
+                        one_key,
+                        server_key,
+                        used_site,
+                        nth: used_nth,
+                        moved_to_spare,
+                    },
+                ));
+            }
+
+            let first_port = Self::pick_initial_port(base_port, eff_hop);
+            let primary_list = sites.names_for_port(
+                "quic",
+                look_name,
+                first_port,
+                psk,
+                &server_key,
+                unanswered,
+            );
+            let primary_site = primary_list[unanswered % primary_list.len()].clone();
+            let alt_port = if server_ports.is_empty() && (doubting || unanswered >= SITE_TRIES) {
                 sites.next_alt_port(&server_key, first_port)
             } else {
                 None
@@ -647,7 +813,15 @@ impl UDPMultiPath {
             // When doubting a possibly cut-off SNI and the server announced spare ports
             // (`CAP_ELSEWHERE`), race primary port + spare port with a different SNI (`relay/relay.go:dialServer`).
             if let Some(spare_port) = alt_port {
-                let alt_site = sites.pick_site(look_name, psk, &server_key, unanswered + 1);
+                let alt_list = sites.names_for_port(
+                    "quic",
+                    look_name,
+                    spare_port,
+                    psk,
+                    &server_key,
+                    unanswered + 1,
+                );
+                let alt_site = alt_list[(unanswered + 1) % alt_list.len()].clone();
                 let sock0 =
                     Self::bind_connected(SocketAddr::new(base_ip, first_port), !base_ip.is_ipv6())
                         .await?;
@@ -730,6 +904,8 @@ impl UDPMultiPath {
                 if base_ip.is_ipv6() {
                     set_udp_df(&used_sock, true);
                 }
+                HostIpCache::shared()
+                    .remember_addr(&endpoint.host, SocketAddr::new(base_ip, used_port));
                 sites.note_hello_answered(SocketAddr::new(base_ip, used_port), &used_site);
                 sites.note_answered_port(&server_key, used_port);
                 sites.reset_unanswered(&server_key);
@@ -744,7 +920,7 @@ impl UDPMultiPath {
                         first_port: used_port,
                         base_ip,
                         base_port,
-                        hs_rtt,
+                        hs_rtt: hs_rtt.max(Duration::from_millis(1)),
                         extra_socks: Vec::new(),
                         route_mtu: r_mtu,
                         allow_cap_along,
@@ -785,10 +961,12 @@ impl UDPMultiPath {
             if base_ip.is_ipv6() {
                 set_udp_df(&first_sock, true);
             }
+            HostIpCache::shared()
+                .remember_addr(&endpoint.host, SocketAddr::new(base_ip, first_port));
             sites.note_hello_answered(SocketAddr::new(base_ip, first_port), &primary_site);
             sites.note_answered_port(&server_key, first_port);
             sites.reset_unanswered(&server_key);
-            if !session.spare_ports().is_empty() {
+            if server_ports.is_empty() && !session.spare_ports().is_empty() {
                 sites.learn_ports(&server_key, &[base_port], session.spare_ports());
             }
             let r_mtu = route_mtu(&first_sock, base_ip.is_ipv6());
@@ -799,7 +977,7 @@ impl UDPMultiPath {
                     first_port,
                     base_ip,
                     base_port,
-                    hs_rtt,
+                    hs_rtt: hs_rtt.max(Duration::from_millis(1)),
                     extra_socks: Vec::new(),
                     route_mtu: r_mtu,
                     allow_cap_along,
@@ -813,23 +991,27 @@ impl UDPMultiPath {
         }
 
         if race_pieces && enable_pq && allow_cap312 {
-            return Self::perform_pieces_racing_handshake(
+            let res = Self::perform_pieces_racing_handshake(
                 base_ip,
                 base_port,
+                server_ports,
                 also_addrs,
                 psk,
                 shaper.as_deref(),
-                hop_range,
+                eff_hop,
                 allow_cap_along,
                 one_key,
                 max_paths.clamp(1, 8),
                 within,
                 &cancel_check,
             )
-            .await;
+            .await?;
+            HostIpCache::shared()
+                .remember_addr(&endpoint.host, SocketAddr::new(res.1.base_ip, res.1.first_port));
+            return Ok(res);
         }
 
-        let first_port = Self::pick_initial_port(base_port, hop_range);
+        let first_port = Self::pick_initial_port(base_port, eff_hop);
         let first_sock = Self::bind_connected(SocketAddr::new(base_ip, first_port), true).await?;
         let (session, hs_rtt) = Self::perform_plain_handshake(
             &first_sock,
@@ -842,6 +1024,8 @@ impl UDPMultiPath {
             &cancel_check,
         )
         .await?;
+        HostIpCache::shared()
+            .remember_addr(&endpoint.host, SocketAddr::new(base_ip, first_port));
         let r_mtu = route_mtu(&first_sock, base_ip.is_ipv6());
 
         Ok((
@@ -851,7 +1035,7 @@ impl UDPMultiPath {
                 first_port,
                 base_ip,
                 base_port,
-                hs_rtt,
+                hs_rtt: hs_rtt.max(Duration::from_millis(1)),
                 extra_socks: Vec::new(),
                 route_mtu: r_mtu,
                 allow_cap_along,
@@ -871,6 +1055,7 @@ impl UDPMultiPath {
     async fn perform_pieces_racing_handshake(
         base_ip: IpAddr,
         base_port: u16,
+        server_ports: &[u16],
         also_addrs: &[SocketAddr],
         psk: &[u8],
         shaper: Option<&dyn WireShaper>,
@@ -890,10 +1075,14 @@ impl UDPMultiPath {
             }
         }
 
-        // Gather unique destination hosts (primary first, followed by distinct `also=` IPs).
-        let mut hosts: Vec<(IpAddr, u16)> = vec![(base_ip, base_port)];
+        // Gather unique destination hosts (primary / `server_ports` first, followed by distinct `also=` endpoints).
+        let mut hosts: Vec<(IpAddr, u16)> = if server_ports.is_empty() {
+            vec![(base_ip, base_port)]
+        } else {
+            server_ports.iter().map(|&p| (base_ip, p)).collect()
+        };
         for a in also_addrs {
-            if !hosts.iter().any(|(ip, _)| *ip == a.ip()) {
+            if !hosts.iter().any(|(ip, p)| *ip == a.ip() && *p == a.port()) {
                 hosts.push((a.ip(), a.port()));
             }
         }
@@ -902,7 +1091,7 @@ impl UDPMultiPath {
         for k in 0..target_total {
             let host_idx = k % hosts.len();
             let (ip, hport) = hosts[host_idx];
-            let port = if host_idx == 0 {
+            let port = if server_ports.is_empty() && host_idx == 0 {
                 if k == 0 {
                     Self::pick_initial_port(hport, hop_range)
                 } else {
@@ -1559,12 +1748,68 @@ impl UDPMultiPath {
         on_datagram_batch: Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>,
         on_session_gone: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Arc<Self> {
-        let min_paths = if also_addrs.is_empty() {
-            paths
+        Self::start_multipath_v314(
+            hs,
+            session_id,
+            paths,
+            Vec::new(),
+            also_addrs,
+            shaper,
+            hop_range,
+            hop_interval_s,
+            look_quic,
+            look_name,
+            sites,
+            peer_elsewhere,
+            cap_312,
+            cap_back,
+            psk,
+            cancel_check,
+            rt,
+            logger,
+            on_datagram_batch,
+            on_session_gone,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_multipath_v314(
+        hs: Path0Socket,
+        session_id: u32,
+        paths: usize,
+        server_ports: Vec<u16>,
+        also_addrs: Vec<SocketAddr>,
+        shaper: Option<Arc<dyn WireShaper>>,
+        hop_range: Option<(u16, u16)>,
+        hop_interval_s: f64,
+        look_quic: bool,
+        look_name: String,
+        sites: Arc<SitePool>,
+        peer_elsewhere: bool,
+        cap_312: bool,
+        cap_back: bool,
+        psk: Vec<u8>,
+        cancel_check: Arc<dyn Fn() -> bool + Send + Sync>,
+        rt: &tokio::runtime::Handle,
+        logger: Arc<RingLogger>,
+        on_datagram_batch: Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>,
+        on_session_gone: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Arc<Self> {
+        let extra_port_targets: Vec<u16> = server_ports
+            .iter()
+            .copied()
+            .filter(|&p| p != hs.first_port)
+            .collect();
+        let min_paths = paths
+            .max(1 + extra_port_targets.len() + also_addrs.len())
+            .clamp(1, 8);
+        let n_paths = min_paths;
+        let eff_hop = if server_ports.is_empty() {
+            hop_range
         } else {
-            paths.max(1 + also_addrs.len())
+            None
         };
-        let n_paths = min_paths.clamp(1, 8);
         let server_key = hs.server_key.clone();
         let nth = hs.nth;
         let mut slots = Vec::with_capacity(n_paths);
@@ -1588,12 +1833,37 @@ impl UDPMultiPath {
             extra_socks.push((next_idx, sock, remote_ip, p));
             next_idx += 1;
         }
+        // Build remaining deterministic targets: other explicit `server_ports`, then `also_addrs`.
+        let mut planned_targets: Vec<(IpAddr, u16)> = Vec::new();
+        for p in &extra_port_targets {
+            if !extra_socks
+                .iter()
+                .any(|(_, _, ip, ep)| *ip == hs.base_ip && *ep == *p)
+            {
+                planned_targets.push((hs.base_ip, *p));
+            }
+        }
+        for a in &also_addrs {
+            if !extra_socks
+                .iter()
+                .any(|(_, _, ip, ep)| *ip == a.ip() && *ep == a.port())
+            {
+                planned_targets.push((a.ip(), a.port()));
+            }
+        }
+        let mut target_cursor = 0usize;
         for idx in next_idx..n_paths {
-            let (remote_ip, p) = if !also_addrs.is_empty() {
+            let (remote_ip, p) = if target_cursor < planned_targets.len() {
+                let t = planned_targets[target_cursor];
+                target_cursor += 1;
+                t
+            } else if !server_ports.is_empty() {
+                (hs.base_ip, server_ports[idx % server_ports.len()])
+            } else if !also_addrs.is_empty() {
                 let extra = also_addrs[(idx - 1) % also_addrs.len()];
                 (extra.ip(), extra.port())
             } else {
-                (hs.base_ip, Self::pick_port(hs.base_port, hop_range, None))
+                (hs.base_ip, Self::pick_port(hs.base_port, eff_hop, None))
             };
             let set_df_now = !look_quic || !remote_ip.is_ipv6();
             if let Ok(sock) =
@@ -1604,20 +1874,14 @@ impl UDPMultiPath {
         }
 
         if look_quic && !extra_socks.is_empty() {
-            let pj_timeout = (hs.hs_rtt * 2 + Duration::from_millis(300))
+            let pj_timeout = (hs.hs_rtt.max(Duration::from_millis(1)) * 2 + Duration::from_millis(300))
                 .clamp(Duration::from_millis(300), Duration::from_millis(2500));
             let mut handles = Vec::with_capacity(extra_socks.len());
             for (idx, sock, remote_ip, port) in extra_socks {
                 let psk_c = psk.clone();
-                let name_c = sites.site_for_path(
-                    &look_name,
-                    &psk,
-                    &server_key,
-                    "",
-                    nth,
-                    idx as u8,
-                    peer_elsewhere,
-                );
+                let list = sites.names_for_port("quic", &look_name, port, &psk, &server_key, 0);
+                let eff_path = if peer_elsewhere { idx } else { 0 };
+                let name_c = list[(nth + eff_path) % list.len()].clone();
                 let sites_c = Arc::clone(&sites);
                 let cancel_c = Arc::clone(&cancel_check);
                 handles.push(rt.spawn(async move {
@@ -1683,12 +1947,14 @@ impl UDPMultiPath {
         let mp = Arc::new(Self {
             base_ip: hs.base_ip,
             base_port: hs.base_port,
+            server_ports,
             server_key,
-            hop_range,
+            hop_range: eff_hop,
             shaper,
             look_quic,
             look_name,
             sites: Arc::clone(&sites),
+            flow_limiter: Arc::new(LookFlowLimiter::default()),
             peer_elsewhere,
             nth,
             renew_cursor: AtomicUsize::new(nth.wrapping_add(1)),
@@ -1698,7 +1964,7 @@ impl UDPMultiPath {
             one_key,
             psk,
             session_id,
-            hs_rtt: hs.hs_rtt,
+            hs_rtt: hs.hs_rtt.max(Duration::from_millis(1)),
             rt: rt.clone(),
             on_batch: Arc::clone(&on_datagram_batch),
             on_session_gone: on_session_gone.clone(),
@@ -1716,7 +1982,7 @@ impl UDPMultiPath {
             );
         }
 
-        if hop_range.is_some() && hop_interval_s >= 5.0 {
+        if eff_hop.is_some() && hop_interval_s >= 5.0 {
             let mp_bg = Arc::clone(&mp);
             let on_rx = Arc::clone(&on_datagram_batch);
             let rt_handle = rt.clone();
@@ -1730,6 +1996,21 @@ impl UDPMultiPath {
 
     pub fn path_count(&self) -> usize {
         self.state.lock().slots.len()
+    }
+
+    pub fn slot_port(&self, path: u8) -> u16 {
+        let st = self.state.lock();
+        st.slots
+            .get(path as usize)
+            .map_or(self.base_port, |s| s.current_port())
+    }
+
+    pub fn slot_site(&self, path: u8) -> String {
+        let st = self.state.lock();
+        st.slots
+            .get(path as usize)
+            .map(|s| s.site_name.lock().clone())
+            .unwrap_or_default()
     }
 
     #[inline]
@@ -1813,25 +2094,35 @@ impl UDPMultiPath {
         if slot.closed.load(Ordering::Acquire) {
             return false;
         }
+        // `tsubasa v314.03`: rate-limit new look flows (~12/s) to prevent socket storms on LAN/low-RTT drops.
+        if !self.flow_limiter.allow() {
+            return false;
+        }
         let step = self.renew_cursor.fetch_add(1, Ordering::Relaxed);
+        let target_port = if !self.server_ports.is_empty() && slot.remote_ip == self.base_ip {
+            self.server_ports[step % self.server_ports.len()]
+        } else {
+            slot.current_port()
+        };
         let picked_site = new_site.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
-            self.sites.site_for_path(
+            let list = self.sites.names_for_port(
+                "quic",
                 &self.look_name,
+                target_port,
                 &self.psk,
                 &self.server_key,
-                "",
-                step,
-                path,
-                self.peer_elsewhere,
-            )
+                0,
+            );
+            let eff_path = if self.peer_elsewhere { path as usize } else { 0 };
+            list[(step + eff_path) % list.len()].clone()
         });
         if self.cap_back {
-            return self.come_back_with_site(&slot, path, Some(picked_site));
+            return self.come_back_with_site_port(&slot, path, Some(picked_site), Some(target_port));
         }
 
         // Non-CapBack QUIC look fallback: make-before-break path-join on a fresh UDP socket,
         // keeping the old slot draining for 2s so in-flight packets arrive cleanly.
-        let remote = SocketAddr::new(slot.remote_ip, slot.port);
+        let remote = SocketAddr::new(slot.remote_ip, target_port);
         let Some(std_sock) = Self::bind_connected_std(remote) else {
             return false;
         };
@@ -1929,19 +2220,24 @@ impl UDPMultiPath {
 
     /// Opens a fresh returning QUIC flow with fake PSK/early_data hello and per-flow CID (`CapBack`).
     fn come_back(&self, slot: &Arc<Slot>, path: u8) -> bool {
-        self.come_back_with_site(slot, path, None)
+        if !self.flow_limiter.allow() {
+            return false;
+        }
+        self.come_back_with_site_port(slot, path, None, None)
     }
 
-    fn come_back_with_site(
+    fn come_back_with_site_port(
         &self,
         slot: &Arc<Slot>,
         path: u8,
         override_site: Option<String>,
+        override_port: Option<u16>,
     ) -> bool {
         if !self.cap_back || !self.look_quic || slot.closed.load(Ordering::Acquire) {
             return false;
         }
-        let remote = SocketAddr::new(slot.remote_ip, slot.port);
+        let target_port = override_port.unwrap_or_else(|| slot.current_port());
+        let remote = SocketAddr::new(slot.remote_ip, target_port);
         let Some(std_sock) = Self::bind_connected_std(remote) else {
             return false;
         };
@@ -1962,15 +2258,20 @@ impl UDPMultiPath {
             s
         } else {
             let cur_site = slot.site_name.lock().clone();
-            self.sites.site_for_path(
+            let list = self.sites.names_for_port(
+                "quic",
                 &self.look_name,
+                target_port,
                 &self.psk,
                 &self.server_key,
-                &cur_site,
-                self.nth,
-                path,
-                self.peer_elsewhere,
-            )
+                0,
+            );
+            if !cur_site.trim().is_empty() && list.iter().any(|n| n == &cur_site) {
+                cur_site
+            } else {
+                let eff_path = if self.peer_elsewhere { path as usize } else { 0 };
+                list[(self.nth + eff_path) % list.len()].clone()
+            }
         };
         let caps = v313_udp_caps(true, self.cap_312, true, self.allow_cap_along);
         let Ok((hs, flight)) = MimicClientHandshake::start_with_options(
@@ -2001,6 +2302,7 @@ impl UDPMultiPath {
             stop_g.notify_waiters();
             *stop_g = Arc::new(tokio::sync::Notify::new());
         }
+        slot.port.store(target_port, Ordering::Release);
         *slot.site_name.lock() = flow_site.clone();
         *slot.sock.lock() = Some(Arc::clone(&new_sock));
         *slot.shaper.lock() = Some(Arc::new(ds.clone()));
@@ -2187,7 +2489,10 @@ impl UDPMultiPath {
             }
         };
         if let Some(site_name) = answered_site {
-            sites.note_hello_answered(SocketAddr::new(slot.remote_ip, slot.port), &site_name);
+            sites.note_hello_answered(
+                SocketAddr::new(slot.remote_ip, slot.current_port()),
+                &site_name,
+            );
         }
         if let Some(flight) = second {
             for d in &flight {
@@ -2310,9 +2615,9 @@ impl UDPMultiPath {
             cursor = cursor.wrapping_add(1);
 
             let next_port = if old_slot.remote_ip == self.base_ip {
-                Self::pick_port(self.base_port, self.hop_range, Some(old_slot.port))
+                Self::pick_port(self.base_port, self.hop_range, Some(old_slot.current_port()))
             } else {
-                old_slot.port
+                old_slot.current_port()
             };
             let set_df_now = !self.look_quic || !old_slot.remote_ip.is_ipv6();
             let Ok(new_sock) =
@@ -2395,7 +2700,7 @@ impl UDPMultiPath {
             };
             logger.log(format!(
                 "port-hop: path #{idx} {} -> {next_port}",
-                swapped_old.port
+                swapped_old.current_port()
             ));
 
             let state_ref = Arc::clone(&self.state);

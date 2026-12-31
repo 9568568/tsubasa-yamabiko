@@ -15,8 +15,15 @@ import com.theslugger.tsubasa.mimic.ChromeTemplates
 import com.theslugger.tsubasa.mimic.ClientHello
 import com.theslugger.tsubasa.mimic.MimicClientHandshake
 import com.theslugger.tsubasa.mimic.MimicDataShaper
+import com.theslugger.tsubasa.mimic.MimicRecordShaper
 import com.theslugger.tsubasa.mimic.QUICInitial
 import com.theslugger.tsubasa.mimic.ServerHello
+import com.theslugger.tsubasa.crypto.Argon2id
+import com.theslugger.tsubasa.crypto.TsubasaInitiator
+import com.theslugger.tsubasa.link.LinkEvent
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
 import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.stream.LocalTCPBridge
 import com.theslugger.tsubasa.stream.StreamConfig
@@ -706,5 +713,319 @@ class PerformanceAndPowerTest {
         b[25] = (udpLen and 0xFF).toByte()
         System.arraycopy(payload, 0, b, 28, payload.size)
         return b
+    }
+
+    // 5. v3.5.8 Data-Plane Microbenchmark & Bit-Exact Parity:
+    //    MimicDataShaper (ConnID cache + scratch) + TsubasaLink.encodeStreamBatch (1-lock counter reservation + zero-copy)
+
+    @Test
+    fun mimicDataShaperAndEncodeStreamBatchMicrobenchAndParity() {
+        val psk = TsubasaCrypto.randomBytes(32)
+        val flowId = MimicDataShaper.flowID(psk, TsubasaCrypto.randomBytes(32))
+        val cliShaper = MimicDataShaper(psk, client = true).short().withFlow(flowId)
+        val srvShaper = MimicDataShaper(psk, client = false).short()
+        val recShaper = MimicRecordShaper(psk).short()
+
+        // Verify ConnID cache returns bit-exact IDs across multiple (sid, path) pairs & key-phase flips
+        val rng = Random(0x358_FA57)
+        for (sid in longArrayOf(0x11223344L, 0x55667788L, 0xAABBCCDDL)) {
+            for (path in 0 until 4) {
+                for (phaseBit in intArrayOf(0x00, 0x80)) {
+                    val pkt = rng.nextBytes(1200)
+                    pkt[0] = (sid ushr 24).toByte()
+                    pkt[1] = (sid ushr 16).toByte()
+                    pkt[2] = (sid ushr 8).toByte()
+                    pkt[3] = sid.toByte()
+                    pkt[4] = (phaseBit or path).toByte()
+                    val wrapped1 = cliShaper.wrap(pkt)
+                    val wrapped2 = cliShaper.wrap(pkt) // cache hit
+                    assertContentEquals(wrapped1, wrapped2, "Cached MimicDataShaper.wrap must be bit-exact")
+                    val unwrapped = assertNotNull(srvShaper.unwrap(wrapped2, 0, wrapped2.size))
+                    assertContentEquals(pkt, unwrapped, "Server unwrap of cached wrap must match")
+                    val recW = recShaper.wrap(pkt)
+                    val recU = assertNotNull(recShaper.unwrap(recW, 0, recW.size))
+                    assertContentEquals(pkt, recU, "MimicRecordShaper round-trip mismatch")
+                }
+            }
+        }
+
+        // Verify encodeStreamBatch parity (both full 7B STREAM & 2B STREAM_SHORT + piggybacked FieldReport)
+        // using phase-1 upgraded PQ sessions (also exercises lock-free phase1Keys RX path!)
+        val init = TsubasaInitiator(psk, TsubasaCrypto.CAPABILITIES).inPieces(8)
+        val resp = TsubasaResponder(psk, TsubasaCrypto.CAPABILITIES)
+        var srvSess: com.theslugger.tsubasa.crypto.TsubasaSession? = null
+        val respPieces = ArrayList<ByteArray>()
+        for (i in 0 until init.piecesCount) {
+            val acc = resp.acceptPieces(init.makeHello(), "bench-peer")
+            if (acc.session != null) srvSess = acc.session
+            respPieces.addAll(acc.responses)
+        }
+        var cliSess: com.theslugger.tsubasa.crypto.TsubasaSession? = null
+        for (rp in respPieces) {
+            try {
+                cliSess = init.finish(rp)
+                break
+            } catch (_: com.theslugger.tsubasa.crypto.TsubasaCryptoException.NeedMore) {}
+        }
+        val cliLink = TsubasaLink(assertNotNull(cliSess))
+        val srvLink = TsubasaLink(assertNotNull(srvSess))
+        assertTrue(cliLink.session.isUpgraded && srvLink.session.isUpgraded, "Expected upgraded phase-1 sessions")
+        cliLink.wantReports(TsubasaLink.REPORT_EVERY_NANOS)
+        srvLink.wantReports(TsubasaLink.REPORT_EVERY_NANOS)
+
+        val token = 0x1234_5678L
+        // First exchange so `heardTokens` activates 2B STREAM_SHORT
+        val srvPrime = srvLink.encodeStream(token, "prime".toByteArray(), filler = false)
+        val cliPrimeEvs = cliLink.decode(srvPrime)
+        assertTrue(cliPrimeEvs.any { it is LinkEvent.Stream && it.token == token })
+
+        // Trigger an owed FieldReport on cliLink, then encode a 64-packet batch via encodeStreamBatch
+        cliLink.reportNow(false)
+        val batchPayloads = List(64) { i -> ByteArray(1180) { b -> ((i * 37 + b) and 0xFF).toByte() } }
+        val batchFillers = BooleanArray(64) { i -> i == 63 }
+        val wires = cliLink.encodeStreamBatch(token, batchPayloads, batchFillers, path = 0)
+        assertEquals(64, wires.size)
+        var sawReport = false
+        for (i in wires.indices) {
+            val evs = srvLink.decode(wires[i])
+            if (evs.any { it is LinkEvent.Reported }) sawReport = true
+            val stEv = evs.filterIsInstance<LinkEvent.Stream>().singleOrNull()
+            assertNotNull(stEv, "Batch packet #$i must decode as LinkEvent.Stream")
+            assertEquals(token, stEv.token)
+            assertContentEquals(batchPayloads[i], stEv.data, "Batch payload #$i mismatch")
+        }
+        assertTrue(sawReport, "Packet 0 of encodeStreamBatch must piggyback owed FieldReport")
+
+        // Microbenchmark 1: MimicDataShaper wrap + unwrap (1200B packets)
+        val samplePkt = ByteArray(1200) { i -> (i and 0xFF).toByte() }
+        samplePkt[0] = 0x12; samplePkt[1] = 0x34; samplePkt[2] = 0x56; samplePkt[3] = 0x78; samplePkt[4] = 0x80.toByte()
+        val s2cShaper = MimicDataShaper(psk, client = false).short()
+        val c2sUnwrapShaper = MimicDataShaper(psk, client = true).short()
+        val s2cWire = s2cShaper.wrap(samplePkt)
+        // Warmup JIT
+        repeat(10_000) {
+            val w = cliShaper.wrap(samplePkt)
+            c2sUnwrapShaper.unwrap(s2cWire, 0, s2cWire.size)
+            if (w.isEmpty()) throw AssertionError()
+        }
+        val mimicIters = 100_000
+        var sinkXor = 0
+        val tWrap0 = System.nanoTime()
+        for (i in 0 until mimicIters) {
+            val w = cliShaper.wrap(samplePkt)
+            sinkXor = sinkXor xor w[0].toInt()
+        }
+        val wrapNs = System.nanoTime() - tWrap0
+        val tUnwrap0 = System.nanoTime()
+        for (i in 0 until mimicIters) {
+            val u = c2sUnwrapShaper.unwrap(s2cWire, 0, s2cWire.size)!!
+            sinkXor = sinkXor xor u[0].toInt()
+        }
+        val unwrapNs = System.nanoTime() - tUnwrap0
+        val wrapGbps = (mimicIters.toDouble() * samplePkt.size * 8.0) / wrapNs.toDouble()
+        val unwrapGbps = (mimicIters.toDouble() * samplePkt.size * 8.0) / unwrapNs.toDouble()
+
+        // Microbenchmark 2: TsubasaLink.encodeStreamBatch (64-pkt batches, 1180B payload) + decode
+        val noFillers = BooleanArray(64)
+        repeat(50) {
+            val ws = cliLink.encodeStreamBatch(token, batchPayloads, noFillers, path = 0)
+            for (w in ws) srvLink.decode(w)
+        }
+        val batchRounds = 400 // 25,600 packets (~30.2 MB)
+        var encodedWires = ArrayList<List<ByteArray>>(batchRounds)
+        val tEnc0 = System.nanoTime()
+        for (r in 0 until batchRounds) {
+            encodedWires.add(cliLink.encodeStreamBatch(token, batchPayloads, noFillers, path = 0))
+        }
+        val encNs = System.nanoTime() - tEnc0
+        val tDec0 = System.nanoTime()
+        for (r in 0 until batchRounds) {
+            val ws = encodedWires[r]
+            for (i in ws.indices) {
+                val evs = srvLink.decode(ws[i])
+                sinkXor = sinkXor xor evs.size
+            }
+        }
+        val decNs = System.nanoTime() - tDec0
+        val totalStreamBytes = batchRounds.toDouble() * 64.0 * 1180.0
+        val encGbps = (totalStreamBytes * 8.0) / encNs.toDouble()
+        val decGbps = (totalStreamBytes * 8.0) / decNs.toDouble()
+
+        println(
+            String.format(
+                "[ANDROID-BENCH] MimicDataShaper(1200B): wrap=%.2f Gbps, unwrap=%.2f Gbps | " +
+                    "encodeStreamBatch(64x1180B)=%.2f Gbps, decode=%.2f Gbps (sink=%d)",
+                wrapGbps, unwrapGbps, encGbps, decGbps, sinkXor
+            )
+        )
+        assertTrue(wrapGbps > 0.1 && unwrapGbps > 0.1 && encGbps > 0.1 && decGbps > 0.1)
+    }
+
+    // 6. Live Go 314.03-yamabiko `-look quic` StreamConn E2E Throughput Benchmark
+    //    Exercises DatagramChannel+Selector 64-pkt RX batching, LookFlowSlot lock-free TX,
+    //    ConnID-cached MimicDataShaper, and encodeStreamBatch against real Go server!
+
+    @Test
+    fun liveGoLookQuicStreamThroughputBenchmark() {
+        val tsubasaDir = listOf("../../third_party/tsubasa", "../third_party/tsubasa", "third_party/tsubasa")
+            .map { File(it).canonicalFile }
+            .firstOrNull { File(it, "tools/interopserver/main.go").exists() }
+            ?: return
+        val goBin = listOf("/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/bin/go", "go").firstOrNull {
+            it == "go" || File(it).canExecute()
+        } ?: return
+
+        val proc = ProcessBuilder(goBin, "run", "./tools/interopserver")
+            .directory(tsubasaDir)
+            .redirectErrorStream(false)
+            .start()
+
+        try {
+            val reader = BufferedReader(InputStreamReader(proc.inputStream))
+            val infoLine = reader.readLine()
+                ?: throw AssertionError("Go interopserver exited early: ${proc.errorStream.bufferedReader().readText()}")
+
+            fun jsonStr(key: String): String =
+                Regex("\"$key\":\"([^\"]+)\"").find(infoLine)?.groupValues?.get(1)
+                    ?: throw AssertionError("Missing key $key in $infoLine")
+            fun jsonInt(key: String): Int =
+                Regex("\"$key\":(\\d+)").find(infoLine)?.groupValues?.get(1)?.toInt()
+                    ?: throw AssertionError("Missing key $key in $infoLine")
+            fun beU32(v: Int): ByteArray = byteArrayOf(
+                (v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte()
+            )
+            fun readExact(stream: TsubasaStream, n: Int, timeoutSec: Double): ByteArray {
+                val out = ByteArrayOutputStream(n)
+                while (out.size() < n) {
+                    val c = stream.read(n - out.size(), timeoutSeconds = timeoutSec)
+                    if (c.isEmpty()) break
+                    out.write(c)
+                }
+                return out.toByteArray()
+            }
+
+            val pskHex = Argon2id.derivePSKHex("yamabiko-test-secret")
+            val lookQuicPort = jsonInt("look_quic_port")
+            val tcpBulkAddr = jsonStr("tcp_bulk_addr")
+            val tcpSinkAddr = jsonStr("tcp_sink_addr")
+
+            val eng = TsubasaEngine(logSink = { println("  [GO-BENCH] $it") })
+            try {
+                eng.start(
+                    TunnelConfig(
+                        name = "go-look-quic-bench",
+                        server = "127.0.0.1:$lookQuicPort",
+                        pskHex = pskHex,
+                        transport = "udp",
+                        portHop = "",
+                        paths = 1,
+                        obfsEnabled = false,
+                        look = "quic",
+                        hello = "browser",
+                        fecEnabled = true,
+                        reorder = false
+                    )
+                ) {}
+                assertTrue(eng.streamsAvailable, "Go 314.03-yamabiko look_quic_port must negotiate CAP_STREAM")
+                assertTrue(eng.cap312Negotiated, "Must negotiate Cap312")
+                assertTrue(eng.capBackNegotiated, "Must negotiate CapBack")
+
+                // Warmup 2 MiB download so BBRv3 & JVM JIT reach steady state
+                run {
+                    val warmTarget = 2 * 1024 * 1024
+                    val s = eng.openStream(tcpBulkAddr)
+                    s.write(beU32(warmTarget))
+                    var got = 0
+                    while (got < warmTarget) {
+                        val c = s.read(65536, timeoutSeconds = 10.0)
+                        if (c.isEmpty()) break
+                        got += c.size
+                    }
+                    assertEquals(warmTarget, got)
+                    s.close()
+                }
+
+                // 1. Bulk Download: 16 MiB over live Go 314.03-yamabiko `-look quic`
+                val downBytes = 16 * 1024 * 1024
+                val tDown0 = System.nanoTime()
+                run {
+                    val s = eng.openStream(tcpBulkAddr)
+                    s.write(beU32(downBytes))
+                    var total = 0
+                    while (total < downBytes) {
+                        val c = s.read(65536, timeoutSeconds = 15.0)
+                        if (c.isEmpty()) break
+                        // Spot-check first & last byte of every read chunk to verify payload integrity
+                        val firstWant = ((total * 31 + 17) and 0xFF).toByte()
+                        val lastPos = total + c.size - 1
+                        val lastWant = ((lastPos * 31 + 17) and 0xFF).toByte()
+                        if (c[0] != firstWant || c[c.size - 1] != lastWant) {
+                            throw AssertionError("Download integrity mismatch at offset $total")
+                        }
+                        total += c.size
+                    }
+                    assertEquals(downBytes, total, "16 MiB download byte count mismatch")
+                    val eof = s.read(1024, timeoutSeconds = 5.0)
+                    assertEquals(0, eof.size, "Expected EOF after 16 MiB download")
+                    s.closeWrite()
+                    s.close()
+                }
+                val downNs = System.nanoTime() - tDown0
+                val downMbps = (downBytes.toDouble() * 8.0) / (downNs.toDouble() / 1e3)
+
+                // 2. Bulk Upload: 16 MiB over live Go 314.03-yamabiko `-look quic`
+                val upBytes = 16 * 1024 * 1024
+                val chunk = ByteArray(65536) { idx -> ((idx * 13 + 7) and 0xFF).toByte() }
+                var expectedFnv = 0x811c9dc5L
+                run {
+                    var rem = upBytes
+                    while (rem > 0) {
+                        val n = minOf(rem, chunk.size)
+                        for (i in 0 until n) {
+                            expectedFnv = (expectedFnv xor (chunk[i].toLong() and 0xFFL))
+                            expectedFnv = (expectedFnv * 0x01000193L) and 0xFFFF_FFFFL
+                        }
+                        rem -= n
+                    }
+                }
+                val tUp0 = System.nanoTime()
+                run {
+                    val s = eng.openStream(tcpSinkAddr)
+                    var rem = upBytes
+                    while (rem > 0) {
+                        val n = minOf(rem, chunk.size)
+                        val slice = if (n == chunk.size) chunk else chunk.copyOf(n)
+                        s.write(slice)
+                        rem -= n
+                    }
+                    s.closeWrite()
+                    val resp = readExact(s, 12, 15.0)
+                    assertEquals(12, resp.size)
+                    var count = 0L
+                    for (i in 0 until 8) count = (count shl 8) or (resp[i].toLong() and 0xFFL)
+                    var gotFnv = 0L
+                    for (i in 8 until 12) gotFnv = (gotFnv shl 8) or (resp[i].toLong() and 0xFFL)
+                    assertEquals(upBytes.toLong(), count, "16 MiB upload byte count mismatch")
+                    assertEquals(expectedFnv, gotFnv, "16 MiB upload FNV-1a checksum mismatch")
+                    s.close()
+                }
+                val upNs = System.nanoTime() - tUp0
+                val upMbps = (upBytes.toDouble() * 8.0) / (upNs.toDouble() / 1e3)
+
+                println(
+                    String.format(
+                        "[ANDROID-BENCH] Live Go 314.03-yamabiko -look quic E2E (16 MiB): Download=%.1f Mbps (%.0f ms), Upload=%.1f Mbps (%.0f ms)",
+                        downMbps, downNs / 1e6, upMbps, upNs / 1e6
+                    )
+                )
+                assertTrue(downMbps > 10.0, "Expected healthy E2E download throughput, got $downMbps Mbps")
+                assertTrue(upMbps > 10.0, "Expected healthy E2E upload throughput, got $upMbps Mbps")
+            } finally {
+                eng.stop()
+            }
+        } finally {
+            proc.destroyForcibly()
+            proc.waitFor(3, TimeUnit.SECONDS)
+        }
     }
 }

@@ -47,16 +47,17 @@ pub use link::{
     WAY_LOSS_COST_S, WAY_ROOM,
 };
 pub use mimic::{
-    ack_frame, fresh_x25519_public, given_names, number_len, ordered_site_names, said,
-    site_draw_key, split_ports_with_spare, Far, HellosCache, MimicClientHandshake, MimicDataShaper,
-    MimicError, MimicServer, MimicShape, MimicTlsStream, SiteChooser, SitePool, WireShaper,
-    CUTS_BELIEVED, CUTS_KEPT, DATA_OVERHEAD_CLIENT, DATA_OVERHEAD_SERVER, DEFAULT_SHAPE,
-    FLOW_GOES_ON, FLOW_LEAST, HELLOS_UNANSWERED, SITE_BEHIND, SITE_CUT_FOR, SITE_KEPT, SITE_LONG,
-    SITE_NAMES, SITE_TRIES,
+    ack_frame, at_port, fresh_x25519_public, given_names, number_len, ordered_site_names, said,
+    site_draw_key, split_ports_with_spare, Far, HellosCache, LookFlowLimiter,
+    MimicClientHandshake, MimicDataShaper, MimicError, MimicServer, MimicShape, MimicTlsStream,
+    SiteChooser, SitePool, WireShaper, CUTS_BELIEVED, CUTS_KEPT, DATA_OVERHEAD_CLIENT,
+    DATA_OVERHEAD_SERVER, DEFAULT_SHAPE, FLOW_GOES_ON, FLOW_LEAST, HELLOS_UNANSWERED,
+    MAX_LOOK_FLOWS_PER_SEC, SITE_BEHIND, SITE_CUT_FOR, SITE_KEPT, SITE_LONG, SITE_NAMES,
+    SITE_TRIES,
 };
 pub use node::{
-    parse_also_endpoints, AppConfig, AppearancePreference, NodeConfig, RoutingPolicy, Scorecard,
-    ScorecardEvaluator, ShinkansenLine,
+    parse_also_endpoints, parse_ports, AppConfig, AppearancePreference, NodeConfig, RoutingPolicy,
+    Scorecard, ScorecardEvaluator, ShinkansenLine, PORTS_MOST,
 };
 pub use obfs::{ObfsError, ObfsMode, Obfuscator, ShortObfuscator};
 pub use routing::{
@@ -70,15 +71,16 @@ pub use stream::{
     NonBlockingReadResult, OwedFn, PacketKind, PathEstimator, PathProviderFn, PathView, RecvBlock,
     RecvSlot, RecvStore, ReportingFn, SendBatchFn, SendDatagramPacketFn, SendPacketFn,
     StreamConfig, StreamConn, StreamError, StreamRecvSlot, StreamRecvStore, StreamResume,
-    StreamStats, TsubasaStream, DATAGRAM_PACKET_TAG, IN_BLOCK, MAX_DATAGRAMS_IN_BYTES,
-    MAX_DATAGRAMS_YET_BYTES, RESET_NOT_GIVEN,
+    StreamStats, TsubasaStream, DATAGRAM_PACKET_TAG, IN_BLOCK, LAST_NUMBER,
+    MAX_DATAGRAMS_IN_BYTES, MAX_DATAGRAMS_YET_BYTES, RESET_NOT_GIVEN,
 };
 pub use transport::{
     decode_hex, encode_hex, parse_dual_stack_tun_addrs, parse_duration_seconds, parse_port_range,
-    FakeTcpDialError, FakeTcpDialParams, FakeTcpDialer, FakeTcpTransport, FakeTcpWireBackend,
-    LogsSnapshot, RawFakeTcpOpenError, RawFakeTcpOpener, RawFakeTcpSocket, RingLogger,
-    ServerEndpoint, TelemetrySnapshot, TsubasaEngine, TsubasaEngineError, TunnelConfig,
-    TunnelStatsSnapshot, FAKE_TCP_LOOK_KEEPALIVE, FAKE_TCP_WIRE_OVERHEAD, IPV6_EXTRA_OVERHEAD,
+    resolve_endpoint_cached, resolve_endpoint_cached_sync, FakeTcpDialError, FakeTcpDialParams,
+    FakeTcpDialer, FakeTcpTransport, FakeTcpWireBackend, HostIpCache, LogsSnapshot,
+    RawFakeTcpOpenError, RawFakeTcpOpener, RawFakeTcpSocket, RingLogger, ServerEndpoint,
+    TelemetrySnapshot, TsubasaEngine, TsubasaEngineError, TunnelConfig, TunnelStatsSnapshot,
+    FAKE_TCP_LOOK_KEEPALIVE, FAKE_TCP_WIRE_OVERHEAD, IPV6_EXTRA_OVERHEAD,
 };
 pub use wire::{
     spends, AckPayload, CreditEntry, DropWindow, FrameCodec, FrameError, FrameType, HopStatus,

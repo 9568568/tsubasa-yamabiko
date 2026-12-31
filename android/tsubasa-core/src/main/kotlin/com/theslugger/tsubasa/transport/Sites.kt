@@ -2,6 +2,7 @@
 
 package com.theslugger.tsubasa.transport
 
+import com.theslugger.tsubasa.link.LinkFields
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.locks.ReentrantLock
@@ -66,10 +67,15 @@ class Sites(
         const val FLOW_LEAST = 8                    // minimum carried packets to count as a flow cut
         const val CUTS_BELIEVED = 2                 // cuts needed before believing per-kind flow cap
         const val CUTS_KEPT = 5                     // sliding cut history window per kind
+        const val SITE_TRIAL_MS = 10_000L           // per-site concurrent trial guard (`siteTrial`)
+        const val LOOK_STORM_MAX_PER_SEC = 12       // v314.03 cap on new look flow openings/sec
         private const val MAX_PORT_SERVERS = 256
 
         /** Shared process-wide site pool used by default across sessions and probes. */
         val default = Sites()
+
+        /** Keys per-port site state (`relay/sites.go:atPort`, v313.91/v314.03). */
+        fun atPort(name: String, port: Int): String = "$name:$port"
 
         /**
          * Splits comma- and/or whitespace-separated `lookName` entries, trimming and deduplicating
@@ -171,15 +177,93 @@ class Sites(
     }
 
     /**
-     * Per-kind flow cut tracker (`relay/sites.go:Far`, v313.90): remembers the last [CUTS_KEPT]
-     * cut lengths >= [FLOW_LEAST], reports a believed limit once >= [CUTS_BELIEVED] cuts occur,
-     * and clears when a flow survives >= [FLOW_GOES_ON] packets.
+     * Sliding-window / token-bucket limiter capping look new-flow openings to ~12/sec (`v314.03`)
+     * so a low-latency (0–1ms LAN) server that stops answering never triggers a socket storm.
+     */
+    class LookFlowRateLimiter(
+        private val maxPerSec: Int = LOOK_STORM_MAX_PER_SEC,
+        private val clockNanos: () -> Long = { System.nanoTime() }
+    ) {
+        private val lock = ReentrantLock()
+        private val windowNanos = 1_000_000_000L
+        private val stamps = LongArray(maxOf(1, maxPerSec))
+        private var head = 0
+        private var count = 0
+
+        fun tryAcquire(nowNanos: Long = clockNanos()): Boolean = lock.withLock {
+            pruneLocked(nowNanos)
+            if (count >= stamps.size) return false
+            val tail = (head + count) % stamps.size
+            stamps[tail] = nowNanos
+            count += 1
+            true
+        }
+
+        fun waitNanos(nowNanos: Long = clockNanos()): Long = lock.withLock {
+            pruneLocked(nowNanos)
+            if (count < stamps.size) return 0L
+            maxOf(0L, (stamps[head] + windowNanos) - nowNanos)
+        }
+
+        fun acquireBlocking(isCancelled: () -> Boolean = { false }): Boolean {
+            while (!isCancelled()) {
+                val now = clockNanos()
+                if (tryAcquire(now)) return true
+                val wait = waitNanos(now)
+                if (wait <= 0L) continue
+                val sleepMs = maxOf(1L, minOf(50L, (wait + 999_999L) / 1_000_000L))
+                try {
+                    Thread.sleep(sleepMs)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+            return false
+        }
+
+        fun reset() = lock.withLock {
+            head = 0
+            count = 0
+        }
+
+        private fun pruneLocked(nowNanos: Long) {
+            val cutoff = nowNanos - windowNanos
+            while (count > 0 && stamps[head] <= cutoff) {
+                head = (head + 1) % stamps.size
+                count -= 1
+            }
+        }
+    }
+
+    /** Per-port classified site view matching Go `relay/flows.go:known` (`v313.91`/`v314.03`). */
+    data class KnownSites(
+        val on: List<String>,
+        val fresh: List<String>,
+        val off: List<String>,
+        val cut: Int,
+        val rule: Boolean,
+        val hopes: Boolean
+    )
+
+    /**
+     * Per-kind flow cut & port-keyed site scoreboard (`relay/sites.go:Far`, v313.91 + v314.03):
+     * - Tracks last [CUTS_KEPT] cut lengths, `atMs`, and port-keyed `on` / `off` maps (`atPort`).
+     * - `count()` returns `(median, rule)` matching Go `Far.count()`.
+     * - `limit()` preserved for backward compatibility with existing v313.90 callers.
      */
     class Far {
         private val cuts = ArrayDeque<Int>(CUTS_KEPT + 1)
+        var atMs: Long = 0L
+        val on: LinkedHashMap<String, Long> = LinkedHashMap()
+        val off: LinkedHashMap<String, Long> = LinkedHashMap()
 
         fun recordCut(packets: Int) {
             if (packets < FLOW_LEAST) return
+            appendCut(packets)
+        }
+
+        internal fun appendCut(packets: Int) {
+            if (packets <= 0) return
             while (cuts.size >= CUTS_KEPT) {
                 cuts.removeFirst()
             }
@@ -189,6 +273,22 @@ class Sites(
         fun recordGoesOn(packets: Int = FLOW_GOES_ON) {
             if (packets < FLOW_GOES_ON) return
             cuts.clear()
+        }
+
+        fun clearCuts() {
+            cuts.clear()
+        }
+
+        /** Go `Far.count()` parity: median of recorded cuts and whether >= [CUTS_BELIEVED] agree within 2x. */
+        fun count(): Pair<Int, Boolean> {
+            if (cuts.isEmpty()) return 0 to false
+            val sorted = cuts.sorted()
+            val n = sorted[(sorted.size - 1) / 2]
+            var agree = 0
+            for (c in cuts) {
+                if (c < 2 * n && n < 2 * c) agree += 1
+            }
+            return n to (agree >= CUTS_BELIEVED)
         }
 
         fun limit(): Int {
@@ -206,6 +306,19 @@ class Sites(
 
         fun clear() {
             cuts.clear()
+            atMs = 0L
+            on.clear()
+            off.clear()
+        }
+
+        fun pruneExpired(nowMs: Long) {
+            if (atMs > 0L && nowMs - atMs > SITE_CUT_FOR_MS) {
+                cuts.clear()
+            }
+            val it = off.entries.iterator()
+            while (it.hasNext()) {
+                if (nowMs - it.next().value > SITE_CUT_FOR_MS) it.remove()
+            }
         }
     }
 
@@ -221,8 +334,17 @@ class Sites(
     private val portsMap = LinkedHashMap<String, IntArray>()
     private var doubtName: String = ""
     private val onceMap = HashMap<String, Long>()
+    private val triesMap = HashMap<String, Long>()
+    private val oddMap = HashMap<String, Long>()
     private val hellos = ArrayList<SiteHello>()
     private val farMap = HashMap<String, Far>()
+    val lookRateLimiter = LookFlowRateLimiter()
+
+    private fun farLocked(kind: String, nowMs: Long): Far {
+        val f = farMap.getOrPut(kind) { Far() }
+        f.pruneExpired(nowMs)
+        return f
+    }
 
     /** Records a flow cut after [packets] carried packets for [kind]; returns believed limit (0 if not believed). */
     fun cut(kind: String, packets: Int): Int {
@@ -234,6 +356,51 @@ class Sites(
         }
     }
 
+    /**
+     * Port-aware flow cut accounting with `odd` guard band (`relay/sites.go:cut`, v314.03):
+     * - Keys `Far.on` / `Far.off` by `atPort(name, port)` (`"$name:$port"`).
+     * - Guard band: `early = rule && n < 2 * LinkFields.spends(usual)`, `past = rule && n >= 2 * usual`.
+     * - A single early cut (e.g. reused port) or single cut of an `on` site records `odd[kind+at]`
+     *   and does NOT blacklist the site for 24h; a repeated early cut only cools off for `fell - since`.
+     * - A `past` cut never pollutes `cuts` or `off`.
+     */
+    fun cut(kind: String, name: String, port: Int, n: Int, begunMs: Long, fellMs: Long) {
+        if (kind.isEmpty()) return
+        lock.withLock {
+            val f = farLocked(kind, fellMs)
+            val at = atPort(name, port)
+            if (f.atMs > begunMs) return
+            f.atMs = fellMs
+            val (usual, rule) = f.count()
+            val early = rule && n < 2 * LinkFields.spends(usual)
+            val past = rule && n >= 2 * usual
+            if (n > 0 && !past && (!early || name.isEmpty())) {
+                f.appendCut(n)
+            }
+            val oddKey = kind + at
+            val since = oddMap[oddKey]
+            val again = since != null
+            val wasOn = f.on.containsKey(at)
+            when {
+                name.isEmpty() || n >= FLOW_GOES_ON || past -> {}
+                !again && (early || wasOn) -> {
+                    oddMap[oddKey] = fellMs
+                }
+                else -> {
+                    f.on.remove(at)
+                    if (early) {
+                        val elapsed = maxOf(0L, fellMs - (since ?: fellMs))
+                        f.off[at] = fellMs + elapsed - SITE_CUT_FOR_MS
+                    } else {
+                        f.off[at] = fellMs
+                        oddMap.remove(oddKey)
+                        triesMap.remove(name)
+                    }
+                }
+            }
+        }
+    }
+
     /** Records that a flow of [kind] carried >= [FLOW_GOES_ON] packets without being cut. */
     fun goesOn(kind: String, packets: Int = FLOW_GOES_ON) {
         if (kind.isEmpty() || packets < FLOW_GOES_ON) return
@@ -242,10 +409,138 @@ class Sites(
         }
     }
 
+    /**
+     * Port-aware `goesOn` (`relay/sites.go:goesOn`, v314.03): records `atPort(name, port)` as working,
+     * clears `off` and `odd` entries for that `(kind, name, port)`, and returns whether cuts are a rule.
+     */
+    fun goesOn(kind: String, name: String, port: Int): Boolean {
+        if (kind.isEmpty() || name.isEmpty()) return false
+        val now = clockMs()
+        return lock.withLock {
+            val f = farLocked(kind, now)
+            val (_, rule) = f.count()
+            if (!rule) {
+                f.clearCuts()
+            }
+            val at = atPort(name, port)
+            f.on[at] = now
+            f.off.remove(at)
+            oddMap.remove(kind + at)
+            triesMap.remove(name)
+            rule
+        }
+    }
+
     /** Returns the believed per-flow packet limit for [kind], or `0` on healthy lines. */
     fun far(kind: String): Int {
         if (kind.isEmpty()) return 0
         return lock.withLock { farMap[kind]?.limit() ?: 0 }
+    }
+
+    /** Returns `(median, rule)` from `Far.count()` for [kind], pruning stale entries (> 24h). */
+    fun farCount(kind: String): Pair<Int, Boolean> {
+        if (kind.isEmpty()) return 0 to false
+        val now = clockMs()
+        return lock.withLock { farLocked(kind, now).count() }
+    }
+
+    /** Returns whether `atPort(name, port)` is currently marked `on` for [kind]. */
+    fun isSiteOn(kind: String, name: String, port: Int): Boolean {
+        val now = clockMs()
+        return lock.withLock { farLocked(kind, now).on.containsKey(atPort(name, port)) }
+    }
+
+    /** Returns whether `atPort(name, port)` is currently marked `off` for [kind]. */
+    fun isSiteOff(kind: String, name: String, port: Int): Boolean {
+        val now = clockMs()
+        return lock.withLock { farLocked(kind, now).off.containsKey(atPort(name, port)) }
+    }
+
+    /** Returns whether `(kind, name, port)` is currently tracked in the `odd` guard-band map. */
+    fun isSiteOdd(kind: String, name: String, port: Int): Boolean = lock.withLock {
+        oddMap.containsKey(kind + atPort(name, port))
+    }
+
+    /**
+     * Port-aware site classification (`relay/flows.go:knows`, v313.91/v314.03):
+     * partitions candidate names into `on`, `fresh`, and `off` keyed by `atPort(name, port)`.
+     * Any newly given name not in `off[atPort]` sets `hopes = true` so it is tried immediately.
+     */
+    fun knows(
+        kind: String,
+        given: String,
+        psk: ByteArray,
+        server: String,
+        port: Int,
+        unanswered: Int = 0
+    ): KnownSites {
+        val now = clockMs()
+        val cut: Int
+        val rule: Boolean
+        val onKeys: Set<String>
+        val offKeys: Set<String>
+        lock.withLock {
+            val f = farLocked(kind, now)
+            val c = f.count()
+            cut = c.first
+            rule = c.second
+            onKeys = HashSet(f.on.keys)
+            offKeys = HashSet(f.off.keys)
+        }
+        val givens = givenNames(given)
+        val givenLower = givens.map { it.lowercase() }.toSet()
+        var effUnanswered = unanswered
+        if (rule && givens.isNotEmpty() && givens.all { offKeys.contains(atPort(it, port)) }) {
+            effUnanswered = maxOf(effUnanswered, SITE_TRIES * givens.size)
+        }
+        val onList = ArrayList<String>()
+        val freshList = ArrayList<String>()
+        val offList = ArrayList<String>()
+        var hopes = false
+        for (name in names(given, psk, server, effUnanswered)) {
+            val at = atPort(name, port)
+            when {
+                onKeys.contains(at) -> onList.add(name)
+                offKeys.contains(at) -> offList.add(name)
+                else -> {
+                    freshList.add(name)
+                    if (givenLower.contains(name.lowercase())) hopes = true
+                }
+            }
+        }
+        return KnownSites(onList, freshList, offList, cut, rule, hopes)
+    }
+
+    /**
+     * Ordered candidate SNIs for `(kind, port)` prioritizing:
+     * 1. Known-working `on` sites at `port`;
+     * 2. Newly given (`hopes`) fresh sites tried immediately even when `rule == true`;
+     * 3. Other `fresh` sites;
+     * 4. `off` sites only as last resort.
+     */
+    fun namesForPort(
+        kind: String,
+        given: String,
+        psk: ByteArray,
+        server: String,
+        port: Int,
+        unanswered: Int = 0
+    ): List<String> {
+        val k = knows(kind, given, psk, server, port, unanswered)
+        val open = ArrayList<String>(k.on.size + k.fresh.size)
+        open.addAll(k.on)
+        if (k.hopes) {
+            val givens = givenNames(given).map { it.lowercase() }.toSet()
+            for (f in k.fresh) if (givens.contains(f.lowercase())) open.add(f)
+            for (f in k.fresh) if (!givens.contains(f.lowercase())) open.add(f)
+        } else if (!k.rule || k.cut >= FLOW_GOES_ON) {
+            open.addAll(k.fresh)
+        } else if (open.isEmpty()) {
+            open.addAll(k.fresh)
+        }
+        if (open.isNotEmpty()) return open
+        if (k.fresh.isNotEmpty()) return k.fresh
+        return if (k.off.isNotEmpty()) k.off else orderedNames(given, psk, server)
     }
 
     /** Returns currently cut-off SNI names and their cut timestamps (pruning entries > 24h). */
@@ -408,14 +703,17 @@ class Sites(
         }
     }
 
-    /** Clears all runtime cut/doubt/hello/port/far state (for isolated tests). */
+    /** Clears all runtime cut/doubt/hello/port/far/odd/rate state (for isolated tests). */
     fun clear() = lock.withLock {
         cutMap.clear()
         portsMap.clear()
         doubtName = ""
         onceMap.clear()
+        triesMap.clear()
+        oddMap.clear()
         hellos.clear()
         farMap.clear()
+        lookRateLimiter.reset()
     }
 
     private fun pruneCutLocked(nowMs: Long) {

@@ -391,9 +391,10 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
 
         let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let useSegLook = !lookLower.isEmpty
-        let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? serverEndpoint.host
-            : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLookName = rawLookName.isEmpty
+            ? SiteChooser.shared.primarySite(given: "", psk: psk, server: "\(serverEndpoint.host):\(serverEndpoint.port)", port: remotePort)
+            : SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: "\(serverEndpoint.host):\(serverEndpoint.port)", port: remotePort)
 
         let isn: UInt32 = FakeTCPSynToken.makeISN(psk: psk, lookEnabled: useSegLook)
 
@@ -423,6 +424,12 @@ final class FakeTCPTransport: FakeTCPWireBackend, @unchecked Sendable {
         var one: Int32 = 1
         guard Darwin.setsockopt(rawFD, IPPROTO_IP, IP_HDRINCL, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             throw FakeTCPError.unsupported("setsockopt(IP_HDRINCL) failed (errno=\(errno))")
+        }
+        // Upstream v314.03 (Issue #94, `internal/faketcp/raw_darwin.go`): bind raw TX socket to egress interface
+        // via IP_BOUND_IF (25) so macOS does not drop raw Fake-TCP packets when another VPN holds the default route.
+        var ifIndex = ifaceName.withCString { Darwin.if_nametoindex($0) }
+        if ifIndex > 0 {
+            _ = Darwin.setsockopt(rawFD, IPPROTO_IP, 25 /* IP_BOUND_IF */, &ifIndex, socklen_t(MemoryLayout<UInt32>.size))
         }
         var sndBuf: Int32 = 1024 * 1024
         _ = Darwin.setsockopt(rawFD, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))

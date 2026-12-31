@@ -15,7 +15,7 @@ pub use pieces::{
 
 use crate::crypto::keccak::volatile_zeroize;
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{Aead, AeadInPlace, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -625,6 +625,51 @@ impl TsubasaSession {
     /// Works identically for both 12B headers and 8B `Cap312` short headers.
     pub fn seal_with_ctr(&self, path: u8, plaintext: &[u8]) -> (Vec<u8>, u64) {
         self.seal_inner(path, false, plaintext)
+    }
+
+    /// Single-allocation in-place seal (`v314.03` PR #98): caller writes the plaintext directly
+    /// into `&mut buf[header_size..]` inside a buffer with `header_size + plaintext_len + TAG_SIZE`
+    /// capacity, and this method writes the wire header, encrypts in place with zero extra copy,
+    /// and appends the 16-byte GCM tag.
+    pub fn seal_in_place_with_ctr(&self, path: u8, buf: &mut Vec<u8>) -> u64 {
+        assert!((path as usize) < MAX_PATHS, "crypto: path out of range");
+        let head = self.header_size();
+        assert!(buf.len() >= head, "crypto: buffer shorter than wire header");
+        let (ph, keys, num) = {
+            let mut st = self.state.lock();
+            let ph = usize::from(st.upgraded);
+            let keys = st.phase[ph]
+                .as_ref()
+                .expect("crypto: the session has no keys of that phase")
+                .clone();
+            let n = st.send_num[ph][path as usize];
+            st.send_num[ph][path as usize] = n + 1;
+            (ph, keys, n)
+        };
+        assert!(num <= NUMBER_MASK, "crypto: packet numbers exhausted");
+        let ctr: u64 = ((ph as u64) << 63) | ((path as u64) << PATH_SHIFT) | num;
+
+        buf[0..4].copy_from_slice(&self.id.to_be_bytes());
+        if head == SHORT_HEADER_SIZE {
+            buf[4] = (ctr >> PATH_SHIFT) as u8;
+            buf[5] = (ctr >> 16) as u8;
+            buf[6] = (ctr >> 8) as u8;
+            buf[7] = ctr as u8;
+        } else {
+            buf[4..12].copy_from_slice(&ctr.to_be_bytes());
+        }
+
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[4..12].copy_from_slice(&ctr.to_be_bytes());
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let (aad, msg) = buf.split_at_mut(head);
+        let tag = keys
+            .send
+            .encrypt_in_place_detached(nonce, aad, msg)
+            .expect("AES-GCM in-place seal");
+        buf.extend_from_slice(&tag);
+        ctr
     }
 
     /// Returns the full 64-bit counter that the next packet sealed on `path` under the active

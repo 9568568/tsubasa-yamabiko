@@ -229,22 +229,24 @@ struct StreamRecvStore {
         self.maxSpan = UInt64(max(1024, maxSpan))
     }
 
+    /// Unsigned block offset (`internal/stream/stripe.go:block`, v314.03): never overflows signed `Int`
+    /// even for extreme `pn` values up to `lastNumber`.
     @inline(__always)
-    private func blockIndex(_ pn: UInt64) -> Int {
-        Int((pn >> 6) &- (base >> 6))
+    private func blockOffset(_ pn: UInt64) -> UInt64 {
+        (pn >> 6) &- (base >> 6)
     }
 
     @inline(__always)
-    private func blockAt(_ offset: Int) -> RecvBlock? {
-        let idx = blockHead + offset
-        guard idx < blocks.count else { return nil }
-        return blocks[idx]
+    private func blockAt(_ offset: UInt64) -> RecvBlock? {
+        let activeCount = UInt64(blocks.count - blockHead)
+        guard offset < activeCount else { return nil }
+        return blocks[blockHead + Int(offset)]
     }
 
     @inline(__always)
     func got(_ pn: UInt64) -> Bool {
         if pn < base { return true }
-        guard let bl = blockAt(blockIndex(pn)) else { return false }
+        guard let bl = blockAt(blockOffset(pn)) else { return false }
         if bl === Self.allHere { return true }
         return bl.slots[Int(pn & 63)].got
     }
@@ -252,7 +254,7 @@ struct StreamRecvStore {
     @inline(__always)
     func slot(_ pn: UInt64) -> StreamRecvSlot? {
         if pn < base { return nil }
-        guard let bl = blockAt(blockIndex(pn)) else { return nil }
+        guard let bl = blockAt(blockOffset(pn)) else { return nil }
         return bl.slots[Int(pn & 63)]
     }
 
@@ -263,7 +265,7 @@ struct StreamRecvStore {
         if pn - base >= maxSpan {
             return false
         }
-        let off = blockIndex(pn)
+        let off = Int(blockOffset(pn))
         while (blocks.count - blockHead) <= off {
             blocks.append(nil)
         }
@@ -302,9 +304,10 @@ struct StreamRecvStore {
         guard startPN <= endPN else { return }
         var pn = startPN
         while pn <= endPN {
-            let off = blockIndex(pn)
-            let idx = blockHead + off
-            if idx >= blocks.count { break }
+            let off = blockOffset(pn)
+            let activeCount = UInt64(blocks.count - blockHead)
+            if off >= activeCount { break }
+            let idx = blockHead + Int(off)
             guard let bl = blocks[idx], bl !== Self.allHere, bl.kept > 0 else {
                 // Skip entire block when empty, allHere, or 0 kept bytes
                 let blockEnd = pn | 63
@@ -328,9 +331,10 @@ struct StreamRecvStore {
         guard w > base else { return }
         var pn = base
         while pn < w {
-            let off = blockIndex(pn)
-            let idx = blockHead + off
-            if idx >= blocks.count { break }
+            let off = blockOffset(pn)
+            let activeCount = UInt64(blocks.count - blockHead)
+            if off >= activeCount { break }
+            let idx = blockHead + Int(off)
             guard let bl = blocks[idx], bl !== Self.allHere, bl.kept > 0 else {
                 let blockEnd = pn | 63
                 if blockEnd >= w - 1 { break }
@@ -345,7 +349,8 @@ struct StreamRecvStore {
             }
             pn &+= 1
         }
-        let drop = min(blockIndex(w), blocks.count - blockHead)
+        let dropU64 = min(blockOffset(w), UInt64(blocks.count - blockHead))
+        let drop = Int(dropU64)
         if drop > 0 {
             for k in 0..<drop {
                 if let bl = blocks[blockHead + k], bl !== Self.allHere, spare == nil {
@@ -370,7 +375,7 @@ struct StreamRecvStore {
     func whole() -> UInt64 {
         var pn = base
         while true {
-            let off = blockIndex(pn)
+            let off = blockOffset(pn)
             guard let bl = blockAt(off) else { return pn }
             if bl === Self.allHere {
                 pn = (pn | 63) &+ 1
@@ -423,12 +428,16 @@ struct StreamRecvRepair {
 final class StreamRecvSet {
     let first: UInt64
     var span: UInt64 = 0
+    /// Upstream v313.91/v314.03 (`PR #91`/`#92`): highest packet number of this stripe & first pn of the next stripe.
+    var last: UInt64 = 0
+    var end: UInt64 = 0
     var k: Int = 0
     var e: Int = 0
     var got: Int = 0
     var next: Int = 0
     var path: UInt8 = 0
     var whole: Bool = false
+    var bare: Bool = false
     var brief: Bool = false
     var uncut: Bool = false
     var repairs: [StreamRecvRepair] = []

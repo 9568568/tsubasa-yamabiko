@@ -2148,5 +2148,725 @@ fn v31390_credit_protocol_sites_local_domains_and_dual_stack_uri() {
     assert_eq!(tc.tun_addr6, node_dual.tun_addr6);
     assert!(tc.renew_flows);
 
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.5.7-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.5.8-rust");
+}
+
+// =========================================================================
+// Yamabiko v3.5.8 / Upstream v313.91 + v314.03 Comprehensive Verification
+// =========================================================================
+
+#[test]
+fn v314_wire_pn_cap_repair_off_unsigned_recv_store_and_pr98_single_alloc() {
+    use crate::stream::{RecvStore, StreamWireCodec, LAST_NUMBER};
+    use crate::stream::wire::StreamFrameType;
+
+    // 1. Packet number cap: LAST_NUMBER == (1<<62)-1 accepted; LAST_NUMBER+1 & u64::MAX rejected!
+    assert_eq!(LAST_NUMBER, (1u64 << 62) - 1);
+    let make_ping = |pn: u64| {
+        let mut pkt = Vec::new();
+        StreamWireCodec::append_uvarint(&mut pkt, pn);
+        StreamWireCodec::append_uvarint(&mut pkt, 0);
+        StreamWireCodec::append_ping(&mut pkt);
+        pkt
+    };
+    let ok_last = StreamWireCodec::parse_packet(&make_ping(LAST_NUMBER));
+    assert!(ok_last.is_some(), "pn == LAST_NUMBER must parse cleanly");
+    assert_eq!(ok_last.unwrap().0, LAST_NUMBER);
+    assert!(
+        StreamWireCodec::parse_packet(&make_ping(LAST_NUMBER + 1)).is_none(),
+        "pn == LAST_NUMBER + 1 must be rejected"
+    );
+    assert!(
+        StreamWireCodec::parse_packet(&make_ping(u64::MAX)).is_none(),
+        "pn == u64::MAX must be rejected"
+    );
+    assert!(
+        StreamWireCodec::parse_packet(&make_ping(0)).is_none(),
+        "pn == 0 must be rejected"
+    );
+
+    // 2. Repair frame `f.off >= pn` must clamp `f.off` to 0 (`v314.03` wire.go:420).
+    for (brief, uncut) in [(false, false), (true, false), (false, true)] {
+        let mut bad_repair = Vec::new();
+        StreamWireCodec::append_uvarint(&mut bad_repair, 50); // pn = 50
+        StreamWireCodec::append_uvarint(&mut bad_repair, 10);
+        StreamWireCodec::append_repair_ex(&mut bad_repair, 50, 4, 2, brief, uncut, 0, b"coded");
+        let (_, _, frames) = StreamWireCodec::parse_packet(&bad_repair).expect("parse bad repair");
+        assert_eq!(frames[0].frame_type, StreamFrameType::Repair);
+        assert_eq!(
+            frames[0].off, 0,
+            "repair with f.off >= pn must clamp f.off to 0 (brief={brief}, uncut={uncut})"
+        );
+
+        let mut good_repair = Vec::new();
+        StreamWireCodec::append_uvarint(&mut good_repair, 100);
+        StreamWireCodec::append_uvarint(&mut good_repair, 10);
+        StreamWireCodec::append_repair_ex(&mut good_repair, 90, 4, 2, brief, uncut, 0, b"coded");
+        let (_, _, frames_ok) =
+            StreamWireCodec::parse_packet(&good_repair).expect("parse valid repair");
+        assert_eq!(frames_ok[0].off, 90);
+    }
+
+    // 3. RecvStore unsigned `u64` block(pn) handles LAST_NUMBER without overflow/panic.
+    let mut store = RecvStore::new();
+    store.advance(1);
+    assert!(store.put(1, Some(vec![1, 2, 3]), 1, 0));
+    assert!(store.got(1));
+    assert!(!store.got(LAST_NUMBER));
+    assert!(store.slot(LAST_NUMBER).is_none());
+    assert!(!store.is_block_all_here(LAST_NUMBER));
+    assert_eq!(store.block(LAST_NUMBER), LAST_NUMBER >> 6);
+
+    // 4. PR #98: single-alloc `!fec_on` short-frame fast path round-trips identically on TsubasaLink.
+    let psk = [0x5Au8; 32];
+    let init = TsubasaInitiator::new(&psk, CAP_312 | CAP_310).unwrap();
+    let resp = TsubasaResponder::new(&psk, CAP_312 | CAP_310).unwrap();
+    let hello = init.make_hello().unwrap();
+    let (reply, server_sess) = resp.accept(&hello).unwrap();
+    let client_sess = init.finish(&reply).unwrap();
+    let client_link = TsubasaLink::new(client_sess, DropWindow::default(), 1360, SizingPolicy::Auto)
+        .expect("client link");
+    let server_link = TsubasaLink::new(server_sess, DropWindow::default(), 1360, SizingPolicy::Auto)
+        .expect("server link");
+    let msg = b"pr98-single-alloc-short-frame-payload-0123456789";
+    let wires = client_link.encode(msg).expect("encode short frame");
+    assert_eq!(wires.len(), 1);
+    let events = server_link.decode(&wires[0]).expect("decode short frame");
+    assert!(
+        events.iter().any(|ev| matches!(ev, LinkEvent::Data { payload, .. } if payload == msg)),
+        "PR #98 single-alloc short frame must decode byte-for-byte identically"
+    );
+}
+
+#[test]
+fn v314_node_defaults_quic_first_backward_compat_ports_and_also_domains() {
+    use crate::node::{parse_also_endpoints, parse_ports, PORTS_MOST};
+
+    // 1. Default new node is QUIC-compatible (`look="quic"`, `hello="browser"`, `obfs_enabled=false`, empty `look_name`).
+    let def = NodeConfig::default();
+    assert_eq!(def.look, "quic");
+    assert!(def.hello_browser);
+    assert!(!def.obfs_enabled);
+    assert!(def.obfs_prefix.is_empty());
+    assert!(def.look_name.is_empty());
+    assert!(def.ports.is_empty());
+
+    // Manual domain:port quick import keeps QUIC-first defaults and NEVER overwrites `look_name` with server domain!
+    let quick = NodeConfig::parse_import("vpn.example.com:443", "").expect("quick import");
+    assert_eq!(quick.server, "vpn.example.com:443");
+    assert_eq!(quick.look, "quic");
+    assert!(quick.hello_browser);
+    assert!(!quick.obfs_enabled);
+    assert!(
+        quick.look_name.is_empty(),
+        "look_name must stay empty for 29-site Akamai rotation, never server domain"
+    );
+
+    // 2. 100% backward compatibility deserializing legacy saved nodes.json (omitting `look`, `hello_browser`, `ports`).
+    let legacy_json = r#"{
+        "id": "legacy-1",
+        "name": "Legacy",
+        "server": "198.51.100.10:15300",
+        "password": "secret"
+    }"#;
+    let legacy_node: NodeConfig = serde_json::from_str(legacy_json).expect("legacy json load");
+    assert!(legacy_node.look.is_empty());
+    assert!(!legacy_node.hello_browser);
+    assert!(legacy_node.obfs_enabled);
+    assert_eq!(legacy_node.obfs_prefix, "quic");
+    assert!(legacy_node.ports.is_empty());
+
+    // Backward-compat URI imports: obfs=tls, look=tls, look=none
+    let u_obfs = NodeConfig::parse_import("tsubasa://pw@vpn.example.com:443?obfs=tls", "").unwrap();
+    assert!(u_obfs.look.is_empty());
+    assert!(u_obfs.obfs_enabled);
+    assert_eq!(u_obfs.obfs_prefix, "tls");
+
+    let u_look_tls =
+        NodeConfig::parse_import("tsubasa://pw@vpn.example.com:443?look=tls", "").unwrap();
+    assert_eq!(u_look_tls.look, "tls");
+    assert!(u_look_tls.look_name.is_empty());
+    assert_eq!(u_look_tls.transport, "tcp");
+
+    let u_look_none =
+        NodeConfig::parse_import("tsubasa://pw@vpn.example.com:443?look=none", "").unwrap();
+    assert!(u_look_none.look.is_empty());
+    assert!(!u_look_none.obfs_enabled);
+
+    // 3. `ports=` parsing, validation, and round-trip (`v313.91` + `v314.03`)
+    assert_eq!(PORTS_MOST, 8);
+    assert_eq!(parse_ports("").unwrap(), Vec::<u16>::new());
+    assert_eq!(parse_ports("443, 8443").unwrap(), vec![443, 8443]);
+    assert!(parse_ports("0,443").is_err(), "port 0 must fail");
+    assert!(parse_ports("443,443").is_err(), "duplicate port must fail");
+    assert!(parse_ports("65536").is_err(), "port > 65535 must fail");
+    assert!(
+        parse_ports("1,2,3,4,5,6,7,8,9").is_err(),
+        ">8 ports must fail"
+    );
+    assert_eq!(
+        parse_ports("1,2,3,4,5,6,7,8").unwrap(),
+        vec![1, 2, 3, 4, 5, 6, 7, 8]
+    );
+
+    let u_ports = NodeConfig::parse_import(
+        "tsubasa://pw@vpn.example.com:15300?look=quic&hello=browser&ports=443,8443&also=backup.example.com,edge2.example.com:8443,198.51.100.5:443,[2001:db8::9]:443#Multi",
+        "",
+    )
+    .expect("parse ports + domain also");
+    assert_eq!(u_ports.ports, "443,8443");
+    assert!(u_ports.look_name.is_empty());
+    let tc = u_ports.to_tunnel_config("11".repeat(32), "10.9.0.42/24", RoutingPolicy::Rule);
+    assert_eq!(tc.server_ports, vec![443, 8443]);
+    let exported = u_ports.to_uri();
+    assert!(exported.contains("ports=443%2C8443") || exported.contains("ports=443,8443"));
+    let rt_node = NodeConfig::parse_import(&exported, "").expect("roundtrip ports + also");
+    assert_eq!(rt_node.ports, "443,8443");
+    assert_eq!(rt_node.also, u_ports.also);
+
+    // Reject `ports=` on `tcp`, `faketcp`, `look=tls`, and `via=`
+    assert!(NodeConfig::parse_import(
+        "tsubasa://pw@vpn.example.com:443?transport=tcp&ports=443,8443",
+        ""
+    )
+    .is_err());
+    assert!(NodeConfig::parse_import(
+        "tsubasa://pw@vpn.example.com:443?transport=faketcp&ports=443,8443",
+        ""
+    )
+    .is_err());
+    assert!(NodeConfig::parse_import(
+        "tsubasa://pw@vpn.example.com:443?look=tls&ports=443,8443",
+        ""
+    )
+    .is_err());
+    assert!(NodeConfig::parse_import(
+        "tsubasa://pw@vpn.example.com:443?via=chain&ports=443,8443",
+        ""
+    )
+    .is_err());
+    // Allow `ports=` on `udp`, `auto`, `faketcp-auto`
+    for tr in ["udp", "auto", "faketcp-auto"] {
+        assert!(NodeConfig::parse_import(
+            &format!("tsubasa://pw@vpn.example.com:443?transport={tr}&ports=443,8443"),
+            ""
+        )
+        .is_ok());
+    }
+
+    // 4. `also=` accepts IPv4, IPv4:port, IPv6, [IPv6]:port, domain, domain:port; rejects invalid syntax
+    let parsed_also = parse_also_endpoints(
+        "192.0.2.10, 198.51.100.20:8443, [2001:db8::1]:443, backup.example.com, edge2.example.com:9443",
+        15300,
+    )
+    .expect("mixed IP + domain also=");
+    assert_eq!(parsed_also.len(), 5);
+    assert_eq!(parsed_also[0].to_string(), "192.0.2.10:15300");
+    assert_eq!(parsed_also[1].to_string(), "198.51.100.20:8443");
+    assert_eq!(parsed_also[2].to_string(), "[2001:db8::1]:443");
+    assert_eq!(parsed_also[3].to_string(), "backup.example.com:15300");
+    assert_eq!(parsed_also[4].to_string(), "edge2.example.com:9443");
+    assert!(parse_also_endpoints("bad;host.example.com", 443).is_err());
+    assert!(parse_also_endpoints("999.999.999.999:443", 443).is_err());
+    assert!(parse_also_endpoints("backup.example.com:0", 443).is_err());
+}
+
+#[tokio::test]
+async fn v314_host_ip_cache_pre_resolved_and_reconnect_fallback() {
+    use crate::transport::{HostIpCache, ServerEndpoint};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let cache = HostIpCache::new();
+    let ep = ServerEndpoint::parse("vpn-unreachable.invalid:8443").unwrap();
+    let v6 = IpAddr::V6("2001:db8::10".parse::<Ipv6Addr>().unwrap());
+    let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+
+    // Pre-resolved list prefers IPv4 over IPv6 and populates cache.
+    let initial = cache
+        .resolve_endpoint(&ep, &[v6, v4])
+        .await
+        .expect("pre-resolved succeeds without DNS");
+    assert_eq!(initial, SocketAddr::new(v4, 8443));
+    assert_eq!(cache.lookup("VPN-UNREACHABLE.INVALID."), vec![v4, v6]);
+
+    // On reconnect (empty pre_resolved), DNS lookup fails on `.invalid`, so cache fallback returns
+    // the last-known-good IP immediately without stalling!
+    let reconnect_async = cache
+        .resolve_endpoint(&ep, &[])
+        .await
+        .expect("async cached-IP fallback");
+    assert_eq!(reconnect_async, SocketAddr::new(v4, 8443));
+
+    let reconnect_sync = cache
+        .resolve_endpoint_sync(&ep, &[])
+        .expect("sync FakeTCP cached-IP fallback");
+    assert_eq!(reconnect_sync, SocketAddr::new(v4, 8443));
+
+    // Promoting a new last-known-good IP moves it to the front.
+    let v4_b = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77));
+    cache.remember_addr(&ep.host, SocketAddr::new(v4_b, 8443));
+    assert_eq!(
+        cache.resolve_offline(&ep, &[]),
+        Some(SocketAddr::new(v4_b, 8443))
+    );
+}
+
+#[tokio::test]
+async fn v314_packet_dns_interceptor_bypass_domains_never_tunnel() {
+    use crate::routing::PacketDNSInterceptor;
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tunneled = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+    let tun_c = Arc::clone(&tunneled);
+    let del_c = Arc::clone(&delivered);
+
+    let ic = PacketDNSInterceptor::new(
+        Ipv4Addr::new(10, 9, 0, 254),
+        Ipv4Addr::new(1, 1, 1, 1),
+        tokio::runtime::Handle::current(),
+        Arc::new(move |_| {
+            tun_c.fetch_add(1, Ordering::SeqCst);
+        }),
+        Arc::new(move |pkts| {
+            del_c.lock().extend(pkts);
+        }),
+    );
+    ic.set_strict_privacy_dns(true);
+    ic.set_bypass_domains(vec![
+        "VPN.Example.COM.".into(),
+        "backup.example.com".into(),
+        "198.51.100.1".into(), // IP literals ignored cleanly
+    ]);
+    assert!(ic.is_bypass_domain("vpn.example.com"));
+    assert!(ic.is_bypass_domain("BACKUP.EXAMPLE.COM."));
+    assert!(!ic.is_bypass_domain("other.example.com"));
+
+    // Build minimal IPv4/UDP DNS query packets to virtual DNS 10.9.0.254:53.
+    let build_dns_pkt = |domain: &str, qtype: u16, tx_id: u16| -> Vec<u8> {
+        let mut dns = vec![
+            (tx_id >> 8) as u8,
+            tx_id as u8,
+            0x01,
+            0x00,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        for lbl in domain.split('.') {
+            dns.push(lbl.len() as u8);
+            dns.extend_from_slice(lbl.as_bytes());
+        }
+        dns.push(0);
+        dns.extend_from_slice(&qtype.to_be_bytes());
+        dns.extend_from_slice(&1u16.to_be_bytes());
+
+        let udp_len = (8 + dns.len()) as u16;
+        let tot_len = (20 + udp_len as usize) as u16;
+        let mut ip = vec![0u8; 20 + 8 + dns.len()];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&tot_len.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&[10, 9, 0, 42]);
+        ip[16..20].copy_from_slice(&[10, 9, 0, 254]);
+        ip[20..22].copy_from_slice(&53000u16.to_be_bytes());
+        ip[22..24].copy_from_slice(&53u16.to_be_bytes());
+        ip[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        ip[28..].copy_from_slice(&dns);
+        ip
+    };
+
+    // AAAA query for bypass domain -> immediate empty NOERROR, zero tunnel sends.
+    let q_aaaa = build_dns_pkt("vpn.example.com", 28, 0x1234);
+    let passthrough = ic.intercept_outbound(vec![q_aaaa]);
+    assert!(passthrough.is_empty());
+    assert_eq!(tunneled.load(Ordering::SeqCst), 0);
+    assert_eq!(delivered.lock().len(), 1);
+
+    // A query for bypass domain -> NEVER sent through tunnel even with strict_privacy_dns=true!
+    let q_a = build_dns_pkt("backup.example.com", 1, 0x5678);
+    let passthrough2 = ic.intercept_outbound(vec![q_a]);
+    assert!(passthrough2.is_empty());
+    assert_eq!(
+        tunneled.load(Ordering::SeqCst),
+        0,
+        "bypass domain A query must never loop into tunnel DNS"
+    );
+    ic.stop();
+}
+
+#[test]
+fn v314_site_chooser_at_port_odd_guard_band_given_retry_and_storm_limiter() {
+    use crate::mimic::{at_port, LookFlowLimiter, SiteChooser, MAX_LOOK_FLOWS_PER_SEC};
+    use std::time::{Duration, Instant, SystemTime};
+
+    let sites = SiteChooser::new();
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert_eq!(at_port("WWW.Dell.Com.", 443), "www.dell.com:443");
+
+    // Establish an early-cut rule around 20 datagrams (`spends(20) = 8`, `2*spends = 16`, `2*usual = 40`).
+    sites.cut_at_port("quic", "a.example.com", 15300, 20, t0, t0 + Duration::from_secs(1));
+    sites.cut_at_port(
+        "quic",
+        "b.example.com",
+        15300,
+        20,
+        t0 + Duration::from_secs(2),
+        t0 + Duration::from_secs(3),
+    );
+    assert_eq!(sites.far("quic"), 20);
+    assert!(sites.is_off_at_port("quic", "a.example.com", 15300, t0 + Duration::from_secs(4)));
+    // Port-keyed isolation: `a.example.com` cut at 15300 is NOT off at 443 or 8443!
+    assert!(!sites.is_off_at_port("quic", "a.example.com", 443, t0 + Duration::from_secs(4)));
+    assert!(!sites.is_off_at_port("quic", "a.example.com", 8443, t0 + Duration::from_secs(4)));
+
+    // Guard band (early): single cut at n=5 (< 2*spends(20)=16) on a working site records `odd`
+    // and MUST NOT blacklist the site for 24h!
+    sites.goes_on_at_port_at("quic", "good.example.com", 443, t0 + Duration::from_secs(5));
+    assert!(sites.is_on_at_port("quic", "good.example.com", 443, t0 + Duration::from_secs(6)));
+    sites.cut_at_port(
+        "quic",
+        "good.example.com",
+        443,
+        5,
+        t0 + Duration::from_secs(6),
+        t0 + Duration::from_secs(7),
+    );
+    assert!(
+        !sites.is_off_at_port("quic", "good.example.com", 443, t0 + Duration::from_secs(8)),
+        "single early cut must NOT blacklist good site for 24h"
+    );
+
+    // Guard band (past): cut at n=50 (>= 2*20=40) says nothing of the site or count.
+    sites.cut_at_port(
+        "quic",
+        "good.example.com",
+        443,
+        50,
+        t0 + Duration::from_secs(9),
+        t0 + Duration::from_secs(10),
+    );
+    assert!(!sites.is_off_at_port("quic", "good.example.com", 443, t0 + Duration::from_secs(11)));
+    assert_eq!(sites.far("quic"), 20, "past-band cut must not distort usual count");
+
+    // Newly given site is tried IMMEDIATELY via `names_for_port` even when prior given sites are off!
+    let psk = [0x42u8; 32];
+    let picks = sites.names_for_port_at(
+        "quic",
+        "a.example.com, fresh-given.example.com",
+        15300,
+        &psk,
+        "198.51.100.1:15300",
+        9,
+        t0 + Duration::from_secs(12),
+    );
+    assert_eq!(picks, vec!["fresh-given.example.com".to_string()]);
+
+    // Look storm limiter: allows 12 flows/sec, rejects 13th within 1s, resumes after 1s.
+    let lim = LookFlowLimiter::default();
+    let base = Instant::now();
+    for i in 0..MAX_LOOK_FLOWS_PER_SEC {
+        assert!(
+            lim.allow_at(base + Duration::from_millis(i as u64 * 10)),
+            "flow #{i} within 12/s cap must be allowed"
+        );
+    }
+    assert!(
+        !lim.allow_at(base + Duration::from_millis(200)),
+        "13th look flow within 1s must be rate-limited"
+    );
+    assert!(
+        lim.allow_at(base + Duration::from_secs(1) + Duration::from_millis(1)),
+        "limiter must reopen after 1s window slides"
+    );
+}
+
+#[tokio::test]
+async fn v314_mesh_whereabouts_filter_hosts_own_reached_at_and_remote_manage_403() {
+    use crate::mesh::{
+        handle_inbound_mesh_stream, http_over_stream, is_forbidden_remote_keeper_request,
+        is_hosts_own, is_open_ip, reached_at, Cert, MeshMap, MeshNode, NodeId, NodeKey, Owner,
+        Place, Record, Rights, MESH_RUNS_LABEL, STREAM_TARGET_KEEPER,
+    };
+    use crate::stream::{StreamConfig, StreamConn};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    // 1. Version label updated to yamabiko 314.03
+    assert_eq!(MESH_RUNS_LABEL, "yamabiko 314.03");
+
+    // 2. All 11 cloud metadata `hosts_own` IPv4/IPv6 addresses rejected by `is_hosts_own` & `is_open_ip`
+    let metadata_ips = [
+        "169.254.169.254",
+        "169.254.170.2",
+        "169.254.170.23",
+        "169.254.0.23",
+        "100.100.100.200",
+        "168.63.129.16",
+        "192.0.0.192",
+        "fd00:ec2::254",
+        "fd00:ec2::23",
+        "fd20:ce::254",
+        "fd00:a9fe:a9fe::1",
+    ];
+    for s in metadata_ips {
+        let ip: IpAddr = s.parse().unwrap();
+        assert!(is_hosts_own(ip), "{s} must be classified as hosts_own");
+        assert!(!is_open_ip(ip), "{s} must be rejected by is_open_ip");
+    }
+    assert!(!is_hosts_own(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+    assert!(is_open_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+
+    // 3. Parsed Whereabouts & Record `places()` filter rejects port 0, unspecified, multicast, link-local
+    let owner = Owner::generate();
+    let ka = NodeKey::generate();
+    let kb = NodeKey::generate();
+    let cert_a = Cert {
+        rank: 1,
+        serial: 1_770_000_000,
+        can: Rights::OWN,
+        key: ka.public(),
+        by: NodeId::ZERO,
+        name: "alpha".into(),
+        ..Cert::default()
+    };
+    let cert_b = Cert {
+        rank: 2,
+        serial: 1_770_000_000,
+        can: Rights::OWN,
+        key: kb.public(),
+        by: NodeId::ZERO,
+        name: "beta".into(),
+        ..Cert::default()
+    };
+    let cert_a_raw = cert_a.sign_by_owner(&owner).unwrap();
+    let cert_b_raw = cert_b.sign_by_owner(&owner).unwrap();
+    let mut ma = MeshMap::new(owner.net(), ka.clone(), &[cert_a_raw.clone(), cert_b_raw.clone()]).unwrap();
+    let mut mb = MeshMap::new(owner.net(), kb.clone(), &[cert_a_raw, cert_b_raw]).unwrap();
+
+    let mixed_places = vec![
+        Place { addr: "0.0.0.0:15300".parse().unwrap(), seen: false, near: false, moves: false },
+        Place { addr: "224.0.0.1:15300".parse().unwrap(), seen: false, near: false, moves: false },
+        Place { addr: "169.254.1.2:15300".parse().unwrap(), seen: false, near: false, moves: false },
+        Place { addr: "198.51.100.5:0".parse().unwrap(), seen: false, near: false, moves: false },
+        Place { addr: "198.51.100.5:15300".parse().unwrap(), seen: false, near: false, moves: false },
+        Place { addr: "127.0.0.1:15300".parse().unwrap(), seen: false, near: false, moves: false },
+    ];
+    let now = std::time::SystemTime::now();
+    let (_, word) = ma.leave_whereabouts(kb.id(), &mixed_places, now).unwrap();
+    let wb = mb.found_whereabouts(ka.id(), &word, now).unwrap();
+    let wb_addrs: Vec<SocketAddr> = wb.at.iter().map(|p| p.addr).collect();
+    assert_eq!(
+        wb_addrs,
+        vec![
+            "198.51.100.5:15300".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:15300".parse::<SocketAddr>().unwrap(),
+        ],
+        "Whereabouts parser must drop port 0, unspecified, multicast, and link-local places"
+    );
+
+    // 4. `reached_at()` keeps owner `cert.at`, filters self-reported `said.at` against private/CGNAT/loopback/metadata
+    let node = MeshNode {
+        id: kb.id(),
+        cert: Cert {
+            at: vec!["203.0.113.1:15300".parse().unwrap()],
+            ..cert_b.clone()
+        },
+        said: Record {
+            node: kb.id(),
+            version: 1,
+            at: vec![
+                Place { addr: "10.0.0.5:15300".parse().unwrap(), seen: false, near: false, moves: false },
+                Place { addr: "100.64.0.5:15300".parse().unwrap(), seen: false, near: false, moves: false },
+                Place { addr: "127.0.0.1:15300".parse().unwrap(), seen: false, near: false, moves: false },
+                Place { addr: "168.63.129.16:15300".parse().unwrap(), seen: false, near: false, moves: false },
+                Place { addr: "192.0.0.192:15300".parse().unwrap(), seen: false, near: false, moves: false },
+                Place { addr: "[fd00:ec2::254]:15300".parse().unwrap(), seen: false, near: false, moves: false },
+                Place { addr: "198.51.100.9:15300".parse().unwrap(), seen: false, near: false, moves: false },
+            ],
+            ..Default::default()
+        },
+        inside_ip: None,
+    };
+    let reached = reached_at(&node);
+    assert_eq!(
+        reached,
+        vec![
+            "203.0.113.1:15300".parse::<SocketAddr>().unwrap(),
+            "198.51.100.9:15300".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+
+    // 5. Remote `manage` peer forbidden from mutating membership via /v1/ask, /v1/map, /v1/run (`403 Forbidden`)
+    assert!(is_forbidden_remote_keeper_request("POST", "/v1/map", b"{}"));
+    assert!(is_forbidden_remote_keeper_request("POST", "/v1/ask", b"{}"));
+    assert!(is_forbidden_remote_keeper_request(
+        "POST",
+        "/v1/run",
+        br#"{"args":["mesh","invite"]}"#
+    ));
+    assert!(!is_forbidden_remote_keeper_request(
+        "POST",
+        "/v1/run",
+        br#"{"args":["mesh","show"]}"#
+    ));
+    assert!(!is_forbidden_remote_keeper_request("GET", "/v1/about", b""));
+
+    // Live bidirectional `tsubasa:` stream test verifying 403 Forbidden on POST /v1/map & 200 on GET /v1/about.
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let mut cfg_a = StreamConfig::new(
+        Arc::new(move |pkt, _| tx_a.send(pkt.to_vec()).is_ok()),
+        Arc::new(|| 1200),
+    );
+    cfg_a.client = true;
+    let mut cfg_b = StreamConfig::new(
+        Arc::new(move |pkt, _| tx_b.send(pkt.to_vec()).is_ok()),
+        Arc::new(|| 1200),
+    );
+    cfg_b.client = false;
+    let conn_a = StreamConn::new(cfg_a, &tokio::runtime::Handle::current());
+    let conn_b = StreamConn::new(cfg_b, &tokio::runtime::Handle::current());
+    let ca_pump = Arc::clone(&conn_a);
+    let cb_pump = Arc::clone(&conn_b);
+    let p1 = tokio::spawn(async move {
+        while let Some(pkt) = rx_a.recv().await {
+            cb_pump.receive(pkt);
+        }
+    });
+    let p2 = tokio::spawn(async move {
+        while let Some(pkt) = rx_b.recv().await {
+            ca_pump.receive(pkt);
+        }
+    });
+
+    let map_b = Arc::new(parking_lot::Mutex::new(mb));
+    let map_b_srv = Arc::clone(&map_b);
+    let cb_acc = Arc::clone(&conn_b);
+    let ka_id = ka.id();
+    let srv_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok(st) = cb_acc.accept(Some(std::time::Duration::from_secs(5))).await {
+                let m = Arc::clone(&map_b_srv);
+                tokio::spawn(async move {
+                    handle_inbound_mesh_stream(
+                        ka_id,
+                        st,
+                        m,
+                        None,
+                        Arc::new(parking_lot::Mutex::new(Vec::new())),
+                        "2026-12-31T00:00:00Z".into(),
+                    )
+                    .await;
+                });
+            }
+        }
+    });
+
+    let st_map = conn_a.open(STREAM_TARGET_KEEPER).unwrap();
+    let resp_map = http_over_stream(
+        &st_map,
+        "POST",
+        "/v1/map",
+        Some("application/json"),
+        br#"{"do":"invite","can":"own"}"#,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("POST /v1/map response");
+    assert_eq!(resp_map.status, 403, "remote manage POST /v1/map must return 403");
+
+    let st_about = conn_a.open(STREAM_TARGET_KEEPER).unwrap();
+    let resp_about = http_over_stream(
+        &st_about,
+        "GET",
+        "/v1/about",
+        None,
+        &[],
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("GET /v1/about response");
+    assert_eq!(resp_about.status, 200);
+    assert!(
+        resp_about.body_text().contains("yamabiko 314.03"),
+        "about version must report yamabiko 314.03, got: {}",
+        resp_about.body_text()
+    );
+
+    conn_a.close();
+    conn_b.close();
+    p1.abort();
+    p2.abort();
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn v314_multi_port_udp_dial_failover_to_live_port() {
+    use crate::transport::udp_multipath::UDPMultiPath;
+    use crate::transport::ServerEndpoint;
+
+    let psk = [0x6Bu8; 32];
+    // Bind two loopback sockets: drop the first (closed/unanswered port), serve Tsubasa on the second.
+    let dead_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_sock.local_addr().unwrap().port();
+    drop(dead_sock);
+
+    let live_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let live_port = live_sock.local_addr().unwrap().port();
+
+    let srv_sock = Arc::clone(&live_sock);
+    let srv_task = tokio::spawn(async move {
+        let resp = TsubasaResponder::new(&psk, CAPABILITIES | CAP_ALONG).unwrap();
+        let mut buf = [0u8; 4096];
+        while let Ok(Ok((n, from))) = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            srv_sock.recv_from(&mut buf),
+        )
+        .await
+        {
+            if let Ok((replies, _sess)) = resp.accept_pieces(&buf[..n], from.ip()) {
+                for r in replies {
+                    let _ = srv_sock.send_to(&r, from).await;
+                }
+            }
+        }
+    });
+
+    // Primary endpoint points to `dead_port`, while `server_ports = [dead_port, live_port]`:
+    // multi-port dial MUST succeed via `live_port`!
+    let ep = ServerEndpoint::parse(&format!("127.0.0.1:{dead_port}")).unwrap();
+    let (sess, p0) = UDPMultiPath::dial_path0_v314_with_sites(
+        &ep,
+        &[],
+        &[dead_port, live_port],
+        &psk,
+        None,
+        None,
+        true,
+        true,
+        false,
+        false,
+        true,
+        2,
+        &[],
+        true,
+        false,
+        "",
+        Arc::new(SitePool::new()),
+        false,
+        3.0,
+        Arc::new(|| false),
+    )
+    .await
+    .expect("multi-port UDP dial must succeed on live port when first port is dead");
+    assert_eq!(p0.first_port, live_port);
+    assert!(sess.id > 0);
+    srv_task.abort();
 }

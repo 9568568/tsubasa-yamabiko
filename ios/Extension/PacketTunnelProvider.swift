@@ -129,7 +129,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         let root = appSupport.appendingPathComponent("YamabikoMesh", isDirectory: true)
         let mgr = MeshManager(
             rootURL: root,
-            runsName: "yamabiko-ios 313.90",
+            runsName: "yamabiko-ios 314.03",
             bindInterfaceIndex: { [weak self] in
                 self?.activePhysicalIfIndexLock.withLock { $0 }
             },
@@ -147,8 +147,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private func networkSettingsSignature(meshCIDRs: [String], hasActiveExit: Bool, peerEndpoints: [String]) -> String {
         let sortedCIDRs = meshCIDRs.sorted().joined(separator: ",")
         let sortedPeers = hasActiveExit ? peerEndpoints.sorted().joined(separator: ",") : ""
+        let excl4 = resolvedEndpoints?.excludedV4.sorted().joined(separator: ",") ?? ""
         let excl6 = resolvedEndpoints?.excludedV6.sorted().joined(separator: ",") ?? ""
-        return "\(isMeshOnlyMode)|\(hasActiveExit)|\(sortedCIDRs)|\(sortedPeers)|\(excl6)"
+        return "\(isMeshOnlyMode)|\(hasActiveExit)|\(sortedCIDRs)|\(sortedPeers)|\(excl4)|\(excl6)"
     }
 
     private func scheduleNetworkSettingsRefresh() {
@@ -358,11 +359,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
                     if config.isRuleMode || meshMgr.isActive {
                         let remoteDNS = config.dns.first ?? "1.1.1.1"
+                        var bypassHosts: [String] = [endpoint.host]
+                        for extra in config.also {
+                            if let extraEP = ServerEndpoint.parseWithDefaultPort(extra, defaultPort: endpoint.port) {
+                                bypassHosts.append(extraEP.host)
+                            }
+                        }
                         let interceptor = PacketDNSInterceptor(
                             virtualDNS: vdns,
                             remoteDNS: remoteDNS,
                             strictPrivacyDNS: config.strictPrivacyDNS,
                             suppressHTTPSSVCB: !config.allowHTTP3,
+                            bypassDomains: bypassHosts,
                             internalResolver: { qname in
                                 meshMgr.resolveInternalIPv4(qname)
                             },
@@ -705,14 +713,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
                 self.logger.info("NWPath changed (\(prev, privacy: .public) -> \(sig, privacy: .public), physIf=\(physIf ?? "auto", privacy: .public)) -> make-before-break reconnect")
                 if !self.isMeshOnlyMode {
-                    // Refresh NAT64-synthesized IPv6 exclusions when transitioning between Wi-Fi and IPv6-only cellular.
+                    // Refresh domain-name server IPs and NAT64-synthesized IPv6 exclusions when
+                    // transitioning between Wi-Fi and cellular (updating engine & TUN exclusions together).
                     if let cfg = self.activeConfig,
                        let ep = ServerEndpoint.parse(cfg.server),
                        let prevResolved = self.resolvedEndpoints,
-                       let refreshed = self.resolveTunnelEndpoints(config: cfg, endpoint: ep),
-                       Set(refreshed.excludedV6) != Set(prevResolved.excludedV6) {
-                        self.resolvedEndpoints = refreshed
-                        self.scheduleNetworkSettingsRefresh()
+                       let refreshed = self.resolveTunnelEndpoints(config: cfg, endpoint: ep) {
+                        let endpointsChanged = refreshed.remoteAddress != prevResolved.remoteAddress
+                            || refreshed.engineConfig.server != prevResolved.engineConfig.server
+                            || refreshed.engineConfig.also != prevResolved.engineConfig.also
+                            || Set(refreshed.excludedV4) != Set(prevResolved.excludedV4)
+                            || Set(refreshed.excludedV6) != Set(prevResolved.excludedV6)
+                        if endpointsChanged {
+                            self.resolvedEndpoints = refreshed
+                            self.engine.updateResolvedEndpoints(
+                                server: refreshed.engineConfig.server,
+                                also: refreshed.engineConfig.also
+                            )
+                            self.scheduleNetworkSettingsRefresh()
+                        }
                     }
                     self.engine.handleNetworkPathChange()
                 }
@@ -884,11 +903,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 return nil
             }
             engineCfg.server = formatHostPort(primaryIP, port: endpoint.port)
-            if !engineCfg.look.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               engineCfg.lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               engineCfg.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                engineCfg.lookName = endpoint.host
-            }
+            // Keep `lookName` empty when not explicitly set so `SiteChooser` preserves
+            // automatic 29-site Akamai HTTP/3 rotation even when connecting via a domain:port!
         }
 
         if !config.also.isEmpty {

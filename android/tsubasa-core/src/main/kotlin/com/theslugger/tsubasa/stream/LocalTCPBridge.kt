@@ -321,6 +321,8 @@ class LocalTCPBridge(
 
         var lastActivityNanos: Long = System.nanoTime()
         var closedAtNanos: Long? = null
+        var batchNeedAck: Boolean = false
+        var batchNeedFlushUp: Boolean = false
     }
 
     private val clampedMTU = tunMTU.coerceIn(576, 4096)
@@ -674,6 +676,8 @@ class LocalTCPBridge(
         val now = System.nanoTime()
         val toDeliver = ArrayList<ByteArray>(minOf(MAX_DELIVER_BATCH, packets.size + 4))
         var turnBudget = MAX_SEGS_PER_BRIDGE_TURN
+        val deferBatch = packets.size > 1
+        var touchedConns: LinkedHashSet<TCPConn>? = null
 
         for (i in packets.indices) {
             val seg = parseIPv4TCP(packets[i]) ?: continue
@@ -688,7 +692,39 @@ class LocalTCPBridge(
                 activeKeysLock.withLock { activeKeys.remove(key) }
                 continue
             }
-            turnBudget = handleSegment(conn, seg, now, turnBudget, toDeliver)
+            turnBudget = handleSegment(conn, seg, now, turnBudget, toDeliver, deferBatch)
+            if (deferBatch && conns[key] === conn) {
+                val set = touchedConns ?: LinkedHashSet<TCPConn>(4).also { touchedConns = it }
+                set.add(conn)
+            }
+        }
+
+        val touched = touchedConns
+        if (touched != null) {
+            for (conn in touched) {
+                if (conns[conn.key] !== conn) continue
+                if (conn.batchNeedFlushUp) {
+                    conn.batchNeedFlushUp = false
+                    flushPendingToStream(conn)
+                }
+                var sentDown = false
+                if (turnBudget > 0) {
+                    val flowBudget = minOf(MAX_SEGS_PER_FLOW_PER_TURN, turnBudget)
+                    val emitted = pumpStreamToOS(conn, now, flowBudget, toDeliver)
+                    if (emitted > 0) {
+                        sentDown = true
+                        turnBudget = maxOf(0, turnBudget - emitted)
+                    }
+                } else if (conn.state == TCPState.ESTABLISHED || conn.state == TCPState.CLOSE_WAIT) {
+                    enqueueStreamEvent(conn.key)
+                }
+                if (conn.batchNeedAck) {
+                    conn.batchNeedAck = false
+                    if (!sentDown) {
+                        toDeliver.add(buildSegment(conn, conn.sndNxt, FLAG_ACK, EMPTY_BYTES, EMPTY_BYTES, now))
+                    }
+                }
+            }
         }
 
         if (toDeliver.isNotEmpty()) {
@@ -937,7 +973,8 @@ class LocalTCPBridge(
         seg: ParsedTCP,
         now: Long,
         turnBudgetInit: Int,
-        out: MutableList<ByteArray>
+        out: MutableList<ByteArray>,
+        deferBatch: Boolean = false
     ): Int {
         var turnBudget = turnBudgetInit
         conn.lastActivityNanos = now
@@ -1046,15 +1083,27 @@ class LocalTCPBridge(
                 if (seqGT(segEnd, conn.rcvNxt)) {
                     val skip = conn.rcvNxt - seg.seq
                     val fresh = if (skip == 0) seg.payload else seg.payload.copyOfRange(skip, seg.payload.size)
-                    acceptUpstreamBytes(conn, fresh)
+                    if (deferBatch) {
+                        conn.rcvNxt += fresh.size
+                        onByteCount?.invoke(fresh.size.toLong(), 0L)
+                        conn.pendingToStream.push(fresh)
+                        conn.batchNeedFlushUp = true
+                    } else {
+                        acceptUpstreamBytes(conn, fresh)
+                    }
                 }
                 if (hasFin && segEnd == conn.rcvNxt && !conn.rcvFinSeen) {
                     conn.rcvFinSeen = true
                     conn.rcvNxt += 1
                     conn.pendingFinToStream = true
+                    if (deferBatch) conn.batchNeedFlushUp = true
                 }
                 drainOutOfOrder(conn)
-                flushPendingToStream(conn)
+                if (!deferBatch) {
+                    flushPendingToStream(conn)
+                } else if (conn.pendingToStream.count > 0 || conn.pendingFinToStream) {
+                    conn.batchNeedFlushUp = true
+                }
                 needAck = true
             } else {
                 if (conn.ooo.size < MAX_OUT_OF_ORDER_SEGS) {
@@ -1062,6 +1111,11 @@ class LocalTCPBridge(
                 }
                 needAck = true
             }
+        }
+
+        if (deferBatch) {
+            if (needAck) conn.batchNeedAck = true
+            return turnBudget
         }
 
         var sentDown = false

@@ -355,14 +355,17 @@ internal class WireReader(
             val a = addr()
             val port = u16()
             val how = u8()
-            out.add(
-                MeshPlace(
-                    MeshAddrPort(a, port),
-                    seen = (how and 1) != 0,
-                    near = (how and 2) != 0,
-                    moves = (how and 4) != 0
+            // v314.03 security hardening (`mesh/whereabouts.go`): drop unroutable/port-0 places.
+            if (port != 0 && (a.isGlobalUnicast || a.isLoopback)) {
+                out.add(
+                    MeshPlace(
+                        MeshAddrPort(a, port),
+                        seen = (how and 1) != 0,
+                        near = (how and 2) != 0,
+                        moves = (how and 4) != 0
+                    )
                 )
-            )
+            }
         }
         return out
     }

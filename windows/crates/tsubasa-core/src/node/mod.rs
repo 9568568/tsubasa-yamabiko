@@ -197,9 +197,15 @@ pub struct NodeConfig {
     pub fake_tcp_port: u16,
     #[serde(default)]
     pub also: String,
+    /// Multi-port UDP targets (`ports=443,8443`, `v313.91` + `v314.03`, max 8 unique ports).
+    #[serde(default)]
+    pub ports: String,
     #[serde(default)]
     pub hello_browser: bool,
 }
+
+/// Maximum number of explicit server UDP ports allowed in `ports=` (`subscribe/subscribe.go:portsMost`).
+pub const PORTS_MOST: usize = 8;
 
 fn default_mtu() -> usize { 1280 }
 fn default_transport() -> String { "auto".into() }
@@ -246,12 +252,21 @@ impl fmt::Debug for NodeConfig {
             .field("enable_pq", &self.enable_pq)
             .field("fake_tcp_port", &self.fake_tcp_port)
             .field("also", &self.also)
+            .field("ports", &self.ports)
             .field("hello_browser", &self.hello_browser)
             .finish()
     }
 }
 
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self::empty_template()
+    }
+}
+
 impl NodeConfig {
+    /// Creates a new QUIC-compatible default node (`v3.5.8`: `look="quic"`, `hello="browser"`,
+    /// `obfs_enabled=false`, `obfs_prefix=""`, `look_name=""` for 29-site Akamai rotation).
     pub fn empty_template() -> Self {
         let micros = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -269,11 +284,11 @@ impl NodeConfig {
             transport: "auto".into(),
             tcp_sni: String::new(),
             tcp_insecure: false,
-            port_hop: "15000-15999".into(),
+            port_hop: String::new(),
             port_hop_interval: "120s".into(),
             paths: 4,
-            obfs_enabled: true,
-            obfs_prefix: "quic".into(),
+            obfs_enabled: false,
+            obfs_prefix: String::new(),
             fec_enabled: true,
             fec_gen: 16,
             fec_min: 0,
@@ -282,13 +297,14 @@ impl NodeConfig {
             reorder: true,
             keepalive: "15s".into(),
             dns: default_dns(),
-            look: String::new(),
+            look: "quic".into(),
             look_name: String::new(),
             renew_flows: true,
             enable_pq: true,
             fake_tcp_port: 0,
             also: String::new(),
-            hello_browser: false,
+            ports: String::new(),
+            hello_browser: true,
         }
     }
 
@@ -359,6 +375,10 @@ impl NodeConfig {
         if !also.is_empty() {
             q.push(format!("also={}", url_encode_component(also)));
         }
+        let ports = self.ports.trim();
+        if !ports.is_empty() {
+            q.push(format!("ports={}", url_encode_component(ports)));
+        }
         if self.hello_browser {
             q.push("hello=browser".into());
         }
@@ -371,6 +391,11 @@ impl NodeConfig {
             out.push_str(&url_encode_component(&self.name));
         }
         out
+    }
+
+    /// Upstream-aligned alias for [`Self::share_uri`].
+    pub fn to_uri(&self) -> String {
+        self.share_uri()
     }
 
     /// Imports a single node, multi-line `tsubasa://` list (including `tsubasa-tun -link -peers`
@@ -440,6 +465,11 @@ impl NodeConfig {
             let mut explicit_look: Option<String> = None;
             let mut explicit_transport = false;
             let mut explicit_hop = false;
+            let mut explicit_hello = false;
+            // Reset URI-controlled fields so `tsubasa://` imports remain 100% faithful to URI parameters
+            // even though `empty_template()` now defaults new nodes to `look=quic&hello=browser`.
+            n.look.clear();
+            n.hello_browser = false;
             for (k, v) in parsed.query_pairs() {
                 let val = v.trim();
                 match k.to_ascii_lowercase().as_str() {
@@ -501,14 +531,18 @@ impl NodeConfig {
                         );
                     }
                     "also" if !val.is_empty() => {
-                        // Validate syntax immediately; port is optional (defaults to server port).
+                        // Validate syntax immediately; accepts both IP literals and domain hostnames.
                         parse_also_endpoints(val, port)?;
                         n.also = val.to_string();
                     }
+                    "ports" if !val.is_empty() => {
+                        // Validate `ports=443,8443` (`v313.91` + `v314.03`: 1..=65535 unique, max 8).
+                        parse_ports(val)?;
+                        n.ports = val.to_string();
+                    }
                     "hello" if !val.is_empty() => {
-                        if val.eq_ignore_ascii_case("browser") {
-                            n.hello_browser = true;
-                        }
+                        explicit_hello = true;
+                        n.hello_browser = val.eq_ignore_ascii_case("browser");
                     }
                     "pq" if !val.is_empty() => {
                         n.enable_pq = !matches!(
@@ -526,30 +560,47 @@ impl NodeConfig {
                 }
             }
             if let Some(look) = explicit_look {
-                if look != "quic" && look != "tls" {
-                    return Err(format!("不支持的浏览器拟态模式: {look}（仅支持 quic / tls）"));
-                }
-                if let Some(ref o) = explicit_obfs {
-                    if o != "none" && o != "plain" && o != "off" && o != "0" && o != "false" {
-                        return Err(format!("look={look} 已替代外层混淆，不能与 obfs={o} 同时使用"));
+                if look == "none" || look == "off" {
+                    // Explicit `look=none` disables browser mimicry cleanly (backward compatibility).
+                    n.look.clear();
+                    n.look_name.clear();
+                    if let Some(o) = explicit_obfs {
+                        if o == "off" || o == "0" || o == "false" {
+                            n.obfs_enabled = false;
+                            n.obfs_prefix.clear();
+                        } else {
+                            n.obfs_enabled = true;
+                            n.obfs_prefix = o;
+                        }
+                    } else {
+                        n.obfs_enabled = false;
+                        n.obfs_prefix.clear();
                     }
-                }
-                let effective_cover = if !n.look_name.trim().is_empty() {
-                    n.look_name.trim().to_string()
+                } else if look != "quic" && look != "tls" {
+                    return Err(format!("不支持的浏览器拟态模式: {look}（仅支持 quic / tls / none）"));
                 } else {
-                    n.tcp_sni.trim().to_string()
-                };
-                // v313.33: `look=quic` and `look=tls` allow empty `sni=` (leaves `look_name` and
-                // `tcp_sni` empty so the deterministic 16-site SNI pool activates automatically).
-                n.look = look.clone();
-                n.look_name = effective_cover.clone();
-                if !effective_cover.is_empty() && n.tcp_sni.trim().is_empty() {
-                    n.tcp_sni = effective_cover;
-                }
-                n.obfs_enabled = false;
-                n.obfs_prefix.clear();
-                if look == "tls" && !explicit_transport {
-                    n.transport = "tcp".into();
+                    if let Some(ref o) = explicit_obfs {
+                        if o != "none" && o != "plain" && o != "off" && o != "0" && o != "false" {
+                            return Err(format!("look={look} 已替代外层混淆，不能与 obfs={o} 同时使用"));
+                        }
+                    }
+                    let effective_cover = if !n.look_name.trim().is_empty() {
+                        n.look_name.trim().to_string()
+                    } else {
+                        n.tcp_sni.trim().to_string()
+                    };
+                    // Leave `look_name` empty when omitted so 29-site Akamai HTTP/3 rotation activates;
+                    // NEVER overwrite `look_name` with the user's server domain.
+                    n.look = look.clone();
+                    n.look_name = effective_cover.clone();
+                    if !effective_cover.is_empty() && n.tcp_sni.trim().is_empty() {
+                        n.tcp_sni = effective_cover;
+                    }
+                    n.obfs_enabled = false;
+                    n.obfs_prefix.clear();
+                    if look == "tls" && !explicit_transport {
+                        n.transport = "tcp".into();
+                    }
                 }
             } else if let Some(o) = explicit_obfs {
                 if o == "off" || o == "0" || o == "false" {
@@ -563,6 +614,16 @@ impl NodeConfig {
                 // Official `subscribe.go`: when neither `obfs=` nor `look=` is present, obfs is off.
                 n.obfs_enabled = false;
                 n.obfs_prefix.clear();
+            }
+            let _ = explicit_hello;
+            // `v313.91` + `v314.03`: `ports=` is UDP-only (`udp` / `auto` / `faketcp-auto`).
+            if !n.ports.trim().is_empty()
+                && !matches!(n.transport.as_str(), "udp" | "auto" | "faketcp-auto")
+            {
+                return Err(format!(
+                    "ports= 仅适用于 UDP 传输通道（不支持 transport={}）",
+                    n.transport
+                ));
             }
             // Official `subscribe.go`: NEVER inject a default `15000-15999` hop range when `hop=`
             // is omitted in any `tsubasa://` URI.
@@ -661,6 +722,9 @@ impl NodeConfig {
             enable_pq: self.enable_pq,
             fake_tcp_port: self.fake_tcp_port,
             also: self.also.clone(),
+            server_ports: parse_ports(&self.ports).unwrap_or_default(),
+            resolved_server_ips: Vec::new(),
+            resolved_also_addrs: Vec::new(),
             allow_http3: false,
             hello_browser: self.hello_browser,
             custom_rules: Vec::new(),
@@ -670,9 +734,64 @@ impl NodeConfig {
     }
 }
 
-/// Parses comma-separated `also=` extra server endpoints (`IP`, `IP:PORT`, `[IPv6]`, `[IPv6]:PORT`).
+/// Parses comma-separated explicit UDP server ports (`ports=443,8443`, `v313.91` + `v314.03`).
+/// Enforces 1..=65535, uniqueness, and at most `PORTS_MOST` (8) ports.
+pub fn parse_ports(raw: &str) -> Result<Vec<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ports = Vec::new();
+    for one in trimmed.split(',') {
+        let item = one.trim();
+        let p: u16 = item
+            .parse()
+            .map_err(|_| format!("ports={raw} 格式无效：端口必须为 1..=65535 且不可重复（错误项: {item}）"))?;
+        if p == 0 || ports.contains(&p) {
+            return Err(format!(
+                "ports={raw} 格式无效：端口必须为 1..=65535 且不可重复（错误项: {item}）"
+            ));
+        }
+        ports.push(p);
+    }
+    if ports.len() > PORTS_MOST {
+        return Err(format!(
+            "ports= 指定了 {} 个端口，最多支持 {PORTS_MOST} 个端口",
+            ports.len()
+        ));
+    }
+    Ok(ports)
+}
+
+fn is_valid_also_domain(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    let mut labels = h.split('.').peekable();
+    let mut last_label = "";
+    while let Some(lbl) = labels.next() {
+        if lbl.is_empty() || lbl.len() > 63 {
+            return false;
+        }
+        let b = lbl.as_bytes();
+        if b[0] == b'-' || b[b.len() - 1] == b'-' {
+            return false;
+        }
+        if !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-') {
+            return false;
+        }
+        last_label = lbl;
+    }
+    // Reject all-numeric last label (e.g. malformed IPv4 like "999.999.999.999" or "1.2.3")
+    last_label.bytes().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Parses comma-separated `also=` extra server endpoints supporting BOTH IP literals
+/// (`198.51.100.1`, `198.51.100.1:8443`, `2001:db8::2`, `[::1]:443`) AND domain hostnames
+/// (`backup.example.com`, `backup.example.com:8443`).
 /// When a port is omitted, `default_port` (the primary server's port) is used.
-pub fn parse_also_endpoints(raw: &str, default_port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+pub fn parse_also_endpoints(raw: &str, default_port: u16) -> Result<Vec<ServerEndpoint>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -687,19 +806,34 @@ pub fn parse_also_endpoints(raw: &str, default_port: u16) -> Result<Vec<std::net
             if sa.port() == 0 {
                 return Err(format!("also= 地址端口无效: {item}"));
             }
-            out.push(sa);
+            out.push(ServerEndpoint {
+                host: sa.ip().to_string(),
+                port: sa.port(),
+            });
             continue;
         }
-        let bare = item.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(item);
+        let bare = item
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(item);
         if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
             if default_port == 0 {
                 return Err(format!("also= 缺少默认端口: {item}"));
             }
-            out.push(std::net::SocketAddr::new(ip, default_port));
+            out.push(ServerEndpoint {
+                host: ip.to_string(),
+                port: default_port,
+            });
             continue;
         }
+        if let Some(ep) = ServerEndpoint::parse_with_default_port(item, default_port) {
+            if ep.port > 0 && is_valid_also_domain(&ep.host) {
+                out.push(ep);
+                continue;
+            }
+        }
         return Err(format!(
-            "also={raw} 格式无效：需使用逗号分隔的 IP 或 IP:端口（错误项: {item}）"
+            "also={raw} 格式无效：需使用逗号分隔的 IP、域名或 主机:端口（错误项: {item}）"
         ));
     }
     Ok(out)

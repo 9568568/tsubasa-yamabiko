@@ -49,6 +49,17 @@ public final class SiteChooser: @unchecked Sendable {
         }
     }
 
+    /// Upstream `v314.03` (`relay/sites.go:atPort`): keys `Far.on` and `Far.off` by `(name, port)`
+    /// because firewalls may allow a cover SNI on 443/8443 while cutting it on other ports.
+    public static func atPort(_ name: String, port: UInt16) -> String {
+        port == 0 ? name : "\(name):\(port)"
+    }
+
+    /// Upstream `v314.03` (`link/flow.go:Spends`): datagrams sent on a flow with `credit`.
+    public static func spends(_ credit: Int) -> Int {
+        max((credit - max(credit / 5, 4)) / 2, 1)
+    }
+
     private struct HelloRecord {
         let to: String
         let name: String
@@ -60,6 +71,9 @@ public final class SiteChooser: @unchecked Sendable {
         var cut: [String: Date] = [:]
         var ports: [String: [UInt16]] = [:]
         var far: [String: FarRecord] = [:]
+        /// Upstream `v314.03` (`Sites.odd`): guard band keyed by `kind + atPort(name, port)`
+        /// so a single early-cut exhausted port does not blacklist a working site for 24 hours.
+        var odd: [String: Date] = [:]
         var doubt: String = ""
         var once: [String: Date] = [:]
         var hellos: [HelloRecord] = []
@@ -123,13 +137,14 @@ public final class SiteChooser: @unchecked Sendable {
         return active.isEmpty ? all : active
     }
 
-    /// Selects the primary cover SNI for an initial handshake (honoring comma-separated `given`, `Far` known-good sites, and `unanswered` retries).
+    /// Selects the primary cover SNI for an initial handshake (honoring comma-separated `given`, `Far` known-good `(site, port)`, and `unanswered` retries).
     public func primarySite(
         given: String,
         psk: Data,
         server: String,
         unanswered: Int = 0,
         kind: String? = nil,
+        port: UInt16 = 0,
         now: Date = Date()
     ) -> String {
         let list = names(given: given, psk: psk, server: server, unanswered: unanswered, now: now)
@@ -138,10 +153,10 @@ public final class SiteChooser: @unchecked Sendable {
             let f = far(kind: kind, now: now)
             let (_, isRule) = f.count()
             if isRule {
-                if let working = list.first(where: { f.on[$0] != nil }) {
+                if let working = list.first(where: { f.on[Self.atPort($0, port: port)] != nil || (port != 0 && f.on[$0] != nil) }) {
                     return working
                 }
-                if let fresh = list.first(where: { f.off[$0] == nil }) {
+                if let fresh = list.first(where: { f.off[Self.atPort($0, port: port)] == nil && (port == 0 || f.off[$0] == nil) }) {
                     return fresh
                 }
             }
@@ -163,6 +178,7 @@ public final class SiteChooser: @unchecked Sendable {
         peerAnnouncedElsewhere: Bool,
         attempt: Int = 0,
         kind: String? = nil,
+        port: UInt16 = 0,
         now: Date = Date()
     ) -> String {
         let list = names(given: given, psk: psk, server: server, unanswered: attempt, now: now)
@@ -171,12 +187,12 @@ public final class SiteChooser: @unchecked Sendable {
             let f = far(kind: kind, now: now)
             let (_, isRule) = f.count()
             if isRule {
-                let onList = list.filter { f.on[$0] != nil }
+                let onList = list.filter { f.on[Self.atPort($0, port: port)] != nil || (port != 0 && f.on[$0] != nil) }
                 if !onList.isEmpty {
                     let idx = peerAnnouncedElsewhere ? ((attempt + Int(path)) % onList.count) : 0
                     return onList[idx]
                 }
-                let freshList = list.filter { f.off[$0] == nil }
+                let freshList = list.filter { f.off[Self.atPort($0, port: port)] == nil && (port == 0 || f.off[$0] == nil) }
                 if !freshList.isEmpty {
                     let idx = peerAnnouncedElsewhere ? ((attempt + Int(path)) % freshList.count) : 0
                     return freshList[idx]
@@ -199,8 +215,10 @@ public final class SiteChooser: @unchecked Sendable {
         }
     }
 
-    /// Records that a flow of `kind` asking for `name` was cut after `packets` both-way datagrams (`Sites.cut`, v313.90).
-    public func noteFlowCut(kind: String, name: String, packets: Int, begun: Date, fell: Date = Date()) {
+    /// Records that a flow of `kind` asking for `name` on `port` was cut after `packets` both-way datagrams
+    /// (`Sites.cut`, v314.03): includes `atPort` keying and `odd` guard band so a single early-cut exhausted port
+    /// does not wrongly blacklist a working cover site for 24h.
+    public func noteFlowCut(kind: String, name: String, port: UInt16 = 0, packets: Int, begun: Date, fell: Date = Date()) {
         guard !kind.isEmpty, packets >= 0 else { return }
         lock.withLock { st in
             var f = st.far[kind] ?? FarRecord()
@@ -209,32 +227,58 @@ public final class SiteChooser: @unchecked Sendable {
             }
             f.off = f.off.filter { fell.timeIntervalSince($0.value) <= Self.siteCutForSeconds }
             if f.at > begun { return }
-            f.cuts.append(packets)
-            if f.cuts.count > Self.cutsKept {
-                f.cuts.removeFirst(f.cuts.count - Self.cutsKept)
-            }
             f.at = fell
-            if packets < Self.flowGoesOn {
-                f.on.removeValue(forKey: name)
-                f.off[name] = fell
+            let (usual, isRule) = f.count()
+            let early = isRule && packets < 2 * Self.spends(usual)
+            let past = isRule && packets >= 2 * usual
+            if packets > 0 && !past && (!early || name.isEmpty) {
+                f.cuts.append(packets)
+                if f.cuts.count > Self.cutsKept {
+                    f.cuts.removeFirst(f.cuts.count - Self.cutsKept)
+                }
+            }
+            let at = Self.atPort(name, port: port)
+            let oddKey = kind + at
+            let since = st.odd[oddKey]
+            let isOn = f.on[at] != nil
+            if name.isEmpty || packets >= Self.flowGoesOn || past {
+                // Outside guard band or already carried enough — do not blame site.
+            } else if since == nil && (early || isOn) {
+                // First anomaly on an early-cut or known-good (site, port): give it one retry before blacklisting.
+                if st.odd.count > 512 { st.odd.removeAll(keepingCapacity: true) }
+                st.odd[oddKey] = fell
+            } else {
+                f.on.removeValue(forKey: at)
+                if early, let since {
+                    // Cool off only for as long as it has been misbehaving (v314.03 `fell.Add(fell.Sub(since) - siteCutFor)`).
+                    f.off[at] = fell.addingTimeInterval(fell.timeIntervalSince(since) - Self.siteCutForSeconds)
+                } else {
+                    f.off[at] = fell
+                    st.odd.removeValue(forKey: oddKey)
+                }
             }
             if st.far.count > 256 { st.far.removeAll(keepingCapacity: true) }
             st.far[kind] = f
         }
     }
 
-    /// Records that a flow of `kind` asking for `name` went past where others were cut (`Sites.goesOn`, v313.90).
-    public func noteFlowWentOn(kind: String, name: String, now: Date = Date()) {
-        guard !kind.isEmpty, !name.isEmpty else { return }
-        lock.withLock { st in
+    /// Records that a flow of `kind` asking for `name` on `port` went past where others were cut (`Sites.goesOn`, v314.03).
+    @discardableResult
+    public func noteFlowWentOn(kind: String, name: String, port: UInt16 = 0, now: Date = Date()) -> Bool {
+        guard !kind.isEmpty, !name.isEmpty else { return false }
+        return lock.withLock { st in
             var f = st.far[kind] ?? FarRecord()
-            if !f.count().isRule {
+            let (_, isRule) = f.count()
+            if !isRule {
                 f.cuts.removeAll()
             }
-            f.on[name] = now
-            f.off.removeValue(forKey: name)
+            let at = Self.atPort(name, port: port)
+            f.on[at] = now
+            f.off.removeValue(forKey: at)
+            st.odd.removeValue(forKey: kind + at)
             if st.far.count > 256 { st.far.removeAll(keepingCapacity: true) }
             st.far[kind] = f
+            return isRule
         }
     }
 

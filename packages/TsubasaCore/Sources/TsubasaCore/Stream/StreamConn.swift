@@ -875,14 +875,23 @@ public final class TsubasaStream: @unchecked Sendable {
         return consumed &+ aheadOfHole
     }
 
+    /// Upstream v314.03 (`PR #97`): release buffered send bytes immediately when a stream is reset.
+    func resetSendQLocked() {
+        sendQ.reset()
+    }
+
     func recvLimitLocked(maxPacket: Int) -> UInt64 {
         keptLocked() &+ windowLocked(maxPacket: maxPacket)
     }
 
+    /// Upstream v314.03 (`PR #90`): short-circuit on `kept >= said + step` before computing `windowLocked`.
     func tellDueLocked(maxPacket: Int) -> Bool {
+        let kept = keptLocked()
+        if kept >= said &+ step {
+            return true
+        }
         let win = windowLocked(maxPacket: maxPacket)
-        return recvLimitLocked(maxPacket: maxPacket) >= recvMax &+ win / StreamConn.windowStep
-            || keptLocked() >= said &+ step
+        return kept &+ win >= recvMax &+ win / StreamConn.windowStep
     }
 
     func readerPaceLocked(now: ContinuousClock.Instant, rttSeconds: Double) {
@@ -2086,6 +2095,43 @@ public final class StreamConn: @unchecked Sendable {
         return created
     }
 
+    /// Upstream `v314.03` (`internal/stream/stripe.go:setBegun`):
+    /// Marks `s.end = set.first` on the previous stripe OF THE SAME `(path, brief)` kind
+    /// and attempts `setBare(s)` — never interfering with concurrent stripes on other paths.
+    private func setBegun(_ idx: Int) {
+        let set = sets[idx]
+        guard idx > 0 else { return }
+        for j in stride(from: idx - 1, through: 0, by: -1) {
+            let s = sets[j]
+            if s.path == set.path && s.brief == set.brief && s.next > 0 {
+                s.end = set.first
+                setBare(s)
+                return
+            }
+        }
+    }
+
+    /// Upstream `v314.03` (`PR #91`, `internal/stream/stripe.go:setBare`):
+    /// Releases kept FEC stripe bytes once all source packets up to `next` arrived and every packet
+    /// between `last+1..<end` arrived AND belongs to another stripe (`sl.first != set.first`).
+    /// A duplicate copy from a second path (`sl.first == set.first`) does NOT close the gap early!
+    private func setBare(_ set: StreamRecvSet) {
+        guard set.end > 0, !set.bare, !set.whole, set.got >= set.next else {
+            return
+        }
+        if set.last &+ 1 < set.end {
+            var pn = set.last &+ 1
+            while pn < set.end {
+                guard let sl = store.slot(pn), sl.got, sl.first != set.first else {
+                    return
+                }
+                pn &+= 1
+            }
+        }
+        set.bare = true
+        setFree(set, last: set.last)
+    }
+
     private static func memberOf(pn: UInt64, frames: ArraySlice<StreamWireFrame>) -> (first: UInt64, index: Int, brief: Bool) {
         for f in frames where f.type == .member && f.off < pn && f.id < UInt64(StreamStripeConstants.stripeMax) {
             return (pn - f.off, Int(f.id), f.brief)
@@ -2166,12 +2212,17 @@ public final class StreamConn: @unchecked Sendable {
                 if isBriefMember { st.brief = true }
             }
         }
+        var begun = false
         if isMember && !isCopy {
             let (sIdx, sFound) = findSet(of)
             if sFound {
                 let st = sets[sIdx]
                 if reads312() {
                     st.path = inboundPath
+                }
+                begun = (st.next == 0)
+                if rxPN > st.last {
+                    st.last = rxPN
                 }
                 gap = memberIndex > st.next
                 st.next = max(st.next, memberIndex + 1)
@@ -2208,7 +2259,7 @@ public final class StreamConn: @unchecked Sendable {
         onFrames(body, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
         expects(packetSize: packet.count, frames: body)
         if isMember && !sets.isEmpty {
-            setsOnData(first: of, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
+            setsOnData(first: of, begun: begun, now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
         }
     }
 
@@ -2381,6 +2432,7 @@ public final class StreamConn: @unchecked Sendable {
                     s.withLock {
                         s.resetRecv = true
                         s.writeOffLocked()
+                        s.resetSendQLocked()
                     }
                     needReap = true
                     s.fail(.reset(code: f.code))
@@ -2530,12 +2582,17 @@ public final class StreamConn: @unchecked Sendable {
 
     private func setsOnData(
         first: UInt64,
+        begun: Bool,
         now: ContinuousClock.Instant,
         notifyByStream: inout [UInt64: @Sendable () -> Void],
         wakeStreams: inout [UInt64: TsubasaStream]
     ) {
         let (idx, found) = findSet(first)
         if found {
+            if begun {
+                setBegun(idx)
+            }
+            setBare(sets[idx])
             setTry(sets[idx], now: now, notifyByStream: &notifyByStream, wakeStreams: &wakeStreams)
         }
     }
@@ -4043,6 +4100,7 @@ public final class StreamConn: @unchecked Sendable {
             let prev = s.resetSent
             s.resetSent = true
             s.writeOffLocked()
+            s.resetSendQLocked()
             return prev
         }
         needReap = true

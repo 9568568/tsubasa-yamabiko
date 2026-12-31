@@ -8,8 +8,8 @@ pub mod udp_multipath;
 
 pub use config::{
     decode_hex, encode_hex, parse_dual_stack_tun_addrs, parse_duration_seconds, parse_port_range,
-    LogsSnapshot, RingLogger, ServerEndpoint, TelemetrySnapshot, TsubasaEngineError, TunnelConfig,
-    TunnelStatsSnapshot,
+    resolve_endpoint_cached, resolve_endpoint_cached_sync, HostIpCache, LogsSnapshot, RingLogger,
+    ServerEndpoint, TelemetrySnapshot, TsubasaEngineError, TunnelConfig, TunnelStatsSnapshot,
 };
 pub use engine::TsubasaEngine;
 pub use faketcp::{

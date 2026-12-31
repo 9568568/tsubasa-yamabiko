@@ -78,6 +78,9 @@ pub const FLAG_FIN: u8 = 0x01;
 pub const FLAG_UNCUT: u8 = 0x01;
 pub const FLAG_BRIEF: u8 = 0x02;
 pub const RESET_NOT_GIVEN: u8 = 5;
+/// Maximum valid stream packet number (`1<<62 - 1`, matching QUIC & Go `stream/wire.go:lastNumber`).
+/// Prevents `u64` wraparound in packet-number arithmetic (`tsubasa v314.03`).
+pub const LAST_NUMBER: u64 = (1u64 << 62) - 1;
 pub const DATAGRAM_PACKET_TAG: u8 = 0x01;
 pub const QUIC_FIXED_BIT: u8 = 0x40;
 pub const QUIC_ALWAYS_MTU: usize = 1200;
@@ -423,7 +426,7 @@ impl StreamWireCodec {
         let Some(below) = read_uvarint(own, &mut idx) else {
             return false;
         };
-        pn > 0 && below < pn && (pn - below) == 1
+        pn > 0 && pn <= LAST_NUMBER && below < pn && (pn - below) == 1
     }
 
     /// Builds a report-only `fGone` (`0x0F`) farewell stream packet of `n` (`1..=40`) `fGone` bytes.
@@ -474,7 +477,7 @@ impl StreamWireCodec {
         }
         let pn = read_uvarint(pkt, &mut idx)?;
         let below = read_uvarint(pkt, &mut idx)?;
-        if pn == 0 {
+        if pn == 0 || pn > LAST_NUMBER {
             return None;
         }
         parse_frames(&pkt[idx..], pn, out, false)?;
@@ -552,7 +555,9 @@ fn parse_frames(buf: &[u8], pn: u64, out: &mut Vec<StreamWireFrame>, reports: bo
                 f.frame_type = StreamFrameType::Repair;
                 f.brief = typ == StreamFrameType::BriefRepair;
                 f.uncut = typ == StreamFrameType::WholeRepair;
-                f.off = read_uvarint(buf, &mut idx)?;
+                let off = read_uvarint(buf, &mut idx)?;
+                // `v314.03`: a repair comes after what it repairs; `off >= pn` refers to no valid stripe.
+                f.off = if off >= pn { 0 } else { off };
                 f.max = read_uvarint(buf, &mut idx)?;
                 let n_or_k = read_uvarint(buf, &mut idx)?;
                 if f.brief {

@@ -886,7 +886,7 @@ public final class MeshRuntime: @unchecked Sendable {
     public init(
         dir: MeshDir,
         map: MeshMap,
-        runsName: String = "yamabiko 313.90",
+        runsName: String = "yamabiko 314.03",
         findEnabled: Bool = true,
         advertiseSeen: Bool = true,
         seldom: Bool = false,
@@ -1984,7 +1984,9 @@ public final class MeshRuntime: @unchecked Sendable {
 
     private func reachedAddrs(for n: MeshNode) -> [MeshAddrPort] {
         var out = n.cert.at
-        for p in n.said.at where !p.seen && !p.near && !out.contains(p.addr) {
+        // Upstream v314.03 (`relay/mesh.go:reachedAt`): owner-signed `cert.at` is trusted as written,
+        // while self-reported `said.at` must be publicly routable (`open`: non-private, non-CGNAT, non-metadata).
+        for p in n.said.at where !p.seen && !p.near && p.addr.ip.isPubliclyReachable && !out.contains(p.addr) {
             out.append(p.addr)
         }
         return out
@@ -3518,7 +3520,7 @@ public final class MeshManager: @unchecked Sendable {
 
     public init(
         rootURL: URL,
-        runsName: String = "yamabiko 313.90",
+        runsName: String = "yamabiko 314.03",
         bindInterfaceIndex: (@Sendable () -> UInt32?)? = nil,
         canUseDHTNow: (@Sendable () -> Bool)? = nil,
         onChanged: (@Sendable () -> Void)? = nil
@@ -4062,6 +4064,10 @@ public final class MeshManager: @unchecked Sendable {
         let startedAt = ISO8601DateFormatter().string(from: Date())
         let versionStr = TsubasaEngine.engineVersion
         let defaultKeeper: @Sendable (_ method: String, _ path: String, _ body: Data) -> (Int, Data) = { method, path, _ in
+            // Upstream v314.03 (`cmd/tsubasa-tun/control.go`): remote `manage` peers must never mutate mesh membership via `/v1/map` or `/v1/ask`.
+            if (method == "POST" && (path == "/v1/map" || path == "/v1/ask")) {
+                return (403, Data("{\"error\":\"remote membership mutations are forbidden\"}\n".utf8))
+            }
             if method == "GET" && path == "/v1/about" {
                 let about = RemoteAbout(
                     program: "yamabiko",

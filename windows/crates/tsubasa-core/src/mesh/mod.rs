@@ -38,13 +38,14 @@ pub use remote::{
 };
 pub use runtime::{
     agreed, agreed_reflexive, beside_talk_token, build_knock_packet, by_way, draw_half,
-    extract_join_or_share, handle_inbound_mesh_stream, is_beside_of, is_open_ip, is_way,
-    named_talk_token, parse_mesh_exit_spec, select_best_relays, token_of, way_of,
-    LocalKeeperHandler, MeshDoor, MeshInvitationView, MeshManager, MeshPeerView, MeshRuntime,
-    MeshSharedNetworkView, MeshSnapshot, MeshStatusView, MeshTalk, ParsedMeshExit, A_TALK,
-    BESIDE_IT, LOOK_AGAIN, LOOK_LEAST, LOOK_MOST, LOOK_SOON, LOST_AFTER, LOST_NETWORK, LOST_OTHER,
-    LOST_ROUTERS, MAP_ROOM, MAX_WAYS, MESH_DEFAULT_MAX_WIRE, MESH_RUNS_LABEL, MISSED_FOR,
-    NODE_KEEPALIVE, NODE_QUIET, OPEN_EVERY, WORD_FOR,
+    extract_join_or_share, handle_inbound_mesh_stream, is_beside_of,
+    is_forbidden_remote_keeper_request, is_hosts_own, is_open_ip, is_way, named_talk_token,
+    parse_mesh_exit_spec, reached_at, select_best_relays, token_of, way_of, LocalKeeperHandler,
+    MeshDoor, MeshInvitationView, MeshManager, MeshPeerView, MeshRuntime, MeshSharedNetworkView,
+    MeshSnapshot, MeshStatusView, MeshTalk, ParsedMeshExit, A_TALK, BESIDE_IT, LOOK_AGAIN,
+    LOOK_LEAST, LOOK_MOST, LOOK_SOON, LOST_AFTER, LOST_NETWORK, LOST_OTHER, LOST_ROUTERS,
+    MAP_ROOM, MAX_WAYS, MESH_DEFAULT_MAX_WIRE, MESH_RUNS_LABEL, MISSED_FOR, NODE_KEEPALIVE,
+    NODE_QUIET, OPEN_EVERY, REMOTE_MUTATION_FORBIDDEN_ERROR, WORD_FOR,
 };
 pub use wire::{
     cert_line, good_name, good_what, is_join_line, is_share_line, parse_cert_line, unmap_ip,

@@ -5,6 +5,9 @@ package com.theslugger.tsubasa.transport
 import com.theslugger.tsubasa.link.PathStat
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -48,6 +51,9 @@ data class TunnelConfig(
     @SerialName("custom_proxy_domains") val customProxyDomains: List<String> = emptyList(),
     @SerialName("custom_rules") val customRules: List<String> = emptyList(),
     val also: List<String> = emptyList(),
+    @SerialName("server_ports") val serverPorts: List<Int> = emptyList(),
+    @SerialName("resolved_server_ips") val resolvedServerIps: List<String> = emptyList(),
+    @SerialName("resolved_also_ips") val resolvedAlsoIps: Map<String, List<String>> = emptyMap(),
     @SerialName("renew_flows") val renewFlows: Boolean = true
 ) {
     val isRuleMode: Boolean get() = !routingPolicy.equals("global", ignoreCase = true)
@@ -61,7 +67,7 @@ data class TunnelConfig(
             "fecGen=$fecGen, fecMin=$fecMin, fecMax=$fecMax, fecTarget=$fecTarget, " +
             "fecHARQ=$fecHARQ, reorder=$reorder, keepalive=$keepalive, dns=$dns, " +
             "maxWire=$maxWire, routingPolicy=$routingPolicy, strictPrivacyDNS=$strictPrivacyDNS, " +
-            "allowHTTP3=$allowHTTP3, customDirect=${customDirectDomains.size}, customProxy=${customProxyDomains.size}, customRules=${customRules.size}, also=$also, renewFlows=$renewFlows)"
+            "allowHTTP3=$allowHTTP3, customDirect=${customDirectDomains.size}, customProxy=${customProxyDomains.size}, customRules=${customRules.size}, also=$also, serverPorts=$serverPorts, resolvedIps=${resolvedServerIps.size}, renewFlows=$renewFlows)"
 }
 
 data class ServerEndpoint(val host: String, val port: Int) {
@@ -117,6 +123,34 @@ data class ServerEndpoint(val host: String, val port: Int) {
 }
 
 object ConfigParsers {
+    const val MAX_SERVER_PORTS = 8
+
+    /**
+     * Parses and validates comma-separated UDP `ports=` (`subscribe/subscribe.go:ParsePorts`, v313.91):
+     * 1..65535, unique, at most [MAX_SERVER_PORTS] (8) ports. Returns empty list for blank input.
+     */
+    fun parseServerPorts(raw: String): List<Int> {
+        val s = raw.trim()
+        if (s.isEmpty()) return emptyList()
+        return parseServerPorts(s.split(','))
+    }
+
+    fun parseServerPorts(tokens: List<String>): List<Int> {
+        val out = ArrayList<Int>(tokens.size)
+        for (one in tokens) {
+            val trimmed = one.trim()
+            val p = trimmed.toIntOrNull()
+            if (p == null || p !in 1..65535 || out.contains(p)) {
+                throw IllegalArgumentException("无效的端口列表 ports=：端口须为 1–65535 且不可重复")
+            }
+            out.add(p)
+        }
+        if (out.size > MAX_SERVER_PORTS) {
+            throw IllegalArgumentException("无效的端口列表 ports=：最多支持 $MAX_SERVER_PORTS 个端口")
+        }
+        return out
+    }
+
     fun decodeHex(hex: String): ByteArray? {
         val s = hex.trim()
         if (s.length % 2 != 0) return null
@@ -151,6 +185,104 @@ object ConfigParsers {
         if (s.endsWith("m")) return s.dropLast(1).toDoubleOrNull()?.times(60.0) ?: defaultSeconds
         if (s.endsWith("h")) return s.dropLast(1).toDoubleOrNull()?.times(3600.0) ?: defaultSeconds
         return s.toDoubleOrNull() ?: defaultSeconds
+    }
+}
+
+/**
+ * Physical-network-aware DNS resolver with last-known-good IP caching (`v3.5.8`):
+ * - Parses IPv4/IPv6 literals directly without invoking DNS.
+ * - Prioritizes [preResolved] IPs on initial connect so TUN exclusions & engine sockets never diverge on GeoDNS.
+ * - Uses injected [dnsResolver] (physical `Network.getAllByName`) when available.
+ * - Falls back immediately to [ipCache] (last-known-good IPs) when live DNS fails during reconnect/failover.
+ */
+object HostResolver {
+    fun parseIpLiteral(host: String): InetAddress? {
+        val clean = host.trim().removePrefix("[").removeSuffix("]")
+        if (clean.isEmpty()) return null
+        val v4Parts = clean.split('.')
+        if (v4Parts.size == 4) {
+            val bytes = ByteArray(4)
+            var ok = true
+            for (i in 0 until 4) {
+                val p = v4Parts[i]
+                val n = p.toIntOrNull()
+                if (n == null || n !in 0..255 || (p.length > 1 && p[0] == '0')) {
+                    ok = false
+                    break
+                }
+                bytes[i] = n.toByte()
+            }
+            if (ok) return InetAddress.getByAddress(bytes)
+        }
+        if (clean.contains(':')) {
+            val validV6 = clean.all {
+                it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.'
+            }
+            if (validV6) {
+                return try {
+                    InetAddress.getByName(clean)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        return null
+    }
+
+    fun isIpLiteral(host: String): Boolean = parseIpLiteral(host) != null
+
+    fun orderPreferIPv4(all: Collection<InetAddress>): List<InetAddress> {
+        val ordered = ArrayList<InetAddress>(all.size)
+        for (a in all) if (a is Inet4Address && !ordered.contains(a)) ordered.add(a)
+        for (a in all) if (a is Inet6Address && !ordered.contains(a)) ordered.add(a)
+        for (a in all) if (!ordered.contains(a)) ordered.add(a)
+        return ordered
+    }
+
+    fun parseIpStrings(ipStrings: List<String>): List<InetAddress> {
+        if (ipStrings.isEmpty()) return emptyList()
+        val out = ArrayList<InetAddress>(ipStrings.size)
+        for (s in ipStrings) {
+            parseIpLiteral(s)?.let { if (!out.contains(it)) out.add(it) }
+        }
+        return orderPreferIPv4(out)
+    }
+
+    fun resolve(
+        host: String,
+        preResolved: List<InetAddress> = emptyList(),
+        dnsResolver: ((String) -> List<InetAddress>)? = null,
+        ipCache: MutableMap<String, List<InetAddress>>? = null
+    ): List<InetAddress> {
+        val trimmed = host.trim()
+        val key = trimmed.lowercase()
+        parseIpLiteral(trimmed)?.let { lit ->
+            val single = listOf(lit)
+            ipCache?.set(key, single)
+            return single
+        }
+        if (preResolved.isNotEmpty()) {
+            val ordered = orderPreferIPv4(preResolved)
+            ipCache?.set(key, ordered)
+            return ordered
+        }
+        var dnsErr: Exception? = null
+        val live = try {
+            val raw = dnsResolver?.invoke(trimmed) ?: InetAddress.getAllByName(trimmed).toList()
+            if (raw.isNotEmpty()) orderPreferIPv4(raw) else emptyList()
+        } catch (e: Exception) {
+            dnsErr = e
+            emptyList()
+        }
+        if (live.isNotEmpty()) {
+            ipCache?.set(key, live)
+            return live
+        }
+        val cached = ipCache?.get(key)
+        if (!cached.isNullOrEmpty()) {
+            return orderPreferIPv4(cached)
+        }
+        throw TsubasaEngineException("DNS 解析失败: $trimmed${dnsErr?.message?.let { " ($it)" } ?: ""}", dnsErr)
     }
 }
 

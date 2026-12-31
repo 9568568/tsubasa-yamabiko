@@ -253,10 +253,19 @@ class MeshAddr private constructor(val bytes: ByteArray) : Comparable<MeshAddr> 
             return true
         }
 
-    /** Matches Go `relay/mesh.go:open(a)` (publicly routable unicast, excluding private & CGNAT). */
+    /** Matches Go `relay/forhost.go:hostsOwn(a)` (v314.03 cloud metadata / IMDS addresses). */
+    val isHostsOwn: Boolean
+        get() = if (is4) {
+            val ip = toIPv4Long() ?: 0L
+            isHostsOwnIPv4(ip)
+        } else {
+            HOSTS_OWN_V6.any { it.contentEquals(bytes) }
+        }
+
+    /** Matches Go `relay/mesh.go:open(a)` (v314.03: public unicast, excluding private, CGNAT, and cloud metadata). */
     val isPublicOpen: Boolean
         get() {
-            if (!isGlobalUnicast || isPrivate) return false
+            if (!isGlobalUnicast || isPrivate || isHostsOwn) return false
             if (is4) {
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
@@ -283,6 +292,43 @@ class MeshAddr private constructor(val bytes: ByteArray) : Comparable<MeshAddr> 
     override fun hashCode(): Int = bytes.contentHashCode()
 
     companion object {
+        // Cloud metadata / host-local IMDS IPv6 endpoints (`relay/forhost.go:hostsOwn6`, v314.03).
+        private val HOSTS_OWN_V6: List<ByteArray> = listOf(
+            "fd00:ec2::254",      // AWS IMDS
+            "fd00:ec2::23",       // AWS Time/DNS
+            "fd20:ce::254",       // GCP metadata
+            "fd00:a9fe:a9fe::1"   // Akamai / Linode metadata
+        ).mapNotNull { parseIPv6(it) }
+
+        /** Matches Go `relay/forhost.go:hostsOwn4` (v314.03 cloud metadata IPv4 endpoints). */
+        fun isHostsOwnIPv4(ip: Long): Boolean = when (ip and 0xFFFF_FFFFL) {
+            (169L shl 24) or (254L shl 16) or (169L shl 8) or 254L, // 169.254.169.254 (AWS/GCP/Azure/etc.)
+            (169L shl 24) or (254L shl 16) or (170L shl 8) or 2L,   // 169.254.170.2 (AWS ECS)
+            (169L shl 24) or (254L shl 16) or (170L shl 8) or 23L,  // 169.254.170.23 (AWS EKS)
+            (169L shl 24) or (254L shl 16) or (0L shl 8) or 23L,    // 169.254.0.23 (Tencent)
+            (100L shl 24) or (100L shl 16) or (100L shl 8) or 200L, // 100.100.100.200 (Alibaba)
+            (168L shl 24) or (63L shl 16) or (129L shl 8) or 16L,   // 168.63.129.16 (Azure WireServer)
+            (192L shl 24) or (0L shl 16) or (0L shl 8) or 192L      // 192.0.0.192 (Oracle)
+            -> true
+            else -> false
+        }
+
+        /** Matches Go `relay/forhost.go:forHost(pkt)` for raw IPv4/IPv6 packets. */
+        fun isForHostPacket(pkt: ByteArray): Boolean {
+            if (pkt.size >= 20 && ((pkt[0].toInt() ushr 4) and 0x0F) == 4) {
+                val dst = ((pkt[16].toLong() and 0xFFL) shl 24) or
+                    ((pkt[17].toLong() and 0xFFL) shl 16) or
+                    ((pkt[18].toLong() and 0xFFL) shl 8) or
+                    (pkt[19].toLong() and 0xFFL)
+                return isHostsOwnIPv4(dst)
+            }
+            if (pkt.size >= 40 && ((pkt[0].toInt() ushr 4) and 0x0F) == 6 && (pkt[24].toInt() and 0xFF) == 0xFD) {
+                val dst = pkt.copyOfRange(24, 40)
+                return HOSTS_OWN_V6.any { it.contentEquals(dst) }
+            }
+            return false
+        }
+
         fun fromBytes(raw: ByteArray): MeshAddr? {
             if (raw.size == 4) return MeshAddr(raw.copyOf())
             if (raw.size == 16) {

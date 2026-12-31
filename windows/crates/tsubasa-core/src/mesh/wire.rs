@@ -846,13 +846,34 @@ impl<'a> WireReader<'a> {
             let a = self.addr();
             let port = self.u16();
             let how = self.u8();
-            out.push(Place {
-                addr: SocketAddr::new(a, port),
-                seen: (how & 1) != 0,
-                near: (how & 2) != 0,
-                moves: (how & 4) != 0,
-            });
+            // `tsubasa v314.03` (`mesh/whereabouts.go:123`): drop port 0 and non-unicast
+            // addresses (unspecified, multicast, broadcast, link-local) so nobody is dialed there.
+            if port != 0 && is_global_unicast_or_loopback(a) {
+                out.push(Place {
+                    addr: SocketAddr::new(a, port),
+                    seen: (how & 1) != 0,
+                    near: (how & 2) != 0,
+                    moves: (how & 4) != 0,
+                });
+            }
         }
         out
+    }
+}
+
+/// Exact parity with Go `a.IsGlobalUnicast() || a.IsLoopback()` (`mesh/whereabouts.go:123`).
+pub(crate) fn is_global_unicast_or_loopback(ip: IpAddr) -> bool {
+    match unmap_ip(ip) {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
     }
 }

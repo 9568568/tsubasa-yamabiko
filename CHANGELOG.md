@@ -10,6 +10,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.8] - 2026-12-31
+
+### Fixed — Domain+Port (`host:port`) End-to-End Resolution Across All 4 Clients & Server
+- **Windows TUN DNS Deadlock Eliminated**: Pre-resolves primary `server` and `also` domain hostnames ONCE before starting `TsubasaEngine` and `WindowsTunDevice`, starts the engine before installing WinTun default routes & `apply_dns_netsh` DNS hijack, pins exact resolved IPv4/IPv6 bypass routes, allows domain hostnames in `also=`, caches last-known-good IPs for reconnect failover, and adds `bypass_domains` to `PacketDNSInterceptor`.
+- **macOS TUN Single Pre-Resolution & Comma-Separated `lookName`**: Resolves primary + `also` domains ONCE in `ControlServer.connect` before `engine.start()` and `utun.setGlobalTUN()` (eliminating GeoDNS/round-robin IP mismatch and post-TUN DNS deadlocks), adds `bypassDomains` to `PacketDNSInterceptor`, updates engine endpoints on network path transitions, fixes `FakeTCPTransport` cover SNI to use `SiteChooser` (never leaking server domain/IP), and validates comma-separated `lookName`.
+- **iOS Domain+Port & 29-Site Rotation Fix**: Removed the `PacketTunnelProvider` override that wrote the user's server domain into `lookName` (restoring automatic 29-site Akamai HTTP/3 rotation on domain nodes), added `bypassDomains` to `PacketDNSInterceptor`, and refreshed pre-resolved IPv4/IPv6/NAT64 endpoints into `TsubasaEngine` on Wi-Fi <-> 5G transitions.
+- **Android Physical-Network Domain Resolver**: Tracks the active non-VPN physical `Network` (`ConnectivityManager`), resolves primary + `also` domains ONCE via physical `Network.getAllByName` before starting engine & building TUN route exclusions, caches last-known-good IPs across `UDPMultiPath`/`TCPTLSStream`, and adds `bypassDomains` to `PacketDNSInterceptor`.
+- **Server `--host <domain|ip|auto>`**: Added `--host` (`YAMABIKO_HOST`) to `scripts/install-node.sh` so self-hosted nodes can export `tsubasa://` share links with a custom domain+port cleanly (`--domain` also applies automatically).
+
+### Changed — QUIC-First Defaults (`look=quic&hello=browser`) With Full-Stack Backward Compatibility
+- **Server One-Click Script (`314.03-yamabiko`)**: Default exported universal link now uses QUIC browser mimicry (`look=quic&hello=browser`, auto 29-site Akamai rotation when no custom SNI is specified) while keeping `:15300` simultaneous auto-detection for `look=quic`, `look=tls`, `obfs=tls`, standard `TCP/TLS` + HTTPS masquerade, and Fake-TCP.
+- **All 4 Native Clients**: Newly created node templates default to `look=quic` + `hello=browser` (existing saved nodes and imported `obfs=tls` / `look=tls` / `look=none` URIs remain 100% compatible).
+
+### Performance — Android Pure-Native Data-Plane Turbo Overhaul (Zero Regressions, 0 Hz Doze Preserved)
+- **UDP 64-Packet RX Burst Batching & Lock-Free Steady-State TX (`UDPMultiPath.kt`, `TsubasaEngine.kt`)**: Removed the per-packet `soTimeout = 0` syscall inside `LookFlowSlot.readLoop()`, upgraded `UDPSocketSlot` and `LookFlowSlot` to `DatagramChannel` + `Selector` (`0 Hz` kernel `epoll_wait` when idle, draining up to `64` datagrams/burst into `handleInboundDatagramBatch` -> single `stateLock` & `StreamConn.receiveBatchOn`), and added a lock-free steady-state TX fast path on `LookFlowSlot`.
+- **`MimicDataShaper` ConnID Cache & Zero-Alloc Scratch (`12.0 Gbps` wrap / `63.8 Gbps` unwrap)**: Cached `(sid, pathByte) -> 8B ConnID` and reused ThreadLocal 16B scratch buffers, eliminating per-packet AES-ECB JNI calls and heap allocations under default `look=quic`.
+- **Zero-Copy `encodeStreamBatch` + Batch Counter Reservation (`< 0.8 µs/pkt` stack overhead)**: Added `TsubasaSession.reserveSendCounters` + `sealChunkedPreReserved`, `PathEstimator.onSendBatch`, `FrameCodec.splitFieldsInPlace`, and `TsubasaLink.encodeStreamBatch` (1 lock per 64-packet batch, zero intermediate `FrameCodec.buildStreamShort` copy, achieving 96%–98% of raw AES-GCM hardware ceiling).
+- **Android TUN 32-Packet `Os.poll`/`Os.read` Burst Batching & `LocalTCPBridge` Coalescing (`YamabikoVpnService.kt`, `LocalTCPBridge.kt`)**: Drains up to 32 outbound TUN packets per `Os.poll` wakeup into a single `eng.pushPackets` batch with coalesced cumulative ACKs and 64 KB upload flushes, keeping 0 Hz Doze sleep, 35 KB C99 NEON FEC, 4064 B MTU, and the 508 KB Binder guard intact.
+
+### Adopted Upstream `tsubasa v313.91` & `v314.03` (`9d26211`) Across Server & All 4 Clients (Zero Regressions)
+- **Server (`314.03-yamabiko`)**: Synced `third_party/tsubasa` and `scripts/install-node.sh` to upstream `v314.03` (`9d262116bb47a0c2b657286ba4baf90e4cadc79c`), including `ports=` multi-port listener/client support, `relay/forhost.go` cloud metadata SSRF blocking, `POST /v1/map` remote management guard, and `conf.Parse` secret redaction.
+- **Protocol Security, Multi-Port & Stream/FEC Fixes (`PR #90–#98`, `Issue #94`)**:
+  - Enforced QUIC-aligned `lastNumber = (1 << 62) - 1` packet number ceiling, repair `off >= pn` clamping, and unsigned `RecvStore.block(pn)` arithmetic across Swift, Kotlin, and Rust.
+  - Ported `PR #90` (`tellDue` fast-path), `PR #91`/`#92` (`setBare` duplicate-copy guard preserving incomplete stripes while releasing completed ones), `PR #97` (immediate `sendQ.reset()` on stream reset for lower iOS/Android memory), and `Issue #94` (`IP_BOUND_IF` on macOS Fake-TCP `SOCK_RAW` for side-by-side VPN compatibility).
+  - Added `ports=443,8443` URI/config support (max 8 unique UDP ports) with fast multi-port failover, `SiteChooser` `atPort(name, port)` keying + `odd` guard band (preventing single early-cut ports from 24 h blacklisting), and a `<= 12/s` look flow-open storm limiter.
+  - Hardened Mesh `Whereabouts` decoding (`port != 0 && (globalUnicast || loopback)`), `reachedAt` filtering (`hostsOwn` cloud metadata + private/CGNAT block), and `403 Forbidden` protection against remote membership mutations.
+
+---
+
 ## [3.5.7] - 2026-12-30
 
 ### Adopted Upstream `tsubasa v313.71` & `v313.90` (`fbb9523`) Across Server & All 4 Native Clients (Zero Regressions)

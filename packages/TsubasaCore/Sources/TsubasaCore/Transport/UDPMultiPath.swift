@@ -709,6 +709,7 @@ final class UDPMultiPath: @unchecked Sendable {
 
     private let baseAddr: ResolvedAddress
     private let basePort: UInt16
+    private let serverPorts: [UInt16]
     private let serverKey: String
     private let helloParam: String
     private let slotAddrs: [ResolvedAddress]
@@ -738,6 +739,8 @@ final class UDPMultiPath: @unchecked Sendable {
         var slotSites: [String]
         var slotBegunAt: [Date]
         var renewAttempt: Int = 0
+        /// Upstream `v314.03`: look flow-open storm rate limiter (<= 12 openings/sec across all paths).
+        var recentFlowOpens: [ContinuousClock.Instant] = []
         var draining: [UDPSocketSlot] = []
         var closed: Bool = false
         var idle: Bool = false
@@ -779,6 +782,7 @@ final class UDPMultiPath: @unchecked Sendable {
     static func dialAndHandshake(
         endpoint: ServerEndpoint,
         extraEndpoints: [ServerEndpoint] = [],
+        serverPorts: [UInt16] = [],
         psk: Data,
         paths: Int,
         shaper: (any WireShaper)?,
@@ -808,12 +812,16 @@ final class UDPMultiPath: @unchecked Sendable {
                 extraAddrs.append((resolved, ep.port))
             }
         }
+        // Upstream v314.03 (`relay/dialports.go:goesTo`): explicit `ports=` restricts UDP dialing
+        // exclusively to those ports (disabling random port-hop range).
+        let effectiveHopRange: (lo: UInt16, hi: UInt16)? = serverPorts.isEmpty ? hopRange : nil
+        let initialPort = serverPorts.first ?? endpoint.port
         let serverKey = "\(endpoint.host):\(endpoint.port)"
         let flowKind = "\(endpoint.host) udp"
         let lookLower = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let rawLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveLookName = lookLower == "quic"
-            ? SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: serverKey, kind: renewFlows ? flowKind : nil)
+            ? SiteChooser.shared.primarySite(given: rawLookName, psk: psk, server: serverKey, kind: renewFlows ? flowKind : nil, port: initialPort)
             : (rawLookName.isEmpty ? endpoint.host : rawLookName)
 
         let session: TsubasaSession
@@ -826,14 +834,15 @@ final class UDPMultiPath: @unchecked Sendable {
         if lookLower == "quic" {
             (session, firstFD, firstPort, rttMs) = try performMimicHandshake(
                 baseAddr: baseAddr,
-                basePort: endpoint.port,
+                basePort: initialPort,
+                serverPorts: serverPorts,
                 serverKey: serverKey,
                 helloParam: hello,
                 fecEnabled: fecEnabled,
                 psk: psk,
                 serverName: effectiveLookName,
                 allowCapBack: allowCapBack,
-                hopRange: hopRange,
+                hopRange: effectiveHopRange,
                 timeoutSeconds: timeoutSeconds,
                 isCancelled: isCancelled
             )
@@ -844,13 +853,13 @@ final class UDPMultiPath: @unchecked Sendable {
         } else {
             let hs = try performHandshake(
                 baseAddr: baseAddr,
-                basePort: endpoint.port,
+                basePort: initialPort,
                 psk: psk,
                 pqEnabled: pqEnabled,
                 fecEnabled: fecEnabled,
                 wantPaths: max(1, min(paths, TsubasaCrypto.maxPaths)),
                 shaper: shaper,
-                hopRange: hopRange,
+                hopRange: effectiveHopRange,
                 timeoutSeconds: timeoutSeconds,
                 isCancelled: isCancelled
             )
@@ -938,7 +947,12 @@ final class UDPMultiPath: @unchecked Sendable {
             }
             // Fill any remaining requested paths.
             while nextPathIdx < nPaths {
-                let targetPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
+                let targetPort: UInt16
+                if !serverPorts.isEmpty {
+                    targetPort = serverPorts[nextPathIdx % serverPorts.count]
+                } else {
+                    targetPort = effectiveHopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? endpoint.port
+                }
                 let setDF = (lookLower != "quic" || baseAddr.family != AF_INET6)
                 do {
                     let fd = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(targetPort), setDF: setDF)
@@ -995,7 +1009,8 @@ final class UDPMultiPath: @unchecked Sendable {
 
         let wire = UDPMultiPath(
             baseAddr: baseAddr,
-            basePort: endpoint.port,
+            basePort: initialPort,
+            serverPorts: serverPorts,
             serverKey: serverKey,
             helloParam: hello,
             slotAddrs: slotAddrs,
@@ -1012,7 +1027,7 @@ final class UDPMultiPath: @unchecked Sendable {
             lookName: rawLookName,
             initialSite: effectiveLookName,
             slots: slots,
-            hopRange: hopRange,
+            hopRange: effectiveHopRange,
             hopIntervalSeconds: hopIntervalSeconds,
             shaper: activeShaper,
             ioQueue: ioQueue,
@@ -1252,6 +1267,7 @@ final class UDPMultiPath: @unchecked Sendable {
     private static func performMimicHandshake(
         baseAddr: ResolvedAddress,
         basePort: UInt16,
+        serverPorts: [UInt16] = [],
         serverKey: String,
         helloParam: String,
         fecEnabled: Bool,
@@ -1262,7 +1278,7 @@ final class UDPMultiPath: @unchecked Sendable {
         timeoutSeconds: Double,
         isCancelled: @Sendable () -> Bool
     ) throws -> (session: TsubasaSession, fd: Int32, port: UInt16, rttMs: Int) {
-        let firstPort = hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? basePort
+        let firstPort = serverPorts.first ?? (hopRange.map { randomPort(lo: $0.lo, hi: $0.hi) } ?? basePort)
         // IPv6 DF is deferred until after look handshake (v313.05 §4.3).
         let firstFD = try UDPSocketSlot.dialRaw(to: baseAddr.withPort(firstPort), setDF: baseAddr.family != AF_INET6)
         var mimicCaps = allowCapBack
@@ -1319,6 +1335,30 @@ final class UDPMultiPath: @unchecked Sendable {
             let flightToSend: [Data]
             if attemptIdx == 0 {
                 flightToSend = firstFlight
+            } else if serverPorts.count > 1 && attemptIdx < serverPorts.count {
+                // Upstream v314.03 (`relay/dialports.go`): failover cleanly across configured `ports=` within 0.3s-1.2s.
+                let nextPort = serverPorts[attemptIdx]
+                let altSite = SiteChooser.shared.primarySite(
+                    given: serverName,
+                    psk: psk,
+                    server: serverKey,
+                    unanswered: attemptIdx,
+                    port: nextPort
+                )
+                if let freshFD = try? UDPSocketSlot.dialRaw(to: baseAddr.withPort(nextPort), setDF: baseAddr.family != AF_INET6),
+                   let (freshHS, freshFlight) = try? MimicClientHandshake.start(
+                       psk: psk,
+                       serverName: altSite,
+                       caps: mimicCaps,
+                       oneKey: initialOneKey
+                   ) {
+                    SiteChooser.shared.noteHelloWent(to: serverKey, name: altSite)
+                    sockets.append(SockAttempt(fd: freshFD, port: nextPort, siteName: altSite, hs: freshHS, lastSentAt: .now))
+                    activeSockIdx = sockets.count - 1
+                    flightToSend = freshFlight
+                } else {
+                    flightToSend = try sockets[activeSockIdx].hs.resend()
+                }
             } else if attemptIdx == 2 && !initialOneKey && helloParam.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "browser" {
                 // If a previously CapTwoKeys server downgraded, also try oneKey=true on retry.
                 HelloCapabilityCache.shared.recordUnanswered(server: serverKey)
@@ -1748,6 +1788,7 @@ final class UDPMultiPath: @unchecked Sendable {
     private init(
         baseAddr: ResolvedAddress,
         basePort: UInt16,
+        serverPorts: [UInt16] = [],
         serverKey: String,
         helloParam: String,
         slotAddrs: [ResolvedAddress],
@@ -1775,6 +1816,7 @@ final class UDPMultiPath: @unchecked Sendable {
     ) {
         self.baseAddr = baseAddr
         self.basePort = basePort
+        self.serverPorts = serverPorts
         self.serverKey = serverKey
         self.helloParam = helloParam
         self.slotAddrs = slotAddrs
@@ -1871,8 +1913,8 @@ final class UDPMultiPath: @unchecked Sendable {
         }
         guard let snap else { return (false, 0) }
         if carried > 0 && carried < SiteChooser.flowGoesOn {
-            SiteChooser.shared.noteFlowCut(kind: flowKind, name: snap.site, packets: carried, begun: snap.begun, fell: Date())
-            logger.log("path \(pathIdx): flow cut after \(carried) datagrams (asked for \(SiteChooser.said(site: snap.site, given: lookName))) -> renewing in-session")
+            SiteChooser.shared.noteFlowCut(kind: flowKind, name: snap.site, port: snap.slot.port, packets: carried, begun: snap.begun, fell: Date())
+            logger.log("path \(pathIdx): flow cut after \(carried) datagrams on :\(snap.slot.port) (asked for \(SiteChooser.said(site: snap.site, given: lookName))) -> renewing in-session")
         }
         guard resumeCapBackFlow(at: pathIdx, replacing: snap.slot, attempt: snap.attempt) != nil else {
             return (false, 0)
@@ -1885,21 +1927,40 @@ final class UDPMultiPath: @unchecked Sendable {
     /// Notes that a flow of `pathIdx` carried enough datagrams to exceed known firewall packet cuts (`Sites.goesOn`).
     func noteFlowHealthy(path pathIdx: Int, carried: Int) {
         guard capBack && renewFlows && carried >= SiteChooser.flowGoesOn else { return }
-        let site: String? = stateLock.withLock { st in
-            guard !st.closed, pathIdx >= 0, pathIdx < st.slotSites.count else { return nil }
-            return st.slotSites[pathIdx]
+        let snap: (site: String, port: UInt16)? = stateLock.withLock { st in
+            guard !st.closed, pathIdx >= 0, pathIdx < st.slotSites.count, pathIdx < st.slots.count else { return nil }
+            return (st.slotSites[pathIdx], st.slots[pathIdx].port)
         }
-        if let site, !site.isEmpty {
+        if let snap, !snap.site.isEmpty {
             let f = SiteChooser.shared.far(kind: flowKind)
-            if !f.cuts.isEmpty && f.on[site] == nil {
-                SiteChooser.shared.noteFlowWentOn(kind: flowKind, name: site)
+            let at = SiteChooser.atPort(snap.site, port: snap.port)
+            if !f.cuts.isEmpty && f.on[at] == nil {
+                SiteChooser.shared.noteFlowWentOn(kind: flowKind, name: snap.site, port: snap.port)
             }
         }
     }
 
     private func resumeCapBackFlow(at pathIdx: Int, replacing expiredSlot: UDPSocketSlot, attempt: Int = 0) -> UDPSocketSlot? {
+        // Upstream v314.03 look storm limiter: cap new look flow openings to <= 12/sec so an
+        // unresponsive low-latency/LAN server cannot exhaust ephemeral sockets.
+        let allowed = stateLock.withLock { st -> Bool in
+            guard !st.closed else { return false }
+            let now: ContinuousClock.Instant = .now
+            let cutoff = now - .seconds(1)
+            st.recentFlowOpens.removeAll { $0 < cutoff }
+            guard st.recentFlowOpens.count < 12 else { return false }
+            st.recentFlowOpens.append(now)
+            return true
+        }
+        guard allowed else { return nil }
+
         let targetAddr = pathIdx < slotAddrs.count ? slotAddrs[pathIdx] : baseAddr
-        let port = hopRange.map { Self.randomPort(lo: $0.lo, hi: $0.hi) } ?? expiredSlot.port
+        let port: UInt16
+        if !serverPorts.isEmpty {
+            port = serverPorts[(pathIdx + max(0, attempt)) % serverPorts.count]
+        } else {
+            port = hopRange.map { Self.randomPort(lo: $0.lo, hi: $0.hi) } ?? expiredSlot.port
+        }
         let dialAddr = targetAddr.withPort(port)
         guard let newFD = try? UDPSocketSlot.dialRaw(to: dialAddr) else {
             return nil
@@ -1913,7 +1974,8 @@ final class UDPMultiPath: @unchecked Sendable {
             path: UInt8(pathIdx),
             peerAnnouncedElsewhere: peerElsewhere,
             attempt: attempt,
-            kind: renewFlows ? flowKind : nil
+            kind: renewFlows ? flowKind : nil,
+            port: port
         )
         guard let (hs, flight) = try? MimicClientHandshake.start(
             psk: psk,

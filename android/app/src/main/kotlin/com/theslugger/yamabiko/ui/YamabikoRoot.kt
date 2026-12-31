@@ -362,6 +362,9 @@ private fun DeepLinkImportConfirmDialog(
                         if (node.also.isNotEmpty()) {
                             ImportDetailRow("备用地址", node.also.joinToString(", "), monospace = true)
                         }
+                        if (node.ports.isNotBlank()) {
+                            ImportDetailRow("UDP 端口", node.ports, monospace = true)
+                        }
                         ImportDetailRow(
                             "后量子加密",
                             if (node.pqEnabled || node.isMimicMode) "ML-KEM-768" else "关闭"

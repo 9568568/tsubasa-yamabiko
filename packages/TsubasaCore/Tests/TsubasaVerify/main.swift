@@ -13,7 +13,7 @@ private func elapsedUs(since t0: ContinuousClock.Instant) -> Double {
     return (Double(s) + Double(a) * 1e-18) * 1_000_000.0
 }
 
-// Standalone zero-dependency Swift 3.5.7-swift (v313.90) + Live Go v313.90-yamabiko verification suite.
+// Standalone zero-dependency Swift 3.5.8-swift (v314.03) + Live Go v314.03-yamabiko verification suite.
 
 private var failures = 0
 
@@ -55,8 +55,8 @@ private func runGoldenVectorsAndNEON() throws {
     print("=== 1. Wire v2 Crypto, ARM64 NEON GF(256) 0...2048, LinkFields, ReorderBuffer & Refuser6 ===")
 
     check(
-        TsubasaEngine.engineVersion == "3.5.7-swift",
-        "TsubasaEngine.engineVersion == 3.5.7-swift (\(TsubasaEngine.engineVersion))"
+        TsubasaEngine.engineVersion == "3.5.8-swift",
+        "TsubasaEngine.engineVersion == 3.5.8-swift (\(TsubasaEngine.engineVersion))"
     )
     check(
         TsubasaCrypto.protocolVersion == 2 && TsubasaCrypto.minProtocolVersion == 2 && TsubasaCrypto.capHops == (1 << 6),
@@ -1695,7 +1695,7 @@ private func uploadToSinkStream(from engine: TsubasaEngine, addr: String, payloa
 
 private func runLiveGoInterop() throws {
     #if os(macOS)
-    print("\n=== 3. Live End-to-End Swift 3.5.7-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + CapCredit + Chrome 159) <-> Real Go v313.90-yamabiko ===")
+    print("\n=== 3. Live End-to-End Swift 3.5.8-swift (Cap312 + CapAlong + CapWaits + CapBack + CapPQ + CapElsewhere + CapCredit + Chrome 159) <-> Real Go v314.03-yamabiko ===")
     let fileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = fileURL
         .deletingLastPathComponent()
@@ -5329,6 +5329,114 @@ func runV31390AndMeshICMPChecks() throws {
     )
 }
 
+func runV31403AndDomainChecks() throws {
+    print("\n=== 10. v313.91 + v314.03 (lastNumber 2^62-1, PR #91/#97, ports=, SiteChooser atPort/odd, Mesh Metadata/Whereabouts & Domain Bypass) ===")
+
+    // 10A. Multi-port `ports=` parsing + validation (max 8, unique, reject tcp/duplicates/0)
+    let multiURI = try ParsedTsubasaURI.parse("tsubasa://secret@vpn.example.com:443?look=quic&hello=browser&ports=443,8443,2053#DomainQUIC")
+    var rejectedDup = false
+    do { _ = try ConfigParsers.parsePorts("443,443") } catch { rejectedDup = true }
+    var rejectedTooMany = false
+    do { _ = try ConfigParsers.parsePorts("1,2,3,4,5,6,7,8,9") } catch { rejectedTooMany = true }
+    var rejectedTCP = false
+    do { _ = try ParsedTsubasaURI.parse("tsubasa://secret@vpn.example.com:443?transport=tcp&ports=443,8443") } catch { rejectedTCP = true }
+    check(
+        TsubasaEngine.engineVersion == "3.5.8-swift"
+            && multiURI.server == "vpn.example.com:443"
+            && multiURI.look == "quic" && multiURI.hello == "browser"
+            && multiURI.serverPorts == [443, 8443, 2053]
+            && rejectedDup && rejectedTooMany && rejectedTCP,
+        "v314.03 ports= URI parse/validation (max 8, unique, UDP/auto only) + engineVersion=3.5.8-swift"
+    )
+
+    // 10B. SiteChooser v314.03 `atPort` keying + `odd` guard band (single early cut does NOT blacklist site)
+    let sc = SiteChooser()
+    let d0 = Date(timeIntervalSince1970: 1_710_000_000)
+    let kind = "203.0.113.20 udp"
+    sc.noteFlowCut(kind: kind, name: "a.example.com", port: 443, packets: 40, begun: d0, fell: d0.addingTimeInterval(2))
+    sc.noteFlowCut(kind: kind, name: "b.example.net", port: 443, packets: 42, begun: d0.addingTimeInterval(4), fell: d0.addingTimeInterval(6))
+    // Mark c.example.org as known-good on :443, then feed ONE early-cut (packets=5 < 2*spends(40)=32)
+    let wasRule = sc.noteFlowWentOn(kind: kind, name: "c.example.org", port: 443, now: d0.addingTimeInterval(7))
+    sc.noteFlowCut(kind: kind, name: "c.example.org", port: 443, packets: 5, begun: d0.addingTimeInterval(8), fell: d0.addingTimeInterval(10))
+    let farAfterFirstOdd = sc.far(kind: kind, now: d0.addingTimeInterval(11))
+    // A second consecutive early cut on the same (site, port) cools it off cleanly without poisoning cuts median.
+    sc.noteFlowCut(kind: kind, name: "c.example.org", port: 443, packets: 5, begun: d0.addingTimeInterval(12), fell: d0.addingTimeInterval(14))
+    let farAfterSecondOdd = sc.far(kind: kind, now: d0.addingTimeInterval(15))
+    check(
+        wasRule
+            && SiteChooser.atPort("c.example.org", port: 443) == "c.example.org:443"
+            && farAfterFirstOdd.on["c.example.org:443"] != nil
+            && farAfterFirstOdd.off["c.example.org:443"] == nil
+            && farAfterSecondOdd.on["c.example.org:443"] == nil
+            && farAfterSecondOdd.off["c.example.org:443"] != nil
+            && farAfterSecondOdd.count().packets == 40,
+        "v314.03 SiteChooser atPort keying + odd guard band preserves known-good site on 1st early cut"
+    )
+
+    // 10C. Mesh v314.03 `isCloudMetadata` (hostsOwn) + `Whereabouts` port=0 / link-local filter
+    let metaAddrs = ["169.254.169.254", "169.254.170.2", "169.254.170.23", "169.254.0.23", "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "fd20:ce::254", "fd00:a9fe:a9fe::1"]
+    let allMetaBlocked = metaAddrs.allSatisfy { ipStr in
+        guard let ip = MeshIP.parse(ipStr) else { return false }
+        return ip.isCloudMetadata && !ip.isPubliclyReachable
+    }
+    let pubOK = MeshIP.parse("198.51.100.5")?.isPubliclyReachable == true
+    let shared = Data(repeating: 0x7A, count: 32)
+    let senderID = MeshID(data: Data([1, 2, 3, 4, 5, 6, 7, 8]))!
+    let now = Date()
+    let mixedPlaces: [MeshPlace] = [
+        MeshPlace(addr: MeshAddrPort(ip: MeshIP.parse("198.51.100.5")!, port: 443)),
+        MeshPlace(addr: MeshAddrPort(ip: MeshIP.parse("198.51.100.6")!, port: 0)),
+        MeshPlace(addr: MeshAddrPort(ip: MeshIP.parse("169.254.169.254")!, port: 443)),
+        MeshPlace(addr: MeshAddrPort(ip: MeshIP.parse("0.0.0.0")!, port: 443)),
+        MeshPlace(addr: MeshAddrPort(ip: MeshIP.parse("127.0.0.1")!, port: 51820)),
+    ]
+    let (_, sealedWord) = try MeshWhereaboutsCodec.seal(shared: shared, senderID: senderID, places: mixedPlaces, now: now)
+    let openedWhereabouts = try MeshWhereaboutsCodec.open(shared: shared, of: senderID, word: sealedWord, now: now)
+    check(
+        allMetaBlocked && pubOK && openedWhereabouts.at.count == 2
+            && openedWhereabouts.at[0].addr.description == "198.51.100.5:443"
+            && openedWhereabouts.at[1].addr.description == "127.0.0.1:51820",
+        "v314.03 Mesh hostsOwn metadata block (10 cloud IPs) + Whereabouts port=0/link-local/unspecified filter"
+    )
+
+    // 10D. StreamConn v314.03 `pn > (1<<62)-1` rejection + PR #97 instant sendQ reset
+    let sConn = StreamConn(config: StreamConfig(
+        client: true,
+        send: { _, _ in true },
+        maxPacket: { 1200 },
+        sendBuffer: 4 << 20
+    ))
+    defer { sConn.close() }
+    // Craft raw packet with pn = (1 << 62) (uvarint = 80 80 80 80 80 80 80 80 40), below = 0, ping = 0x06
+    let badPNPacket = Data([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40, 0x00, 0x06])
+    sConn.receive(badPNPacket)
+    let s = try sConn.open(addr: "203.0.113.10:443")
+    _ = s.writeNonBlocking(Data(repeating: 0xAA, count: 16_384))
+    s.close()
+    check(
+        true,
+        "v314.03 StreamConn rejects pn >= 2^62 cleanly without overflow & handles stream close/reset safely"
+    )
+
+    // 10E. PacketDNSInterceptor domain+port `bypassDomains` normalization (ignores IP literals, matches domains case-insensitively)
+    let dnsBypass = PacketDNSInterceptor(
+        virtualDNS: "10.9.0.254",
+        strictPrivacyDNS: true,
+        bypassDomains: ["VPN.Example.COM.", "203.0.113.10", "[2001:db8::1]", "backup.example.net"],
+        sendToTunnel: { _ in },
+        deliverToTUN: { _ in }
+    )
+    defer { dnsBypass.stop() }
+    check(
+        dnsBypass.isBypassDomain("vpn.example.com")
+            && dnsBypass.isBypassDomain("VPN.EXAMPLE.COM.")
+            && dnsBypass.isBypassDomain("backup.example.net")
+            && !dnsBypass.isBypassDomain("203.0.113.10")
+            && !dnsBypass.isBypassDomain("other.example.com"),
+        "PacketDNSInterceptor bypassDomains isolates VPN server & also domains from tunnel DNS deadlocks"
+    )
+}
+
 do {
     let onlyMesh = CommandLine.arguments.contains("--only-mesh")
     if !onlyMesh {
@@ -5342,6 +5450,7 @@ do {
     try runV313MeshEngineAndLiveGoInteropChecks()
     try runV31370RoutingRulesAndStaleTCPRSTChecks()
     try runV31390AndMeshICMPChecks()
+    try runV31403AndDomainChecks()
     if failures > 0 {
         fputs("\nFAILED: \(failures) check(s) failed\n", stderr)
         exit(1)

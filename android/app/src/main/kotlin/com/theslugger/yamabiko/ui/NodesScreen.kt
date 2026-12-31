@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.theslugger.tsubasa.transport.NodeProbeResult
 import com.theslugger.tsubasa.transport.NodeProbeStatus
+import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.yamabiko.model.AppConfig
 import com.theslugger.yamabiko.model.NodeConfig
 import com.theslugger.yamabiko.vpn.RuntimeUiState
@@ -270,6 +271,7 @@ private fun NodeCard(
                 if (node.pqEnabled || node.isMimicMode) MiniTag("PQ")
                 MiniTag("${node.paths}路")
                 if (node.also.isNotEmpty()) MiniTag("+${node.also.size}备用")
+                if (node.ports.isNotBlank()) MiniTag("端口 ${node.ports}")
                 if (node.portHop.isNotBlank()) MiniTag("跳港 ${node.portHop}")
                 if (node.isMimicMode) {
                     MiniTag(node.effectiveCoverDomain.ifEmpty { "自动选站" })
@@ -410,6 +412,7 @@ private fun NodeEditorDialog(
     }
     var pqEnabled by remember { mutableStateOf(initial.pqEnabled) }
     var portHop by remember { mutableStateOf(initial.portHop) }
+    var portsRaw by remember { mutableStateOf(initial.ports) }
     var paths by remember { mutableStateOf(initial.paths.toString()) }
     var coverOrSni by remember { mutableStateOf(initial.effectiveCoverDomain) }
     var alsoRaw by remember { mutableStateOf(initial.also.joinToString(", ")) }
@@ -435,7 +438,8 @@ private fun NodeEditorDialog(
                 OutlinedTextField(
                     value = server,
                     onValueChange = { server = it; err = null },
-                    label = { Text("服务器 (IP:端口)") },
+                    label = { Text("服务器 (域名或IP:端口)") },
+                    placeholder = { Text("example.com:443 或 203.0.113.10:443") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -543,6 +547,14 @@ private fun NodeEditorDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
+                    value = portsRaw,
+                    onValueChange = { portsRaw = it; err = null },
+                    label = { Text("指定 UDP 端口 ports (逗号分隔，可选)") },
+                    placeholder = { Text("443,8443") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
                     value = paths,
                     onValueChange = { paths = it.filter { c -> c.isDigit() } },
                     label = { Text("多路径并发数 (1–8)") },
@@ -551,9 +563,9 @@ private fun NodeEditorDialog(
                 )
                 OutlinedTextField(
                     value = alsoRaw,
-                    onValueChange = { alsoRaw = it },
-                    label = { Text("备用地址 also (逗号分隔，可选)") },
-                    placeholder = { Text("203.0.113.20:15300, [2001:db8::1]") },
+                    onValueChange = { alsoRaw = it; err = null },
+                    label = { Text("备用地址 also (域名/IP，逗号分隔，可选)") },
+                    placeholder = { Text("backup.example.com:443, 203.0.113.20:15300") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -565,16 +577,31 @@ private fun NodeEditorDialog(
         confirmButton = {
             Button(onClick = {
                 val trimmedServer = server.trim()
-                if (!trimmedServer.contains(":")) {
-                    err = "服务器格式必须为 主机:端口"
+                val parsedEp = ServerEndpoint.parse(trimmedServer)
+                if (parsedEp == null) {
+                    err = "服务器格式必须为 域名或IP:端口（如 example.com:443）"
                     return@Button
                 }
+                val parsedPorts = if (portsRaw.isNotBlank()) {
+                    try {
+                        NodeConfig.parsePorts(portsRaw).joinToString(",")
+                    } catch (e: Exception) {
+                        err = e.message ?: "无效的端口列表"
+                        return@Button
+                    }
+                } else ""
                 val trimmedCover = coverOrSni.trim()
                 val p = (paths.toIntOrNull() ?: 4).coerceIn(1, 8)
                 val parsedAlso = alsoRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                for (item in parsedAlso) {
+                    if (ServerEndpoint.parseWithDefaultPort(item, parsedEp.port) == null) {
+                        err = "备用地址格式无效：$item"
+                        return@Button
+                    }
+                }
                 onSave(
                     initial.copy(
-                        name = name.trim().ifEmpty { trimmedServer },
+                        name = name.trim().ifEmpty { parsedEp.host },
                         server = trimmedServer,
                         password = password,
                         transport = transport,
@@ -582,8 +609,10 @@ private fun NodeEditorDialog(
                         obfsPrefix = if (isMimic || obfs == "off") "" else obfs,
                         look = look,
                         lookName = if (isMimic) trimmedCover else "",
+                        hello = if (isMimic) initial.hello.ifBlank { "browser" } else "",
                         pqEnabled = if (isMimic) true else pqEnabled,
                         portHop = portHop.trim(),
+                        ports = parsedPorts,
                         paths = p,
                         tcpSNI = trimmedCover,
                         also = parsedAlso

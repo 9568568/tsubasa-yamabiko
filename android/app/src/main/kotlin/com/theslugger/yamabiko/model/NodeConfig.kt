@@ -1,5 +1,6 @@
 package com.theslugger.yamabiko.model
 
+import com.theslugger.tsubasa.transport.ConfigParsers
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.tsubasa.transport.TunnelConfig
 import kotlinx.serialization.SerialName
@@ -25,14 +26,14 @@ data class NodeConfig(
     val transport: String = "auto",
     @SerialName("tcp_sni") val tcpSNI: String = "",
     @SerialName("tcp_insecure") val tcpInsecure: Boolean = false,
-    @SerialName("port_hop") val portHop: String = "15000-15999",
+    @SerialName("port_hop") val portHop: String = "",
     @SerialName("port_hop_interval") val portHopInterval: String = "120s",
     val paths: Int = 4,
-    @SerialName("obfs_enabled") val obfsEnabled: Boolean = true,
+    @SerialName("obfs_enabled") val obfsEnabled: Boolean = false,
     @SerialName("obfs_prefix") val obfsPrefix: String = "",
-    val look: String = "",
+    val look: String = if (obfsEnabled) "" else "quic",
     @SerialName("look_name") val lookName: String = "",
-    val hello: String = "",
+    val hello: String = if (look.equals("quic", ignoreCase = true) || look.equals("tls", ignoreCase = true)) "browser" else "",
     @SerialName("pq_enabled") val pqEnabled: Boolean = true,
     @SerialName("faketcp_port") val fakeTCPPort: String = "",
     @SerialName("fec_enabled") val fecEnabled: Boolean = true,
@@ -44,6 +45,7 @@ data class NodeConfig(
     val keepalive: String = "15s",
     val dns: List<String> = listOf("1.1.1.1", "8.8.8.8"),
     val also: List<String> = emptyList(),
+    val ports: String = "",
     @SerialName("renew_flows") val renewFlows: Boolean = true
 ) {
     val isMimicMode: Boolean
@@ -98,7 +100,7 @@ data class NodeConfig(
             "obfsEnabled=$obfsEnabled, obfsPrefix=$obfsPrefix, look=$look, lookName=$lookName, hello=$hello, " +
             "pqEnabled=$pqEnabled, fakeTCPPort=$fakeTCPPort, fecEnabled=$fecEnabled, " +
             "fecGen=$fecGen, fecMin=$fecMin, fecTarget=$fecTarget, fecHARQ=$fecHARQ, " +
-            "reorder=$reorder, keepalive=$keepalive, dns=$dns, also=$also, renewFlows=$renewFlows)"
+            "reorder=$reorder, keepalive=$keepalive, dns=$dns, also=$also, ports=$ports, renewFlows=$renewFlows)"
 
     /** Lossless `tsubasa://` share URI interoperable across iOS, macOS, Windows, and Android Yamabiko clients. */
     val shareURI: String
@@ -141,6 +143,12 @@ data class NodeConfig(
             if (combinedTun.isNotEmpty()) params.add("tun=${URLEncoder.encode(combinedTun, "UTF-8")}")
             val cleanAlso = also.map { it.trim() }.filter { it.isNotEmpty() }
             if (cleanAlso.isNotEmpty()) params.add("also=${URLEncoder.encode(cleanAlso.joinToString(","), "UTF-8")}")
+            val cleanPorts = ports.trim()
+            if (cleanPorts.isNotEmpty()) {
+                val normalizedPorts = runCatching { ConfigParsers.parseServerPorts(cleanPorts).joinToString(",") }
+                    .getOrDefault(cleanPorts)
+                params.add("ports=$normalizedPorts")
+            }
             if (paths in 1..8 && paths != 4) params.add("paths=$paths")
             if (!pqEnabled && effLook.isEmpty()) params.add("pq=0")
             val query = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
@@ -211,13 +219,17 @@ data class NodeConfig(
             customProxyDomains = customProxyDomains,
             customRules = customRules,
             also = also.map { it.trim() }.filter { it.isNotEmpty() },
+            serverPorts = if (ports.isNotBlank()) runCatching { ConfigParsers.parseServerPorts(ports) }.getOrDefault(emptyList()) else emptyList(),
             renewFlows = renewFlows
         )
     }
 
     companion object {
         const val MAX_SUBSCRIPTION_NODES = 4096
+        const val MAX_SERVER_PORTS = ConfigParsers.MAX_SERVER_PORTS
         private val idSeq = AtomicLong(0L)
+
+        fun parsePorts(raw: String): List<Int> = ConfigParsers.parseServerPorts(raw)
 
         fun emptyTemplate(): NodeConfig = NodeConfig(
             id = "node-${System.currentTimeMillis()}-${idSeq.incrementAndGet()}-${Random.nextInt(1000, 9999)}"
@@ -481,6 +493,7 @@ data class NodeConfig(
                 var tunAddr6 = ""
                 var fakeTCPPort = ""
                 var paths = 4
+                var ports = ""
                 val alsoList = ArrayList<String>()
 
                 if (queryStr.isNotEmpty()) {
@@ -539,13 +552,22 @@ data class NodeConfig(
                                     }
                                 }
                             }
+                            "ports" -> if (v.isNotEmpty()) {
+                                val parsed = parsePorts(v)
+                                ports = parsed.joinToString(",")
+                            }
                             "faketcp", "faketcp_port" -> if (v.isNotEmpty()) fakeTCPPort = v
                             "paths" -> v.toIntOrNull()?.let { if (it in 1..8) paths = it }
                         }
                     }
                 }
 
+                if (ports.isNotEmpty() && transport !in setOf("auto", "udp", "faketcp-auto")) {
+                    throw IllegalArgumentException("ports= 仅支持 UDP 传输（不支持 transport=$transport）")
+                }
+
                 // v313.70: look=quic and look=tls do NOT require sni=; empty lookName activates the 29-site SNI pool.
+                // Never overwrite lookName with the server domain when omitted!
                 val resolvedLookName = lookName.ifEmpty { sni }
                 if (look.isNotEmpty()) {
                     obfsEnabled = false
@@ -580,7 +602,8 @@ data class NodeConfig(
                     hello = hello,
                     pqEnabled = pqEnabled,
                     fakeTCPPort = fakeTCPPort,
-                    also = alsoList
+                    also = alsoList,
+                    ports = ports
                 )
             }
 

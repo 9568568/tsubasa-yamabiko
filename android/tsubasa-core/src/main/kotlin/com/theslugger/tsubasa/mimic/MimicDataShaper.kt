@@ -4,6 +4,7 @@ package com.theslugger.tsubasa.mimic
 
 import com.theslugger.tsubasa.crypto.MLKEM768
 import com.theslugger.tsubasa.crypto.TsubasaCrypto
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 
@@ -95,12 +96,22 @@ class MimicDataShaper private constructor(
         flow = flow?.copyOf()
     )
 
+    private class CidEntry(val key: Long, val id: ByteArray)
+
     private val hpCipherTL: ThreadLocal<Cipher> = ThreadLocal.withInitial {
         Cipher.getInstance("AES/ECB/NoPadding").apply { init(Cipher.ENCRYPT_MODE, hpKeySpec) }
     }
     private val cidCipherTL: ThreadLocal<Cipher> = ThreadLocal.withInitial {
         Cipher.getInstance("AES/ECB/NoPadding").apply { init(Cipher.ENCRYPT_MODE, cidKeySpec) }
     }
+    private val hpMaskTL: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(16) }
+    private val cidInTL: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(16) }
+    private val cidOutTL: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(16) }
+
+    // Steady-state `(sid, pathByte) -> 8-byte ConnID` cache (eliminates per-packet AES-ECB JNI + 3 allocs).
+    @Volatile
+    private var lastCid: CidEntry? = null
+    private val cidCache = ConcurrentHashMap<Long, ByteArray>(8)
 
     /** Returns a copy configured for `Cap312` 8-byte short headers (preserving `flow` and `client`). */
     fun short(): MimicDataShaper =
@@ -123,33 +134,56 @@ class MimicDataShaper private constructor(
         return if (length < at + inner + SHORT_SAMPLE) 0 else at
     }
 
-    private fun idBlock(hdr: ByteArray, offset: Int, flowBytes: ByteArray?): ByteArray {
-        val block = ByteArray(16)
+    private fun idBlockInto(hdr: ByteArray, offset: Int, flowBytes: ByteArray?): ByteArray {
+        val block = cidInTL.get()
         block[0] = hdr[offset]
         block[1] = hdr[offset + 1]
         block[2] = hdr[offset + 2]
         block[3] = hdr[offset + 3]
         // Mask off key-phase bit (bit 7 of byte 4 = bit 63 of counter)
         block[4] = (hdr[offset + 4].toInt() and 0x7F).toByte()
+        block.fill(0, 5, 16)
         if (flowBytes != null) {
             block[5] = 1
             System.arraycopy(flowBytes, 0, block, 6, minOf(flowBytes.size, 10))
         }
-        val enc = ByteArray(16)
+        val enc = cidOutTL.get()
         cidCipherTL.get().doFinal(block, 0, 16, enc, 0)
         return enc
     }
 
     internal fun computeConnID(hdr: ByteArray, offset: Int): ByteArray =
-        idBlock(hdr, offset, null).copyOf(CONN_ID_LEN)
+        idBlockInto(hdr, offset, null).copyOf(CONN_ID_LEN)
 
     internal fun computeFlowConnID(flowBytes: ByteArray, hdr: ByteArray, offset: Int): ByteArray {
-        val enc = idBlock(hdr, offset, flowBytes)
+        val enc = idBlockInto(hdr, offset, flowBytes)
         val id = ByteArray(CONN_ID_LEN)
         val n = minOf(flowBytes.size, CONN_ID_LEN)
         System.arraycopy(flowBytes, 0, id, 0, n)
         System.arraycopy(enc, 0, id, n, CONN_ID_LEN - n)
         return id
+    }
+
+    private fun cachedConnID(pkt: ByteArray, offset: Int): ByteArray {
+        val key = ((pkt[offset].toLong() and 0xFFL) shl 32) or
+            ((pkt[offset + 1].toLong() and 0xFFL) shl 24) or
+            ((pkt[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((pkt[offset + 3].toLong() and 0xFFL) shl 8) or
+            (pkt[offset + 4].toLong() and 0x7FL)
+        val fast = lastCid
+        if (fast != null && fast.key == key) return fast.id
+        val cached = cidCache[key]
+        if (cached != null) {
+            lastCid = CidEntry(key, cached)
+            return cached
+        }
+        val computed = if (flow != null) computeFlowConnID(flow, pkt, offset) else computeConnID(pkt, offset)
+        if (cidCache.size >= 256) {
+            cidCache.clear()
+        }
+        cidCache[key] = computed
+        lastCid = CidEntry(key, computed)
+        return computed
     }
 
     private fun known(wireId: ByteArray, hdr: ByteArray): Boolean {
@@ -158,8 +192,8 @@ class MimicDataShaper private constructor(
         return (MLKEM768.ctEquals(a, wireId) or MLKEM768.ctEquals(b, wireId)) == 1
     }
 
-    private fun computeMask(sample: ByteArray, offset: Int): ByteArray {
-        val out = ByteArray(16)
+    private fun computeMaskScratch(sample: ByteArray, offset: Int): ByteArray {
+        val out = hpMaskTL.get()
         hpCipherTL.get().doFinal(sample, offset, SHORT_SAMPLE, out, 0)
         return out
     }
@@ -171,11 +205,11 @@ class MimicDataShaper private constructor(
         val extra = overhead
         val out = ByteArray(extra + pkt.size)
         if (client) {
-            val id = if (flow != null) computeFlowConnID(flow, pkt, 0) else computeConnID(pkt, 0)
+            val id = cachedConnID(pkt, 0)
             System.arraycopy(id, 0, out, 1, CONN_ID_LEN)
         }
         System.arraycopy(pkt, 0, out, extra, pkt.size)
-        val mask = computeMask(out, extra + inner)
+        val mask = computeMaskScratch(out, extra + inner)
         for (i in 0 until inner) {
             out[extra + i] = ((out[extra + i].toInt() and 0xFF) xor (mask[i].toInt() and 0xFF)).toByte()
         }
@@ -197,7 +231,7 @@ class MimicDataShaper private constructor(
         out[EARLY_HEADER - 2] = (encLen ushr 8).toByte()
         out[EARLY_HEADER - 1] = encLen.toByte()
         System.arraycopy(pkt, 0, out, EARLY_HEADER, pkt.size)
-        val mask = computeMask(out, EARLY_HEADER + inner)
+        val mask = computeMaskScratch(out, EARLY_HEADER + inner)
         for (i in 0 until inner) {
             out[EARLY_HEADER + i] = ((out[EARLY_HEADER + i].toInt() and 0xFF) xor (mask[i].toInt() and 0xFF)).toByte()
         }
@@ -211,7 +245,7 @@ class MimicDataShaper private constructor(
         val outLen = length - at
         val out = ByteArray(outLen)
         System.arraycopy(pkt, offset + at, out, 0, outLen)
-        val mask = computeMask(out, inner)
+        val mask = computeMaskScratch(out, inner)
         for (i in 0 until inner) {
             out[i] = ((out[i].toInt() and 0xFF) xor (mask[i].toInt() and 0xFF)).toByte()
         }
@@ -225,7 +259,7 @@ class MimicDataShaper private constructor(
     fun peekSID(pkt: ByteArray, offset: Int = 0, length: Int = pkt.size - offset): Long? {
         val at = headerAt(pkt, offset, length)
         if (at == 0) return null
-        val mask = computeMask(pkt, offset + at + inner)
+        val mask = computeMaskScratch(pkt, offset + at + inner)
         val hdr = ByteArray(inner)
         for (i in 0 until inner) {
             hdr[i] = ((pkt[offset + at + i].toInt() and 0xFF) xor (mask[i].toInt() and 0xFF)).toByte()
@@ -266,13 +300,14 @@ class MimicRecordShaper private constructor(
     private val hpCipherTL: ThreadLocal<Cipher> = ThreadLocal.withInitial {
         Cipher.getInstance("AES/ECB/NoPadding").apply { init(Cipher.ENCRYPT_MODE, hpKeySpec) }
     }
+    private val hpMaskTL: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(16) }
 
     fun short(): MimicRecordShaper = MimicRecordShaper(hpKeySpec, TsubasaCrypto.SHORT_HEADER)
 
     override val overhead: Int get() = RECORD_OVERHEAD
 
-    private fun mask(sample: ByteArray, offset: Int): ByteArray {
-        val m = ByteArray(16)
+    private fun maskScratch(sample: ByteArray, offset: Int): ByteArray {
+        val m = hpMaskTL.get()
         hpCipherTL.get().doFinal(sample, offset, SHORT_SAMPLE, m, 0)
         return m
     }
@@ -286,7 +321,7 @@ class MimicRecordShaper private constructor(
         out[3] = (pkt.size ushr 8).toByte()
         out[4] = pkt.size.toByte()
         System.arraycopy(pkt, 0, out, RECORD_OVERHEAD, pkt.size)
-        val m = mask(out, RECORD_OVERHEAD + inner)
+        val m = maskScratch(out, RECORD_OVERHEAD + inner)
         for (i in 0 until inner) {
             out[RECORD_OVERHEAD + i] = ((out[RECORD_OVERHEAD + i].toInt() and 0xFF) xor (m[i].toInt() and 0xFF)).toByte()
         }
@@ -300,7 +335,7 @@ class MimicRecordShaper private constructor(
         if (size != length - RECORD_OVERHEAD) return null
         val out = ByteArray(size)
         System.arraycopy(pkt, offset + RECORD_OVERHEAD, out, 0, size)
-        val m = mask(out, inner)
+        val m = maskScratch(out, inner)
         for (i in 0 until inner) {
             out[i] = ((out[i].toInt() and 0xFF) xor (m[i].toInt() and 0xFF)).toByte()
         }

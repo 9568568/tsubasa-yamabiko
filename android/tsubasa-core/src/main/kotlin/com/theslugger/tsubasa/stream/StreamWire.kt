@@ -135,6 +135,9 @@ internal object StreamWireConstants {
     const val WHOLE_ROOM = 3
     const val SHORT_ROOM = 6
     const val TALLY_ROOM = 84
+
+    /** Maximum stream packet number (matching QUIC & Go `stream/wire.go:lastNumber` v314.03). */
+    const val LAST_NUMBER: Long = (1L shl 62) - 1L
 }
 
 internal class StreamWireFrame(val type: StreamFrameType) {
@@ -471,7 +474,7 @@ internal object StreamWireCodec {
         val r = StreamWireReader(own, 0, own.size)
         val pn = r.readUv()
         val below = r.readUv()
-        return !r.failed && pn > 0L && (pn - below) == 1L
+        return !r.failed && pn > 0L && pn <= StreamWireConstants.LAST_NUMBER && (pn - below) == 1L
     }
 
     data class DecodedDatagramPacket(val token: Long, val streamId: Long, val payload: ByteArray)
@@ -703,7 +706,7 @@ internal object StreamWireCodec {
 
         val pn = r.readUv()
         val below = r.readUv()
-        if (r.failed || pn == 0L) return false
+        if (r.failed || pn <= 0L || pn > StreamWireConstants.LAST_NUMBER) return false
         r.pn = pn
         if (!parseFrames(r, out, reports = false)) return false
         headerOut[0] = pn
@@ -823,7 +826,8 @@ internal object StreamWireCodec {
                     val f = StreamWireFrame(StreamFrameType.REPAIR)
                     f.brief = (rawType == 0x11)
                     f.uncut = (rawType == 0x14)
-                    f.off = r.readUv()
+                    val rawOff = r.readUv()
+                    f.off = if (uGE(rawOff, r.pn)) 0L else rawOff
                     f.max = r.readUv()
                     f.id = r.readUv()
                     if (f.brief) {

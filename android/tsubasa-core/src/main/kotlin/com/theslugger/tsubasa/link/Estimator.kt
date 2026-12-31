@@ -267,107 +267,130 @@ class PathEstimator(
         onSendKind(ctr, bytes, nowNanos, if (filler) SendKind.FILLER else SendKind.OFFERED)
 
     fun onSendKind(ctr: Long, bytes: Int, nowNanos: Long = System.nanoTime(), kind: SendKind = SendKind.OFFERED) {
-        val filler = kind == SendKind.FILLER
-        val unsaid = kind == SendKind.UNSAID
         lock.withLock {
             changesCounter.incrementAndGet()
-            lastWallSentNanos = nowNanos
-            if (!hasEpoch) {
-                epochNanos = nowNanos
-                hasEpoch = true
+            onSendKindLocked(ctr, bytes, nowNanos, kind)
+        }
+    }
+
+    /** Records an entire outgoing packet burst under a SINGLE lock acquisition. */
+    fun onSendBatch(
+        ctrs: LongArray,
+        sizes: IntArray,
+        fillers: BooleanArray,
+        count: Int,
+        nowNanos: Long = System.nanoTime(),
+        kindWhenNonFiller: SendKind = SendKind.OFFERED
+    ) {
+        if (count <= 0) return
+        lock.withLock {
+            changesCounter.addAndGet(count.toLong())
+            for (i in 0 until count) {
+                val kind = if (i < fillers.size && fillers[i]) SendKind.FILLER else kindWhenNonFiller
+                onSendKindLocked(ctrs[i], sizes[i], nowNanos, kind)
             }
-            var curSent = sent
-            var curTags = tags
-            if (curSent == null || curTags == null) {
-                curSent = Array(SEND_LEAST) { SendInfo() }
-                curTags = Array(maxOf(8, SEND_LEAST / TAG_SHARE)) { SentTag() }
-                sent = curSent
-                tags = curTags
-            }
-            if (unsaid) {
-                beside.onUnsaid(nowNanos)
-            }
-            val at = nowNanos - epochNanos
-            val r = rate
-            val idle = sumBytes == ackSumBytes
-            val still = r.stillUntilNanos != 0L && nowNanos < r.stillUntilNanos
-            val unsaidLimited = unsaid && !beside.full()
-            val limited = filler || unsaidLimited || limitedUntil > 0L || r.mode == StreamBBR.Mode.PROBE_RTT || still
-            val besideOn = beside.lately(nowNanos) >= BESIDE_OFTEN
-            r.setBeside(besideOn, beside.full())
-            var phase = r.phase(true)
-            var cycle = 0
-            if (!filler) {
-                phase = r.sendPhase(limited)
-                cycle = r.cycleID(limited)
-                if (limited && !idle && phase == 0 &&
-                    (at - wentAtNanos).toDouble() * r.pacingRate(srttNanos) < 2.0 * bytes.toDouble() * 1e9
-                ) {
-                    phase = StreamBBR.PHASE_UNCOUNTED
-                }
-                wentAtNanos = at
-            }
-            if (still) {
+        }
+    }
+
+    private fun onSendKindLocked(ctr: Long, bytes: Int, nowNanos: Long, kind: SendKind) {
+        val filler = kind == SendKind.FILLER
+        val unsaid = kind == SendKind.UNSAID
+        lastWallSentNanos = nowNanos
+        if (!hasEpoch) {
+            epochNanos = nowNanos
+            hasEpoch = true
+        }
+        var curSent = sent
+        var curTags = tags
+        if (curSent == null || curTags == null) {
+            curSent = Array(SEND_LEAST) { SendInfo() }
+            curTags = Array(maxOf(8, SEND_LEAST / TAG_SHARE)) { SentTag() }
+            sent = curSent
+            tags = curTags
+        }
+        if (unsaid) {
+            beside.onUnsaid(nowNanos)
+        }
+        val at = nowNanos - epochNanos
+        val r = rate
+        val idle = sumBytes == ackSumBytes
+        val still = r.stillUntilNanos != 0L && nowNanos < r.stillUntilNanos
+        val unsaidLimited = unsaid && !beside.full()
+        val limited = filler || unsaidLimited || limitedUntil > 0L || r.mode == StreamBBR.Mode.PROBE_RTT || still
+        val besideOn = beside.lately(nowNanos) >= BESIDE_OFTEN
+        r.setBeside(besideOn, beside.full())
+        var phase = r.phase(true)
+        var cycle = 0
+        if (!filler) {
+            phase = r.sendPhase(limited)
+            cycle = r.cycleID(limited)
+            if (limited && !idle && phase == 0 &&
+                (at - wentAtNanos).toDouble() * r.pacingRate(srttNanos) < 2.0 * bytes.toDouble() * 1e9
+            ) {
                 phase = StreamBBR.PHASE_UNCOUNTED
             }
-            val pushed = still || (toldFlag && limitedUntil == 0L && !idle && r.sendPhase(false) > 1)
-            if (retag || idle || curTag.n == 0 || curTag.limited != limited || curTag.pushed != pushed || curTag.phase != phase || curTag.cycle != cycle) {
-                val nextN = curTag.n + 1
-                val la = lastAck
-                curTag.n = if (nextN == 0) 1 else nextN
-                curTag.delivered = la?.bytes ?: 0L
-                curTag.recvAtNanos = (la?.recvAtMicros ?: 0L) * 1000L
-                curTag.sentAtNanos = lastSentAtNanos
-                curTag.clocked = la != null
-                curTag.limited = limited
-                curTag.pushed = pushed
-                curTag.phase = phase
-                curTag.cycle = cycle
-                if (idle) {
-                    curTag.sentAtNanos = at
-                    val minOwd = owd.min()
-                    if (minOwd != null) {
-                        curTag.recvAtNanos = at + minOwd
-                        curTag.clocked = true
-                    } else {
-                        curTag.clocked = false
-                    }
-                }
-                retag = false
-                curTags[curTag.n and (curTags.size - 1)].copyFrom(curTag)
-            }
-            if (phase == StreamBBR.CR_PHASE) {
-                r.cr.sent += bytes.toDouble()
-            }
-            if (!filler) {
-                sumBytes += bytes.toLong()
-                if (idle) {
-                    oldestCtr = ctr
-                }
-            }
-            if (java.lang.Long.compareUnsigned(ctr, newestCtr) > 0) {
-                newestCtr = ctr
-            }
-            val num = ctr and TsubasaCrypto.NUMBER_MASK
-            if (!hasSentNum || num > lastSentNum) {
-                lastSentNum = num
-                hasSentNum = true
-            }
-            var slot = curSent[(ctr and (curSent.size - 1).toLong()).toInt()]
-            val maxRingForCwnd = maxOf(SEND_RING, minOf(MAX_SEND_RING, (2L * r.cwnd().toLong() / maxOf(256, r.mss)).toInt()))
-            if (slot.set && !slot.told && slot.sum > ackSumBytes && curSent.size < maxRingForCwnd) {
-                lengthenLocked(maxRingForCwnd)
-                curSent = sent!!
-                slot = curSent[(ctr and (curSent.size - 1).toLong()).toInt()]
-            }
-            slot.ctr = ctr
-            slot.atNanos = at
-            slot.sum = sumBytes
-            slot.tag = curTag.n
-            slot.bytes = minOf(bytes, 0xFFFF)
-            slot.set = true
-            slot.told = false
+            wentAtNanos = at
         }
+        if (still) {
+            phase = StreamBBR.PHASE_UNCOUNTED
+        }
+        val pushed = still || (toldFlag && limitedUntil == 0L && !idle && r.sendPhase(false) > 1)
+        if (retag || idle || curTag.n == 0 || curTag.limited != limited || curTag.pushed != pushed || curTag.phase != phase || curTag.cycle != cycle) {
+            val nextN = curTag.n + 1
+            val la = lastAck
+            curTag.n = if (nextN == 0) 1 else nextN
+            curTag.delivered = la?.bytes ?: 0L
+            curTag.recvAtNanos = (la?.recvAtMicros ?: 0L) * 1000L
+            curTag.sentAtNanos = lastSentAtNanos
+            curTag.clocked = la != null
+            curTag.limited = limited
+            curTag.pushed = pushed
+            curTag.phase = phase
+            curTag.cycle = cycle
+            if (idle) {
+                curTag.sentAtNanos = at
+                val minOwd = owd.min()
+                if (minOwd != null) {
+                    curTag.recvAtNanos = at + minOwd
+                    curTag.clocked = true
+                } else {
+                    curTag.clocked = false
+                }
+            }
+            retag = false
+            curTags[curTag.n and (curTags.size - 1)].copyFrom(curTag)
+        }
+        if (phase == StreamBBR.CR_PHASE) {
+            r.cr.sent += bytes.toDouble()
+        }
+        if (!filler) {
+            sumBytes += bytes.toLong()
+            if (idle) {
+                oldestCtr = ctr
+            }
+        }
+        if (java.lang.Long.compareUnsigned(ctr, newestCtr) > 0) {
+            newestCtr = ctr
+        }
+        val num = ctr and TsubasaCrypto.NUMBER_MASK
+        if (!hasSentNum || num > lastSentNum) {
+            lastSentNum = num
+            hasSentNum = true
+        }
+        var slot = curSent[(ctr and (curSent.size - 1).toLong()).toInt()]
+        val maxRingForCwnd = maxOf(SEND_RING, minOf(MAX_SEND_RING, (2L * r.cwnd().toLong() / maxOf(256, r.mss)).toInt()))
+        if (slot.set && !slot.told && slot.sum > ackSumBytes && curSent.size < maxRingForCwnd) {
+            lengthenLocked(maxRingForCwnd)
+            curSent = sent!!
+            slot = curSent[(ctr and (curSent.size - 1).toLong()).toInt()]
+        }
+        slot.ctr = ctr
+        slot.atNanos = at
+        slot.sum = sumBytes
+        slot.tag = curTag.n
+        slot.bytes = minOf(bytes, 0xFFFF)
+        slot.set = true
+        slot.told = false
     }
 
     /** Caps packets longer than `n` from being counted against path loss (prevents MTU blackhole poisoning). */

@@ -40,6 +40,8 @@ struct State {
     cache: HashMap<CacheKey, CacheEntry>,
     pending: HashMap<PendingKey, PendingQuery>,
     internal_hosts: HashMap<String, Ipv4Addr>,
+    /// Active VPN server + `also=` domain names that MUST NEVER loop into tunnel DNS (`v3.5.8`).
+    bypass_domains: Vec<String>,
 }
 
 /// Pure Rust Layer-3 UDP:53 Smart-DNS interceptor for TUN-based Rule Mode.
@@ -94,6 +96,7 @@ impl PacketDNSInterceptor {
                 cache: HashMap::new(),
                 pending: HashMap::new(),
                 internal_hosts: HashMap::new(),
+                bypass_domains: Vec::new(),
             })),
         })
     }
@@ -147,6 +150,36 @@ impl PacketDNSInterceptor {
             return None;
         };
         self.state.lock().internal_hosts.get(label).copied()
+    }
+
+    /// Sets active VPN server + `also=` domain names that must bypass tunnel DNS (`v3.5.8`).
+    pub fn set_bypass_domains(&self, domains: Vec<String>) {
+        let mut normalized = Vec::with_capacity(domains.len());
+        for d in domains {
+            let clean = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            if clean.is_empty() || clean.parse::<std::net::IpAddr>().is_ok() {
+                continue;
+            }
+            if !normalized.iter().any(|existing| existing == &clean) {
+                normalized.push(clean);
+            }
+        }
+        let mut st = self.state.lock();
+        st.cache.retain(|ck, _| !normalized.iter().any(|b| b == &ck.qname));
+        st.bypass_domains = normalized;
+    }
+
+    /// Returns `true` if `qname` matches one of the active VPN server / `also=` bypass domains.
+    pub fn is_bypass_domain(&self, qname: &str) -> bool {
+        let clean = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return false;
+        }
+        self.state
+            .lock()
+            .bypass_domains
+            .iter()
+            .any(|b| b == &clean)
     }
 
     pub fn clear_cache(&self) {
@@ -240,6 +273,30 @@ impl PacketDNSInterceptor {
         // Unknown `*.internal` names forward directly to domestic/OS DNS so corporate `.internal`
         // zones are never NXDOMAIN'd or sent out an exit tunnel (`HostsAt = insideAsked`).
         if qname.ends_with(".internal") {
+            let me = Arc::clone(self);
+            let dns_vec = dns.to_vec();
+            self.rt.spawn(async move {
+                if let Some(resp) = me.query_domestic_dns(&dns_vec).await {
+                    let ip = Self::build_ipv4_udp(me.virtual_dns_ip, 53, src_ip, src_port, &resp);
+                    (me.deliver_to_tun)(vec![ip]);
+                } else if let Some(empty) = Self::build_empty_noerror(&dns_vec) {
+                    let ip = Self::build_ipv4_udp(me.virtual_dns_ip, 53, src_ip, src_port, &empty);
+                    (me.deliver_to_tun)(vec![ip]);
+                }
+            });
+            return;
+        }
+
+        // 0.5. Active VPN server + `also=` bypass domains (`v3.5.8`): NEVER route through
+        //      in-band tunnel DNS (prevents DNS deadlock/loop); resolve directly outside tunnel.
+        if self.is_bypass_domain(&qname) {
+            if qtype == 28 || (self.suppress_https_svcb() && (qtype == 64 || qtype == 65)) {
+                if let Some(empty) = Self::build_empty_noerror(dns) {
+                    let ip = Self::build_ipv4_udp(self.virtual_dns_ip, 53, src_ip, src_port, &empty);
+                    (self.deliver_to_tun)(vec![ip]);
+                }
+                return;
+            }
             let me = Arc::clone(self);
             let dns_vec = dns.to_vec();
             self.rt.spawn(async move {

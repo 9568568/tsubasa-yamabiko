@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -322,6 +322,53 @@ pub fn resolve_server_ips_all(host: &str) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
         }
     }
     (v4s, v6s)
+}
+
+/// Builds deduplicated IPv4/IPv6 bypass route targets (`v3.5.8`).
+/// When `pre_resolved_ips` is non-empty, uses those exact pre-resolved IPs directly with ZERO
+/// DNS lookup (preventing TUN DNS deadlocks and GeoDNS/round-robin route mismatch). Only falls
+/// back to `resolve_server_ips_all` when no pre-resolved list was provided.
+#[allow(dead_code)]
+pub fn partition_bypass_ips(
+    pre_resolved_ips: &[IpAddr],
+    server_host: &str,
+    also_hosts: &[String],
+) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    let mut srv_ips = Vec::new();
+    let mut srv_ipv6s = Vec::new();
+    if !pre_resolved_ips.is_empty() {
+        for &ip in pre_resolved_ips {
+            match ip {
+                IpAddr::V4(v4) => {
+                    if !srv_ips.contains(&v4) {
+                        srv_ips.push(v4);
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if !srv_ipv6s.contains(&v6) {
+                        srv_ipv6s.push(v6);
+                    }
+                }
+            }
+        }
+        return (srv_ips, srv_ipv6s);
+    }
+    if !server_host.trim().is_empty() {
+        for h in std::iter::once(server_host).chain(also_hosts.iter().map(String::as_str)) {
+            let (v4s, v6s) = resolve_server_ips_all(h);
+            for ip in v4s {
+                if !srv_ips.contains(&ip) {
+                    srv_ips.push(ip);
+                }
+            }
+            for ip6 in v6s {
+                if !srv_ipv6s.contains(&ip6) {
+                    srv_ipv6s.push(ip6);
+                }
+            }
+        }
+    }
+    (srv_ips, srv_ipv6s)
 }
 
 #[cfg(windows)]
@@ -704,6 +751,7 @@ mod imp {
         net_watcher: Mutex<Option<WinNetChangeWatcher>>,
         server_ips: Mutex<Vec<Ipv4Addr>>,
         server_ipv6s: Mutex<Vec<Ipv6Addr>>,
+        bypass_domains: Mutex<Vec<String>>,
         rule_mode: AtomicBool,
         allow_http3: AtomicBool,
         stopped: Arc<AtomicBool>,
@@ -716,6 +764,8 @@ mod imp {
             mtu: usize,
             server_host: &str,
             also_hosts: &[String],
+            pre_resolved_ips: &[IpAddr],
+            bypass_domains: &[String],
             dns_servers: &[String],
             rule_mode: bool,
             allow_http3: bool,
@@ -726,6 +776,12 @@ mod imp {
         ) -> Result<Arc<Self>, String> {
             // Clean up any stale NRPT rule left behind by an unexpected crash.
             clear_windows_nrpt_internal(ADAPTER_NAME);
+
+            // CRITICAL (`v3.5.8`): compute exact server + `also=` bypass IPs BEFORE `apply_dns_netsh`
+            // hijacks Windows DNS, using pre-resolved IPs directly to prevent DNS deadlock and
+            // GeoDNS/round-robin IP mismatch between engine sockets and `/32`+`/128` bypass routes!
+            let (srv_ips, srv_ipv6s) =
+                partition_bypass_ips(pre_resolved_ips, server_host, also_hosts);
 
             let wintun = load_wintun()?;
             let adapter = match wintun::Adapter::open(&wintun, ADAPTER_NAME) {
@@ -776,23 +832,6 @@ mod imp {
                     .map_err(|e| format!("启动 WinTun 会话失败: {e}"))?,
             );
 
-            let mut srv_ips = Vec::new();
-            let mut srv_ipv6s = Vec::new();
-            if !server_host.trim().is_empty() {
-                for h in std::iter::once(server_host).chain(also_hosts.iter().map(String::as_str)) {
-                    let (v4s, v6s) = resolve_server_ips_all(h);
-                    for ip in v4s {
-                        if !srv_ips.contains(&ip) {
-                            srv_ips.push(ip);
-                        }
-                    }
-                    for ip6 in v6s {
-                        if !srv_ipv6s.contains(&ip6) {
-                            srv_ipv6s.push(ip6);
-                        }
-                    }
-                }
-            }
             let init_mesh_routes = mesh
                 .as_ref()
                 .map(|m| m.inside_ipv4_routes())
@@ -821,6 +860,7 @@ mod imp {
                 net_watcher: Mutex::new(None),
                 server_ips: Mutex::new(srv_ips),
                 server_ipv6s: Mutex::new(srv_ipv6s),
+                bypass_domains: Mutex::new(bypass_domains.to_vec()),
                 rule_mode: AtomicBool::new(rule_mode),
                 allow_http3: AtomicBool::new(allow_http3),
                 stopped: Arc::new(AtomicBool::new(false)),
@@ -841,6 +881,9 @@ mod imp {
                     Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                 );
                 interceptor.set_suppress_https_svcb(!allow_http3);
+                if !bypass_domains.is_empty() {
+                    interceptor.set_bypass_domains(bypass_domains.to_vec());
+                }
                 if !init_mesh_hosts.is_empty() {
                     interceptor.set_internal_hosts(init_mesh_hosts);
                 }
@@ -1002,6 +1045,10 @@ mod imp {
                         Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                     );
                     ic.set_suppress_https_svcb(!self.allow_http3.load(Ordering::Acquire));
+                    let bdoms = self.bypass_domains.lock().clone();
+                    if !bdoms.is_empty() {
+                        ic.set_bypass_domains(bdoms);
+                    }
                     *self.dns_interceptor.lock() = Some(ic);
                 }
                 if let Some(ic) = self.dns_interceptor.lock().clone() {
@@ -1131,6 +1178,10 @@ mod imp {
                     Arc::new(move |pkts| dev_rx.write_packets(&pkts)),
                 );
                 ic.set_suppress_https_svcb(!self.allow_http3.load(Ordering::Acquire));
+                let bdoms = self.bypass_domains.lock().clone();
+                if !bdoms.is_empty() {
+                    ic.set_bypass_domains(bdoms);
+                }
                 if mesh_active {
                     ic.set_internal_hosts(mesh_hosts);
                 }
@@ -1524,6 +1575,8 @@ mod imp {
             _mtu: usize,
             _server_host: &str,
             _also_hosts: &[String],
+            _pre_resolved_ips: &[IpAddr],
+            _bypass_domains: &[String],
             _dns_servers: &[String],
             _rule_mode: bool,
             _allow_http3: bool,
@@ -1725,5 +1778,38 @@ mod tests {
         let decoded = String::from_utf16(&multi[..multi.len() - 2]).unwrap();
         assert_eq!(decoded, ".internal");
         assert!(NRPT_OURS_KEY.ends_with("{6f0a3f5e-6b1c-4a53-9d0e-79616d616269}"));
+    }
+
+    #[test]
+    fn tun_win_partition_bypass_ips_uses_pre_resolved_without_dns() {
+        let pre = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), // duplicate stripped
+            IpAddr::V6("2001:db8::42".parse::<Ipv6Addr>().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        ];
+        // Even with unresolvable `.invalid` hostnames, pre-resolved IPs are used directly with zero DNS lookup.
+        let (v4s, v6s) = partition_bypass_ips(
+            &pre,
+            "vpn-unreachable.invalid",
+            &["backup-unreachable.invalid".into()],
+        );
+        assert_eq!(
+            v4s,
+            vec![
+                Ipv4Addr::new(192, 0, 2, 10),
+                Ipv4Addr::new(198, 51, 100, 20),
+            ]
+        );
+        assert_eq!(v6s, vec!["2001:db8::42".parse::<Ipv6Addr>().unwrap()]);
+
+        // Empty pre-resolved list falls back cleanly to IP literal resolution.
+        let (fb4, fb6) = partition_bypass_ips(
+            &[],
+            "203.0.113.5",
+            &["[2001:db8::99]".into()],
+        );
+        assert_eq!(fb4, vec![Ipv4Addr::new(203, 0, 113, 5)]);
+        assert_eq!(fb6, vec!["2001:db8::99".parse::<Ipv6Addr>().unwrap()]);
     }
 }

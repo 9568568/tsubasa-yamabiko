@@ -366,6 +366,17 @@ impl StreamMutableState {
         w.max(min_w).min(stream_top)
     }
 
+    /// PR #90 (`stream.go:tellDue`): check `kept >= said + step` FIRST before computing `window()`.
+    #[inline]
+    fn tell_due(&self, stream_window: u64, stream_top: u64, max_pkt: usize) -> bool {
+        let kept = self.kept();
+        if kept >= self.said.saturating_add(self.step) {
+            return true;
+        }
+        let w = self.window(stream_window, stream_top, max_pkt);
+        kept.saturating_add(w) >= self.recv_max.saturating_add(w / WINDOW_STEP)
+    }
+
     #[inline]
     fn recv_limit(&self, stream_window: u64, stream_top: u64, max_pkt: usize) -> u64 {
         self.kept()
@@ -606,11 +617,14 @@ impl TsubasaStream {
 
     #[inline]
     fn should_signal_window_locked(&self, st: &StreamMutableState) -> bool {
+        // PR #90: fast check `kept >= said + step` before calling `max_packet()` / `window()`.
+        let kept = st.kept();
+        if kept >= st.said.saturating_add(st.step) {
+            return true;
+        }
         let mp = (self.inner.max_packet)().max(1200);
         let win = st.window(self.inner.stream_window, self.inner.stream_top, mp);
-        st.recv_limit(self.inner.stream_window, self.inner.stream_top, mp)
-            >= st.recv_max.saturating_add(win / WINDOW_STEP)
-            || st.kept() >= st.said.saturating_add(st.step)
+        kept.saturating_add(win) >= st.recv_max.saturating_add(win / WINDOW_STEP)
     }
 
     // MARK: - Async API
@@ -2012,6 +2026,12 @@ impl StreamConnLoop {
         self.all_streams.clear();
         self.all_streams.extend(sh.streams.values().cloned());
         self.all_streams.sort_unstable_by_key(|s| s.inner.id);
+        // PR #97: release excess backing capacity when active stream count shrinks sharply.
+        if self.all_streams.capacity() > 64
+            && self.all_streams.capacity() > self.all_streams.len().saturating_mul(4)
+        {
+            self.all_streams.shrink_to_fit();
+        }
         self.cached_streams_gen = sh.streams_gen;
     }
 
@@ -2534,6 +2554,50 @@ impl StreamConnLoop {
         }
     }
 
+    /// Marks the preceding stripe on the same path & kind as bounded by `self.sets[idx].first`
+    /// and attempts early buffer release via `set_bare` (`internal/stream/stripe.go:setBegun`).
+    fn set_begun(&mut self, idx: usize) {
+        let (first, path, brief) = {
+            let s = &self.sets[idx];
+            (s.first, s.path, s.brief)
+        };
+        for j in (0..idx).rev() {
+            if self.sets[j].path == path && self.sets[j].brief == brief && self.sets[j].next > 0 {
+                self.sets[j].end = first;
+                self.set_bare_idx(j);
+                return;
+            }
+        }
+    }
+
+    /// Releases kept packets of an unbroken stripe ahead of an earlier gap (`internal/stream/stripe.go:setBare`).
+    /// PR #91: every number in `(last+1)..end` must be present AND NOT belong to this stripe
+    /// (`sl.first != set.first`) so a duplicate copy packet from a second path never releases an
+    /// incomplete stripe early.
+    fn set_bare_idx(&mut self, idx: usize) {
+        let (first, last, end, bare, whole, got, next) = {
+            let s = &self.sets[idx];
+            (s.first, s.last, s.end, s.bare, s.whole, s.got, s.next)
+        };
+        if end == 0 || bare || whole || got < next {
+            return;
+        }
+        for pn in last.saturating_add(1)..end {
+            let ok = if self.store.is_block_all_here(pn) {
+                true
+            } else {
+                self.store
+                    .slot(pn)
+                    .is_some_and(|sl| sl.got && sl.first != first)
+            };
+            if !ok {
+                return;
+            }
+        }
+        self.sets[idx].bare = true;
+        self.store.whole(first, last);
+    }
+
     #[inline]
     fn find_set(&self, first: u64) -> Result<usize, usize> {
         self.sets.binary_search_by_key(&first, |s| s.first)
@@ -2662,6 +2726,7 @@ impl StreamConnLoop {
                 }
             }
         }
+        let mut begun = false;
         if is_member && !is_copy {
             let is_312 = self.reads_312();
             if let Ok(idx) = self.find_set(of) {
@@ -2670,7 +2735,11 @@ impl StreamConnLoop {
                     set.path = in_path;
                 }
                 gap = index > set.next;
-                set.next = set.next.max(index + 1);
+                begun = set.next == 0;
+                if index >= set.next {
+                    set.next = index + 1;
+                    set.last = pn;
+                }
             }
         }
 
@@ -2705,7 +2774,7 @@ impl StreamConnLoop {
         self.on_frames(body, now);
         self.expects(body, p.len(), now);
         if is_member && !self.sets.is_empty() {
-            self.sets_on_data(of, now);
+            self.sets_on_data(of, begun, now);
         }
     }
 
@@ -2859,8 +2928,12 @@ impl StreamConnLoop {
         self.set_try(first, now);
     }
 
-    fn sets_on_data(&mut self, first: u64, now: Instant) {
-        if self.find_set(first).is_ok() {
+    fn sets_on_data(&mut self, first: u64, begun: bool, now: Instant) {
+        if let Ok(i) = self.find_set(first) {
+            if begun {
+                self.set_begun(i);
+            }
+            self.set_bare_idx(i);
             self.set_try(first, now);
         }
     }
@@ -2869,19 +2942,29 @@ impl StreamConnLoop {
         let Some(set_idx) = self.find_set(set_first).ok() else {
             return;
         };
-        let (span, k, e, whole, uncut, cut, rep_len) = {
+        let (span, k, e, got, whole, bare, uncut, cut, rep_len) = {
             let set = &self.sets[set_idx];
             (
                 set.span,
                 set.k,
                 set.e,
+                set.got,
                 set.whole,
+                set.bare,
                 set.uncut,
                 set.cut(),
                 set.repairs.len(),
             )
         };
         if k == 0 || whole {
+            return;
+        }
+        if bare {
+            let missing_bare = k.saturating_sub(got);
+            if missing_bare == 0 {
+                self.repairs_over += rep_len as u64;
+                self.set_whole(set_first);
+            }
             return;
         }
 
@@ -3208,6 +3291,8 @@ impl StreamConnLoop {
                             }
                             st.reset_recv = true;
                             st.write_off_locked();
+                            // PR #97: immediately release queued unsent bytes on peer reset.
+                            st.send_q.reset();
                         }
                         s.fail(StreamError::Reset(f.code));
                     } else if f.id > 0 && ((f.id % 2 == 1) != self.cfg.client) {
@@ -4802,15 +4887,13 @@ impl StreamConnLoop {
             }
             st.reader_pace(now, rtt, self.cfg.stream_window);
             st.step = renew;
-            let win = st.window(self.cfg.stream_window, s.inner.stream_top, mp);
-            let limit = st.recv_limit(self.cfg.stream_window, s.inner.stream_top, mp);
-            let kept = st.kept();
             if !st.fin_recv
                 && !st.reset_recv
                 && !st.reset_sent
-                && (limit >= st.recv_max.saturating_add(win / WINDOW_STEP)
-                    || kept >= st.said.saturating_add(st.step))
+                && st.tell_due(self.cfg.stream_window, s.inner.stream_top, mp)
             {
+                let limit = st.recv_limit(self.cfg.stream_window, s.inner.stream_top, mp);
+                let kept = st.kept();
                 st.recv_max = st.recv_max.max(limit);
                 st.said = kept;
                 self.ctrl.push_back(CtrlFrame {
@@ -5069,6 +5152,8 @@ impl StreamConnLoop {
             let was = st.reset_sent;
             st.reset_sent = true;
             st.write_off_locked();
+            // PR #97: immediately release queued unsent bytes on local reset.
+            st.send_q.reset();
             was
         };
         if !already {
@@ -5145,6 +5230,8 @@ impl StreamConnLoop {
         self.store.rest();
         self.unacked.shrink_to_fit();
         self.stripes.shrink_to_fit();
+        self.fed.shrink_to_fit();
+        self.all_streams.shrink_to_fit();
         self.rx_frames.shrink_to_fit();
         self.rebuilt_frames.shrink_to_fit();
         let mut sh = self.shared.lock();
@@ -7293,5 +7380,169 @@ mod tests {
         drv.pv.scarce = false;
         drv.stripe_ahead(1, SURE);
         assert_eq!(drv.supply, vec![1], "normal line queues stripe_ahead normally");
+    }
+
+    #[test]
+    fn v314_pr90_pr91_pr92_pr97_set_bare_copy_guard_and_reset_clears_send_q() {
+        let mut cfg = StreamConfig::new(Arc::new(|_, _| true), Arc::new(|| 1200));
+        cfg.client = false;
+        cfg.reads_312 = Some(Arc::new(|| true));
+        let shared = Arc::new(Mutex::new(SharedState {
+            streams: HashMap::new(),
+            streams_gen: 0,
+            next_id: 2,
+            peer_window: cfg.stream_window,
+            closed: false,
+            stats: StreamStats::default(),
+            inbound: VecDeque::new(),
+            accept_q: VecDeque::new(),
+            dg_out: VecDeque::new(),
+            dg_in_direct: VecDeque::new(),
+            dg_sent: 0,
+            dg_dropped: 0,
+            dg_recv_direct: 0,
+            dg_overrun_direct: 0,
+            ping_pending: false,
+            astray_pending: false,
+        }));
+        let mut drv = StreamConnLoop::new(
+            Arc::new(cfg),
+            Arc::clone(&shared),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(8 << 20)),
+        );
+        let now = Instant::now();
+
+        // 1. PR #91: duplicate copy packet from a second path (`sl.first == set.first`) between
+        //    `set.last + 1` and `set.end` MUST NOT trigger `set_bare` early!
+        let make_member_pkt = |pn: u64, first: u64, idx: usize, copy: bool, payload: &[u8]| {
+            let mut pkt = Vec::new();
+            if copy {
+                StreamWireCodec::report_part(&mut pkt, &[StreamFrameType::Copy as u8]);
+            }
+            StreamWireCodec::append_uvarint(&mut pkt, pn);
+            StreamWireCodec::append_uvarint(&mut pkt, pn - 1);
+            StreamWireCodec::append_stream(&mut pkt, 1, (pn - 1) * 16, payload, false);
+            StreamWireCodec::append_member(&mut pkt, idx, pn - first);
+            pkt
+        };
+
+        // Stripe 1 starts at pn=10: index 0 (pn=10) is LOST, index 1 (pn=11) arrives on path 0 ->
+        // set.got = 1, set.next = 2, set.last = 11.
+        // Wait: to test the PR #91 condition (`set.got >= set.next` while an earlier index was
+        // missing and a copy arrived at pn=12): suppose index 0 arrives at pn=10 (got=1, next=1, last=10),
+        // index 1 arrives ONLY as a copy at pn=11 (copy=true -> got=2, next stays 1, last stays 10,
+        // sl(11).first == 10!), then stripe 2 starts at pn=12 (sets stripe 1's end = 12)!
+        // Without PR #91, `got >= next` (2 >= 1) and `store.got(11)` is true, so stripe 1 would
+        // erroneously be marked `bare` and free pn=10 & pn=11!
+        // With PR #91, `sl(11).first == 10 == set.first`, so `set_bare` REFUSES to release stripe 1!
+        let p10 = make_member_pkt(10, 10, 0, false, b"stripe1-index0!!");
+        let p11_copy = make_member_pkt(11, 10, 1, true, b"stripe1-copy-p1!");
+        let p12_next = make_member_pkt(12, 12, 0, false, b"stripe2-index0!!");
+
+        drv.on_packet(0, &p10, now);
+        drv.on_packet(1, &p11_copy, now);
+        drv.on_packet(0, &p12_next, now);
+
+        let idx1 = drv.find_set(10).expect("stripe 1 present");
+        let s1 = &drv.sets[idx1];
+        assert_eq!(s1.last, 10, "PR #92: last tracks non-copy pn=10");
+        assert_eq!(s1.end, 12, "PR #92: end tracks next stripe first=12");
+        assert!(
+            !s1.bare,
+            "PR #91: duplicate copy at pn=11 (sl.first == 10) must NOT release stripe 1 as bare"
+        );
+        assert!(
+            drv.store.slot(10).and_then(|sl| sl.b.as_ref()).is_some(),
+            "stripe 1 payload bytes must stay retained for FEC rebuild"
+        );
+
+        // Contrast: unbroken stripe 2 (pn=12, idx=0 -> last=12), non-member ping at pn=13
+        // (`sl.first == 0 != 12`), stripe 3 at pn=14 (`end = 14`) -> stripe 2 IS marked bare!
+        let mut p13_nonmember = Vec::new();
+        StreamWireCodec::append_uvarint(&mut p13_nonmember, 13);
+        StreamWireCodec::append_uvarint(&mut p13_nonmember, 12);
+        StreamWireCodec::append_ping(&mut p13_nonmember);
+        let p14_next = make_member_pkt(14, 14, 0, false, b"stripe3-index0!!");
+        drv.on_packet(0, &p13_nonmember, now);
+        drv.on_packet(0, &p14_next, now);
+
+        let idx2 = drv.find_set(12).expect("stripe 2 present");
+        assert!(
+            drv.sets[idx2].bare,
+            "unbroken stripe with only non-member pn=13 before next stripe must release as bare"
+        );
+        assert!(
+            drv.store.slot(12).and_then(|sl| sl.b.as_ref()).is_none(),
+            "bare stripe 2 must release its kept payload buffer"
+        );
+
+        // 2. PR #97: peer Reset (`reset_recv`) and local `reset_stream` immediately clear `send_q`.
+        let s_peer_rst = TsubasaStream::new(
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&shared),
+            Arc::new(|| 1200),
+            None,
+            101,
+            "example.com:443".into(),
+            true,
+            Arc::new(AtomicUsize::new(1 << 20)),
+            1 << 20,
+            4 << 20,
+            1 << 20,
+        );
+        let s_local_rst = TsubasaStream::new(
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&shared),
+            Arc::new(|| 1200),
+            None,
+            103,
+            "example.com:443".into(),
+            true,
+            Arc::new(AtomicUsize::new(1 << 20)),
+            1 << 20,
+            4 << 20,
+            1 << 20,
+        );
+        s_peer_rst.inner.state.lock().send_q.push(vec![0xAA; 64 * 1024]);
+        s_local_rst.inner.state.lock().send_q.push(vec![0xBB; 64 * 1024]);
+        {
+            let mut sh = shared.lock();
+            sh.streams.insert(101, s_peer_rst.clone());
+            sh.streams.insert(103, s_local_rst.clone());
+            sh.streams_gen += 1;
+        }
+        assert_eq!(s_peer_rst.inner.state.lock().send_q.len(), 64 * 1024);
+        assert_eq!(s_local_rst.inner.state.lock().send_q.len(), 64 * 1024);
+
+        // Peer sends Reset for stream 101
+        let mut rst_frame = StreamWireFrame::new(StreamFrameType::Reset);
+        rst_frame.id = 101;
+        rst_frame.code = 5;
+        drv.on_frames(&[rst_frame], now);
+        assert!(
+            s_peer_rst.inner.state.lock().send_q.is_empty(),
+            "PR #97: reset_recv must clear send_q immediately"
+        );
+
+        // Local resets stream 103
+        drv.reset_stream(&s_local_rst, 2);
+        assert!(
+            s_local_rst.inner.state.lock().send_q.is_empty(),
+            "PR #97: reset_stream must clear send_q immediately"
+        );
+
+        // 3. PR #90: `tell_due` returns true immediately when `kept >= said + step` even before window check.
+        let mut st = s_local_rst.inner.state.lock();
+        st.step = 1024;
+        st.said = 0;
+        st.consumed = 2048;
+        st.recv_max = u64::MAX / 2;
+        assert!(st.tell_due(65536, 1 << 20, 1200));
     }
 }

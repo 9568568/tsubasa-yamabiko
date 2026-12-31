@@ -617,12 +617,15 @@ internal class RecvStore(
         }
     }
 
+    /** Unsigned 64-bit block index relative to `base` (v314.03: never truncated to Int before bounds check). */
+    internal fun block(pn: Long): Long = (pn ushr BLOCK_SHIFT) - (base ushr BLOCK_SHIFT)
+
     private fun blockAtIndex(blockIdx: Long): RecvBlock? {
         if (uLT(blockIdx, firstBlock)) return null
-        val off = (blockIdx - firstBlock).toInt()
+        val offLong = blockIdx - firstBlock
         val active = blocks.size - blocksHead
-        if (off < 0 || off >= active) return null
-        return blocks[blocksHead + off]
+        if (active <= 0 || uGE(offLong, active.toLong())) return null
+        return blocks[blocksHead + offLong.toInt()]
     }
 
     internal fun isBlockAllHere(pn: Long): Boolean {
@@ -638,7 +641,7 @@ internal class RecvStore(
 
         if (uGT(newFirstBlock, oldFirstBlock)) {
             val dropBlocksLong = newFirstBlock - oldFirstBlock
-            val drop = minOf(dropBlocksLong, active.toLong()).toInt()
+            val drop = if (active <= 0) 0 else if (uGE(dropBlocksLong, active.toLong())) active else dropBlocksLong.toInt()
             for (i in 0 until drop) {
                 val blk = blocks[blocksHead + i]
                 if (blk != null && blk !== ALL_HERE) {
@@ -713,7 +716,11 @@ internal class RecvStore(
         if (blocks.size == blocksHead) {
             firstBlock = base ushr BLOCK_SHIFT
         }
-        val bOff = (blockIdx - firstBlock).toInt()
+        if (uLT(blockIdx, firstBlock)) return false
+        val bOffLong = blockIdx - firstBlock
+        val maxBlocks = (maxSpan.toLong() ushr BLOCK_SHIFT) + 2L
+        if (uGE(bOffLong, maxBlocks)) return false
+        val bOff = bOffLong.toInt()
         while (blocks.size - blocksHead <= bOff) {
             blocks.add(null)
         }
@@ -783,10 +790,10 @@ internal class RecvStore(
         var collapsed = 0
         var b = startBlock
         while (uLE(b, endBlock)) {
-            val off = (b - firstBlock).toInt()
-            if (off >= active) break
-            if (off >= 0) {
-                val pos = blocksHead + off
+            if (uGE(b, firstBlock)) {
+                val offLong = b - firstBlock
+                if (uGE(offLong, active.toLong())) break
+                val pos = blocksHead + offLong.toInt()
                 val blk = blocks[pos]
                 if (blk != null && blk !== ALL_HERE && blk.isWhole()) {
                     blocks[pos] = ALL_HERE
@@ -833,13 +840,16 @@ internal class RecvStore(
     }
 }
 
-/** Receiver-side stripe assembly & repairs (`stripe.go:1066`). */
+/** Receiver-side stripe assembly & repairs (`stripe.go:1066`, v314.03 PR #91/#92). */
 internal class RecvSet(
     val first: Long,
     var brief: Boolean = false
 ) {
     var uncut: Boolean = false
+    var bare: Boolean = false
     var span: Long = 0L
+    var last: Long = 0L
+    var end: Long = 0L
     var k: Int = 0
     var e: Int = 0
     var got: Int = 0

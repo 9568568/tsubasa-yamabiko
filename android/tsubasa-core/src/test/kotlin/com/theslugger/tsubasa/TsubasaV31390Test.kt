@@ -558,7 +558,7 @@ class TsubasaV31390Test {
         val cfg = TunnelConfig(server = "198.51.100.4:443", pskHex = "00".repeat(32), lookName = "private.example")
         assertTrue(cfg.renewFlows)
         assertFalse(cfg.toString().contains("private.example"), "TunnelConfig.toString() must redact given lookName")
-        assertEquals("3.5.7-kotlin", TsubasaEngine.ENGINE_VERSION)
+        assertEquals("3.5.8-kotlin", TsubasaEngine.ENGINE_VERSION)
     }
 
     private fun buildDnsQuery(txId: Int, domain: String, qtype: Int): ByteArray {

@@ -190,7 +190,7 @@ data class MeshRouteTarget(
  */
 class MeshRuntime(
     private val baseDir: File,
-    private val runsVersion: String = "yamabiko 313.90",
+    private val runsVersion: String = "yamabiko 314.03",
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
     private val log: ((String) -> Unit)? = null,
     private val onStateChanged: ((MeshSnapshot) -> Unit)? = null,
@@ -1570,15 +1570,9 @@ internal class MeshNetworkInstance(
                 stream.close()
             }
             is MeshStreamTarget.Keeper -> {
-                val resp = if (!allowed) {
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 55\r\nConnection: close\r\n\r\nthe machine that asks is not one that may see to this one"
-                } else {
-                    val ver = runsVersion.substringAfter(' ', "313.70")
-                    val body = """{"program":"yamabiko","version":"$ver","system":"android/arm64","began":"android","on_trial":false}"""
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
-                }
                 try {
-                    stream.read(4096, timeoutSeconds = 2.0)
+                    val reqBytes = stream.read(4096, timeoutSeconds = 2.0)
+                    val resp = handleRemoteKeeperHttp(allowed, reqBytes)
                     stream.write(resp.toByteArray(Charsets.UTF_8))
                     stream.closeWrite()
                 } catch (_: Exception) {}
@@ -2219,10 +2213,51 @@ internal class MeshNetworkInstance(
         return out
     }
 
-    private fun reachedAt(n: MeshNode): List<MeshAddrPort> {
+    /**
+     * Handles an inbound remote HTTP request on the `tsubasa:` keeper stream (`cmd/tsubasa-tun/control.go`
+     * & `settings.go`, v314.03): blocks remote `manage` peers from mutating mesh membership via
+     * `/v1/ask`, `POST /v1/map`, or `POST /v1/run` mesh mutation commands (`403 Forbidden`).
+     */
+    internal fun handleRemoteKeeperHttp(allowed: Boolean, requestBytes: ByteArray): String {
+        if (!allowed) {
+            val body = "the machine that asks is not one that may see to this one"
+            return "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+        }
+        val reqText = String(requestBytes, Charsets.UTF_8)
+        val firstLine = reqText.lineSequence().firstOrNull()?.trim().orEmpty()
+        val parts = firstLine.split(' ')
+        val method = parts.getOrNull(0)?.uppercase().orEmpty()
+        val rawPath = parts.getOrNull(1).orEmpty()
+        val path = rawPath.substringBefore('?')
+        val forbiddenMutation = path == "/v1/ask" ||
+            path.startsWith("/v1/ask/") ||
+            (method == "POST" && (path == "/v1/map" || path.startsWith("/v1/map/"))) ||
+            (method == "POST" && path == "/v1/run" && isForbiddenRemoteMeshRun(reqText))
+        if (forbiddenMutation) {
+            val errJson = """{"error":"who is in the network, and as what, is said at a machine that may (admit), and not by way of another"}"""
+            return "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${errJson.length}\r\nConnection: close\r\n\r\n$errJson"
+        }
+        val ver = runsVersion.substringAfter(' ', "314.03")
+        val body = """{"program":"yamabiko","version":"$ver","system":"android/arm64","began":"android","on_trial":false}"""
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+    }
+
+    private fun isForbiddenRemoteMeshRun(httpReq: String): Boolean {
+        val bodyIdx = httpReq.indexOf("\r\n\r\n")
+        val body = if (bodyIdx >= 0) httpReq.substring(bodyIdx + 4) else httpReq
+        val match = Regex("\"args\"\\s*:\\s*\\[(.*?)]", RegexOption.DOT_MATCHES_ALL).find(body) ?: return false
+        val tokens = Regex("\"([^\"]*)\"").findAll(match.groupValues[1]).map { it.groupValues[1] }.toList()
+        return tokens.isNotEmpty() && tokens[0] == "mesh" && (tokens.size < 2 || tokens[1] != "show")
+    }
+
+    internal fun reachedAt(n: MeshNode): List<MeshAddrPort> {
         val out = ArrayList<MeshAddrPort>(n.cert.at)
         for (p in n.said.at) {
-            if (!p.seen && !p.near && !out.contains(p.addr)) out.add(p.addr)
+            // v314.03 security hardening (`relay/mesh.go:reachedAt`): reject self-reported private,
+            // CGNAT, link-local, loopback, and cloud metadata addresses.
+            if (!p.seen && !p.near && p.addr.addr.isPublicOpen && !out.contains(p.addr)) {
+                out.add(p.addr)
+            }
         }
         return out
     }

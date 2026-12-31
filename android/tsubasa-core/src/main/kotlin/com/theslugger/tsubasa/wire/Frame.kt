@@ -193,6 +193,8 @@ object FrameCodec {
     const val KEM_CIPHER_REPAIR = 4
     const val KEM_HAVE = 5
 
+    private val EMPTY_BYTES = ByteArray(0)
+
     fun splitFields(plain: ByteArray): SplitFieldsResult {
         if (plain.isEmpty()) throw FrameException("frame: truncated")
         val first = plain[0].toInt() and 0xFF
@@ -207,9 +209,31 @@ object FrameCodec {
             fields = plain.copyOfRange(fieldsStart, plain.size - 2)
             body = plain.copyOfRange(0, fieldsStart)
         } else {
-            fields = ByteArray(0)
+            fields = EMPTY_BYTES
             body = plain.copyOf()
         }
+        body[0] = (first and TYPE_BITS).toByte()
+        return SplitFieldsResult(body = body, fields = fields, want = want)
+    }
+
+    /**
+     * Zero-copy variant of [splitFields] for exclusively-owned freshly-decrypted plaintext buffers:
+     * skips the 1.3 KB `plain.copyOf()` when `FLAG_FIELDS` is unset (99%+ of steady-state packets).
+     */
+    internal fun splitFieldsInPlace(plain: ByteArray): SplitFieldsResult {
+        if (plain.isEmpty()) throw FrameException("frame: truncated")
+        val first = plain[0].toInt() and 0xFF
+        val want = (first and FLAG_WANT) != 0
+        if ((first and FLAG_FIELDS) == 0) {
+            plain[0] = (first and TYPE_BITS).toByte()
+            return SplitFieldsResult(body = plain, fields = EMPTY_BYTES, want = want)
+        }
+        if (plain.size < 3) throw FrameException("frame: fields out of bounds")
+        val n = readBE16(plain, plain.size - 2)
+        if (n > plain.size - 3) throw FrameException("frame: fields out of bounds")
+        val fieldsStart = plain.size - 2 - n
+        val fields = plain.copyOfRange(fieldsStart, plain.size - 2)
+        val body = plain.copyOfRange(0, fieldsStart)
         body[0] = (first and TYPE_BITS).toByte()
         return SplitFieldsResult(body = body, fields = fields, want = want)
     }

@@ -7,6 +7,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var name: String
     public var server: String
     public var also: [String]
+    public var serverPorts: String
     public var password: String
     public var tunAddr: String
     public var tunMTU: Int
@@ -34,7 +35,9 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
     public var dns: [String]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, server, also, password
+        case id, name, server, also
+        case serverPorts = "server_ports"
+        case password
         case tunAddr = "tun_addr"
         case tunMTU = "tun_mtu"
         case transport
@@ -65,6 +68,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             name: "",
             server: "",
             also: [],
+            serverPorts: "",
             password: "",
             tunAddr: "",
             tunMTU: 1280,
@@ -74,12 +78,12 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             portHop: "15000-15999",
             portHopInterval: "120s",
             paths: 4,
-            obfsEnabled: true,
-            obfsPrefix: "quic",
-            look: "",
+            obfsEnabled: false,
+            obfsPrefix: "",
+            look: "quic",
             lookName: "",
             renewFlows: true,
-            hello: "",
+            hello: "browser",
             pqEnabled: true,
             fakeTCPPort: 0,
             fecEnabled: true,
@@ -98,6 +102,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         name: String,
         server: String,
         also: [String] = [],
+        serverPorts: String = "",
         password: String,
         tunAddr: String = "",
         tunMTU: Int = 1280,
@@ -107,12 +112,12 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         portHop: String = "15000-15999",
         portHopInterval: String = "120s",
         paths: Int = 4,
-        obfsEnabled: Bool = true,
-        obfsPrefix: String = "quic",
-        look: String = "",
+        obfsEnabled: Bool = false,
+        obfsPrefix: String = "",
+        look: String = "quic",
         lookName: String = "",
         renewFlows: Bool = true,
-        hello: String = "",
+        hello: String = "browser",
         pqEnabled: Bool = true,
         fakeTCPPort: Int = 0,
         fecEnabled: Bool = true,
@@ -128,6 +133,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         self.name = name
         self.server = server
         self.also = also
+        self.serverPorts = serverPorts
         self.password = password
         self.tunAddr = tunAddr
         self.tunMTU = tunMTU
@@ -161,6 +167,7 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         server = try c.decodeIfPresent(String.self, forKey: .server) ?? ""
         also = try c.decodeIfPresent([String].self, forKey: .also) ?? []
+        serverPorts = try c.decodeIfPresent(String.self, forKey: .serverPorts) ?? ""
         password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
         tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? ""
         let mtu = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
@@ -277,6 +284,10 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
         if !cleanedAlso.isEmpty {
             items.append(URLQueryItem(name: "also", value: cleanedAlso.joined(separator: ",")))
         }
+        let cleanedPorts = serverPorts.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedPorts.isEmpty {
+            items.append(URLQueryItem(name: "ports", value: cleanedPorts))
+        }
         if !items.isEmpty {
             comps.queryItems = items
         }
@@ -387,10 +398,13 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                     n.password = user
                 }
             }
-            // Official `subscribe.go` semantics: omitting `obfs=` means obfs is OFF; omitting `hop=` means no port hopping.
+            // Official `subscribe.go` semantics: omitting `obfs=` means obfs is OFF; omitting `look=` means look is OFF; omitting `hop=` means no port hopping.
             n.obfsEnabled = false
             n.obfsPrefix = ""
+            n.look = ""
+            n.hello = ""
             n.portHop = ""
+            n.serverPorts = ""
 
             var sawLook = false
             var sawTransport = false
@@ -497,6 +511,11 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
                         if !extras.isEmpty {
                             n.also = extras
                         }
+                    case "ports":
+                        if !v.isEmpty {
+                            let parsed = try ConfigParsers.parsePorts(v)
+                            n.serverPorts = parsed.map(String.init).joined(separator: ",")
+                        }
                     case "paths":
                         if let p = Int(v), p >= 1, p <= 8 { n.paths = p }
                     case "via":
@@ -576,10 +595,12 @@ public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
             ? tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
             : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedAlso = also.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let parsedServerPorts = (try? ConfigParsers.parsePorts(serverPorts)) ?? []
         return TunnelConfig(
             name: name.isEmpty ? server : name,
             server: server,
             also: cleanedAlso,
+            serverPorts: parsedServerPorts,
             pskHex: pskHex,
             tunAddr: effectiveTun,
             tunMTU: tunMTU,

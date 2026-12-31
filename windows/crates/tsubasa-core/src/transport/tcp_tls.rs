@@ -5,12 +5,13 @@ use crate::crypto::{
     CAP_CREDIT, CAP_DATAGRAM_PACKET, CAP_ELSEWHERE, CAP_PQ, CAP_PROBED, CAP_TWO_KEYS, CAP_WAITS,
 };
 use crate::link::{jittered_duration, LinkEvent, TsubasaLink};
-use crate::mimic::{ordered_site_names, MimicError, MimicTlsStream};
-use crate::transport::{ServerEndpoint, TsubasaEngineError};
+use crate::mimic::{ordered_site_names, MimicError, MimicTlsStream, SITE_NAMES};
+use crate::transport::{resolve_endpoint_cached, HostIpCache, ServerEndpoint, TsubasaEngineError};
 use crate::wire::{DropWindow, SizingParams, SizingPolicy};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -130,6 +131,38 @@ impl TCPTLSStream {
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
+        Self::dial_and_handshake_v314(
+            endpoint,
+            &[],
+            psk,
+            sni,
+            insecure,
+            enable_pq,
+            look,
+            look_name,
+            one_key,
+            rt,
+            on_message,
+            on_disconnect,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dial_and_handshake_v314(
+        endpoint: &ServerEndpoint,
+        pre_resolved_ips: &[IpAddr],
+        psk: &[u8],
+        sni: &str,
+        insecure: bool,
+        enable_pq: bool,
+        look: &str,
+        look_name: &str,
+        one_key: bool,
+        rt: &tokio::runtime::Handle,
+        on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
         if !look.trim().is_empty() {
             let eff_name = if !look_name.trim().is_empty() {
                 look_name.trim().to_string()
@@ -144,10 +177,11 @@ impl TCPTLSStream {
                 ordered_site_names("", psk, &server_key)
                     .into_iter()
                     .next()
-                    .unwrap_or_else(|| "www.mozilla.org".to_string())
+                    .unwrap_or_else(|| SITE_NAMES[0].to_string())
             };
             return Self::dial_look_tls(
                 endpoint,
+                pre_resolved_ips,
                 psk,
                 &eff_name,
                 one_key,
@@ -162,6 +196,7 @@ impl TCPTLSStream {
         if !trimmed_sni.is_empty() {
             return Self::dial_once(
                 endpoint,
+                pre_resolved_ips,
                 psk,
                 true,
                 trimmed_sni,
@@ -177,6 +212,7 @@ impl TCPTLSStream {
         // falling back to plaintext TCP only if the server does not speak TLS.
         match Self::dial_once(
             endpoint,
+            pre_resolved_ips,
             psk,
             true,
             endpoint.host.as_str(),
@@ -194,6 +230,7 @@ impl TCPTLSStream {
             Err(_) => {
                 Self::dial_once(
                     endpoint,
+                    pre_resolved_ips,
                     psk,
                     false,
                     "",
@@ -208,8 +245,10 @@ impl TCPTLSStream {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dial_look_tls(
         endpoint: &ServerEndpoint,
+        pre_resolved_ips: &[IpAddr],
         psk: &[u8],
         look_name: &str,
         one_key: bool,
@@ -217,13 +256,12 @@ impl TCPTLSStream {
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
-        let tcp = tokio::time::timeout(
-            Self::HS_TIMEOUT,
-            TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
-        )
-        .await
-        .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
-        .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TCP connect: {e}")))?;
+        let remote = resolve_endpoint_cached(endpoint, pre_resolved_ips).await?;
+        let tcp = tokio::time::timeout(Self::HS_TIMEOUT, TcpStream::connect(remote))
+            .await
+            .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
+            .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TCP connect: {e}")))?;
+        HostIpCache::shared().remember_addr(&endpoint.host, remote);
         let _ = tcp.set_nodelay(true);
 
         let caps = CAP_PQ
@@ -268,6 +306,7 @@ impl TCPTLSStream {
     #[allow(clippy::too_many_arguments)]
     async fn dial_once(
         endpoint: &ServerEndpoint,
+        pre_resolved_ips: &[IpAddr],
         psk: &[u8],
         use_tls: bool,
         sni: &str,
@@ -277,13 +316,12 @@ impl TCPTLSStream {
         on_message: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
         on_disconnect: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<(Arc<TsubasaLink>, Arc<Self>, Duration), TsubasaEngineError> {
-        let tcp = tokio::time::timeout(
-            Self::HS_TIMEOUT,
-            TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
-        )
-        .await
-        .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
-        .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TCP connect: {e}")))?;
+        let remote = resolve_endpoint_cached(endpoint, pre_resolved_ips).await?;
+        let tcp = tokio::time::timeout(Self::HS_TIMEOUT, TcpStream::connect(remote))
+            .await
+            .map_err(|_| TsubasaEngineError::HandshakeTimeout)?
+            .map_err(|e| TsubasaEngineError::HandshakeFailed(format!("TCP connect: {e}")))?;
+        HostIpCache::shared().remember_addr(&endpoint.host, remote);
         let _ = tcp.set_nodelay(true);
 
         if use_tls {

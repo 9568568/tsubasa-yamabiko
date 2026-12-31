@@ -20,13 +20,15 @@ use crate::crypto::{
 };
 use crate::faketcp::{syn_isn, FakeTcpEndpoint, RecordShaper, SegClient, MAX_PAYLOAD};
 use crate::link::{pq_wait, LinkEvent, TsubasaLink, PQ_TIMEOUT};
-use crate::mimic::{ordered_site_names, MimicError, WireShaper};
+use crate::mimic::{ordered_site_names, MimicError, WireShaper, SITE_NAMES};
 use crate::obfs::{ObfsMode, Obfuscator, ShortObfuscator};
-use crate::transport::{RingLogger, ServerEndpoint, TsubasaEngineError};
+use crate::transport::{
+    resolve_endpoint_cached_sync, HostIpCache, RingLogger, ServerEndpoint, TsubasaEngineError,
+};
 use parking_lot::{Condvar, Mutex};
 use rand::Rng;
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -110,6 +112,8 @@ pub type FakeTcpDialResult =
 
 pub struct FakeTcpDialParams {
     pub endpoint: ServerEndpoint,
+    /// Pre-resolved server IPv4/IPv6 addresses resolved before TUN activation (`v3.5.8`).
+    pub pre_resolved_ips: Vec<IpAddr>,
     pub psk: Vec<u8>,
     pub look: String,
     pub look_name: String,
@@ -217,25 +221,11 @@ impl FakeTcpTransport {
         Arc::new(move |params| Self::dial_and_handshake(params, &opener))
     }
 
-    fn resolve_endpoint(ep: &ServerEndpoint) -> Result<SocketAddr, TsubasaEngineError> {
-        if let Ok(ip) = ep.host.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, ep.port));
-        }
-        let addrs = (ep.host.as_str(), ep.port)
-            .to_socket_addrs()
-            .map_err(|e| TsubasaEngineError::DnsFailed(format!("{}:{}: {e}", ep.host, ep.port)))?;
-        let mut fallback = None;
-        for a in addrs {
-            if a.is_ipv4() {
-                return Ok(a);
-            }
-            if fallback.is_none() {
-                fallback = Some(a);
-            }
-        }
-        fallback.ok_or_else(|| {
-            TsubasaEngineError::DnsFailed(format!("{}:{} 无解析结果", ep.host, ep.port))
-        })
+    fn resolve_endpoint(
+        ep: &ServerEndpoint,
+        pre_resolved: &[IpAddr],
+    ) -> Result<SocketAddr, TsubasaEngineError> {
+        resolve_endpoint_cached_sync(ep, pre_resolved)
     }
 
     fn discover_local_ip(remote: SocketAddr) -> Result<IpAddr, TsubasaEngineError> {
@@ -262,7 +252,8 @@ impl FakeTcpTransport {
         params: FakeTcpDialParams,
         opener: &RawFakeTcpOpener,
     ) -> FakeTcpDialResult {
-        let remote_addr = Self::resolve_endpoint(&params.endpoint).map_err(FakeTcpDialError::Engine)?;
+        let remote_addr = Self::resolve_endpoint(&params.endpoint, &params.pre_resolved_ips)
+            .map_err(FakeTcpDialError::Engine)?;
         let local_ip = Self::discover_local_ip(remote_addr).map_err(FakeTcpDialError::Engine)?;
         if local_ip.is_ipv4() != remote_addr.is_ipv4() {
             return Err(FakeTcpDialError::Engine(TsubasaEngineError::SocketFailed(
@@ -302,7 +293,7 @@ impl FakeTcpTransport {
             ordered_site_names("", &params.psk, &remote_addr.to_string())
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| params.endpoint.host.trim().to_string())
+                .unwrap_or_else(|| SITE_NAMES[0].to_string())
         } else {
             params.look_name.trim().to_string()
         };
@@ -369,7 +360,10 @@ impl FakeTcpTransport {
         );
 
         match outcome {
-            Ok((link, hs_rtt)) => Ok((link, transport, hs_rtt)),
+            Ok((link, hs_rtt)) => {
+                HostIpCache::shared().remember_addr(&params.endpoint.host, remote_addr);
+                Ok((link, transport, hs_rtt))
+            }
             Err(e) => {
                 transport.close();
                 Err(FakeTcpDialError::Engine(e))
@@ -1380,6 +1374,7 @@ mod tests {
 
         let (link, wire, rtt) = dialer(FakeTcpDialParams {
             endpoint: ServerEndpoint::parse("127.0.0.1:15301").unwrap(),
+            pre_resolved_ips: Vec::new(),
             psk: psk.to_vec(),
             look: String::new(),
             look_name: String::new(),
@@ -1468,6 +1463,7 @@ mod tests {
 
         let (link, wire, _) = dialer(FakeTcpDialParams {
             endpoint: ServerEndpoint::parse("[::1]:15301").unwrap(),
+            pre_resolved_ips: Vec::new(),
             psk: psk.to_vec(),
             look: String::new(),
             look_name: String::new(),

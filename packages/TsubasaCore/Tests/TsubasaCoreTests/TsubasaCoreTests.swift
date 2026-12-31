@@ -36,7 +36,7 @@ final class TsubasaCoreTests: XCTestCase {
     }
 
     func testWireV2HandshakeVersionNegotiationAndV1Rejection() throws {
-        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.7-swift")
+        XCTAssertEqual(TsubasaEngine.engineVersion, "3.5.8-swift")
         XCTAssertEqual(UDPSocketSlot.darwinIPBoundIf, 25)
         XCTAssertEqual(UDPSocketSlot.darwinIPv6BoundIf, 125)
         UDPSocketSlot.setOutboundInterface(name: "lo0")

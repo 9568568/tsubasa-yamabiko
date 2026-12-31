@@ -99,7 +99,7 @@ fn mesh_identity_wire_lines_and_cert_record_roundtrip() {
     assert_eq!(rparsed.links.len(), 1);
     assert_eq!(rparsed.links[0].rtt, Duration::from_millis(24));
     assert!(rparsed.links[0].via);
-    assert_eq!(rparsed.runs, "yamabiko 313.90");
+    assert_eq!(rparsed.runs, "yamabiko 314.03");
 }
 
 #[test]
@@ -770,7 +770,7 @@ fn mesh_qr_matrix_versions_1_through_13_and_internal_dns_synthesis() {
 
 #[test]
 fn mesh_v31370_agreed_symmetric_nat_extract_join_and_dht_again_keepers() {
-    assert_eq!(MESH_RUNS_LABEL, "yamabiko 313.90");
+    assert_eq!(MESH_RUNS_LABEL, "yamabiko 314.03");
 
     // 1. `extract_join_or_share` cleanly parses bare tokens, CLI lines, quotes, and share tokens.
     assert_eq!(

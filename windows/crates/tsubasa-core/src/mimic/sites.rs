@@ -3,10 +3,11 @@
 //! 29-site Akamai HTTP/3 SNI pool & blocked-SNI rotation matching Go `relay/sites.go` & `relay/dialports.go`
 //! (`tsubasa v313.70`, `CapElsewhere = 1 << 22`, `PROTOCOL.md §8.8`).
 
+use crate::wire::spends;
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -64,6 +65,60 @@ pub const FLOW_LEAST: u16 = 8;
 pub const CUTS_BELIEVED: usize = 2;
 /// Rolling window size of recent early-cut datagram counts kept per flow kind (`tsubasa v313.90`).
 pub const CUTS_KEPT: usize = 5;
+/// Maximum new look flows opened per second when a low-latency server stops answering (`v314.03`).
+pub const MAX_LOOK_FLOWS_PER_SEC: usize = 12;
+
+/// Keys a cover site name with the target port (`relay/sites.go:atPort`, `v314.03`).
+/// A network may allow a name at 443 and 8443 while cutting it at every other port.
+pub fn at_port(name: &str, port: u16) -> String {
+    format!("{}:{port}", name.trim().trim_matches('.').to_ascii_lowercase())
+}
+
+/// Sliding-window rate limiter capping look new-flow openings at `MAX_LOOK_FLOWS_PER_SEC` (~12/s)
+/// to prevent socket storms when a low-latency server stops answering (`tsubasa v314.03`).
+pub struct LookFlowLimiter {
+    max_per_sec: usize,
+    window: Duration,
+    stamps: Mutex<VecDeque<Instant>>,
+}
+
+impl Default for LookFlowLimiter {
+    fn default() -> Self {
+        Self::new(MAX_LOOK_FLOWS_PER_SEC)
+    }
+}
+
+impl LookFlowLimiter {
+    pub fn new(max_per_sec: usize) -> Self {
+        Self {
+            max_per_sec: max_per_sec.max(1),
+            window: Duration::from_secs(1),
+            stamps: Mutex::new(VecDeque::with_capacity(max_per_sec.max(1))),
+        }
+    }
+
+    /// Returns `true` if a new look flow may open right now, recording the opening.
+    pub fn allow(&self) -> bool {
+        self.allow_at(Instant::now())
+    }
+
+    /// Deterministic testable variant of [`Self::allow`].
+    pub fn allow_at(&self, now: Instant) -> bool {
+        let mut q = self.stamps.lock();
+        while let Some(&front) = q.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= self.max_per_sec {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
 
 /// Splits a comma- and/or whitespace-separated `look_name` string into normalized,
 /// deduplicated SNI hostnames in input order (`tsubasa v313.90`).
@@ -94,20 +149,32 @@ pub fn said(name: &str, given: &str) -> String {
     norm
 }
 
-/// Per-flow-kind rolling tracker for early flow-cut limits (`tsubasa v313.90`).
-///
-/// Tracks the last `CUTS_KEPT` (5) early cut counts (`FLOW_LEAST <= n < FLOW_GOES_ON`).
-/// Once at least `CUTS_BELIEVED` (2) cuts have been observed, `far()` returns the lower median.
-/// Any healthy flow carrying `>= FLOW_GOES_ON` (800) datagrams clears the cut history so normal
-/// lines incur zero flow rotation overhead (`far() == 0`).
+/// Per-flow-kind rolling tracker for early flow-cut limits and per-port site status
+/// (`tsubasa v313.90` + `v314.03` `atPort` & `odd` guard band).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Far {
     cuts: Vec<u16>,
+    at: Option<SystemTime>,
+    /// Site names whose flows went on past the cut limit, keyed by `at_port(name, port)`.
+    pub on: HashMap<String, SystemTime>,
+    /// Site names whose flows were cut within the guard band, keyed by `at_port(name, port)`.
+    pub off: HashMap<String, SystemTime>,
 }
 
 impl Far {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `(median_cut, is_rule)` where `is_rule == (cuts.len() >= CUTS_BELIEVED)`
+    /// (`relay/sites.go:Far.count`).
+    pub fn count(&self) -> (u16, bool) {
+        if self.cuts.is_empty() {
+            return (0, false);
+        }
+        let mut sorted = self.cuts.clone();
+        sorted.sort_unstable();
+        (sorted[(sorted.len() - 1) / 2], self.cuts.len() >= CUTS_BELIEVED)
     }
 
     /// Records a flow that went silent early after carrying `n` datagrams.
@@ -131,16 +198,25 @@ impl Far {
     /// Returns the learned early-cut datagram limit, or `0` when fewer than `CUTS_BELIEVED` cuts
     /// have been observed (normal / healthy line).
     pub fn far(&self) -> u16 {
-        if self.cuts.len() < CUTS_BELIEVED {
-            return 0;
+        let (usual, rule) = self.count();
+        if rule {
+            usual
+        } else {
+            0
         }
-        let mut sorted = self.cuts.clone();
-        sorted.sort_unstable();
-        sorted[(sorted.len() - 1) / 2]
     }
 
     pub fn sample_count(&self) -> usize {
         self.cuts.len()
+    }
+
+    fn purge_expired(&mut self, now: SystemTime) {
+        let keep = |at: &mut SystemTime| {
+            now.duration_since(*at)
+                .map_or(true, |elapsed| elapsed <= SITE_CUT_FOR)
+        };
+        self.on.retain(|_, v| keep(v));
+        self.off.retain(|_, v| keep(v));
     }
 }
 
@@ -212,8 +288,10 @@ struct SitePoolState {
     unanswered: HashMap<String, usize>,
     /// Per-server alternate-port rotation cursor (`dialPlan.turn`).
     turn: HashMap<String, usize>,
-    /// Per-flow-kind (e.g. `"quic"`, `"tls"`) early flow-cut tracking (`tsubasa v313.90`).
+    /// Per-flow-kind (e.g. `"quic"`, `"tls"`) early flow-cut tracking (`tsubasa v313.90` + `v314.03`).
     fars: HashMap<String, Far>,
+    /// Per `(kind, at_port(name, port))` guard-band timestamp for odd/early cuts (`relay/sites.go:odd`).
+    odd: HashMap<String, SystemTime>,
 }
 
 /// Thread-safe 29-site SNI pool, 24h cut-off tracker, flow-cut `Far` tracker, and spare-port planner.
@@ -307,12 +385,211 @@ impl SitePool {
         st.fars.entry(kind.to_ascii_lowercase()).or_default().cut(n);
     }
 
+    /// Port-aware flow-cut attribution with `odd` guard band (`relay/sites.go:cut`, `v314.03`).
+    ///
+    /// - Keys `Far.on` / `Far.off` by `at_port(name, port)`.
+    /// - `early = rule && n < 2 * spends(usual)` (used/reused port cut far before normal)
+    /// - `past = rule && n >= 2 * usual` (unrelated later outage)
+    /// - A single odd/early cut or first cut of a known-working (`on`) site records `odd` and
+    ///   retries immediately instead of blacklisting the site for 24 hours.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cut_at_port(
+        &self,
+        kind: &str,
+        name: &str,
+        port: u16,
+        n: u16,
+        begun: SystemTime,
+        fell: SystemTime,
+    ) {
+        let kind_k = kind.to_ascii_lowercase();
+        let norm_name = name.trim().trim_matches('.').to_ascii_lowercase();
+        let at = at_port(&norm_name, port);
+        let odd_key = format!("{kind_k}\0{at}");
+
+        let mut st = self.state.lock();
+        let odd_since = st.odd.get(&odd_key).copied();
+        let f = st.fars.entry(kind_k).or_default();
+        f.purge_expired(fell);
+        if f.at.is_some_and(|prev| prev > begun) {
+            return;
+        }
+        f.at = Some(fell);
+        let (usual, rule) = f.count();
+        let early = rule && (n as u32) < 2u32.saturating_mul(spends(usual) as u32);
+        let past = rule && (n as u32) >= 2u32.saturating_mul(usual as u32);
+        if n > 0 && !past && (!early || norm_name.is_empty()) {
+            if f.cuts.len() >= CUTS_KEPT {
+                f.cuts.remove(0);
+            }
+            f.cuts.push(n);
+        }
+        let on = f.on.contains_key(&at);
+        if norm_name.is_empty() || n >= FLOW_GOES_ON || past {
+            return;
+        }
+        if odd_since.is_none() && (early || on) {
+            st.odd.insert(odd_key, fell);
+            return;
+        }
+        f.on.remove(&at);
+        if early {
+            let since = odd_since.unwrap_or(fell);
+            let span = fell.duration_since(since).unwrap_or(Duration::ZERO);
+            let off_at = if span >= SITE_CUT_FOR {
+                fell
+            } else {
+                fell.checked_sub(SITE_CUT_FOR - span).unwrap_or(SystemTime::UNIX_EPOCH)
+            };
+            f.off.insert(at, off_at);
+        } else {
+            f.off.insert(at, fell);
+            st.odd.remove(&odd_key);
+        }
+    }
+
     /// Records that a flow of `kind` survived at least `FLOW_GOES_ON` datagrams, clearing cut memory.
     pub fn goes_on(&self, kind: &str, n: u16) {
         let mut st = self.state.lock();
         if let Some(f) = st.fars.get_mut(&kind.to_ascii_lowercase()) {
             f.goes_on(n);
         }
+    }
+
+    /// Port-aware flow survival attribution (`relay/sites.go:goesOn`, `v314.03`).
+    /// Returns whether early-cut rule was active (`rule == true`).
+    pub fn goes_on_at_port(&self, kind: &str, name: &str, port: u16) -> bool {
+        self.goes_on_at_port_at(kind, name, port, SystemTime::now())
+    }
+
+    pub fn goes_on_at_port_at(
+        &self,
+        kind: &str,
+        name: &str,
+        port: u16,
+        now: SystemTime,
+    ) -> bool {
+        let kind_k = kind.to_ascii_lowercase();
+        let norm_name = name.trim().trim_matches('.').to_ascii_lowercase();
+        let at = at_port(&norm_name, port);
+        let odd_key = format!("{kind_k}\0{at}");
+        let mut st = self.state.lock();
+        let f = st.fars.entry(kind_k).or_default();
+        f.purge_expired(now);
+        let (_, rule) = f.count();
+        if !rule {
+            f.cuts.clear();
+        }
+        if !norm_name.is_empty() {
+            f.on.insert(at.clone(), now);
+            f.off.remove(&at);
+        }
+        st.odd.remove(&odd_key);
+        rule
+    }
+
+    /// Returns whether `name` is recorded as working (`on`) for `(kind, port)` within 24h.
+    pub fn is_on_at_port(&self, kind: &str, name: &str, port: u16, now: SystemTime) -> bool {
+        let at = at_port(name, port);
+        let mut st = self.state.lock();
+        let Some(f) = st.fars.get_mut(&kind.to_ascii_lowercase()) else {
+            return false;
+        };
+        f.purge_expired(now);
+        f.on.contains_key(&at)
+    }
+
+    /// Returns whether `name` is currently avoided (`off`) for `(kind, port)` within 24h.
+    pub fn is_off_at_port(&self, kind: &str, name: &str, port: u16, now: SystemTime) -> bool {
+        let at = at_port(name, port);
+        let mut st = self.state.lock();
+        let Some(f) = st.fars.get_mut(&kind.to_ascii_lowercase()) else {
+            return false;
+        };
+        f.purge_expired(now);
+        f.off.contains_key(&at)
+    }
+
+    /// Port-aware candidate SNI selection (`relay/flows.go:knows`, `v313.91` + `v314.03`):
+    /// - Immediately prioritizes newly supplied `given` names not marked `off` at `port`, even when
+    ///   previous names were all cut off under an active early-cut rule.
+    /// - Prefers known-good (`on`) sites at `port`, then fresh/given sites, avoiding `off` at `port`.
+    pub fn names_for_port(
+        &self,
+        kind: &str,
+        given: &str,
+        port: u16,
+        psk: &[u8],
+        server: &str,
+        unanswered: usize,
+    ) -> Vec<String> {
+        self.names_for_port_at(kind, given, port, psk, server, unanswered, SystemTime::now())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn names_for_port_at(
+        &self,
+        kind: &str,
+        given: &str,
+        port: u16,
+        psk: &[u8],
+        server: &str,
+        unanswered: usize,
+        now: SystemTime,
+    ) -> Vec<String> {
+        let (cut, doubt, far) = {
+            let mut st = self.state.lock();
+            Self::purge_expired(&mut st.cut, now);
+            let far = {
+                let f = st
+                    .fars
+                    .entry(kind.to_ascii_lowercase())
+                    .or_default();
+                f.purge_expired(now);
+                f.clone()
+            };
+            (st.cut.clone(), st.doubt.clone(), far)
+        };
+        let is_cut = |n: &str| cut.contains_key(n) || doubt.as_deref() == Some(n);
+        let (_, rule) = far.count();
+        let givens = given_names(given);
+        // v313.91: any newly given name not marked off at this port is tried at once!
+        let fresh_given: Vec<String> = givens
+            .iter()
+            .filter(|n| !is_cut(n) && !far.off.contains_key(&at_port(n, port)))
+            .cloned()
+            .collect();
+        let eff_unanswered = if rule && fresh_given.is_empty() {
+            unanswered.max(SITE_TRIES.saturating_mul(givens.len()))
+        } else {
+            unanswered
+        };
+
+        let base = self.names_at(given, psk, server, eff_unanswered, now);
+        let mut on_list = Vec::new();
+        let mut fresh_list = Vec::new();
+        let mut off_list = Vec::new();
+        for name in base {
+            let key = at_port(&name, port);
+            if far.on.contains_key(&key) {
+                on_list.push(name);
+            } else if far.off.contains_key(&key) {
+                off_list.push(name);
+            } else {
+                fresh_list.push(name);
+            }
+        }
+        // If user supplied a newly given name that is fresh at this port, try it immediately
+        // ahead of older off entries (or alongside on entries).
+        if !fresh_given.is_empty() && on_list.is_empty() {
+            return fresh_given;
+        }
+        let mut out = on_list;
+        out.extend(fresh_list);
+        if out.is_empty() {
+            out = off_list;
+        }
+        out
     }
 
     /// Returns the learned early-cut datagram limit for `kind`, or `0` on healthy lines.

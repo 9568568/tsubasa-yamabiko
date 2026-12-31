@@ -35,7 +35,9 @@ import com.theslugger.tsubasa.wire.ProbeSpec
 import com.theslugger.tsubasa.wire.SizingParams
 import com.theslugger.tsubasa.wire.SizingPolicy
 import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -64,10 +66,11 @@ class TsubasaEngine(
     logSink: ((String) -> Unit)? = null,
     private val udpProtector: ((DatagramSocket) -> Boolean)? = null,
     private val tcpProtector: ((Socket) -> Boolean)? = null,
-    private val sites: Sites = Sites.default
+    private val sites: Sites = Sites.default,
+    private val dnsResolver: ((String) -> List<InetAddress>)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.5.7-kotlin"
+        const val ENGINE_VERSION = "3.5.8-kotlin"
         const val LOOK_QUIC_MAX_WIRE = 1250
         internal const val PASSTHROUGH_RAW_MAX_IP = 1280
         private const val MAX_IN_FLIGHT_TX_BATCHES = 4
@@ -309,10 +312,13 @@ class TsubasaEngine(
     private var activePort: Int = 0
     private var activeTargetAddrPort: String = ""
     private var activeSite: String = ""
+    private var activeFlowBegunWallMs: Long = 0L
     private var sparePorts: List<Int> = emptyList()
     private var spareTurn: Int = 0
     private var dialNth: Int = 0
     private var failedLookHellos: Int = 0
+    private val resolvedIpCache = ConcurrentHashMap<String, List<InetAddress>>()
+    private var usePreResolvedOnNextDial: Boolean = false
 
     private var bytesUp = 0L
     private var bytesDown = 0L
@@ -348,7 +354,7 @@ class TsubasaEngine(
         if (lookMode.isNotEmpty() && lookMode != "quic" && lookMode != "tls") {
             throw TsubasaEngineException("不支持的拟态模式: $lookMode")
         }
-        val hr = ConfigParsers.parsePortRange(cfg.portHop)
+        val hr = if (cfg.serverPorts.isNotEmpty()) null else ConfigParsers.parsePortRange(cfg.portHop)
         val rawHopInterval = cfg.portHopInterval.trim()
         val hi = when {
             rawHopInterval == "0" || rawHopInterval.equals("0s", ignoreCase = true) -> 0.0
@@ -446,13 +452,26 @@ class TsubasaEngine(
             streamLate = 0L
             streamAnswers = 0L
             canonicalServer = ""
-            activePort = ep.port
+            activePort = cfg.serverPorts.firstOrNull() ?: ep.port
             activeTargetAddrPort = ""
             activeSite = ""
+            activeFlowBegunWallMs = System.currentTimeMillis()
             sparePorts = emptyList()
             spareTurn = 0
             dialNth = 0
             failedLookHellos = 0
+            resolvedIpCache.clear()
+            val seedPrimary = HostResolver.parseIpStrings(cfg.resolvedServerIps)
+            if (seedPrimary.isNotEmpty()) {
+                resolvedIpCache[ep.host.trim().lowercase()] = seedPrimary
+            }
+            for ((h, ips) in cfg.resolvedAlsoIps) {
+                val parsed = HostResolver.parseIpStrings(ips)
+                if (parsed.isNotEmpty()) {
+                    resolvedIpCache[h.trim().lowercase()] = parsed
+                }
+            }
+            usePreResolvedOnNextDial = cfg.resolvedServerIps.isNotEmpty() || cfg.resolvedAlsoIps.isNotEmpty()
         }
 
         if (lookMode == "tls" && mode == "udp") {
@@ -909,15 +928,10 @@ class TsubasaEngine(
         val lk = snap.first
         val wire = snap.second.wire
         val exec = snap.fourth
-        val sealed = ArrayList<ByteArray>(pkts.size)
-        for (i in pkts.indices) {
-            val f = if (i < fillers.size) fillers[i] else false
-            val pkt = try {
-                lk.encodeStream(token, pkts[i], filler = f, path = pathId)
-            } catch (_: Exception) {
-                break
-            }
-            sealed.add(pkt)
+        val sealed = try {
+            lk.encodeStreamBatch(token, pkts, fillers, path = pathId)
+        } catch (_: Exception) {
+            return false
         }
         if (sealed.isEmpty()) return false
         val encodedAll = sealed.size == pkts.size
@@ -1121,6 +1135,40 @@ class TsubasaEngine(
         }
     }
 
+    /** Returns cached resolved IP addresses for [host] (for diagnostics and testing). */
+    internal fun cachedResolvedIps(host: String): List<InetAddress> =
+        resolvedIpCache[host.trim().lowercase()].orEmpty()
+
+    /**
+     * Pushes newly resolved server IP(s) from the active physical `Network` (e.g. after Wi-Fi <-> 5G
+     * handoff) into this engine's config & last-known-good IP cache before reconnecting.
+     */
+    fun updateResolvedServerIps(primaryIps: List<String>, alsoIps: Map<String, List<String>> = emptyMap()) {
+        val parsedPrimary = HostResolver.parseIpStrings(primaryIps)
+        stateLock.withLock {
+            val ep = endpoint
+            val cfg = config
+            if (ep != null && parsedPrimary.isNotEmpty()) {
+                resolvedIpCache[ep.host.trim().lowercase()] = parsedPrimary
+            }
+            for ((h, ips) in alsoIps) {
+                val parsed = HostResolver.parseIpStrings(ips)
+                if (parsed.isNotEmpty()) {
+                    resolvedIpCache[h.trim().lowercase()] = parsed
+                }
+            }
+            if (cfg != null) {
+                config = cfg.copy(
+                    resolvedServerIps = if (primaryIps.isNotEmpty()) primaryIps else cfg.resolvedServerIps,
+                    resolvedAlsoIps = if (alsoIps.isNotEmpty()) alsoIps else cfg.resolvedAlsoIps
+                )
+            }
+            if (parsedPrimary.isNotEmpty() || alsoIps.isNotEmpty()) {
+                usePreResolvedOnNextDial = true
+            }
+        }
+    }
+
     /** Called by Android `ConnectivityManager` on Wi-Fi <-> 5G transition. */
     fun handleNetworkPathChange() {
         val shouldStart = stateLock.withLock {
@@ -1299,13 +1347,21 @@ class TsubasaEngine(
             val mw = if (haveCalib) calibMaxWire else cfg.maxWire
             Quad(win, mw, link, extraEndpoints)
         }
-        val (curNth, curFailed, curPreferredPort) = stateLock.withLock {
-            val pref = if (cfg.look.equals("quic", ignoreCase = true) && activePort in 1..65535 && activePort != ep.port) {
+        val (curNth, curFailed, curPreferredPort, consumePreResolved) = stateLock.withLock {
+            val pref = if (cfg.look.equals("quic", ignoreCase = true) && cfg.serverPorts.isEmpty() && activePort in 1..65535 && activePort != ep.port) {
                 activePort
             } else {
                 null
             }
-            Triple(dialNth, failedLookHellos, pref)
+            val usePre = usePreResolvedOnNextDial
+            usePreResolvedOnNextDial = false
+            Quad(dialNth, failedLookHellos, pref, usePre)
+        }
+        val prePrimary = if (consumePreResolved) HostResolver.parseIpStrings(cfg.resolvedServerIps) else emptyList()
+        val preAlso = if (consumePreResolved && cfg.resolvedAlsoIps.isNotEmpty()) {
+            cfg.resolvedAlsoIps.entries.associate { (k, v) -> k.trim().lowercase() to HostResolver.parseIpStrings(v) }
+        } else {
+            emptyMap()
         }
         val effectiveLookName = cfg.lookName.trim().ifEmpty { cfg.tcpSNI.trim() }
 
@@ -1323,6 +1379,11 @@ class TsubasaEngine(
                 allowCapBack = true,
                 flowOverMs = flowOverMsOverride,
                 extraEndpoints = extras,
+                serverPorts = cfg.serverPorts,
+                preResolvedIps = prePrimary,
+                preResolvedAlsoIps = preAlso,
+                dnsResolver = dnsResolver,
+                ipCache = resolvedIpCache,
                 hopRange = hr,
                 hopIntervalSeconds = hi,
                 timeoutSeconds = timeoutSec,
@@ -1337,7 +1398,8 @@ class TsubasaEngine(
                         if (cfg.look.equals("quic", ignoreCase = true)) short(LOOK_QUIC_MAX_WIRE)
                     }
                 },
-                onDatagram = { wire -> handleInboundDatagram(wire, isStream = false) },
+                onDatagram = { wire -> handleInboundDatagramBatch(listOf(wire), isStream = false) },
+                onDatagramBatch = { batch -> handleInboundDatagramBatch(batch, isStream = false) },
                 onSessionGone = { goneLink -> handleSessionGone(goneLink) },
                 sites = sites,
                 dialNth = curNth,
@@ -1351,7 +1413,7 @@ class TsubasaEngine(
                 stateLock.withLock {
                     failedLookHellos += 1
                     dialNth += 1
-                    if (sparePorts.isNotEmpty()) {
+                    if (cfg.serverPorts.isEmpty() && sparePorts.isNotEmpty()) {
                         val all = listOf(ep.port) + sparePorts
                         activePort = all[Math.floorMod(dialNth, all.size)]
                     }
@@ -1366,8 +1428,12 @@ class TsubasaEngine(
                 for (g in givenSites) sites.refuse(g)
                 logger.log("look: nothing arrived behind ${Sites.said(givenSites.first(), effectiveLookName)} -> refused for 24h, now using ${Sites.said(res.activeSite, effectiveLookName)}")
             }
-            val learnedSpare = res.session.sparePorts.filter { it in 1..65535 && it != ep.port }.distinct()
-            val cachedPorts = if (learnedSpare.isEmpty() && res.canonicalServer.isNotEmpty()) {
+            val learnedSpare = if (cfg.serverPorts.isEmpty()) {
+                res.session.sparePorts.filter { it in 1..65535 && it != ep.port }.distinct()
+            } else {
+                emptyList()
+            }
+            val cachedPorts = if (cfg.serverPorts.isEmpty() && learnedSpare.isEmpty() && res.canonicalServer.isNotEmpty()) {
                 sites.ports(res.canonicalServer).filter { it in 1..65535 && it != ep.port }
             } else {
                 learnedSpare
@@ -1378,6 +1444,7 @@ class TsubasaEngine(
                 activePort = res.activePort
                 activeTargetAddrPort = res.activeTargetAddrPort
                 activeSite = res.activeSite
+                activeFlowBegunWallMs = System.currentTimeMillis()
                 if (cachedPorts.isNotEmpty()) {
                     sparePorts = cachedPorts
                     val keep = (listOf(res.activePort, ep.port) + cachedPorts).distinct().toIntArray()
@@ -1553,8 +1620,14 @@ class TsubasaEngine(
     ) {
         val streamHolder = AtomicReference<TCPTLSStream?>(null)
         val linkHolder = AtomicReference<TsubasaLink?>(null)
-        val (savedLate, savedAnswers) = stateLock.withLock { streamLate to streamAnswers }
+        val (savedLate, savedAnswers, consumePreResolved) = stateLock.withLock {
+            val usePre = usePreResolvedOnNextDial
+            usePreResolvedOnNextDial = false
+            Triple(streamLate, streamAnswers, usePre)
+        }
+        val prePrimary = if (consumePreResolved) HostResolver.parseIpStrings(cfg.resolvedServerIps) else emptyList()
         val effectiveLookName = cfg.lookName.trim().ifEmpty { cfg.tcpSNI.trim() }
+        val streamBegunMs = System.currentTimeMillis()
         val res = TCPTLSStream.dialAndHandshake(
             endpoint = ep,
             psk = key,
@@ -1573,7 +1646,7 @@ class TsubasaEngine(
                     seedLateness(savedLate, savedAnswers)
                 }
             },
-            onMessage = { msg -> handleInboundDatagram(msg, isStream = true) },
+            onMessage = { msg -> handleInboundDatagramBatch(listOf(msg), isStream = true) },
             onDisconnect = { reason ->
                 val curStream = streamHolder.get()
                 val curLink = linkHolder.get()
@@ -1586,10 +1659,13 @@ class TsubasaEngine(
                     }
                     if (cfg.renewFlows && cfg.look.equals("tls", ignoreCase = true)) {
                         val carried = curLink.carried(0)
+                        val tlsSite = stateLock.withLock { activeSite }
                         if (carried >= Sites.FLOW_GOES_ON) {
                             sites.goesOn("tls", carried.toInt())
+                            if (tlsSite.isNotEmpty()) sites.goesOn("tls", tlsSite, ep.port)
                         } else if (carried >= Sites.FLOW_LEAST) {
                             sites.cut("tls", carried.toInt())
+                            if (tlsSite.isNotEmpty()) sites.cut("tls", tlsSite, ep.port, carried.toInt(), streamBegunMs, System.currentTimeMillis())
                         }
                     }
                 }
@@ -1597,7 +1673,10 @@ class TsubasaEngine(
                 logger.log("TCP/TLS disconnected ($reason, age=${ageNanos / 1_000_000L}ms, immediate=$immediate)")
                 triggerReconnect(reason, preferStream = false, settleMs = if (immediate) 0L else 200L)
             },
-            sites = sites
+            sites = sites,
+            preResolvedIps = prePrimary,
+            dnsResolver = dnsResolver,
+            ipCache = resolvedIpCache
         )
         streamHolder.set(res.stream)
 
@@ -1693,22 +1772,29 @@ class TsubasaEngine(
     }
 
     private fun handleInboundDatagram(wire: ByteArray, isStream: Boolean) {
+        handleInboundDatagramBatch(listOf(wire), isStream)
+    }
+
+    /**
+     * Burst-batched inbound datagram pipeline (`v3.5.8` hot-path speedup):
+     * acquires `stateLock` ONCE at batch entry and ONCE at batch exit (instead of 3× per packet),
+     * decodes all datagrams in the burst, coalesces all stream packets into a single `receiveBatchOn`,
+     * and preserves strict 0 Hz idle disarm behavior.
+     */
+    private fun handleInboundDatagramBatch(wires: List<ByteArray>, isStream: Boolean) {
+        if (wires.isEmpty()) return
         val snap = stateLock.withLock {
             if (!running) return
             val lk = link ?: return
-            InboundSnap(lk, transport, calibrator)
+            InboundSnap(lk, transport, calibrator, streamConn)
         }
         val lk = snap.link
         val tr = snap.transport
         val cal = snap.calibrator
-
-        val events = try {
-            lk.decode(wire)
-        } catch (_: Exception) {
-            return
-        }
+        val snapSc = snap.streamConn
 
         val now = System.nanoTime()
+        var decodedAny = false
         var sawProgress = false
         var sawData = false
         var singleStreamPath = -1
@@ -1717,144 +1803,146 @@ class TsubasaEngine(
         var streamPackets: ArrayList<Triple<Long, Int, ByteArray>>? = null
         var datagramPackets: ArrayList<StreamWireCodec.DecodedDatagramPacket>? = null
         var toDeliver: ArrayList<ByteArray>? = null
+        var newSpareList: ArrayList<Int>? = null
+        var tcpEvents: ArrayList<LinkEvent>? = null
 
-        for (ev in events) {
-            when (ev) {
-                is LinkEvent.Data -> {
-                    sawProgress = true
-                    sawData = true
-                    if (!isStream && ev.payload.isNotEmpty() && ev.payload[0] == StreamWireConstants.DATAGRAM_PACKET_TAG) {
-                        val decoded = StreamWireCodec.decodeDatagramPacket(ev.payload)
-                        if (decoded != null) {
-                            val list = datagramPackets ?: ArrayList<StreamWireCodec.DecodedDatagramPacket>(1).also { datagramPackets = it }
-                            list.add(decoded)
-                        }
-                    } else if (!isStream && ev.ordered) {
-                        val ready = reorderLock.withLock {
-                            val rb = reorder ?: return@withLock listOf(ev.payload)
-                            val list = ArrayList<ByteArray>()
-                            list.addAll(rb.push(ev.seq, ev.payload, now))
-                            list.addAll(rb.release(now))
-                            list
-                        }
-                        if (ready.isNotEmpty()) {
-                            val out = toDeliver ?: ArrayList<ByteArray>(ready.size).also { toDeliver = it }
-                            out.addAll(ready)
-                        }
-                    } else {
-                        val out = toDeliver ?: ArrayList<ByteArray>(2).also { toDeliver = it }
-                        out.add(ev.payload)
-                    }
-                }
-                is LinkEvent.Stream -> {
-                    sawProgress = true
-                    if (singleStreamData == null && streamPackets == null) {
-                        singleStreamToken = ev.token
-                        singleStreamPath = ev.path
-                        singleStreamData = ev.data
-                    } else {
-                        val list = streamPackets ?: ArrayList<Triple<Long, Int, ByteArray>>(4).also {
-                            streamPackets = it
-                            singleStreamData?.let { first ->
-                                it.add(Triple(singleStreamToken, singleStreamPath, first))
-                                singleStreamData = null
+        for (wi in wires.indices) {
+            val events = try {
+                lk.decode(wires[wi])
+            } catch (_: Exception) {
+                continue
+            }
+            decodedAny = true
+            if (isStream && tr is ActiveTransport.Stream && events.isNotEmpty()) {
+                val list = tcpEvents ?: ArrayList<LinkEvent>(events.size).also { tcpEvents = it }
+                list.addAll(events)
+            }
+
+            for (ei in events.indices) {
+                when (val ev = events[ei]) {
+                    is LinkEvent.Data -> {
+                        sawProgress = true
+                        sawData = true
+                        if (!isStream && ev.payload.isNotEmpty() && ev.payload[0] == StreamWireConstants.DATAGRAM_PACKET_TAG) {
+                            val decoded = StreamWireCodec.decodeDatagramPacket(ev.payload)
+                            if (decoded != null) {
+                                val list = datagramPackets ?: ArrayList<StreamWireCodec.DecodedDatagramPacket>(1).also { datagramPackets = it }
+                                list.add(decoded)
                             }
-                        }
-                        list.add(Triple(ev.token, ev.path, ev.data))
-                    }
-                }
-                is LinkEvent.FecCfg -> {
-                    lk.setRedundancy(ev.redundancy)
-                    lk.setEgressLoss(ev.lossPPM)
-                }
-                is LinkEvent.Nack -> {
-                    sawProgress = true
-                    if (!isStream) {
-                        for (w in lk.answerNack(ev.entries)) sendWire(w, tr)
-                    }
-                }
-                is LinkEvent.ProbeReq -> {
-                    sawProgress = true
-                    if (!isStream) {
-                        for (sp in ev.specs) {
-                            for (i in 0 until sp.count) {
-                                lk.encodeProbe(ev.gen, sp.size)?.let { sendWire(it, tr) }
+                        } else if (!isStream && ev.ordered) {
+                            val ready = reorderLock.withLock {
+                                val rb = reorder ?: return@withLock listOf(ev.payload)
+                                val list = ArrayList<ByteArray>()
+                                list.addAll(rb.push(ev.seq, ev.payload, now))
+                                list.addAll(rb.release(now))
+                                list
                             }
+                            if (ready.isNotEmpty()) {
+                                val out = toDeliver ?: ArrayList<ByteArray>(ready.size).also { toDeliver = it }
+                                out.addAll(ready)
+                            }
+                        } else {
+                            val out = toDeliver ?: ArrayList<ByteArray>(2).also { toDeliver = it }
+                            out.add(ev.payload)
                         }
                     }
-                }
-                is LinkEvent.ShapeCfg -> {
-                    sawProgress = true
-                    try { lk.setWindow(ev.win, ev.maxWire) } catch (_: Exception) {}
-                }
-                is LinkEvent.Reported -> {
-                    sawProgress = true
-                }
-                is LinkEvent.Answer -> {
-                    // UDP: answer FlagWant / fresh declarations immediately;
-                    // TCP/TLS stream: NEVER write inside readLoop — async pulse handles via heard(events)!
-                    if (!isStream) {
-                        lk.tellOn(ev.path)?.let { sendWire(it, tr) }
+                    is LinkEvent.Stream -> {
+                        sawProgress = true
+                        if (singleStreamData == null && streamPackets == null) {
+                            singleStreamToken = ev.token
+                            singleStreamPath = ev.path
+                            singleStreamData = ev.data
+                        } else {
+                            val list = streamPackets ?: ArrayList<Triple<Long, Int, ByteArray>>(maxOf(4, wires.size)).also {
+                                streamPackets = it
+                                singleStreamData?.let { first ->
+                                    it.add(Triple(singleStreamToken, singleStreamPath, first))
+                                    singleStreamData = null
+                                }
+                            }
+                            list.add(Triple(ev.token, ev.path, ev.data))
+                        }
                     }
-                }
-                is LinkEvent.Keepalive -> {
-                    if (ev.over) {
-                        val mode = if (ev.anew) "reload (anew=1)" else "shutdown (anew=0)"
-                        logger.log("keepover: server signaled $mode -> reconnecting immediately")
-                        triggerReconnect("keepover ($mode)", preferStream = false, settleMs = 0L)
-                        stateLock.withLock { streamConn }?.astray()
+                    is LinkEvent.FecCfg -> {
+                        lk.setRedundancy(ev.redundancy)
+                        lk.setEgressLoss(ev.lossPPM)
                     }
-                }
-                is LinkEvent.Probe -> {
-                    sawProgress = true
-                    if (ev.gen == 0L) {
-                        cal?.look()
-                    } else {
-                        cal?.onProbe(ev.gen, ev.size)
+                    is LinkEvent.Nack -> {
+                        sawProgress = true
+                        if (!isStream) {
+                            for (w in lk.answerNack(ev.entries)) sendWire(w, tr)
+                        }
                     }
-                }
-                is LinkEvent.Reply -> {
-                    for (w in ev.wires) sendWire(w, tr)
-                }
-                is LinkEvent.Ports -> {
-                    sawProgress = true
-                    val (_, newSpare) = Sites.splitPorts(ev.ports)
-                    if (newSpare.isNotEmpty()) {
-                        stateLock.withLock {
-                            val epPort = endpoint?.port ?: 0
-                            val merged = (sparePorts + newSpare.toList()).filter { it in 1..65535 && it != epPort }.distinct()
-                            if (merged.isNotEmpty()) {
-                                sparePorts = merged
-                                if (canonicalServer.isNotEmpty()) {
-                                    sites.keepPorts(canonicalServer, (listOf(activePort, epPort) + merged).distinct().toIntArray())
+                    is LinkEvent.ProbeReq -> {
+                        sawProgress = true
+                        if (!isStream) {
+                            for (sp in ev.specs) {
+                                for (i in 0 until sp.count) {
+                                    lk.encodeProbe(ev.gen, sp.size)?.let { sendWire(it, tr) }
                                 }
                             }
                         }
                     }
-                }
-                is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place,
-                is LinkEvent.MapData, is LinkEvent.Via, is LinkEvent.Have, is LinkEvent.From,
-                is LinkEvent.Credit -> {
-                    sawProgress = true
+                    is LinkEvent.ShapeCfg -> {
+                        sawProgress = true
+                        try { lk.setWindow(ev.win, ev.maxWire) } catch (_: Exception) {}
+                    }
+                    is LinkEvent.Reported -> {
+                        sawProgress = true
+                    }
+                    is LinkEvent.Answer -> {
+                        // UDP: answer FlagWant / fresh declarations immediately;
+                        // TCP/TLS stream: NEVER write inside readLoop — async pulse handles via heard(events)!
+                        if (!isStream) {
+                            lk.tellOn(ev.path)?.let { sendWire(it, tr) }
+                        }
+                    }
+                    is LinkEvent.Keepalive -> {
+                        if (ev.over) {
+                            val mode = if (ev.anew) "reload (anew=1)" else "shutdown (anew=0)"
+                            logger.log("keepover: server signaled $mode -> reconnecting immediately")
+                            triggerReconnect("keepover ($mode)", preferStream = false, settleMs = 0L)
+                            snapSc?.astray()
+                        }
+                    }
+                    is LinkEvent.Probe -> {
+                        sawProgress = true
+                        if (ev.gen == 0L) {
+                            cal?.look()
+                        } else {
+                            cal?.onProbe(ev.gen, ev.size)
+                        }
+                    }
+                    is LinkEvent.Reply -> {
+                        for (w in ev.wires) sendWire(w, tr)
+                    }
+                    is LinkEvent.Ports -> {
+                        sawProgress = true
+                        val (_, newSpare) = Sites.splitPorts(ev.ports)
+                        if (newSpare.isNotEmpty()) {
+                            val acc = newSpareList ?: ArrayList<Int>(newSpare.size).also { newSpareList = it }
+                            for (p in newSpare) acc.add(p)
+                        }
+                    }
+                    is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place,
+                    is LinkEvent.MapData, is LinkEvent.Via, is LinkEvent.Have, is LinkEvent.From,
+                    is LinkEvent.Credit -> {
+                        sawProgress = true
+                    }
                 }
             }
         }
+
+        if (!decodedAny) return
 
         // CapProbed: emit any immediately triggered PMTU probe bursts right after FieldReport decode.
         if (!isStream && lk.hasCapability(TsubasaCrypto.CAP_PROBED)) {
             for (w in lk.reachProbes(now)) sendWire(w, tr)
         }
 
-        // Strict 0 Hz idle preservation: when the fast timer is already disarmed and a peer's
-        // background multipath keepalive (e.g. Go server 5s probeIdle without FlagWant) or idle
-        // stream control frame (e.g. ACK_FREQ after 10s minRTT window rollover) marks an owed
-        // FieldReport/FieldSeen, flush it directly on the RX thread instead of re-arming the 40 Hz
-        // fast timer just to emit a standalone TypeNone 25ms later.
+        // Strict 0 Hz idle preservation: flush standalone owed reports directly when fast timer is disarmed.
         val hasStreamEvents = singleStreamData != null || streamPackets != null
-        val hasOpenStreams = if (hasStreamEvents) {
-            val sc = stateLock.withLock { streamConn }
-            sc != null && sc.openStreamCount > 0
-        } else false
+        val hasOpenStreams = hasStreamEvents && snapSc != null && snapSc.openStreamCount > 0
         if (!isStream && !sawData && !hasOpenStreams && lk.isDue && !isFastTimerArmed) {
             for (w in lk.tell()) sendWire(w, tr)
         }
@@ -1867,6 +1955,17 @@ class TsubasaEngine(
         var matchedDatagrams: ArrayList<Pair<Long, ByteArray>>? = null
         val wakeWire: UDPMultiPath? = stateLock.withLock {
             lastRXNanos = now
+            val spares = newSpareList
+            if (spares != null) {
+                val epPort = endpoint?.port ?: 0
+                val merged = (sparePorts + spares).filter { it in 1..65535 && it != epPort }.distinct()
+                if (merged.isNotEmpty()) {
+                    sparePorts = merged
+                    if (canonicalServer.isNotEmpty()) {
+                        sites.keepPorts(canonicalServer, (listOf(activePort, epPort) + merged).distinct().toIntArray())
+                    }
+                }
+            }
             val sp = streamPackets
             val sSingle = singleStreamData
             val dp = datagramPackets
@@ -1947,7 +2046,7 @@ class TsubasaEngine(
             }
         }
         if (isStream && tr is ActiveTransport.Stream) {
-            tr.stream.heard(events)
+            tr.stream.heard(tcpEvents ?: emptyList())
         }
         val td = toDeliver
         if (td != null && td.isNotEmpty()) deliverDown(td)
@@ -2293,6 +2392,7 @@ class TsubasaEngine(
      */
     private fun checkRenewFlows(lk: TsubasaLink, wire: UDPMultiPath) {
         val farLimit = sites.far("quic")
+        val (siteNow, portNow) = stateLock.withLock { activeSite to activePort }
         val nPaths = wire.pathCount
         for (p in 0 until nPaths) {
             val curCredit = lk.credit(p)
@@ -2300,6 +2400,9 @@ class TsubasaEngine(
             val carried = lk.carried(p)
             if (carried >= Sites.FLOW_GOES_ON) {
                 sites.goesOn("quic", carried.toInt())
+                if (siteNow.isNotEmpty() && portNow > 0) {
+                    sites.goesOn("quic", siteNow, portNow)
+                }
                 if (curCredit > 0) {
                     lk.setCredit(p, 0)
                 }
@@ -2328,23 +2431,27 @@ class TsubasaEngine(
             // Intentionally resting CapBack flows are not dead: next outbound traffic resumes 0-RTT!
             if (tr.wire.isResting()) return@withLock null
 
-            // v313.33 CapElsewhere fast blocked-SNI detection (`relay/relay.go:silent`):
-            // when unheard on a look=quic session that has spare ports, probe another port + SNI immediately.
+            // v313.33 CapElsewhere / v313.91 explicit serverPorts fast blocked-SNI & closed-port failover:
+            // when unheard on a look=quic session that has configured serverPorts or spare ports, probe immediately.
             val isLookQuic = cfg.look.equals("quic", ignoreCase = true)
             val altPorts = if (isLookQuic) {
-                (listOf(ep.port) + sparePorts).filter { it in 1..65535 && it != activePort }.distinct()
+                val pool = if (cfg.serverPorts.isNotEmpty()) cfg.serverPorts else (listOf(ep.port) + sparePorts)
+                pool.filter { it in 1..65535 && it != activePort }.distinct()
             } else {
                 emptyList()
             }
             val unheardSince = if (isLookQuic && altPorts.isNotEmpty()) lk.unheard(now) else null
             if (unheardSince != null) {
+                val wallNow = System.currentTimeMillis()
                 if (cfg.renewFlows) {
                     val carried = lk.carried(0)
                     if (carried >= Sites.FLOW_LEAST && carried < Sites.FLOW_GOES_ON) {
                         sites.cut("quic", carried.toInt())
+                        if (activeSite.isNotEmpty() && activePort > 0) {
+                            sites.cut("quic", activeSite, activePort, carried.toInt(), activeFlowBegunWallMs, wallNow)
+                        }
                     }
                 }
-                val wallNow = System.currentTimeMillis()
                 val sinceWallMs = wallNow - maxOf(0L, (now - unheardSince) / 1_000_000L)
                 val arrivedNanos = lk.arrivedAtNanos()
                 val arrivedWallMs = if (arrivedNanos > 0L) {
@@ -2368,6 +2475,9 @@ class TsubasaEngine(
                     val carried = lk.carried(0)
                     if (carried >= Sites.FLOW_LEAST && carried < Sites.FLOW_GOES_ON) {
                         sites.cut("quic", carried.toInt())
+                        if (activeSite.isNotEmpty() && activePort > 0) {
+                            sites.cut("quic", activeSite, activePort, carried.toInt(), activeFlowBegunWallMs, System.currentTimeMillis())
+                        }
                     }
                 }
                 if (allDeadSinceNanos == null) allDeadSinceNanos = now
@@ -2482,12 +2592,14 @@ class TsubasaEngine(
                         stateLock.withLock { !running || stopping || pathGeneration != attemptGen }
                     }
 
+                    val liveCfg = stateLock.withLock { config ?: snap.cfg }
+                    val liveHr = if (liveCfg.serverPorts.isNotEmpty()) null else snap.hr
                     try {
                         when {
-                            mode == "tcp" || lookMode == "tls" -> establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
+                            mode == "tcp" || lookMode == "tls" -> establishStream(snap.ep, snap.key, liveCfg, snap.sched)
                             mode == "udp" -> {
                                 establishUDP(
-                                    snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled,
+                                    snap.ep, snap.key, liveCfg, snap.shaper, liveHr, snap.hi, 3.5, snap.sched, cancelled,
                                     besidePort = besidePort,
                                     onRaceResolved = onRaceDone
                                 )
@@ -2496,14 +2608,14 @@ class TsubasaEngine(
                             else -> {
                                 if (tryStreamFirst) {
                                     try {
-                                        establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
+                                        establishStream(snap.ep, snap.key, liveCfg, snap.sched)
                                     } catch (e: Exception) {
                                         if (isStopped()) return@execute
                                         if (findUnsupportedVersion(e) != null) throw e
                                         logger.log("reconnect: TCP/TLS escalation failed (${e.message}), retrying UDP")
                                         tryStreamFirst = false
                                         establishUDP(
-                                            snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled,
+                                            snap.ep, snap.key, liveCfg, snap.shaper, liveHr, snap.hi, 3.5, snap.sched, cancelled,
                                             besidePort = besidePort,
                                             onRaceResolved = onRaceDone
                                         )
@@ -2512,7 +2624,7 @@ class TsubasaEngine(
                                 } else {
                                     try {
                                         establishUDP(
-                                            snap.ep, snap.key, snap.cfg, snap.shaper, snap.hr, snap.hi, 3.5, snap.sched, cancelled,
+                                            snap.ep, snap.key, liveCfg, snap.shaper, liveHr, snap.hi, 3.5, snap.sched, cancelled,
                                             besidePort = besidePort,
                                             onRaceResolved = onRaceDone
                                         )
@@ -2522,9 +2634,9 @@ class TsubasaEngine(
                                         if (findUnsupportedVersion(e) != null) throw e
                                         if (cancelled()) continue
                                         udpFails += 1
-                                        if (udpFails >= 2 && (snap.cfg.tcpSNI.isNotBlank() || snap.cfg.look.isNotBlank())) {
+                                        if (udpFails >= 2 && (liveCfg.tcpSNI.isNotBlank() || liveCfg.look.isNotBlank())) {
                                             logger.log("reconnect: UDP failed (${e.message}), trying TCP/TLS")
-                                            establishStream(snap.ep, snap.key, snap.cfg, snap.sched)
+                                            establishStream(snap.ep, snap.key, liveCfg, snap.sched)
                                         } else {
                                             throw e
                                         }
@@ -2628,7 +2740,8 @@ class TsubasaEngine(
     private class InboundSnap(
         val link: TsubasaLink,
         val transport: ActiveTransport,
-        val calibrator: SizeWindowCalibrator?
+        val calibrator: SizeWindowCalibrator?,
+        val streamConn: StreamConn?
     )
 
     private data class FastTickSnap(

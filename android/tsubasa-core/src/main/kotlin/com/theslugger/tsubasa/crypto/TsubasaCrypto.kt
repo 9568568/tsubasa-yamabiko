@@ -4,6 +4,7 @@ package com.theslugger.tsubasa.crypto
 
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicLongArray
 import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -451,12 +452,16 @@ class TsubasaSession internal constructor(
 ) {
     /** Spare UDP ports announced by the responder in `FIELD_SPARE` (`CapElsewhere`, v313.33). */
     val sparePorts: IntArray = sparePortsInit.copyOf()
-    private class PhaseKeys(val sendKey: SecretKeySpec, val recvKey: SecretKeySpec)
+    internal class PhaseKeys(val sendKey: SecretKeySpec, val recvKey: SecretKeySpec)
+    internal class ReservedSendRange(val ph: Int, val keys: PhaseKeys, val firstNum: Long, val count: Int)
 
     private val lock = ReentrantLock()
     private val phase = arrayOfNulls<PhaseKeys>(2)
+    @Volatile
+    private var phase1Keys: PhaseKeys? = null
     private val sendNum = Array(2) { LongArray(TsubasaCrypto.MAX_PATHS) }
     private val windows = Array(2) { arrayOfNulls<ReplayWindow>(TsubasaCrypto.MAX_PATHS) }
+    private val lastCounterHints = Array(2) { AtomicLongArray(TsubasaCrypto.MAX_PATHS) }
     private var chain: ByteArray? = null
     private var upgraded: Boolean = false
 
@@ -577,6 +582,7 @@ class TsubasaSession internal constructor(
             prk2.fill(0)
             ch.fill(0)
             phase[1] = k
+            phase1Keys = k
             upgraded = true
             chain = null
         }
@@ -592,6 +598,132 @@ class TsubasaSession internal constructor(
 
     fun sealWithCounter(path: Int = 0, plaintext: ByteArray): Pair<ByteArray, Long> =
         sealInternal(path, initial = false, plaintext)
+
+    /**
+     * Reserves `count` sequential outgoing packet numbers on `path` in a SINGLE lock acquisition,
+     * enabling a 64-packet stream batch to acquire `session.lock` once instead of 64 times.
+     */
+    internal fun reserveSendCounters(path: Int, count: Int): ReservedSendRange {
+        require(path in 0 until TsubasaCrypto.MAX_PATHS) { "crypto: path out of range" }
+        require(count > 0) { "crypto: count must be positive" }
+        val ph: Int
+        val k: PhaseKeys
+        val firstNum: Long
+        lock.withLock {
+            ph = if (upgraded) 1 else 0
+            k = phase[ph] ?: throw IllegalStateException("crypto: the session has no keys of that phase")
+            firstNum = sendNum[ph][path]
+            require(firstNum + count.toLong() - 1L <= TsubasaCrypto.NUMBER_MASK) { "crypto: packet numbers exhausted" }
+            sendNum[ph][path] = firstNum + count.toLong()
+        }
+        return ReservedSendRange(ph, k, firstNum, count)
+    }
+
+    /**
+     * Lock-free AES-256-GCM chunked seal using a counter & key range pre-reserved via [reserveSendCounters]:
+     * encrypts `[prefix[0 until prefixLen]][payload][optional fields + u16 len]` directly into the final
+     * wire buffer with ZERO intermediate plaintext copy.
+     */
+    internal fun sealChunkedPreReserved(
+        path: Int,
+        ph: Int,
+        k: PhaseKeys,
+        num: Long,
+        prefix: ByteArray,
+        prefixLen: Int,
+        payload: ByteArray,
+        trailingFields: ByteArray? = null
+    ): Pair<ByteArray, Long> {
+        val ctr = (if (ph == 1) TsubasaCrypto.PHASE_BIT else 0L) or
+            (path.toLong() shl TsubasaCrypto.PATH_SHIFT) or num
+
+        val hasFields = trailingFields != null && trailingFields.isNotEmpty()
+        val tailLen = if (hasFields) trailingFields!!.size + 2 else 0
+        val totalPlain = prefixLen + payload.size + tailLen
+        val hdrLen = headerSize
+        val out = ByteArray(hdrLen + totalPlain + TsubasaCrypto.TAG_SIZE)
+        out[0] = (id ushr 24).toByte()
+        out[1] = (id ushr 16).toByte()
+        out[2] = (id ushr 8).toByte()
+        out[3] = id.toByte()
+        if (shortHeaders) {
+            out[4] = (ctr ushr TsubasaCrypto.PATH_SHIFT).toByte()
+            out[5] = (ctr ushr 16).toByte()
+            out[6] = (ctr ushr 8).toByte()
+            out[7] = ctr.toByte()
+        } else {
+            for (i in 0 until 8) {
+                out[4 + i] = (ctr ushr ((7 - i) * 8)).toByte()
+            }
+        }
+
+        val nonce = TsubasaCrypto.nonceTL.get()
+        nonce[0] = 0
+        nonce[1] = 0
+        nonce[2] = 0
+        nonce[3] = 0
+        nonce[4] = (ctr ushr 56).toByte()
+        nonce[5] = (ctr ushr 48).toByte()
+        nonce[6] = (ctr ushr 40).toByte()
+        nonce[7] = (ctr ushr 32).toByte()
+        nonce[8] = (ctr ushr 24).toByte()
+        nonce[9] = (ctr ushr 16).toByte()
+        nonce[10] = (ctr ushr 8).toByte()
+        nonce[11] = ctr.toByte()
+
+        val cipher = TsubasaCrypto.gcmCipherTL.get()
+        cipher.init(Cipher.ENCRYPT_MODE, k.sendKey, GCMParameterSpec(128, nonce))
+        cipher.updateAAD(out, 0, hdrLen)
+        var pos = hdrLen
+        if (prefixLen > 0) {
+            if (payload.isEmpty() && !hasFields) {
+                pos += cipher.doFinal(prefix, 0, prefixLen, out, pos)
+            } else {
+                pos += cipher.update(prefix, 0, prefixLen, out, pos)
+                if (hasFields) {
+                    if (payload.isNotEmpty()) {
+                        pos += cipher.update(payload, 0, payload.size, out, pos)
+                    }
+                    val tf = trailingFields!!
+                    val tail = ByteArray(tf.size + 2)
+                    System.arraycopy(tf, 0, tail, 0, tf.size)
+                    tail[tf.size] = ((tf.size ushr 8) and 0xFF).toByte()
+                    tail[tf.size + 1] = (tf.size and 0xFF).toByte()
+                    pos += cipher.doFinal(tail, 0, tail.size, out, pos)
+                } else {
+                    pos += cipher.doFinal(payload, 0, payload.size, out, pos)
+                }
+            }
+        } else if (hasFields) {
+            if (payload.isNotEmpty()) {
+                pos += cipher.update(payload, 0, payload.size, out, pos)
+            }
+            val tf = trailingFields!!
+            val tail = ByteArray(tf.size + 2)
+            System.arraycopy(tf, 0, tail, 0, tf.size)
+            tail[tf.size] = ((tf.size ushr 8) and 0xFF).toByte()
+            tail[tf.size + 1] = (tf.size and 0xFF).toByte()
+            pos += cipher.doFinal(tail, 0, tail.size, out, pos)
+        } else {
+            pos += cipher.doFinal(payload, 0, payload.size, out, pos)
+        }
+        val finalBuf = if (pos == out.size) out else out.copyOf(pos)
+        return finalBuf to ctr
+    }
+
+    /**
+     * Zero-intermediate-copy AES-256-GCM seal for short-header DATA frames (`v314.03 PR #98`):
+     * encrypts `[prefix][payload][optional fields + u16 len]` directly into the final wire buffer.
+     */
+    internal fun sealChunkedWithCounter(
+        path: Int,
+        prefix: ByteArray,
+        payload: ByteArray,
+        trailingFields: ByteArray? = null
+    ): Pair<ByteArray, Long> {
+        val r = reserveSendCounters(path, 1)
+        return sealChunkedPreReserved(path, r.ph, r.keys, r.firstNum, prefix, prefix.size, payload, trailingFields)
+    }
 
     /** Seals under phase-0 (handshake) keys on path 0, even after upgrade (for two-step KEM exchange). */
     fun sealInitial(plaintext: ByteArray): ByteArray = sealInternal(path = 0, initial = true, plaintext).first
@@ -680,13 +812,22 @@ class TsubasaSession internal constructor(
             val low24 = ((wire[offset + 5].toLong() and 0xFFL) shl 16) or
                 ((wire[offset + 6].toLong() and 0xFFL) shl 8) or
                 (wire[offset + 7].toLong() and 0xFFL)
-            val pair = lock.withLock {
-                val w = windows[ph][path]
-                val next = if (w != null && w.isInit) w.lastCounter + 1L else 0L
-                phase[ph] to next
+            val p1 = if (ph == 1) phase1Keys else null
+            val next: Long
+            if (p1 != null) {
+                // Steady-state phase-1 fast path: lock-free key & counter-hint lookup (1 lock per packet total)
+                k = p1
+                next = lastCounterHints[1].get(path)
+            } else {
+                val pair = lock.withLock {
+                    val w = windows[ph][path]
+                    val n = if (w != null && w.isInit) w.lastCounter + 1L else 0L
+                    phase[ph] to n
+                }
+                k = pair.first
+                next = pair.second
             }
-            k = pair.first
-            val num = TsubasaCrypto.nearest(pair.second, low24)
+            val num = TsubasaCrypto.nearest(next, low24)
             ctr = (if (ph == 1) TsubasaCrypto.PHASE_BIT else 0L) or
                 (path.toLong() shl TsubasaCrypto.PATH_SHIFT) or num
             pk = TsubasaPacketHeader(path = path, upgraded = ph == 1, number = num)
@@ -698,7 +839,7 @@ class TsubasaSession internal constructor(
             ctr = fullCtr
             pk = TsubasaPacketHeader.parse(ctr)
             ph = if (pk.upgraded) 1 else 0
-            k = lock.withLock { phase[ph] }
+            k = (if (ph == 1) phase1Keys else null) ?: lock.withLock { phase[ph] }
         }
         if (k == null || pk.path >= TsubasaCrypto.MAX_PATHS) {
             throw TsubasaCryptoException.AuthFailed()
@@ -731,7 +872,11 @@ class TsubasaSession internal constructor(
 
         val verdict = lock.withLock {
             val w = windows[ph][pk.path] ?: ReplayWindow().also { windows[ph][pk.path] = it }
-            w.admit(pk.number)
+            val v = w.admit(pk.number)
+            if (v == ReplayWindow.Verdict.ACCEPTED) {
+                lastCounterHints[ph].set(pk.path, w.lastCounter + 1L)
+            }
+            v
         }
         return when (verdict) {
             ReplayWindow.Verdict.ACCEPTED -> OpenedPacket(pt, pk, ctr)

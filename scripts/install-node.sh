@@ -3,7 +3,7 @@
 # Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
 # Upstream source: https://github.com/AFK-in-RL/tsubasa (PolyForm Noncommercial License 1.0.0)
 # ==============================================================================
-# Yamabiko / Tsubasa 自建节点一体化部署与管理脚本 (v313.90-yamabiko / 一键全功能 + 交互菜单 + Agent 无头模式)
+# Yamabiko / Tsubasa 自建节点一体化部署与管理脚本 (v314.03-yamabiko / 一键全功能 + 交互菜单 + Agent 无头模式)
 #
 # 三种使用模式合一:
 #   1. 一键全功能默认部署 (管道或 --yes): 默认开启 UDP :15300 + 端口跳跃 15000-15999 + TCP :15300 自动识别 (look=tls / TCP-TLS / HTTPS 伪装) + Fake-TCP (空闲自动占用 :443，否则回退 :15301) + -look-site www.fastly.com:443 + -firewall 泛洪防护 + unix 控制接口
@@ -11,7 +11,7 @@
 #   3. Agent / 自动化一键模式 (--yes / --apply / --json / 全量 CLI 参数): 零交互提示、确定退出码、--apply 2 秒改配免重编 Go、--json 输出机器可解析结构化 JSON
 #
 # 功能特性:
-#   - 严格基于上游 AFK-in-RL/tsubasa v313.90 主线（锁定上游 Commit SHA fbb9523，含 v313.90 CVE-2026-157840 "ConfusedTCP" nftables 内核防护、陌生人半握手 13MB 字节上限与三类分桶 10% CPU 限额、单客户端共享 8MB 发送缓存与内核 SO_RCVBUF 防 OOM、Wire Protocol v2 Cap 28 -renew-flows 抗按包数断流、64 块 Gap 表与空闲流免扫描 PR #83/#89、Along FEC/MTU PR #76-#81、4B QUIC CID 回落修复、x86_64 AVX2/AES 25-41% 提速、-firewall nftables 泛洪防护 + OpenNAT + Flowtable、-mesh 私有组网、SIGHUP 0.2s 热升级），零改动协议栈核心，仅叠加移动/非 Root TCP/TLS 回落、限流 HTTP 伪装、QUIC/DTLS 兼容层与防上游 -update 覆盖保护
+#   - 严格基于上游 AFK-in-RL/tsubasa v314.03 主线（锁定上游 Commit SHA 9d26211，含 v314.03 安全加固：最大流号 DoS/未开 Mesh 崩溃/无界会话 OOM/云元数据 169.254.169.254 SSRF/Mesh 权限收紧，Linux 无 look Fake-TCP 上传 5.7x 提速 121->688Mbps，v313.91/v314.03 多端口 -server-ports / ports=、Wire v2 Cap 28 -renew-flows、64 块 RecvStore、PR #76-#98、CVE-2026-157840 防护、x86_64 AVX2/AES 提速、-firewall nftables 泛洪防护 + OpenNAT + Flowtable、-mesh 私有组网、SIGHUP 0.2s 热升级），默认导出 QUIC 拟态（look=quic）链接并支持 --host/--domain 域名链接，同时完整保留移动/非 Root TCP/TLS 回落、限流 HTTP 伪装与三栈 Fake-TCP 叠加层
 #   - 服务端默认全栈自动识别客户端伪装（UDP/Fake-TCP 同端口服务纯流、-obfs、-look quic 与 Fake-TCP TLS；TCP :15300 同端口自动识别 Chrome 159 look=tls、标准 TCP/TLS 与 HTTPS 伪装），开启 -streams、-multi、-fec、-control 与 -firewall
 #   - 自动配置持久化 nftables IPv4/IPv6 双栈 UDP 端口跳跃 (默认 15000-15999 -> :15300，priority -92 位于 OpenNAT -95 与 nobodys -90 之间 + filter prerouting -150 陌生源限速)
 #   - 默认自动生成自签 ECDSA P-256 证书 (/etc/tsubasa/tls/server.{crt,key}，默认 CN=www.fastly.com，0700 目录 + umask 077 无竞态创建)，开箱即用 UDP + TCP :15300 (look=tls / TCP-TLS / HTTPS 伪装三合一自动回落)；启用 --look quic 时免本地证书直接透传 --look-site 的 Chrome 159 TLS 1.3 握手
@@ -21,7 +21,7 @@
 #   - 自动放行本机已启用的 UFW (含 tsub0 -> WAN 转发规则) / firewalld / iptables/ip6tables 的 UDP 与 TCP 端口
 #   - 自动适配不同内存 VPS（<=600 MiB: 140MiB + -conn-window 16M + LZ4 zram/swap；<=1200 MiB: 400MiB；>1200 MiB: 省略 GOMEMLIMIT 由上游 heedMemory 自动按 75% 内存/cgroup 调节）
 #   - 供应链与输入安全加固：严格 CLI 参数校验、Go 工具链 SHA-256 校验、上游 Git Commit SHA 校验、GOTOOLCHAIN=local、无预测 /tmp 路径、无 shell 展开 hardened systemd 单元 + SIGHUP 0.2s 无损热升级
-#   - 自动注册快捷命令 /usr/local/bin/yamabiko-node，部署完毕自动验收并输出全平台通用、Fake-TCP 专用与官方原版 v313.90 兼容链接
+#   - 自动注册快捷命令 /usr/local/bin/yamabiko-node，部署完毕自动验收并输出全平台通用 (默认 QUIC 拟态)、Fake-TCP 专用与官方原版 v314.03 兼容链接
 #
 # 用法示例:
 #   sudo bash install-node.sh                                         # 交互终端弹出管理菜单；管道/非交互环境自动一键全功能部署
@@ -44,8 +44,8 @@ export PYTHONUTF8=1
 TSUBASA_REPO="https://github.com/AFK-in-RL/tsubasa.git"
 DEFAULT_TSUBASA_REF="main"
 TSUBASA_REF="${DEFAULT_TSUBASA_REF}"
-TSUBASA_COMMIT="fbb9523e5a17727e9043501cdb4fe4652e0b4130"
-BUILD_VERSION="313.90-yamabiko"
+TSUBASA_COMMIT="9d262116bb47a0c2b657286ba4baf90e4cadc79c"
+BUILD_VERSION="314.03-yamabiko"
 FALLBACK_GO_VER="go1.27.5"
 DEFAULT_SNI="www.fastly.com"
 DEFAULT_LOOK_SITE="${DEFAULT_SNI}:443"
@@ -85,6 +85,7 @@ LOOK_SITE=""
 CUSTOM_SNI=""
 TUN_ADDR="10.9.0.1/24"
 DOMAIN=""
+LINK_HOST=""
 CERT_PATH=""
 KEY_PATH=""
 SELF_SIGNED_CERT="0"
@@ -114,6 +115,7 @@ TUN_ADDR_EXPLICIT="0"
 MESH_DIR_EXPLICIT="0"
 MESH_OUT_EXPLICIT="0"
 FIREWALL_EXPLICIT="0"
+LINK_HOST_EXPLICIT="0"
 
 WORK_TMP_DIR=""
 BUILD_TMP_DIR=""
@@ -179,7 +181,7 @@ trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-Yamabiko / Tsubasa 自建节点一体化部署与管理脚本 (v313.90-yamabiko)
+Yamabiko / Tsubasa 自建节点一体化部署与管理脚本 (v314.03-yamabiko)
 
 用法:
   sudo bash install-node.sh                 # 交互终端: 启动中文管理菜单；管道/非交互: 一键全功能部署
@@ -199,7 +201,7 @@ Yamabiko / Tsubasa 自建节点一体化部署与管理脚本 (v313.90-yamabiko)
                            Fake-TCP 监听端口或范围 (默认: auto，空闲优先 :443，冲突回退 :15301；支持 1-65535 或 ≤64 端口段；传 none 关闭)
   --no-faketcp             关闭 Fake-TCP (等价于 --faketcp-port none)
   --sni <域名>             自签 TLS 证书 CN / 默认拟态伪装域名 (默认: www.fastly.com；支持 TLS 1.3 + HTTP/3 + PQ)
-  --look <auto|none|quic>  拟态与 TCP 回落模式 (默认: auto；v313.90 全栈自动识别全部客户端伪装；quic 免本地证书直接透传 --look-site)
+  --look <auto|none|quic>  拟态与 TCP 回落模式 (默认: auto；v314.03 全栈自动识别全部客户端伪装并默认导出 look=quic 链接；quic 免本地证书直接透传 --look-site；none 导出传统 obfs=tls)
   --look-site <host:port>  主动探测伪装目标站点 (启用 Fake-TCP 或 --look quic 时默认 <sni>:443，即 www.fastly.com:443)
   --hop <起始-结束>        UDP 端口跳跃范围 (默认: 15000-15999；nftables priority -92 + 陌生源限速)
   --no-hop                 禁用 UDP 端口跳跃
@@ -209,7 +211,8 @@ Yamabiko / Tsubasa 自建节点一体化部署与管理脚本 (v313.90-yamabiko)
   --mesh-new               在 --mesh 目录初始化新的 Mesh 网络 (仅打印一次 Owner 根密钥，请离线妥善备份)
   --mesh-join <口令>       使用 tsubasa-join:... 或 tsubasa-share:... 口令加入已有 Mesh 网络 (推荐环境变量 TSUBASA_MESH_JOIN)
   --out <目标|none>        配合 --mesh 使用，指定客户端外网出口节点 (格式: NAME 或 BY>NAME；传 none 恢复直出)
-  --domain <域名>          通过 Certbot 自动签发 Let's Encrypt 证书 (不传则自动生成自签 ECDSA P-256 证书)
+  --host <域名|IP|auto>    分享链接中使用的连接域名或公网 IP (支持 DDNS / 自定义域名，无需 Certbot；传 auto 恢复自动检测公网 IP)
+  --domain <域名>          通过 Certbot 自动签发 Let's Encrypt 证书，并自动作为分享链接连接域名 (不传则自动生成自签 ECDSA P-256 证书)
   --cert <路径>            复用已有 TLS 证书链绝对路径 (需配合 --key)
   --key <路径>             复用已有 TLS 私钥绝对路径 (需配合 --cert)
   --masquerade <URL>       非 tsubasa TCP/TLS 主动探测伪装反代目标 (别名 --masquerade-url；默认: https://news.ycombinator.com/；空串禁用)
@@ -220,13 +223,13 @@ Yamabiko / Tsubasa 自建节点一体化部署与管理脚本 (v313.90-yamabiko)
   --tun-addr <CIDR>        服务端 TUN 网段 (默认: 10.9.0.1/24)
   --wan-if <网卡名>        手动指定公网出口网卡 (默认自动识别默认路由网卡)
   --ref <tag/branch>       上游 tsubasa 源码版本 (默认: main；自定义时需同时指定 --commit)
-  --commit <40位SHA>       锁定上游 tsubasa Git Commit SHA (默认锁定 v313.90 上游提交 fbb9523)
+  --commit <40位SHA>       锁定上游 tsubasa Git Commit SHA (默认锁定 v314.03 上游提交 9d26211)
   --binary <路径>          直接使用预编译好的 tsubasa-tun 二进制 (跳过 Go 编译；支持原地传入 /usr/local/bin/tsubasa-tun)
 
 运维动作:
   --upgrade                无损升级服务端二进制 (旧版 >=313.05 且参数/单元未变时自动走 0.2s systemctl reload 热升级)
   --allow-protocol-upgrade 配合 --upgrade 使用，确认从 Wire Protocol v1 跨代升级至 v2 (将断开旧版 v1 客户端)
-  --show-link              打印当前节点的全部导入链接 (通用三栈 / Fake-TCP 专用 / 官方原版 v313.90 兼容)
+  --show-link              打印当前节点的全部导入链接 (默认 QUIC 通用三栈 / Fake-TCP 专用 / 官方原版 v314.03 兼容)
   --status                 查看服务状态、控制面用户/流统计、nftables 防火墙表、Mesh 节点、虚拟网卡与日志
   --uninstall              完整卸载 tsubasa-tun、快捷命令、端口跳跃服务、全部残留 nft 表、zram/swap 与配置文件
   -h, --help               显示本帮助信息
@@ -258,6 +261,7 @@ parse_args() {
             --mesh-join)  [[ $# -ge 2 ]] || die "--mesh-join 需要参数"; MESH_JOIN="$2"; shift 2 ;;
             --mesh-new)   MESH_NEW="1"; shift ;;
             --out)        [[ $# -ge 2 ]] || die "--out 需要参数"; MESH_OUT="$2"; [[ "${MESH_OUT}" == "none" ]] && MESH_OUT=""; MESH_OUT_EXPLICIT="1"; shift 2 ;;
+            --host)       [[ $# -ge 2 ]] || die "--host 需要参数"; LINK_HOST="$2"; [[ "${LINK_HOST}" == "auto" || "${LINK_HOST}" == "ip" ]] && LINK_HOST=""; LINK_HOST_EXPLICIT="1"; shift 2 ;;
             --domain)     [[ $# -ge 2 ]] || die "--domain 需要参数"; DOMAIN="$2"; shift 2 ;;
             --cert)       [[ $# -ge 2 ]] || die "--cert 需要参数"; CERT_PATH="$2"; shift 2 ;;
             --key)        [[ $# -ge 2 ]] || die "--key 需要参数"; KEY_PATH="$2"; shift 2 ;;
@@ -550,6 +554,11 @@ validate_inputs() {
             die "无效端口跳跃范围: ${HOP_RANGE}"
         fi
     fi
+    if [[ -n "${LINK_HOST}" ]]; then
+        if ! validate_domain "${LINK_HOST}" && ! match_strict "${LINK_HOST}" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && ! match_strict "${LINK_HOST}" '^[0-9A-Fa-f:]+$'; then
+            die "无效连接地址 (--host 须为合法域名、IPv4、IPv6 或 auto): ${LINK_HOST}"
+        fi
+    fi
     if [[ -n "${DOMAIN}" ]]; then
         validate_domain "${DOMAIN}" || die "无效域名 (--domain 拒绝非法字符或路径穿越): ${DOMAIN}"
     fi
@@ -626,6 +635,11 @@ validate_upgrade_inputs() {
         local lo="${BASH_REMATCH[1]}" hi="${BASH_REMATCH[2]}"
         if (( 10#${lo} < 1 || 10#${hi} > 65535 || 10#${lo} >= 10#${hi} )); then
             die "无效端口跳跃范围: ${HOP_RANGE}"
+        fi
+    fi
+    if [[ -n "${LINK_HOST}" ]]; then
+        if ! validate_domain "${LINK_HOST}" && ! match_strict "${LINK_HOST}" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && ! match_strict "${LINK_HOST}" '^[0-9A-Fa-f:]+$'; then
+            die "无效连接地址 (--host 须为合法域名、IPv4、IPv6 或 auto): ${LINK_HOST}"
         fi
     fi
     if [[ -n "${DOMAIN}" ]]; then
@@ -1166,7 +1180,7 @@ build_or_install_binary() {
     fi
     ensure_go "${req_go}"
 
-    info "应用 Yamabiko ${BUILD_VERSION} 兼容层（TCP 同端口自动识别 look=tls / TCP-TLS / 限流 HTTPS 伪装 + Chrome 159 TLS 1.3 流拟态 + QUIC/DTLS 非 Cap312 兼容 + DisablePQ/Without + 三栈 -faketcp-listen + 防上游 -update 覆盖保护，协议栈 100% 原版 v313.90）..."
+    info "应用 Yamabiko ${BUILD_VERSION} 兼容层（TCP 同端口自动识别 look=tls / TCP-TLS / 限流 HTTPS 伪装 + Chrome 159 TLS 1.3 流拟态 + QUIC/DTLS 非 Cap312 兼容 + DisablePQ/Without + 三栈 -faketcp-listen + 防上游 -update 覆盖保护，协议栈 100% 原版 v314.03）..."
     python3 - "${BUILD_TMP_DIR}/src" <<'PY'
 import sys
 from pathlib import Path
@@ -3361,8 +3375,8 @@ func SpliceTCP(conn net.Conn, head []byte, site net.Conn, idle time.Duration) {
 ''')
 
 patch('version/version.go', [
-    ('//\n// What two ends need in common is still what they settle in the handshake\n// (crypto.Version and the capabilities), not this.\nvar Version = "313-dev"\n\n// String is the line a command prints for -version. Its last item is what does\n// the error correction\'s arithmetic on this processor (gfni512, gfni, avx2,\n',
-     '//\n// What two ends need in common is still what they settle in the handshake\n// (crypto.Version and the capabilities), not this.\nvar Version = "313.90-yamabiko"\n\n// String is the line a command prints for -version. Its last item is what does\n// the error correction\'s arithmetic on this processor (gfni512, gfni, avx2,\n'),
+    ('//\n// What two ends need in common is still what they settle in the handshake\n// (crypto.Version and the capabilities), not this.\nvar Version = "314-dev"\n\n// String is the line a command prints for -version. Its last item is what does\n// the error correction\'s arithmetic on this processor (gfni512, gfni, avx2,\n',
+     '//\n// What two ends need in common is still what they settle in the handshake\n// (crypto.Version and the capabilities), not this.\nvar Version = "314.03-yamabiko"\n\n// String is the line a command prints for -version. Its last item is what does\n// the error correction\'s arithmetic on this processor (gfni512, gfni, avx2,\n'),
 ])
 
 patch('internal/obfs/obfs.go', [
@@ -3439,8 +3453,8 @@ patch('anew/anew.go', [
 ])
 
 patch('cmd/tsubasa-tun/modeflags.go', [
-    ('// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "renew-flows", "via"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}\n\n\t// Flags of the TCP channel that releases before 312 had: passed over, and the log says so.\n\tretiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}\n)\n\n// wrongModeFlags lists a warning for each flag set (on the command line or by\n',
-     '// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "renew-flows", "via"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "faketcp-listen", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}\n\n\tretiredFlags []string\n)\n\n// wrongModeFlags lists a warning for each flag set (on the command line or by\n'),
+    ('// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "server-ports", "renew-flows", "via"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}\n\n\t// Flags of the TCP channel that releases before 312 had: passed over, and the log says so.\n\tretiredFlags = []string{"tcp-listen", "tcp-cert", "tcp-key"}\n)\n\n// wrongModeFlags lists a warning for each flag set (on the command line or by\n',
+     '// peer measures by) are not here, so they draw no warning.\nvar (\n\tclientOnlyFlags = []string{"server", "calibrate", "pmtu", "paths", "keepalive", "hop", "metrics", "routes", "look-name", "server-ports", "renew-flows", "via"}\n\tserverOnlyFlags = []string{"listen", "streams", "tail-repair", "gateway", "multi", "tcp-listen", "tcp-cert", "tcp-key", "tcp-masquerade", "faketcp-listen", "idle", "look-site", "carry-listen", "carry-password", "max-rate", "client-to-client", "mesh", "out", "link", "firewall"}\n\n\tretiredFlags []string\n)\n\n// wrongModeFlags lists a warning for each flag set (on the command line or by\n'),
 ])
 
 patch('cmd/tsubasa-tun/main.go', [
@@ -3448,8 +3462,8 @@ patch('cmd/tsubasa-tun/main.go', [
      'import (\n\t"bytes"\n\t"cmp"\n\t"context"\n\t"crypto/tls"\n\t"encoding/gob"\n\t"errors"\n\t"flag"\n'),
     ('\t"os"\n\t"os/exec"\n\t"os/signal"\n\t"strings"\n\t"sync/atomic"\n\t"syscall"\n',
      '\t"os"\n\t"os/exec"\n\t"os/signal"\n\t"strconv"\n\t"strings"\n\t"sync/atomic"\n\t"syscall"\n'),
-    ('\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n)\n',
-     '\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/streamconn"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n)\n'),
+    ('\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/subscribe"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n)\n',
+     '\t"github.com/AFK-in-RL/tsubasa/metrics"\n\t"github.com/AFK-in-RL/tsubasa/netcfg"\n\t"github.com/AFK-in-RL/tsubasa/relay"\n\t"github.com/AFK-in-RL/tsubasa/streamconn"\n\t"github.com/AFK-in-RL/tsubasa/subscribe"\n\t"github.com/AFK-in-RL/tsubasa/tun"\n\t"github.com/AFK-in-RL/tsubasa/version"\n)\n'),
     ('\tlookSite := flag.String("look-site", "", "server: "+"the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients\' looks ask for (-look-name, look-name in yamabiko), once one has, at port 443")\n\tobfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, or tls, as a TLS record does. Left out it is what suits the wire: nothing over UDP, and a TLS record\'s header under TCP headers. The other end reads either")\n',
      '\tlookSite := flag.String("look-site", "", "server: "+"the real site, host:port, that who comes and is no client is carried to, so that whoever probes the port talks to that site: over UDP, as for HTTP/3, where he is sent at most three times what he sent, and over TCP where this server listens there too (-transport auto or faketcp). A site on this machine that would want the same port can listen on another and be given here. Empty: the site the clients\' looks ask for (-look-name, look-name in yamabiko), once one has, at port 443")\n\tobfsPrefix := flag.String("obfs-prefix", "", "what a datagram begins with under the obfuscation: none, tls, quic, or dtls. Left out it is what suits the wire: nothing over UDP, and a TLS record\'s header under TCP headers. The other end reads any")\n'),
     ('\tcarryPassword := flag.String("carry-password", "", "server: the password of the chain\'s last hop (prefer TSUBASA_CARRY_PASSWORD). The chain\'s, and none of the server\'s own: a relay that held one of those could answer the server\'s clients in its place")\n\tvia := flag.String("via", "", "client: reach the server through a chain of relays that carries the session: the address(es) of the chain\'s first relay, comma-separated for failover, in place of -server. The session is with the server at the chain\'s end (its -carry-listen), under -password, and no relay reads it or passes for the client. What is set for the wire (-fec, -obfs, -look, -transport, -paths, -window, -cc) is then for the hop to the first relay, under -via-password")\n',
@@ -3474,7 +3488,7 @@ patch('cmd/tsubasa-tun/main.go', [
      '\tcase "udp", "faketcp", "auto":\n\tdefault:\n\t\treturn fmt.Errorf("invalid -transport %q (want udp, faketcp, or auto)", transport)\n\t}\n\tif mode == "server" && tcpListen != "" && (transport == "auto" || transport == "faketcp") {\n\t\tlo, hi, err := parsePortRange(listen, "-listen")\n\t\tif err == nil {\n\t\t\tif _, tcpPortStr, serr := net.SplitHostPort(tcpListen); serr == nil {\n\t\t\t\tif tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= lo && tcpPort <= hi {\n\t\t\t\t\treturn fmt.Errorf("-tcp-listen %q overlaps -listen %q under -transport %s (fake-TCP and TCP/TLS stream listener must use distinct TCP ports)", tcpListen, listen, transport)\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\treturn nil\n}\n\nfunc parsePortRange(addr, flagName string) (first, last int, err error) {\n\thost, ports, err := net.SplitHostPort(addr)\n\tif err != nil {\n\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %w", flagName, addr, err)\n\t}\n\tif host != "" {\n\t\tif _, perr := netip.ParseAddr(host); perr != nil {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %w", flagName, addr, perr)\n\t\t}\n\t}\n\tif a, b, ranged := strings.Cut(ports, "-"); ranged {\n\t\tfirst, err1 := strconv.Atoi(a)\n\t\tlast, err2 := strconv.Atoi(b)\n\t\tif err1 != nil || err2 != nil || first < 1 || last > 65535 || first > last {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: port range must be FIRST-LAST within 1..65535", flagName, addr)\n\t\t}\n\t\tif last-first+1 > 64 {\n\t\t\treturn 0, 0, fmt.Errorf("invalid %s %q: %d ports exceeds maximum of 64", flagName, addr, last-first+1)\n\t\t}\n\t\treturn first, last, nil\n\t}\n\tp, err := strconv.Atoi(ports)\n\tif err != nil || p < 1 || p > 65535 {\n\t\treturn 0, 0, fmt.Errorf("invalid %s %q: port must be in 1..65535", flagName, addr)\n\t}\n\treturn p, p, nil\n}\n\nfunc validateFakeTCPListenFlags(mode, transport, tcpListen, faketcpListen string) error {\n\tif mode != "server" || faketcpListen == "" {\n\t\treturn nil\n\t}\n\tif transport != "udp" {\n\t\treturn fmt.Errorf("-transport %s cannot be combined with -faketcp-listen (use -transport udp with -faketcp-listen, or omit -faketcp-listen for -transport %s)", transport, transport)\n\t}\n\tftFirst, ftLast, err := parsePortRange(faketcpListen, "-faketcp-listen")\n\tif err != nil {\n\t\treturn err\n\t}\n\tif tcpListen != "" {\n\t\t_, tcpPortStr, err := net.SplitHostPort(tcpListen)\n\t\tif err == nil {\n\t\t\tif tcpPort, perr := net.LookupPort("tcp", tcpPortStr); perr == nil && tcpPort >= ftFirst && tcpPort <= ftLast {\n\t\t\t\treturn fmt.Errorf("-faketcp-listen %q overlaps -tcp-listen %q (fake-TCP listener and TCP/TLS stream listener must use distinct TCP port(s))", faketcpListen, tcpListen)\n\t\t\t}\n\t\t}\n\t}\n\treturn nil\n}\n'),
 ])
 
-print("Yamabiko 313.90-yamabiko (pure upstream v313.90 + triple-stack overlay + update guard) patches applied cleanly.")
+print("Yamabiko 314.03-yamabiko (pure upstream v314.03 + triple-stack overlay + update guard) patches applied cleanly.")
 PY
 
     # 低内存 VPS 编译保护 (避免 512M 内存机编译 OOM；临时 swap 位于 0700 私有 mktemp 目录)
@@ -3868,6 +3882,8 @@ YAMABIKO_LOOK_SITE=${LOOK_SITE}
 YAMABIKO_TUN_ADDR=${TUN_ADDR}
 YAMABIKO_SNI=${sni_val}
 YAMABIKO_CERT_SNI=${CUSTOM_SNI:-${DEFAULT_SNI}}
+YAMABIKO_HOST=${LINK_HOST}
+YAMABIKO_DOMAIN=${DOMAIN}
 YAMABIKO_NODE_NAME=${final_name}
 YAMABIKO_WAN_IF=${WAN_IF}
 YAMABIKO_FIREWALL=${ENABLE_FIREWALL}
@@ -4118,7 +4134,7 @@ verify_deployment() {
 print_share_link() {
     [[ -f "${ENV_FILE}" ]] || die "未找到配置文件 ${ENV_FILE}，请先执行安装"
 
-    local psk port tcp_port faketcp_port hop sni cert_sni name pub_ip query link flags="" has_tcp="0" masq="" look="" look_site="" look_host="" faketcp_link="" mesh_dir="" mesh_out="" fw_cfg=""
+    local psk port tcp_port faketcp_port hop sni cert_sni saved_host saved_domain name pub_ip query link flags="" has_tcp="0" masq="" look="" look_site="" look_host="" faketcp_link="" mesh_dir="" mesh_out="" fw_cfg=""
     psk="$(read_env_var TSUBASA_PASSWORD)"
     port="$(read_env_var YAMABIKO_PORT)"
     tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
@@ -4128,6 +4144,8 @@ print_share_link() {
     look_site="$(read_env_var YAMABIKO_LOOK_SITE)"
     sni="$(read_env_var YAMABIKO_SNI)"
     cert_sni="$(read_env_var YAMABIKO_CERT_SNI)"
+    saved_host="$(read_env_var YAMABIKO_HOST)"
+    saved_domain="$(read_env_var YAMABIKO_DOMAIN)"
     name="${NODE_NAME:-$(read_env_var YAMABIKO_NODE_NAME)}"
     mesh_dir="$(read_env_var YAMABIKO_MESH_DIR)"
     mesh_out="$(read_env_var YAMABIKO_OUT)"
@@ -4178,7 +4196,7 @@ print_share_link() {
 
     detect_wan_if 2>/dev/null || true
     pub_ip="$(detect_public_ip)"
-    local link_host="${pub_ip}"
+    local link_host="${saved_host:-${saved_domain:-${pub_ip}}}"
     if [[ "${link_host}" == *:* && "${link_host}" != \[*\] ]]; then
         link_host="[${link_host}]"
     fi
@@ -4191,21 +4209,37 @@ print_share_link() {
         masked_net="$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1].split(",")[0]).network)' "${tun_addr_env}" 2>/dev/null || echo "10.9.0.0/24")"
     fi
 
-    if [[ "${look}" == "quic" ]]; then
-        look_host="${hint_sni}"
-        query="look=quic&sni=${look_host}&hello=browser&hop=${hop}"
-    else
-        # 保留 obfs=tls 以兼容全代客户端开启混淆（服务端 UDP + TCP :${tcp_port} 均自动识别 look=quic / look=tls / obfs / TCP-TLS）
-        query="obfs=tls&hop=${hop}"
+    local hop_q=""
+    if [[ -n "${hop}" && "${hop}" != "off" ]]; then
+        hop_q="&hop=${hop}"
+    fi
+    if [[ "${look}" == "none" ]]; then
+        # 显式关闭拟态 (--look none)：回落使用传统 obfs=tls 混淆
+        query="obfs=tls${hop_q}"
         if [[ -n "${sni}" ]]; then
             query="${query}&sni=${sni}"
+        fi
+    else
+        # 默认 (--look auto / --look quic) 导出 QUIC 拟态链接 (look=quic&hello=browser)：
+        # 服务端全栈自动兼容 look=quic / look=tls / obfs / TCP-TLS / Fake-TCP；
+        # 未自定义伪装站时省略 sni=，让客户端自动启用 29 站点 Akamai HTTP/3 轮换（四端与原版双向兼容）。
+        query="look=quic&hello=browser${hop_q}"
+        if [[ -n "${look_site}" && "${look_site}" != "${DEFAULT_LOOK_SITE}" ]]; then
+            look_host="${look_site%:*}"
+            query="look=quic&sni=${look_host}&hello=browser${hop_q}"
+        elif [[ "${look}" == "quic" && -n "${hint_sni}" && "${hint_sni}" != "${DEFAULT_SNI}" ]]; then
+            query="look=quic&sni=${hint_sni}&hello=browser${hop_q}"
         fi
     fi
     if [[ -n "${faketcp_port}" ]]; then
         query="${query}&faketcp=${faketcp_port}"
         local ft_first="${faketcp_port%-*}"
-        # 官方 v313.90 与 Yamabiko 双向兼容：transport=faketcp 下使用 look=tls（可不带 sni 或带 sni）
-        faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&look=tls&sni=${hint_sni}&hello=browser#${name}-FakeTCP"
+        # 官方 v314.03 与 Yamabiko 双向兼容：transport=faketcp 下使用 look=tls（默认省略 sni 自动 29 站轮换）
+        if [[ -n "${look_site}" && "${look_site}" != "${DEFAULT_LOOK_SITE}" ]]; then
+            faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&look=tls&sni=${hint_sni}&hello=browser#${name}-FakeTCP"
+        else
+            faketcp_link="tsubasa://${psk}@${link_host}:${ft_first}?transport=faketcp&look=tls&hello=browser#${name}-FakeTCP"
+        fi
     fi
     link="tsubasa://${psk}@${link_host}:${port}?${query}#${name}"
     local upstream_link="tsubasa://${psk}@${link_host}:${port}?look=quic&hello=browser&ip=${masked_net}#${name}"
@@ -4214,12 +4248,13 @@ print_share_link() {
         local ver_str active_str json_payload
         ver_str="$("${BIN_PATH}" -version 2>&1 || echo "unknown")"
         active_str="$(systemctl is-active tsubasa-tun.service 2>/dev/null || echo "unknown")"
-        json_payload="$(python3 - "${ver_str}" "${active_str}" "${pub_ip}" "${port}" "${tcp_port}" "${faketcp_port}" "${hop}" "${look}" "${hint_sni}" "${look_site}" "${mesh_dir}" "${psk}" "${link}" "${faketcp_link}" "${upstream_link}" "${name}" <<'PY'
+        json_payload="$(python3 - "${ver_str}" "${active_str}" "${pub_ip}" "${port}" "${tcp_port}" "${faketcp_port}" "${hop}" "${look}" "${hint_sni}" "${look_site}" "${mesh_dir}" "${psk}" "${link}" "${faketcp_link}" "${upstream_link}" "${name}" "${link_host}" <<'PY'
 import json, sys
 print(json.dumps({
     "version": sys.argv[1],
     "active": sys.argv[2],
     "ip": sys.argv[3],
+    "host": sys.argv[17],
     "port": int(sys.argv[4]) if sys.argv[4].isdigit() else sys.argv[4],
     "tcp_port": int(sys.argv[5]) if sys.argv[5].isdigit() else sys.argv[5],
     "faketcp_port": sys.argv[6],
@@ -4250,15 +4285,18 @@ PY
     printf "${C_GREEN}======================================================================${C_RESET}\n"
     printf "  服务端版本 : %s\n" "$("${BIN_PATH}" -version 2>&1 || echo "unknown")"
     printf "  公网地址   : %s:%s (网卡: %s)\n" "${pub_ip}" "${port}" "${WAN_IF:-auto}"
+    if [[ "${link_host}" != "${pub_ip}" && "${link_host}" != "[${pub_ip}]" ]]; then
+        printf "  连接域名   : %s:%s\n" "${link_host}" "${port}"
+    fi
     printf "  端口跳跃   : %s\n" "${hop}"
     if [[ "${look}" == "quic" ]]; then
-        printf "  拟态模式   : v313.90 全栈自动拟态 + Chrome 159 TLS 1.3 TCP 透传 (-look quic, 目标: %s)\n" "${look_site:-${look_host}:443}"
+        printf "  拟态模式   : v314.03 全栈自动拟态 + Chrome 159 TLS 1.3 TCP 透传 (-look quic, 目标: %s)\n" "${look_site:-${hint_sni}:443}"
     else
-        printf "  拟态模式   : v313.90 全栈自动拟态 (UDP/Fake-TCP + TCP :%s 自动识别 look=tls / look=quic / obfs / TCP-TLS%s)\n" "${tcp_port}" "${look_site:+, 目标: ${look_site}}"
+        printf "  拟态模式   : v314.03 全栈自动拟态 (默认导出 QUIC 拟态链接，同端口兼容 look=quic / look=tls / obfs / TCP-TLS%s)\n" "${look_site:+, 目标: ${look_site}}"
     fi
     if [[ "${has_tcp}" == "1" ]]; then
         if [[ "${look}" == "quic" ]]; then
-            printf "  TCP 回落   : 已开启 (TCP :%s, Chrome 159 TLS 1.3 拟态透传 -> %s，免本地证书)\n" "${tcp_port}" "${look_site:-${look_host}:443}"
+            printf "  TCP 回落   : 已开启 (TCP :%s, Chrome 159 TLS 1.3 拟态透传 -> %s，免本地证书)\n" "${tcp_port}" "${look_site:-${hint_sni}:443}"
         elif [[ -n "${sni}" ]]; then
             printf "  TCP 回落   : 已开启 (TCP :%s, 开箱自动识别 Chrome 159 look=tls + 标准 TCP/TLS [SNI: %s] + HTTPS 伪装%s)\n" "${tcp_port}" "${sni}" "${masq:+: ${masq}}"
         else
@@ -4287,7 +4325,7 @@ PY
     fi
     printf "  连接密钥   : %s\n" "${psk}"
     printf '\n'
-    printf "${C_CYAN}  1. 全平台通用三栈链接 (Yamabiko iOS / macOS / Android / Windows):${C_RESET}\n"
+    printf "${C_CYAN}  1. 全平台通用三栈链接 (默认 QUIC 拟态 · Yamabiko iOS / macOS / Android / Windows):${C_RESET}\n"
     printf "  %s\n" "${link}"
     if [[ -n "${faketcp_link}" ]]; then
         printf '\n'
@@ -4295,7 +4333,7 @@ PY
         printf "  %s\n" "${faketcp_link}"
     fi
     printf '\n'
-    printf "${C_CYAN}  3. 官方原版 AFK-in-RL/yamabiko v313.90 兼容链接 (自动 29 Akamai 站点轮换):${C_RESET}\n"
+    printf "${C_CYAN}  3. 官方原版 AFK-in-RL/yamabiko v314.03 兼容链接 (自动 29 Akamai 站点轮换):${C_RESET}\n"
     printf "  %s\n" "${upstream_link}"
     printf '\n'
     printf "${C_YELLOW}  提示:${C_RESET} 请确认云厂商安全组已放行 UDP %s" "$([[ "${hop}" != "off" ]] && echo "${hop}" || echo "${port}")"
@@ -4736,7 +4774,15 @@ PY
             hop_meta="${HOP_RANGE}"
         fi
 
-        python3 - "${ENV_FILE}" "${cur_flags}" "${PORT}" "${TCP_PORT}" "${TUN_ADDR}" "${low_ram_flag}" "${WAN_IF}" "${LOOK}" "${LOOK_SITE}" "${FAKETCP_PORT}" "${final_sni}" "${hop_meta}" "${mid_ram_flag}" "${ENABLE_FIREWALL}" "${MESH_DIR}" "${MESH_OUT}" "${final_cert_sni}" <<'PY'
+        local final_link_host
+        if [[ "${LINK_HOST_EXPLICIT}" == "1" ]]; then
+            final_link_host="${LINK_HOST}"
+        else
+            final_link_host="$(read_env_var YAMABIKO_HOST)"
+        fi
+        local final_domain="${DOMAIN:-$(read_env_var YAMABIKO_DOMAIN)}"
+
+        python3 - "${ENV_FILE}" "${cur_flags}" "${PORT}" "${TCP_PORT}" "${TUN_ADDR}" "${low_ram_flag}" "${WAN_IF}" "${LOOK}" "${LOOK_SITE}" "${FAKETCP_PORT}" "${final_sni}" "${hop_meta}" "${mid_ram_flag}" "${ENABLE_FIREWALL}" "${MESH_DIR}" "${MESH_OUT}" "${final_cert_sni}" "${final_link_host}" "${final_domain}" <<'PY'
 import os, sys, tempfile
 from pathlib import Path
 
@@ -4755,6 +4801,8 @@ updates = {
     "YAMABIKO_MESH_DIR": sys.argv[15],
     "YAMABIKO_OUT": sys.argv[16],
     "YAMABIKO_CERT_SNI": sys.argv[17],
+    "YAMABIKO_HOST": sys.argv[18],
+    "YAMABIKO_DOMAIN": sys.argv[19],
 }
 low_ram = sys.argv[6] == "1"
 mid_ram = sys.argv[13] == "1"
@@ -4921,7 +4969,7 @@ PY
         local st_tcp_port
         st_tcp_port="$(read_env_var YAMABIKO_TCP_PORT)"
         st_tcp_port="${st_tcp_port:-${st_port}}"
-        printf "拟态模式  : v313.90 全栈自动拟态 (UDP/Fake-TCP + TCP :%s 自动识别 look=tls / TCP-TLS / HTTPS 伪装%s)\n" "${st_tcp_port}" "${st_look_site:+, 目标: ${st_look_site}}"
+        printf "拟态模式  : v314.03 全栈自动拟态 (UDP/Fake-TCP + TCP :%s 自动识别 look=quic / look=tls / TCP-TLS / HTTPS 伪装%s)\n" "${st_tcp_port}" "${st_look_site:+, 目标: ${st_look_site}}"
     fi
     if [[ -n "${st_faketcp}" ]]; then
         printf "Fake-TCP  : TCP :%s (内核原生 TCP 监听 + TCP_REPAIR 接管)\n" "${st_faketcp}"
@@ -5208,7 +5256,7 @@ run_interactive_menu() {
         printf "  ${C_GREEN}4)${C_RESET} 修改主端口 / 端口跳跃 / Let's Encrypt 域名证书\n"
         printf "  ${C_GREEN}5)${C_RESET} Mesh 私有组网管理 (初始化 / 加入 / 设置出口 / 关闭)\n"
         printf "  ${C_GREEN}6)${C_RESET} 查看服务状态、在线用户、活跃流与防火墙计数\n"
-        printf "  ${C_GREEN}7)${C_RESET} 打印全平台导入链接 (通用三栈 / Fake-TCP / 原版 v313.90)\n"
+        printf "  ${C_GREEN}7)${C_RESET} 打印全平台导入链接 (默认 QUIC 通用三栈 / Fake-TCP / 原版 v314.03)\n"
         printf "  ${C_GREEN}8)${C_RESET} 无损升级 / 0.2s 热重载至最新 ${BUILD_VERSION}\n"
         printf "  ${C_RED}9)${C_RESET} 完整卸载节点与清理全部规则\n"
         printf "  0) 退出\n"

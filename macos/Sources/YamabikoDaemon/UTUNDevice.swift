@@ -237,10 +237,14 @@ final class UTUNDevice: @unchecked Sendable {
 
     /// Live-switches between Proxy Mode (scoped route only) and Global TUN Mode (system-wide split default routes),
     /// and supports live-toggling Rule Mode (`ruleMode`) bypass routes + Smart-DNS without tearing down `utun`.
+    /// Passing `preResolvedV4` / `preResolvedV6` reuses the exact IPs already resolved for `TsubasaEngine`,
+    /// eliminating double-`getaddrinfo` GeoDNS / round-robin IP mismatches on domain+port nodes.
     func setGlobalTUN(
         enabled: Bool,
         serverHost: String,
         alsoHosts: [String] = [],
+        preResolvedV4: [String] = [],
+        preResolvedV6: [String] = [],
         dnsServers: [String],
         ruleMode: Bool = true
     ) throws {
@@ -290,18 +294,26 @@ final class UTUNDevice: @unchecked Sendable {
         }
 
         if enabled {
-            let allHosts = (serverHost.isEmpty ? [] : [serverHost]) + alsoHosts
             var serverIPs: [String] = []
             var seenV4 = Set<String>()
             var serverIPv6s: [String] = []
             var seenV6 = Set<String>()
-            for h in allHosts {
-                let (v4s, v6s) = Self.resolveEndpointLiterals(h)
-                for ip4 in v4s where seenV4.insert(ip4).inserted {
-                    serverIPs.append(ip4)
-                }
-                for ip6 in v6s where seenV6.insert(ip6).inserted {
-                    serverIPv6s.append(ip6)
+            for ip4 in preResolvedV4 where seenV4.insert(ip4).inserted {
+                serverIPs.append(ip4)
+            }
+            for ip6 in preResolvedV6 where seenV6.insert(ip6).inserted {
+                serverIPv6s.append(ip6)
+            }
+            if serverIPs.isEmpty && serverIPv6s.isEmpty {
+                let allHosts = (serverHost.isEmpty ? [] : [serverHost]) + alsoHosts
+                for h in allHosts {
+                    let (v4s, v6s) = Self.resolveEndpointLiterals(h)
+                    for ip4 in v4s where seenV4.insert(ip4).inserted {
+                        serverIPs.append(ip4)
+                    }
+                    for ip6 in v6s where seenV6.insert(ip6).inserted {
+                        serverIPv6s.append(ip6)
+                    }
                 }
             }
             guard let gw = Self.detectDefaultGateway() else {
@@ -391,16 +403,38 @@ final class UTUNDevice: @unchecked Sendable {
 
     /// Refreshes physical gateway bypass routes when macOS switches Wi-Fi <-> Hotspot / Ethernet while in TUN mode
     /// (matching v313.05 `netcfg.Routes` dynamic network recovery), preserving installed Mesh inside routes.
-    func refreshPhysicalGatewayIfNeeded(serverHost: String, alsoHosts: [String] = [], dnsServers: [String]) {
+    /// Returns freshly resolved `(v4, v6)` primary server IPs if a domain re-resolution occurred while DNS was un-hijacked.
+    @discardableResult
+    func refreshPhysicalGatewayIfNeeded(serverHost: String, alsoHosts: [String] = [], dnsServers: [String]) -> (v4: [String], v6: [String])? {
         let cur = stateLock.withLock {
             ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.physGatewayV6, $0.bypassServerIPv6s, $0.installedMeshCIDRs)
         }
-        guard cur.0 else { return }
-        guard let newGW = Self.detectDefaultGateway(), !newGW.isEmpty else { return }
+        guard cur.0 else { return nil }
+        guard let newGW = Self.detectDefaultGateway(), !newGW.isEmpty else { return nil }
         let newGW6 = cur.4.isEmpty ? cur.3 : Self.detectPhysicalIPv6Gateway()
-        guard newGW != cur.2 || (!cur.4.isEmpty && newGW6 != cur.3) else { return }
+        let isDomainServer = !serverHost.isEmpty && !ControlInputValidator.isValidIPv4(serverHost) && !serverHost.contains(":")
+        guard newGW != cur.2 || (!cur.4.isEmpty && newGW6 != cur.3) || isDomainServer else { return nil }
         teardownGlobalRoutes()
-        try? setGlobalTUN(enabled: true, serverHost: serverHost, alsoHosts: alsoHosts, dnsServers: dnsServers, ruleMode: cur.1)
+        // Resolve domain endpoints cleanly now that physical DNS is temporarily restored.
+        let primaryResolved = serverHost.isEmpty ? ([String](), [String]()) : Self.resolveEndpointLiterals(serverHost)
+        var allV4 = primaryResolved.0
+        var seenV4 = Set(allV4)
+        var allV6 = primaryResolved.1
+        var seenV6 = Set(allV6)
+        for h in alsoHosts {
+            let (v4s, v6s) = Self.resolveEndpointLiterals(h)
+            for ip4 in v4s where seenV4.insert(ip4).inserted { allV4.append(ip4) }
+            for ip6 in v6s where seenV6.insert(ip6).inserted { allV6.append(ip6) }
+        }
+        try? setGlobalTUN(
+            enabled: true,
+            serverHost: serverHost,
+            alsoHosts: alsoHosts,
+            preResolvedV4: allV4,
+            preResolvedV6: allV6,
+            dnsServers: dnsServers,
+            ruleMode: cur.1
+        )
         if !cur.5.isEmpty {
             // Re-assert Mesh inside routes over 10.0.0.0/8 LAN bypasses.
             for cidr in cur.5 {
@@ -408,6 +442,7 @@ final class UTUNDevice: @unchecked Sendable {
                 _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", cidr, "-interface", name])
             }
         }
+        return primaryResolved
     }
 
     // MARK: - v313.05 Mesh Inside Routes & `/etc/resolver/internal` Scoped Split DNS
@@ -758,7 +793,7 @@ final class UTUNDevice: @unchecked Sendable {
         return nil
     }
 
-    private static func resolveEndpointLiterals(_ host: String) -> ([String], [String]) {
+    static func resolveEndpointLiterals(_ host: String) -> ([String], [String]) {
         if isIPv4Literal(host) {
             return ([host], [])
         }

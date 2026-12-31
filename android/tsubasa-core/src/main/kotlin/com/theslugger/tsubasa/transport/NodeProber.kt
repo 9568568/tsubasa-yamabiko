@@ -52,7 +52,9 @@ object NodeProber {
         hello: String = "",
         tcpSNI: String = "",
         tcpInsecure: Boolean = false,
+        serverPorts: List<Int> = emptyList(),
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        dnsResolver: ((String) -> List<InetAddress>)? = null,
         udpProtector: ((DatagramSocket) -> Boolean)? = null,
         tcpProtector: ((Socket) -> Boolean)? = null
     ): NodeProbeResult {
@@ -76,16 +78,22 @@ object NodeProber {
 
         // Pure TCP/TLS node (not Fake-TCP): probe via TCP/TLS handshake directly.
         if (tr == "tcp" || (effLook == "tls" && !isFakeTCP)) {
-            return probeTCP(ep, psk, effLook, cover, hello, tcpInsecure, timeoutMs, tcpProtector)
+            return probeTCP(ep, psk, effLook, cover, hello, tcpInsecure, timeoutMs, dnsResolver, tcpProtector)
         }
 
         // UDP / auto / Fake-TCP (over UDP without raw sockets):
-        val udpRes = probeUDP(ep, psk, obfsEnabled, obfsPrefix, effLook, cover, hello, timeoutMs, udpProtector)
-        if (udpRes.status == NodeProbeStatus.REACHABLE) return udpRes
+        val portsToTry = serverPorts.filter { it in 1..65535 }.distinct().ifEmpty { listOf(ep.port) }
+        val perPortMs = if (portsToTry.size > 1) maxOf(1000L, timeoutMs / portsToTry.size) else timeoutMs
+        var lastRes = NodeProbeResult(NodeProbeStatus.UNREACHABLE, detail = "超时")
+        for (p in portsToTry) {
+            val udpRes = probeUDP(ServerEndpoint(ep.host, p), psk, obfsEnabled, obfsPrefix, effLook, cover, hello, perPortMs, dnsResolver, udpProtector)
+            if (udpRes.status == NodeProbeStatus.REACHABLE) return udpRes
+            lastRes = udpRes
+        }
         if (isFakeTCP) {
             return NodeProbeResult(NodeProbeStatus.UNANSWERED_FAKETCP, detail = "Fake-TCP 未响应")
         }
-        return udpRes
+        return lastRes
     }
 
     private fun probeUDP(
@@ -97,11 +105,11 @@ object NodeProber {
         lookName: String,
         hello: String,
         timeoutMs: Long,
+        dnsResolver: ((String) -> List<InetAddress>)?,
         udpProtector: ((DatagramSocket) -> Boolean)?
     ): NodeProbeResult {
         val addr = try {
-            val all = InetAddress.getAllByName(ep.host)
-            all.firstOrNull { it is Inet4Address } ?: all.first()
+            HostResolver.resolve(ep.host, dnsResolver = dnsResolver).first()
         } catch (e: Exception) {
             return NodeProbeResult(NodeProbeStatus.UNREACHABLE, detail = "DNS 失败")
         }
@@ -220,6 +228,7 @@ object NodeProber {
         hello: String,
         insecure: Boolean,
         timeoutMs: Long,
+        dnsResolver: ((String) -> List<InetAddress>)?,
         tcpProtector: ((Socket) -> Boolean)?
     ): NodeProbeResult {
         val startNanos = System.nanoTime()
@@ -237,7 +246,8 @@ object NodeProber {
                 makeLink = { sess, rtt -> com.theslugger.tsubasa.link.TsubasaLink(sess).apply { setHandshakeRTT(rtt) } },
                 onMessage = {},
                 onDisconnect = {},
-                connectTimeoutMs = timeoutMs.toInt().coerceIn(1000, 6000)
+                connectTimeoutMs = timeoutMs.toInt().coerceIn(1000, 6000),
+                dnsResolver = dnsResolver
             )
             res.stream.close()
             val rtt = maxOf(1, ((System.nanoTime() - startNanos) * 1e-6).roundToInt())

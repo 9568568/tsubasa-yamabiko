@@ -122,7 +122,10 @@ final class DaemonController: @unchecked Sendable {
         var pathMonitor: NWPathMonitor?
         var lastPhysicalSignature: String = ""
         var activeServerHost: String = ""
+        var activeServerPort: UInt16 = 0
         var activeAlsoHosts: [String] = []
+        var activePreResolvedV4: [String] = []
+        var activePreResolvedV6: [String] = []
         var activeDNS: [String] = ["1.1.1.1", "8.8.8.8"]
         var activeStrictPrivacyDNS: Bool = false
         var activeAllowHTTP3: Bool = false
@@ -143,7 +146,7 @@ final class DaemonController: @unchecked Sendable {
         }
         self.mesh = MeshManager(
             rootURL: meshRoot,
-            runsName: "yamabiko 313.90",
+            runsName: "yamabiko 314.03",
             bindInterfaceIndex: { UTUNDevice.physicalInterfaceIndex() },
             onChanged: { [weak self] in
                 self?.opQueue.async {
@@ -225,18 +228,62 @@ final class DaemonController: @unchecked Sendable {
             )
 
             do {
+                // Single pre-resolution BEFORE engine.start() and utun.setGlobalTUN():
+                // ensures engine and kernel host bypass routes pin the exact same IPv4/IPv6 set
+                // (no GeoDNS/round-robin mismatch and no post-TUN DNS deadlock on domain+port nodes).
+                func formatHostPort(_ host: String, port: UInt16) -> String {
+                    host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+                }
+                var preV4: [String] = []
+                var seenV4 = Set<String>()
+                var preV6: [String] = []
+                var seenV6 = Set<String>()
+                let (primV4, primV6) = UTUNDevice.resolveEndpointLiterals(ep.host)
+                for ip4 in primV4 where seenV4.insert(ip4).inserted { preV4.append(ip4) }
+                for ip6 in primV6 where seenV6.insert(ip6).inserted { preV6.append(ip6) }
+
+                var engineTunnel = req.tunnel
+                let isLiteralIP = ControlInputValidator.isValidIPv4(ep.host) || ep.host.contains(":")
+                if !isLiteralIP {
+                    guard let chosenPrimary = primV4.first ?? primV6.first else {
+                        throw TsubasaEngineError.dnsFailed("无法解析服务器域名：\(ep.host)")
+                    }
+                    engineTunnel.server = formatHostPort(chosenPrimary, port: ep.port)
+                }
+
+                var alsoHosts: [String] = []
+                var resolvedAlsoEndpoints: [String] = []
+                for extra in req.tunnel.also {
+                    guard let extraEP = ServerEndpoint.parseWithDefaultPort(extra, defaultPort: ep.port) else { continue }
+                    alsoHosts.append(extraEP.host)
+                    let (ev4, ev6) = UTUNDevice.resolveEndpointLiterals(extraEP.host)
+                    for ip4 in ev4 where seenV4.insert(ip4).inserted { preV4.append(ip4) }
+                    for ip6 in ev6 where seenV6.insert(ip6).inserted { preV6.append(ip6) }
+                    let extraIsLiteral = ControlInputValidator.isValidIPv4(extraEP.host) || extraEP.host.contains(":")
+                    if extraIsLiteral {
+                        resolvedAlsoEndpoints.append(formatHostPort(extraEP.host, port: extraEP.port))
+                    } else if let chosenExtra = ev4.first ?? ev6.first {
+                        resolvedAlsoEndpoints.append(formatHostPort(chosenExtra, port: extraEP.port))
+                    }
+                }
+                if !req.tunnel.also.isEmpty {
+                    engineTunnel.also = resolvedAlsoEndpoints
+                }
+
+                let bypassDomains = [ep.host] + alsoHosts
                 let needDNSInterceptor = (wantGlobal && ruleMode) || mesh.isActive
                 let interceptor: PacketDNSInterceptor? = needDNSInterceptor
                     ? makeDNSInterceptor(
                         utun: utun,
                         dnsServers: req.tunnel.dns,
                         strictPrivacyDNS: strictPrivacyDNS,
-                        allowHTTP3: allowHTTP3
+                        allowHTTP3: allowHTTP3,
+                        bypassDomains: bypassDomains
                     )
                     : nil
                 stateLock.withLock { $0.dnsInterceptor = interceptor }
 
-                try engine.start(config: req.tunnel) { [weak self] pkts in
+                try engine.start(config: engineTunnel) { [weak self] pkts in
                     let activeInterceptor = self?.stateLock.withLock { $0.dnsInterceptor }
                     let delivered = activeInterceptor?.interceptInbound(pkts) ?? pkts
                     if !delivered.isEmpty {
@@ -268,20 +315,22 @@ final class DaemonController: @unchecked Sendable {
                     )
                 )
 
-                let alsoHosts = req.tunnel.also.compactMap {
-                    ServerEndpoint.parseWithDefaultPort($0, defaultPort: ep.port)?.host
-                }
                 if wantGlobal {
                     try utun.setGlobalTUN(
                         enabled: true,
                         serverHost: ep.host,
                         alsoHosts: alsoHosts,
+                        preResolvedV4: preV4,
+                        preResolvedV6: preV6,
                         dnsServers: req.tunnel.dns,
                         ruleMode: ruleMode
                     )
                     FakeTCPTransport.schedulePostTUNPFRearmBurst()
                 }
 
+                let finalAlsoHosts = alsoHosts
+                let finalPreV4 = preV4
+                let finalPreV6 = preV6
                 stateLock.withLock { st in
                     st.running = true
                     st.meshOnlyUTUN = false
@@ -289,7 +338,10 @@ final class DaemonController: @unchecked Sendable {
                     st.routingPolicy = ruleMode ? "rule" : "global"
                     st.utun = utun
                     st.activeServerHost = ep.host
-                    st.activeAlsoHosts = alsoHosts
+                    st.activeServerPort = ep.port
+                    st.activeAlsoHosts = finalAlsoHosts
+                    st.activePreResolvedV4 = finalPreV4
+                    st.activePreResolvedV6 = finalPreV6
                     st.activeDNS = req.tunnel.dns
                     st.activeStrictPrivacyDNS = strictPrivacyDNS
                     st.socksPort = socks
@@ -578,18 +630,23 @@ final class DaemonController: @unchecked Sendable {
                 .map { "\($0.name):\($0.type)" }
                 .joined(separator: ",")
             let sig = "\(path.status)|\(physIfaces)"
-            let changed: (Bool, UTUNDevice?, String, [String], [String], Bool) = self.stateLock.withLock { st in
-                guard st.running || st.meshOnlyUTUN else { return (false, nil, "", [], [], false) }
+            let changed: (Bool, UTUNDevice?, String, UInt16, [String], [String], Bool) = self.stateLock.withLock { st in
+                guard st.running || st.meshOnlyUTUN else { return (false, nil, "", 0, [], [], false) }
                 let prevSig = st.lastPhysicalSignature
                 st.lastPhysicalSignature = sig
                 let didChange = !prevSig.isEmpty && prevSig != sig && path.status == .satisfied
-                return (didChange, st.utun, st.activeServerHost, st.activeAlsoHosts, st.activeDNS, st.running)
+                return (didChange, st.utun, st.activeServerHost, st.activeServerPort, st.activeAlsoHosts, st.activeDNS, st.running)
             }
             guard changed.0 else { return }
             // Refresh TUN physical gateway bypass routes if router changed (e.g. Wi-Fi <-> iPhone Hotspot)
             self.opQueue.async {
-                if changed.5 {
-                    changed.1?.refreshPhysicalGatewayIfNeeded(serverHost: changed.2, alsoHosts: changed.3, dnsServers: changed.4)
+                if changed.6 {
+                    if let refreshed = changed.1?.refreshPhysicalGatewayIfNeeded(serverHost: changed.2, alsoHosts: changed.4, dnsServers: changed.5),
+                       changed.3 > 0,
+                       let newIP = refreshed.v4.first ?? refreshed.v6.first {
+                        let formatted = newIP.contains(":") ? "[\(newIP)]:\(changed.3)" : "\(newIP):\(changed.3)"
+                        self.engine.updateResolvedEndpoints(server: formatted)
+                    }
                     FakeTCPTransport.schedulePostTUNPFRearmBurst()
                     self.engine.handleNetworkPathChange()
                 }
@@ -607,16 +664,17 @@ final class DaemonController: @unchecked Sendable {
         }
         try opQueue.sync {
             let wantGlobal = lower == "tun"
-            let (utun, host, alsoHosts, dns, policy, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
-                ($0.utun, $0.activeServerHost, $0.activeAlsoHosts, $0.activeDNS, $0.routingPolicy, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
+            let (utun, host, alsoHosts, preV4, preV6, dns, policy, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
+                ($0.utun, $0.activeServerHost, $0.activeAlsoHosts, $0.activePreResolvedV4, $0.activePreResolvedV6, $0.activeDNS, $0.routingPolicy, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
             }
             let ruleMode = policy.lowercased() != "global"
             guard let utun else {
                 stateLock.withLock { $0.mode = wantGlobal ? "tun" : "proxy" }
                 return
             }
+            let bypassDomains = (host.isEmpty ? [] : [host]) + alsoHosts
             let newInt: PacketDNSInterceptor? = (wantGlobal && ruleMode)
-                ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allowHTTP3)
+                ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allowHTTP3, bypassDomains: bypassDomains)
                 : nil
             let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
                 let old = st.dnsInterceptor
@@ -624,7 +682,7 @@ final class DaemonController: @unchecked Sendable {
                 return old
             }
             prevInt?.stop()
-            try utun.setGlobalTUN(enabled: wantGlobal, serverHost: host, alsoHosts: alsoHosts, dnsServers: dns, ruleMode: ruleMode)
+            try utun.setGlobalTUN(enabled: wantGlobal, serverHost: host, alsoHosts: alsoHosts, preResolvedV4: preV4, preResolvedV6: preV6, dnsServers: dns, ruleMode: ruleMode)
             FakeTCPTransport.schedulePostTUNPFRearmBurst()
             stateLock.withLock { $0.mode = wantGlobal ? "tun" : "proxy" }
         }
@@ -641,16 +699,17 @@ final class DaemonController: @unchecked Sendable {
             proxy.setRuleMode(ruleMode)
             engine.setRoutingPolicy(normalized)
 
-            let (utun, mode, host, alsoHosts, dns, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
-                ($0.utun, $0.mode, $0.activeServerHost, $0.activeAlsoHosts, $0.activeDNS, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
+            let (utun, mode, host, alsoHosts, preV4, preV6, dns, strictPrivacyDNS, allowHTTP3) = stateLock.withLock {
+                ($0.utun, $0.mode, $0.activeServerHost, $0.activeAlsoHosts, $0.activePreResolvedV4, $0.activePreResolvedV6, $0.activeDNS, $0.activeStrictPrivacyDNS, $0.activeAllowHTTP3)
             }
             guard let utun else {
                 stateLock.withLock { $0.routingPolicy = normalized }
                 return
             }
             if mode == "tun" {
+                let bypassDomains = (host.isEmpty ? [] : [host]) + alsoHosts
                 let newInt: PacketDNSInterceptor? = ruleMode
-                    ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allowHTTP3)
+                    ? makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allowHTTP3, bypassDomains: bypassDomains)
                     : nil
                 let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
                     let old = st.dnsInterceptor
@@ -658,7 +717,7 @@ final class DaemonController: @unchecked Sendable {
                     return old
                 }
                 prevInt?.stop()
-                try utun.setGlobalTUN(enabled: true, serverHost: host, alsoHosts: alsoHosts, dnsServers: dns, ruleMode: ruleMode)
+                try utun.setGlobalTUN(enabled: true, serverHost: host, alsoHosts: alsoHosts, preResolvedV4: preV4, preResolvedV6: preV6, dnsServers: dns, ruleMode: ruleMode)
                 FakeTCPTransport.schedulePostTUNPFRearmBurst()
             }
             stateLock.withLock { $0.routingPolicy = normalized }
@@ -667,12 +726,13 @@ final class DaemonController: @unchecked Sendable {
 
     func setAllowHTTP3(_ allow: Bool) {
         opQueue.sync {
-            let (utun, mode, policy, dns, strictPrivacyDNS) = stateLock.withLock { st -> (UTUNDevice?, String, String, [String], Bool) in
+            let (utun, mode, policy, host, alsoHosts, dns, strictPrivacyDNS) = stateLock.withLock { st -> (UTUNDevice?, String, String, String, [String], [String], Bool) in
                 st.activeAllowHTTP3 = allow
-                return (st.utun, st.mode, st.routingPolicy, st.activeDNS, st.activeStrictPrivacyDNS)
+                return (st.utun, st.mode, st.routingPolicy, st.activeServerHost, st.activeAlsoHosts, st.activeDNS, st.activeStrictPrivacyDNS)
             }
             if let utun, mode == "tun", policy.lowercased() != "global" {
-                let newInt = makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allow)
+                let bypassDomains = (host.isEmpty ? [] : [host]) + alsoHosts
+                let newInt = makeDNSInterceptor(utun: utun, dnsServers: dns, strictPrivacyDNS: strictPrivacyDNS, allowHTTP3: allow, bypassDomains: bypassDomains)
                 let prevInt = stateLock.withLock { st -> PacketDNSInterceptor? in
                     let old = st.dnsInterceptor
                     st.dnsInterceptor = newInt
@@ -719,7 +779,8 @@ final class DaemonController: @unchecked Sendable {
         utun: UTUNDevice,
         dnsServers: [String],
         strictPrivacyDNS: Bool = false,
-        allowHTTP3: Bool = false
+        allowHTTP3: Bool = false,
+        bypassDomains: [String] = []
     ) -> PacketDNSInterceptor {
         let vdns = SplitRules.virtualDNSIP(for: "\(utun.tunIP)/\(utun.prefixLen)")
         let remoteDNS = dnsServers.first ?? "1.1.1.1"
@@ -728,6 +789,7 @@ final class DaemonController: @unchecked Sendable {
             remoteDNS: remoteDNS,
             strictPrivacyDNS: strictPrivacyDNS,
             suppressHTTPSSVCB: !allowHTTP3,
+            bypassDomains: bypassDomains,
             internalResolver: { [weak self] qname in
                 self?.mesh.resolveInternalIPv4(qname)
             },
@@ -881,17 +943,24 @@ enum ControlInputValidator {
         }
         let lookName = req.tunnel.lookName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !lookName.isEmpty {
-            guard isValidHost(lookName) else {
+            let names = SiteChooser.givenNames(lookName)
+            guard !names.isEmpty, names.allSatisfy({ isValidHost($0) }) else {
                 throw TsubasaEngineError.invalidConfig("浏览器拟态伪装域名格式无效")
             }
         }
         if !lookLower.isEmpty {
             let effectiveCover = lookName.isEmpty ? req.tunnel.tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines) : lookName
             if !effectiveCover.isEmpty {
-                guard isValidHost(effectiveCover) else {
+                let names = SiteChooser.givenNames(effectiveCover)
+                guard !names.isEmpty, names.allSatisfy({ isValidHost($0) }) else {
                     throw TsubasaEngineError.invalidConfig("浏览器拟态伪装域名格式无效")
                 }
             }
+        }
+        guard req.tunnel.serverPorts.count <= ConfigParsers.portsMost,
+              Set(req.tunnel.serverPorts).count == req.tunnel.serverPorts.count,
+              req.tunnel.serverPorts.allSatisfy({ $0 > 0 }) else {
+            throw TsubasaEngineError.invalidConfig("服务器多端口配置无效（最多 8 个不重复的 1-65535 端口）")
         }
         let trLower = req.tunnel.transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allowedTransports: Set<String> = ["", "auto", "udp", "tcp", "faketcp", "faketcp-auto"]

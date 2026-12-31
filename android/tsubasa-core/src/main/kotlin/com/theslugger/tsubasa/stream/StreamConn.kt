@@ -561,6 +561,11 @@ class TsubasaStream internal constructor(
         segs.clear()
     }
 
+    /** Immediately releases queued outbound send buffers on stream reset (v314.03 PR #97). */
+    internal fun clearSendQLocked() {
+        sendQ.reset()
+    }
+
     /** Hole-aware reader progress (`stream.go:342`). */
     internal fun keptLocked(): Long {
         if (uGE(recvNext - consumed, maxOf(step, 1L))) {
@@ -571,9 +576,13 @@ class TsubasaStream internal constructor(
 
     internal fun recvLimitLocked(): Long = keptLocked() + windowLocked()
 
-    internal fun tellDueLocked(): Boolean =
-        uGE(recvLimitLocked(), recvMax + windowLocked() / StreamConn.WINDOW_STEP) ||
-            uGE(keptLocked(), said + step)
+    /** Checks `kept >= said + step` before computing `window()` (v314.03 PR #90). */
+    internal fun tellDueLocked(): Boolean {
+        val kept = keptLocked()
+        if (uGE(kept, said + step)) return true
+        val w = windowLocked()
+        return uGE(kept + w, recvMax + w / StreamConn.WINDOW_STEP)
+    }
 
     internal fun windowLocked(): Long {
         if (tookAtNanos == null) {
@@ -2009,6 +2018,7 @@ class StreamConn(val cfg: StreamConfig) {
                     setOf(memberFirst, memberBrief).got += 1
                 }
             }
+            var begun = false
             if (isMember && !isCopy) {
                 val (pos, found) = findSet(memberFirst)
                 if (found) {
@@ -2017,7 +2027,11 @@ class StreamConn(val cfg: StreamConfig) {
                         set.path = pathId and 0x1F
                     }
                     gap = memberIndex > set.next
-                    set.next = maxOf(set.next, memberIndex + 1)
+                    begun = (set.next == 0)
+                    if (memberIndex >= set.next) {
+                        set.next = memberIndex + 1
+                        set.last = rxPN
+                    }
                 }
             }
 
@@ -2056,7 +2070,7 @@ class StreamConn(val cfg: StreamConfig) {
             if (!isClosed) {
                 expects(packet.size, rxSawStreamNonFin, rxSawStreamFin, nowNanos)
                 if (isMember && sets.isNotEmpty()) {
-                    setsOnData(memberFirst, nowNanos, notifyList)
+                    setsOnData(memberFirst, begun, nowNanos, notifyList)
                 }
             }
             fireNotifications(notifyList)
@@ -2250,6 +2264,7 @@ class StreamConn(val cfg: StreamConfig) {
                         s.withLock {
                             s.resetRecv = true
                             s.writeOffLocked()
+                            s.clearSendQLocked()
                         }
                         s.fail(StreamException.Reset(f.code))
                     } else {
@@ -3259,11 +3274,52 @@ class StreamConn(val cfg: StreamConfig) {
         setTry(set, nowNanos, notifyList)
     }
 
-    private fun setsOnData(first: Long, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
-        val (pos, found) = findSet(first)
-        if (found) {
-            setTry(sets[pos], nowNanos, notifyList)
+    private fun setBegun(index: Int) {
+        val set = sets[index]
+        var i = index - 1
+        while (i >= 0) {
+            val s = sets[i]
+            if (s.path == set.path && s.brief == set.brief && s.next > 0) {
+                s.end = set.first
+                setBare(s)
+                return
+            }
+            i -= 1
         }
+    }
+
+    /**
+     * Releases retained packets of a stripe once none of its positions are missing and every PN
+     * from `set.last + 1` to `set.end - 1` has arrived from another stripe / non-member.
+     * PR #91: if a packet in `(set.last, set.end)` belongs to `set.first` (e.g. a duplicate copy
+     * arriving on a second path), do NOT release early!
+     */
+    internal fun setBare(set: RecvSet) {
+        if (set.end == 0L || set.bare || set.whole || set.got < set.next) {
+            return
+        }
+        var pn = set.last + 1L
+        while (uLT(pn, set.end)) {
+            if (!store.got(pn)) return
+            val sl = store.slot(pn)
+            if (sl != null && (!sl.got || sl.first == set.first)) {
+                return
+            }
+            pn += 1L
+        }
+        set.bare = true
+        setFree(set, set.last)
+    }
+
+    private fun setsOnData(first: Long, begun: Boolean, nowNanos: Long, notifyList: MutableList<() -> Unit>) {
+        val (pos, found) = findSet(first)
+        if (!found) return
+        val set = sets[pos]
+        if (begun) {
+            setBegun(pos)
+        }
+        setBare(set)
+        setTry(set, nowNanos, notifyList)
     }
 
     private fun gather(set: RecvSet): Pair<Array<ByteArray?>?, Int> {
@@ -3289,14 +3345,20 @@ class StreamConn(val cfg: StreamConfig) {
         val cut = if (set.uncut) 1 else 2
         val approxMissing = set.k - set.got
         if (approxMissing > 0 && set.repairs.size < cut * approxMissing) return
-        val (have, missing) = gather(set)
-        if (missing < 0 || have == null) return
+        var have: Array<ByteArray?>? = null
+        var missing = approxMissing
+        if (!set.bare) {
+            val gathered = gather(set)
+            have = gathered.first
+            missing = gathered.second
+        }
+        if (missing < 0) return
         if (missing == 0) {
             repairsOver += set.repairs.size.toLong()
             setWhole(set)
             return
         }
-        if (set.repairs.size < cut * missing) return
+        if (have == null || set.repairs.size < cut * missing) return
 
         val syms = arrayOfNulls<ByteArray>(cut * set.k)
         for (i in have.indices) {
@@ -4531,6 +4593,7 @@ class StreamConn(val cfg: StreamConfig) {
             val prev = s.resetSent
             s.resetSent = true
             s.writeOffLocked()
+            s.clearSendQLocked()
             prev
         }
         if (!already) {

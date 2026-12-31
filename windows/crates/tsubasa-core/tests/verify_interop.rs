@@ -34,7 +34,7 @@ use tsubasa_core::{
 
 #[test]
 fn golden_vectors_vs_go_and_split_rules() {
-    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.5.7-rust");
+    assert_eq!(TsubasaEngine::ENGINE_VERSION, "3.5.8-rust");
     assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(MIN_PROTOCOL_VERSION, 2);
     let kernel = gf_kernel_name();
@@ -815,6 +815,9 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         enable_pq: true,
         fake_tcp_port: 0,
         also: String::new(),
+        server_ports: Vec::new(),
+        resolved_server_ips: Vec::new(),
+        resolved_also_addrs: Vec::new(),
         allow_http3: false,
         custom_rules: Vec::new(),
         custom_direct_domains: Vec::new(),
@@ -867,7 +870,7 @@ async fn live_end_to_end_rust_vs_real_go_interopserver() {
         for (k, v) in &sent {
             assert_eq!(got.get(k), Some(v));
         }
-        assert_eq!(snap.version, "3.5.7-rust");
+        assert_eq!(snap.version, "3.5.8-rust");
         assert_eq!(snap.transport, "udp+bbr");
         assert!(streams_ok, "Wire v2 CAP_STREAM (1<<3) must be negotiated against Go v310.29");
         assert!(pq_ok && snap.pq_secured, "CapPQ (1<<7) ML-KEM-768 upgrade must complete on UDP");
@@ -1680,6 +1683,9 @@ async fn run_v320_live_interop(
         enable_pq: true,
         fake_tcp_port: 0,
         also: String::new(),
+        server_ports: Vec::new(),
+        resolved_server_ips: Vec::new(),
+        resolved_also_addrs: Vec::new(),
         allow_http3: false,
         custom_rules: Vec::new(),
         custom_direct_domains: Vec::new(),

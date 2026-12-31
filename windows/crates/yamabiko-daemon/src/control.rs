@@ -2,25 +2,25 @@ use crate::netstack::UserspaceNetStack;
 use crate::proxy::LocalProxyServer;
 use crate::sysproxy;
 use crate::tun_win::{parse_strict_ipv4_dns, parse_strict_tun_cidr, WindowsTunDevice};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tsubasa_core::mesh::{Ask, MeshManager, MeshStatusView};
-use tsubasa_core::node::parse_also_endpoints;
+use tsubasa_core::node::{parse_also_endpoints, PORTS_MOST};
 use tsubasa_core::transport::udp_multipath::UDPMultiPath;
 use tsubasa_core::{
-    decode_hex, derive_psk_hex, ObfsMode, Obfuscator, ServerEndpoint, SplitRules,
+    decode_hex, derive_psk_hex, HostIpCache, ObfsMode, Obfuscator, ServerEndpoint, SplitRules,
     TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
 };
 
-pub const DAEMON_VERSION: &str = "3.5.7-rust";
+pub const DAEMON_VERSION: &str = "3.5.8-rust";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -273,14 +273,139 @@ pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String
             }
         }
     }
-    // v313.33: empty look_name is valid for look=quic and look=tls (uses 16-site SNI pool).
+    // v313.33+: empty look_name is valid for look=quic and look=tls (uses 29-site Akamai SNI pool).
     if !req.tunnel.also.trim().is_empty() {
         let extra_eps = parse_also_endpoints(&req.tunnel.also, ep.port)?;
         if extra_eps.len() > 16 {
             return Err(format!("备用地址数量过多（最多 16 个）: {}", extra_eps.len()));
         }
     }
+    if !req.tunnel.server_ports.is_empty() {
+        if req.tunnel.server_ports.len() > PORTS_MOST {
+            return Err(format!(
+                "指定服务器 UDP 端口数量过多（最多 {PORTS_MOST} 个）: {}",
+                req.tunnel.server_ports.len()
+            ));
+        }
+        if matches!(tr.as_str(), "tcp" | "faketcp") {
+            return Err(format!(
+                "server_ports 仅适用于 UDP 传输通道（不支持 transport={}）",
+                req.tunnel.transport
+            ));
+        }
+        let mut seen = Vec::with_capacity(req.tunnel.server_ports.len());
+        for &p in &req.tunnel.server_ports {
+            if p == 0 || seen.contains(&p) {
+                return Err(format!("server_ports 包含无效或重复端口: {p}"));
+            }
+            seen.push(p);
+        }
+    }
     Ok(())
+}
+
+/// Pre-resolved server & `also=` endpoints computed via untouched system DNS BEFORE any
+/// WinTun interface or DNS hijack occurs (`v3.5.8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreResolvedConnect {
+    pub primary_ips: Vec<IpAddr>,
+    pub also_addrs: Vec<SocketAddr>,
+    pub all_bypass_ips: Vec<IpAddr>,
+    pub bypass_domains: Vec<String>,
+}
+
+/// Resolves the primary server hostname AND any domain hostnames in `also=` ONCE using system
+/// DNS BEFORE starting `TsubasaEngine` or `WindowsTunDevice`.
+/// - If the primary `server` is a domain and DNS resolution fails, fails fast with a clear error.
+/// - Returns identical `all_bypass_ips` for both engine dialing and WinTun `/32`+`/128` routes,
+///   plus normalized `bypass_domains` for `PacketDNSInterceptor`.
+pub async fn pre_resolve_connect_targets(
+    server_ep: &ServerEndpoint,
+    also_raw: &str,
+) -> Result<PreResolvedConnect, String> {
+    let mut primary_ips: Vec<IpAddr> = Vec::new();
+    let mut also_addrs: Vec<SocketAddr> = Vec::new();
+    let mut all_bypass_ips: Vec<IpAddr> = Vec::new();
+    let mut bypass_domains: Vec<String> = Vec::new();
+
+    let mut push_domain = |host: &str| {
+        let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !norm.is_empty()
+            && norm.parse::<IpAddr>().is_err()
+            && !bypass_domains.iter().any(|d| d == &norm)
+        {
+            bypass_domains.push(norm);
+        }
+    };
+    let mut push_bypass_ip = |ip: IpAddr| {
+        if !all_bypass_ips.contains(&ip) {
+            all_bypass_ips.push(ip);
+        }
+    };
+
+    if let Some(sa) = server_ep.to_socket_addr() {
+        primary_ips.push(sa.ip());
+        push_bypass_ip(sa.ip());
+    } else {
+        push_domain(&server_ep.host);
+        let addrs = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((server_ep.host.as_str(), server_ep.port)),
+        )
+        .await
+        .map_err(|_| format!("解析服务器域名 {} 超时，请检查本地网络连接与 DNS", server_ep.host))?
+        .map_err(|e| format!("无法解析服务器域名 {}: {e}", server_ep.host))?;
+        let raw_ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+        primary_ips = HostIpCache::order_dedup_ips(&raw_ips);
+        if primary_ips.is_empty() {
+            return Err(format!("服务器域名 {} 未返回任何 IP 地址", server_ep.host));
+        }
+        HostIpCache::shared().remember(&server_ep.host, &primary_ips);
+        for &ip in &primary_ips {
+            push_bypass_ip(ip);
+        }
+    }
+
+    if !also_raw.trim().is_empty() {
+        let extra_eps = parse_also_endpoints(also_raw, server_ep.port)?;
+        for extra in extra_eps {
+            if let Some(sa) = extra.to_socket_addr() {
+                if !also_addrs.contains(&sa) {
+                    also_addrs.push(sa);
+                }
+                push_bypass_ip(sa.ip());
+            } else {
+                push_domain(&extra.host);
+                if let Ok(Ok(addrs)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    tokio::net::lookup_host((extra.host.as_str(), extra.port)),
+                )
+                .await
+                {
+                    let raw_ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+                    let ordered = HostIpCache::order_dedup_ips(&raw_ips);
+                    if !ordered.is_empty() {
+                        HostIpCache::shared().remember(&extra.host, &ordered);
+                        for &ip in &ordered {
+                            push_bypass_ip(ip);
+                        }
+                        if let Some(sa) = HostIpCache::pick_preferred(&ordered, extra.port) {
+                            if !also_addrs.contains(&sa) {
+                                also_addrs.push(sa);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PreResolvedConnect {
+        primary_ips,
+        also_addrs,
+        all_bypass_ips,
+        bypass_domains,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -739,39 +864,69 @@ impl DaemonController {
         let socks_port = if req.socks_port > 0 { req.socks_port } else { 1080 };
         let http_port = if req.http_port > 0 { req.http_port } else { 1081 };
 
+        // CRITICAL (`v3.5.8`): pre-resolve primary server + `also=` domain hostnames ONCE via
+        // untouched system DNS BEFORE starting `engine` or `WindowsTunDevice` (prevents TUN DNS
+        // deadlock and guarantees identical IPs for engine sockets and `/32`+`/128` bypass routes).
+        let pre_resolved = pre_resolve_connect_targets(&ep, &req.tunnel.also).await?;
+        if !pre_resolved.bypass_domains.is_empty() {
+            self.engine.log(format!(
+                "dns: pre-resolved {} -> {:?} (bypass domains: {:?})",
+                ep.host, pre_resolved.primary_ips, pre_resolved.bypass_domains
+            ));
+        }
+
+        let mut tunnel_cfg = req.tunnel;
+        tunnel_cfg.resolved_server_ips = pre_resolved.primary_ips.clone();
+        tunnel_cfg.resolved_also_addrs = pre_resolved.also_addrs.clone();
+
         if want_tun {
-            let also_hosts: Vec<String> = parse_also_endpoints(&req.tunnel.also, ep.port)
+            let also_hosts: Vec<String> = parse_also_endpoints(&tunnel_cfg.also, ep.port)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|sa| sa.ip().to_string())
+                .map(|e| e.host)
                 .collect();
-            // TUN mode: WinTun + iphlpapi routes + Smart-DNS interceptor + Mesh NRPT/.internal
-            let tun = WindowsTunDevice::start(
-                &req.tunnel.tun_addr,
-                req.tunnel.tun_mtu,
+
+            // CRITICAL (`v3.5.8`): start `self.engine.start()` BEFORE `WindowsTunDevice::start()`
+            // so the initial handshake completes over untouched physical routes & system DNS before
+            // WinTun installs `0.0.0.0/1`+`128.0.0.0/1` default routes and hijacks adapter DNS!
+            let tun_sink: Arc<RwLock<Option<Arc<WindowsTunDevice>>>> = Arc::new(RwLock::new(None));
+            let sink_cb = Arc::clone(&tun_sink);
+            self.engine
+                .start(
+                    tunnel_cfg.clone(),
+                    Arc::new(move |pkts| {
+                        if let Some(ref tun) = *sink_cb.read() {
+                            tun.deliver_inbound(pkts);
+                        }
+                    }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // TUN mode: WinTun + iphlpapi routes (pinned to exact pre-resolved IPs) + Smart-DNS
+            // interceptor (with `bypass_domains`) + Mesh NRPT/.internal.
+            let tun = match WindowsTunDevice::start(
+                &tunnel_cfg.tun_addr,
+                tunnel_cfg.tun_mtu,
                 &ep.host,
                 &also_hosts,
-                &req.tunnel.dns,
+                &pre_resolved.all_bypass_ips,
+                &pre_resolved.bypass_domains,
+                &tunnel_cfg.dns,
                 rule_mode,
-                req.tunnel.allow_http3,
+                tunnel_cfg.allow_http3,
                 true,
                 Some(Arc::clone(&self.mesh)),
                 Arc::clone(&self.engine),
                 &self.rt,
-            )?;
-
-            let tun_rx = Arc::clone(&tun);
-            if let Err(e) = self
-                .engine
-                .start(
-                    req.tunnel.clone(),
-                    Arc::new(move |pkts| tun_rx.deliver_inbound(pkts)),
-                )
-                .await
-            {
-                tun.stop();
-                return Err(e.to_string());
-            }
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.engine.stop();
+                    return Err(e);
+                }
+            };
+            *tun_sink.write() = Some(Arc::clone(&tun));
 
             if !self.is_service {
                 let _ = sysproxy::disable();
@@ -783,7 +938,7 @@ impl DaemonController {
             st.routing_policy = if rule_mode { "rule".into() } else { "global".into() };
             st.socks_port = socks_port;
             st.http_port = http_port;
-            st.active_tunnel = Some(req.tunnel);
+            st.active_tunnel = Some(tunnel_cfg);
             st.tun_dev = Some(tun);
             st.netstack = None;
             drop(st);
@@ -793,8 +948,8 @@ impl DaemonController {
             // Proxy mode: Zero-Admin smoltcp userspace IPv4/TCP/UDP stack + SOCKS5/HTTP proxy
             let eng_tx = Arc::clone(&self.engine);
             let netstack = UserspaceNetStack::start(
-                &req.tunnel.tun_addr,
-                req.tunnel.tun_mtu,
+                &tunnel_cfg.tun_addr,
+                tunnel_cfg.tun_mtu,
                 &self.rt,
                 Arc::new(move |pkts| eng_tx.push_packets(pkts)),
             );
@@ -803,7 +958,7 @@ impl DaemonController {
             if let Err(e) = self
                 .engine
                 .start(
-                    req.tunnel.clone(),
+                    tunnel_cfg.clone(),
                     Arc::new(move |pkts| ns_rx.inject_inbound(pkts)),
                 )
                 .await
@@ -819,7 +974,7 @@ impl DaemonController {
                     http_port,
                     Arc::clone(&netstack),
                     Arc::clone(&self.engine),
-                    &req.tunnel.dns,
+                    &tunnel_cfg.dns,
                     rule_mode,
                     &self.rt,
                 )
@@ -839,7 +994,7 @@ impl DaemonController {
             st.routing_policy = if rule_mode { "rule".into() } else { "global".into() };
             st.socks_port = bound.socks_port;
             st.http_port = bound.http_port;
-            st.active_tunnel = Some(req.tunnel);
+            st.active_tunnel = Some(tunnel_cfg);
             st.netstack = Some(netstack);
             st.tun_dev = None;
             drop(st);
@@ -2343,5 +2498,104 @@ mod tests {
 
         stop.notify_waiters();
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn control_pre_resolve_connect_targets_and_server_ports_validation() {
+        assert_eq!(DAEMON_VERSION, "3.5.8-rust");
+
+        // 1. Pre-resolution of IP literal primary + mixed IP/domain `also=` populates exact bypass IPs & domains.
+        let ep_ip = ServerEndpoint::parse("192.0.2.5:443").unwrap();
+        let res = pre_resolve_connect_targets(
+            &ep_ip,
+            "198.51.100.8:8443, [2001:db8::7]:443, backup-unreachable.invalid:8443",
+        )
+        .await
+        .expect("IP primary with optional unresolvable also domain must succeed");
+        assert_eq!(res.primary_ips, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))]);
+        assert_eq!(res.also_addrs.len(), 2);
+        assert!(res.all_bypass_ips.contains(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))));
+        assert!(res.all_bypass_ips.contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))));
+        assert!(res
+            .all_bypass_ips
+            .contains(&IpAddr::V6("2001:db8::7".parse().unwrap())));
+        assert_eq!(res.bypass_domains, vec!["backup-unreachable.invalid".to_string()]);
+
+        // 2. Unresolvable primary domain fails fast BEFORE TUN/DNS hijack with clear error message.
+        let ep_bad = ServerEndpoint::parse("definitely-does-not-exist-yamabiko.invalid:443").unwrap();
+        let err = pre_resolve_connect_targets(&ep_bad, "")
+            .await
+            .expect_err("unresolvable primary domain must fail fast");
+        assert!(
+            err.contains("definitely-does-not-exist-yamabiko.invalid"),
+            "error should name the failed domain, got: {err}"
+        );
+
+        // 3. `validate_connect_request` validates domain `also=` and `server_ports` rules.
+        let ok_req: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "auto",
+                "look": "quic",
+                "also": "backup.example.com:8443,198.51.100.2",
+                "server_ports": [443, 8443]
+            },
+            "mode": "tun",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&ok_req).is_ok());
+
+        let bad_tcp_ports: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "tcp",
+                "server_ports": [443, 8443]
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&bad_tcp_ports).is_err());
+
+        let bad_dup_ports: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "udp",
+                "server_ports": [443, 443]
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&bad_dup_ports).is_err());
+
+        let bad_too_many: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "udp",
+                "server_ports": [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&bad_too_many).is_err());
     }
 }

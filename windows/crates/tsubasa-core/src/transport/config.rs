@@ -3,7 +3,11 @@
 use crate::link::PathStat;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::OnceLock;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -68,6 +72,16 @@ pub struct TunnelConfig {
     pub fake_tcp_port: u16,
     #[serde(default)]
     pub also: String,
+    /// Configured UDP server ports (`ports=443,8443`, `v313.91` + `v314.03`, max 8 unique ports).
+    #[serde(default)]
+    pub server_ports: Vec<u16>,
+    /// Pre-resolved server IPv4/IPv6 addresses resolved BEFORE TUN/DNS hijack (`v3.5.8`),
+    /// while `server` preserves the original domain hostname for TLS SNI, logging, and re-resolution.
+    #[serde(default)]
+    pub resolved_server_ips: Vec<IpAddr>,
+    /// Pre-resolved `also=` endpoints (including resolved domain `also=` entries) (`v3.5.8`).
+    #[serde(default)]
+    pub resolved_also_addrs: Vec<SocketAddr>,
     #[serde(default)]
     pub allow_http3: bool,
     #[serde(default)]
@@ -130,6 +144,9 @@ impl fmt::Debug for TunnelConfig {
             .field("enable_pq", &self.enable_pq)
             .field("fake_tcp_port", &self.fake_tcp_port)
             .field("also", &self.also)
+            .field("server_ports", &self.server_ports)
+            .field("resolved_server_ips", &self.resolved_server_ips)
+            .field("resolved_also_addrs", &self.resolved_also_addrs)
             .field("allow_http3", &self.allow_http3)
             .field("hello_browser", &self.hello_browser)
             .field("custom_rules", &self.custom_rules.len())
@@ -187,7 +204,34 @@ pub struct ServerEndpoint {
     pub port: u16,
 }
 
+impl fmt::Display for ServerEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
 impl ServerEndpoint {
+    /// Returns `Some(SocketAddr)` if `host` is an IPv4/IPv6 literal, `None` for a domain hostname.
+    pub fn to_socket_addr(&self) -> Option<SocketAddr> {
+        let bare = self
+            .host
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(self.host.trim());
+        bare.parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, self.port))
+    }
+
+    #[inline]
+    pub fn is_ip_literal(&self) -> bool {
+        self.to_socket_addr().is_some()
+    }
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim();
         if s.is_empty() {
@@ -257,6 +301,237 @@ impl ServerEndpoint {
             port: default_port,
         })
     }
+}
+
+/// Thread-safe last-known-good IP cache per hostname (`v3.5.8`).
+///
+/// Prioritizes pre-resolved IPs on initial connect and provides instant cached-IP fallback
+/// during reconnect/failover if system DNS fails while the TUN interface is active.
+#[derive(Default)]
+pub struct HostIpCache {
+    entries: Mutex<HashMap<String, Vec<IpAddr>>>,
+}
+
+impl HostIpCache {
+    const MAX_HOSTS: usize = 256;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn shared() -> &'static Self {
+        static GLOBAL: OnceLock<HostIpCache> = OnceLock::new();
+        GLOBAL.get_or_init(HostIpCache::new)
+    }
+
+    #[inline]
+    fn norm_host(host: &str) -> String {
+        host.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    }
+
+    /// Deduplicates `ips` with IPv4 addresses first, followed by IPv6 addresses.
+    pub fn order_dedup_ips(ips: &[IpAddr]) -> Vec<IpAddr> {
+        let mut out = Vec::with_capacity(ips.len());
+        for &ip in ips {
+            if ip.is_ipv4() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        for &ip in ips {
+            if ip.is_ipv6() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
+    /// Picks the preferred `SocketAddr` (IPv4 first, else IPv6) from `ips`.
+    pub fn pick_preferred(ips: &[IpAddr], port: u16) -> Option<SocketAddr> {
+        ips.iter()
+            .copied()
+            .find(IpAddr::is_ipv4)
+            .or_else(|| ips.first().copied())
+            .map(|ip| SocketAddr::new(ip, port))
+    }
+
+    pub fn remember(&self, host: &str, ips: &[IpAddr]) {
+        let key = Self::norm_host(host);
+        if key.is_empty() || key.parse::<IpAddr>().is_ok() || ips.is_empty() {
+            return;
+        }
+        let ordered = Self::order_dedup_ips(ips);
+        if ordered.is_empty() {
+            return;
+        }
+        let mut map = self.entries.lock();
+        if map.len() >= Self::MAX_HOSTS && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, ordered);
+    }
+
+    /// Promotes a last-known-good `addr` to the front of the cached IP list for `host`.
+    pub fn remember_addr(&self, host: &str, addr: SocketAddr) {
+        let key = Self::norm_host(host);
+        if key.is_empty() || key.parse::<IpAddr>().is_ok() {
+            return;
+        }
+        let mut map = self.entries.lock();
+        if map.len() >= Self::MAX_HOSTS && !map.contains_key(&key) {
+            map.clear();
+        }
+        let list = map.entry(key).or_default();
+        list.retain(|&ip| ip != addr.ip());
+        list.insert(0, addr.ip());
+    }
+
+    pub fn lookup(&self, host: &str) -> Vec<IpAddr> {
+        let key = Self::norm_host(host);
+        if key.is_empty() {
+            return Vec::new();
+        }
+        self.entries.lock().get(&key).cloned().unwrap_or_default()
+    }
+
+    /// Resolves `ep` without performing DNS: IP literal -> `pre_resolved` -> cached last-known-good IP.
+    pub fn resolve_offline(&self, ep: &ServerEndpoint, pre_resolved: &[IpAddr]) -> Option<SocketAddr> {
+        if let Some(sa) = ep.to_socket_addr() {
+            return Some(sa);
+        }
+        if !pre_resolved.is_empty() {
+            self.remember(&ep.host, pre_resolved);
+            if let Some(sa) = Self::pick_preferred(pre_resolved, ep.port) {
+                return Some(sa);
+            }
+        }
+        let cached = self.lookup(&ep.host);
+        Self::pick_preferred(&cached, ep.port)
+    }
+
+    /// Async endpoint resolution with pre-resolved IP priority + cached-IP reconnect fallback.
+    pub async fn resolve_endpoint(
+        &self,
+        ep: &ServerEndpoint,
+        pre_resolved: &[IpAddr],
+    ) -> Result<SocketAddr, TsubasaEngineError> {
+        if let Some(sa) = ep.to_socket_addr() {
+            return Ok(sa);
+        }
+        if !pre_resolved.is_empty() {
+            self.remember(&ep.host, pre_resolved);
+            if let Some(sa) = Self::pick_preferred(pre_resolved, ep.port) {
+                return Ok(sa);
+            }
+        }
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((ep.host.as_str(), ep.port)),
+        )
+        .await;
+        match lookup {
+            Ok(Ok(addrs)) => {
+                let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+                let ordered = Self::order_dedup_ips(&ips);
+                if let Some(sa) = Self::pick_preferred(&ordered, ep.port) {
+                    self.remember(&ep.host, &ordered);
+                    return Ok(sa);
+                }
+            }
+            Ok(Err(e)) => {
+                let cached = self.lookup(&ep.host);
+                if let Some(sa) = Self::pick_preferred(&cached, ep.port) {
+                    return Ok(sa);
+                }
+                return Err(TsubasaEngineError::DnsFailed(format!(
+                    "{}:{}: {e}",
+                    ep.host, ep.port
+                )));
+            }
+            Err(_) => {
+                let cached = self.lookup(&ep.host);
+                if let Some(sa) = Self::pick_preferred(&cached, ep.port) {
+                    return Ok(sa);
+                }
+                return Err(TsubasaEngineError::DnsFailed(format!(
+                    "{}:{}: DNS 解析超时",
+                    ep.host, ep.port
+                )));
+            }
+        }
+        let cached = self.lookup(&ep.host);
+        if let Some(sa) = Self::pick_preferred(&cached, ep.port) {
+            return Ok(sa);
+        }
+        Err(TsubasaEngineError::DnsFailed(format!(
+            "{}:{} 无解析结果",
+            ep.host, ep.port
+        )))
+    }
+
+    /// Blocking endpoint resolution with pre-resolved IP priority + cached-IP reconnect fallback.
+    pub fn resolve_endpoint_sync(
+        &self,
+        ep: &ServerEndpoint,
+        pre_resolved: &[IpAddr],
+    ) -> Result<SocketAddr, TsubasaEngineError> {
+        if let Some(sa) = ep.to_socket_addr() {
+            return Ok(sa);
+        }
+        if !pre_resolved.is_empty() {
+            self.remember(&ep.host, pre_resolved);
+            if let Some(sa) = Self::pick_preferred(pre_resolved, ep.port) {
+                return Ok(sa);
+            }
+        }
+        match (ep.host.as_str(), ep.port).to_socket_addrs() {
+            Ok(addrs) => {
+                let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+                let ordered = Self::order_dedup_ips(&ips);
+                if let Some(sa) = Self::pick_preferred(&ordered, ep.port) {
+                    self.remember(&ep.host, &ordered);
+                    return Ok(sa);
+                }
+                let cached = self.lookup(&ep.host);
+                if let Some(sa) = Self::pick_preferred(&cached, ep.port) {
+                    return Ok(sa);
+                }
+                Err(TsubasaEngineError::DnsFailed(format!(
+                    "{}:{} 无解析结果",
+                    ep.host, ep.port
+                )))
+            }
+            Err(e) => {
+                let cached = self.lookup(&ep.host);
+                if let Some(sa) = Self::pick_preferred(&cached, ep.port) {
+                    return Ok(sa);
+                }
+                Err(TsubasaEngineError::DnsFailed(format!(
+                    "{}:{}: {e}",
+                    ep.host, ep.port
+                )))
+            }
+        }
+    }
+}
+
+/// Async helper resolving `ep` via the shared [`HostIpCache`].
+pub async fn resolve_endpoint_cached(
+    ep: &ServerEndpoint,
+    pre_resolved: &[IpAddr],
+) -> Result<SocketAddr, TsubasaEngineError> {
+    HostIpCache::shared().resolve_endpoint(ep, pre_resolved).await
+}
+
+/// Sync helper resolving `ep` via the shared [`HostIpCache`].
+pub fn resolve_endpoint_cached_sync(
+    ep: &ServerEndpoint,
+    pre_resolved: &[IpAddr],
+) -> Result<SocketAddr, TsubasaEngineError> {
+    HostIpCache::shared().resolve_endpoint_sync(ep, pre_resolved)
 }
 
 pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {

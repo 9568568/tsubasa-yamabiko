@@ -503,6 +503,6 @@ class V31333ParityAndImportTest {
             .decodeFromString<NodeConfig>(legacyNodeJson)
         assertEquals("", decodedNode.tunAddr6)
         assertTrue(decodedNode.renewFlows)
-        assertEquals("3.5.7-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
+        assertEquals("3.5.8-kotlin", com.theslugger.tsubasa.transport.TsubasaEngine.ENGINE_VERSION)
     }
 }

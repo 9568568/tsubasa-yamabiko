@@ -18,6 +18,10 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import com.theslugger.tsubasa.crypto.TsubasaCryptoException
 import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
@@ -28,6 +32,7 @@ import com.theslugger.tsubasa.routing.LinkOnlyFilter
 import com.theslugger.tsubasa.routing.PacketDNSInterceptor
 import com.theslugger.tsubasa.routing.Refuser6
 import com.theslugger.tsubasa.routing.SplitRules
+import com.theslugger.tsubasa.transport.HostResolver
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.tsubasa.transport.TsubasaEngine
 import com.theslugger.tsubasa.transport.TunnelConfig
@@ -67,6 +72,102 @@ class YamabikoVpnService : VpnService() {
         internal fun effectiveAndroidTunMTU(configMTU: Int): Int =
             if (configMTU == 1280 || configMTU <= 0) ANDROID_HIGH_SPEED_TUN_MTU
             else configMTU.coerceIn(1200, 4096)
+
+        /**
+         * Result of a single physical-network pre-resolution pass shared verbatim between
+         * `TsubasaEngine` and `VpnService.Builder` route exclusions (prevents GeoDNS / round-robin mismatch).
+         */
+        internal data class PreResolvedEndpoints(
+            val primaryIps: List<String>,
+            val alsoIps: Map<String, List<String>>,
+            val excludedV4: Set<Long>,
+            val excludedV6: Set<InetAddress>,
+            val bypassDomains: Set<String>
+        )
+
+        /**
+         * Resolves primary server host and any `also=` hosts ONCE via [resolver] and extracts exact
+         * IPv4/IPv6 exclusion sets plus lowercased non-IP `bypassDomains` for [PacketDNSInterceptor].
+         */
+        internal fun preResolveEndpoints(
+            server: String,
+            also: List<String>,
+            resolver: (String) -> List<InetAddress>
+        ): PreResolvedEndpoints {
+            val ep = ServerEndpoint.parse(server)
+            val primaryHost = ep?.host?.trim().orEmpty()
+            val primaryPort = ep?.port ?: 15300
+
+            val excludedV4 = LinkedHashSet<Long>()
+            val excludedV6 = LinkedHashSet<InetAddress>()
+            val bypassDomains = LinkedHashSet<String>()
+            val primaryIps = ArrayList<String>()
+            val alsoIps = LinkedHashMap<String, List<String>>()
+
+            fun recordAddrs(addrs: List<InetAddress>, sinkStrings: MutableList<String>) {
+                for (addr in addrs) {
+                    val hostAddr = addr.hostAddress?.substringBefore('%') ?: continue
+                    if (!sinkStrings.contains(hostAddr)) sinkStrings.add(hostAddr)
+                    val raw = addr.address
+                    if (raw.size == 4) {
+                        val ip4 = ((raw[0].toLong() and 0xFFL) shl 24) or
+                            ((raw[1].toLong() and 0xFFL) shl 16) or
+                            ((raw[2].toLong() and 0xFFL) shl 8) or
+                            (raw[3].toLong() and 0xFFL)
+                        excludedV4.add(ip4)
+                    } else if (raw.size == 16) {
+                        excludedV6.add(addr)
+                    }
+                }
+            }
+
+            if (primaryHost.isNotEmpty()) {
+                val lit = HostResolver.parseIpLiteral(primaryHost)
+                if (lit != null) {
+                    recordAddrs(listOf(lit), primaryIps)
+                } else {
+                    bypassDomains.add(primaryHost.lowercase().trimEnd('.'))
+                    val resolved = try {
+                        HostResolver.orderPreferIPv4(resolver(primaryHost))
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    recordAddrs(resolved, primaryIps)
+                }
+            }
+
+            val seenAlsoHosts = HashSet<String>()
+            for (extra in also) {
+                val host = ServerEndpoint.parseWithDefaultPort(extra, primaryPort)?.host?.trim().orEmpty()
+                if (host.isEmpty()) continue
+                val key = host.lowercase().trimEnd('.')
+                if (key == primaryHost.lowercase().trimEnd('.') || !seenAlsoHosts.add(key)) continue
+                val lit = HostResolver.parseIpLiteral(host)
+                val list = ArrayList<String>()
+                if (lit != null) {
+                    recordAddrs(listOf(lit), list)
+                } else {
+                    bypassDomains.add(key)
+                    val resolved = try {
+                        HostResolver.orderPreferIPv4(resolver(host))
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    recordAddrs(resolved, list)
+                }
+                if (list.isNotEmpty()) {
+                    alsoIps[key] = list
+                }
+            }
+
+            return PreResolvedEndpoints(
+                primaryIps = primaryIps,
+                alsoIps = alsoIps,
+                excludedV4 = excludedV4,
+                excludedV6 = excludedV6,
+                bypassDomains = bypassDomains
+            )
+        }
 
         const val ACTION_CONNECT = "com.theslugger.yamabiko.ACTION_CONNECT"
         const val ACTION_CONNECT_MESH = "com.theslugger.yamabiko.ACTION_CONNECT_MESH"
@@ -163,6 +264,7 @@ class YamabikoVpnService : VpnService() {
     private val meshRuntime: MeshRuntime?
         get() = (application as? YamabikoApp)?.mesh
     private var tunFd: ParcelFileDescriptor? = null
+    private var tunLoopClosing: AtomicBoolean = AtomicBoolean(false)
     private var readerThread: Thread? = null
     private var writerThread: Thread? = null
     private val writeQueue = ArrayBlockingQueue<ByteArray>(4096)
@@ -174,6 +276,14 @@ class YamabikoVpnService : VpnService() {
     private val physLock = ReentrantLock()
     private val activePhysicalNetworks = LinkedHashMap<Long, Network>()
     private var lastPreferredHandle: Long = -1L
+
+    // Active standard-VPN session metadata for seamless network-change re-resolution & TUN route updates
+    private var activeTunnelCfg: TunnelConfig? = null
+    private var activeAppPackages: List<String> = emptyList()
+    private var activeAppRoutingMode: String = APP_ROUTING_PROXY_SELECTED
+    private var activeExcludedV4: Set<Long> = emptySet()
+    private var activeExcludedV6: Set<InetAddress> = emptySet()
+    private var activeLinkOnly: LinkOnlyFilter? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -294,6 +404,255 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
+    /**
+     * Returns the preferred active non-VPN physical [Network] (Wi-Fi/Ethernet preferred over cellular),
+     * querying [ConnectivityManager] directly if the async `NetworkCallback` has not populated yet.
+     */
+    internal fun findActivePhysicalNetwork(): Network? {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        fun pickPreferred(candidates: Collection<Network>): Network? {
+            var fallback: Network? = null
+            for (net in candidates) {
+                val caps = try { cm.getNetworkCapabilities(net) } catch (_: Exception) { null } ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                ) {
+                    return net
+                }
+                if (fallback == null) fallback = net
+            }
+            return fallback
+        }
+        val tracked = physLock.withLock { activePhysicalNetworks.values.toList() }
+        pickPreferred(tracked)?.let { return it }
+        try {
+            cm.activeNetwork?.let { active ->
+                pickPreferred(listOf(active))?.let { return it }
+            }
+        } catch (_: Exception) {}
+        return try {
+            @Suppress("DEPRECATION")
+            pickPreferred(cm.allNetworks.toList())
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Resolves [host] directly over the active underlying physical [Network] (bypassing VPN DNS
+     * completely to avoid routing/DNS deadlocks), falling back to global `InetAddress.getAllByName`.
+     */
+    fun resolveViaPhysicalNetwork(host: String, preferredNetwork: Network? = null): List<InetAddress> {
+        val trimmed = host.trim()
+        HostResolver.parseIpLiteral(trimmed)?.let { return listOf(it) }
+        val net = preferredNetwork ?: findActivePhysicalNetwork()
+        if (net != null) {
+            try {
+                val addrs = net.getAllByName(trimmed)
+                if (addrs.isNotEmpty()) {
+                    return HostResolver.orderPreferIPv4(addrs.toList())
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Physical Network.getAllByName($trimmed) failed (${e.message}), falling back to global DNS")
+            }
+        }
+        return HostResolver.orderPreferIPv4(InetAddress.getAllByName(trimmed).toList())
+    }
+
+    private fun writeTunPacket(
+        fd: java.io.FileDescriptor,
+        pkt: ByteArray,
+        nonBlocking: Boolean,
+        writePollFds: Array<StructPollfd>,
+        outStream: FileOutputStream,
+        loopClosing: AtomicBoolean
+    ) {
+        if (!nonBlocking) {
+            outStream.write(pkt)
+            return
+        }
+        while (!stopping.get() && !loopClosing.get()) {
+            try {
+                Os.write(fd, pkt, 0, pkt.size)
+                return
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.EINTR) continue
+                if (e.errno == OsConstants.EAGAIN) {
+                    writePollFds[0].revents = 0
+                    try {
+                        Os.poll(writePollFds, 50)
+                    } catch (_: ErrnoException) {}
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
+    private fun startTunLoops(
+        pfd: ParcelFileDescriptor,
+        eng: TsubasaEngine,
+        linkOnly: LinkOnlyFilter,
+        interceptor: PacketDNSInterceptor?,
+        mRouter: MeshTunRouter?
+    ) {
+        val loopClosing = AtomicBoolean(false)
+        tunLoopClosing = loopClosing
+        writeQueue.clear()
+        val fd = pfd.fileDescriptor
+        val outStream = FileOutputStream(fd)
+        val inStream = FileInputStream(fd)
+
+        // Enable O_NONBLOCK on API 30+ (Os.fcntlInt) so reader can drain up to 32 TUN packets
+        // per poll wake without extra poll(0) syscalls; writer handles EAGAIN cleanly via POLLOUT.
+        val nonBlocking = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val flags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
+                Os.fcntlInt(fd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+                true
+            } catch (e: Throwable) {
+                Log.w(TAG, "TUN O_NONBLOCK setup failed (${e.message}), using Os.poll(0) burst fallback")
+                false
+            }
+        } else {
+            false
+        }
+
+        writerThread = Thread({
+            val batch = ArrayList<ByteArray>(64)
+            val writePollFds = arrayOf(
+                StructPollfd().apply {
+                    this.fd = fd
+                    this.events = OsConstants.POLLOUT.toShort()
+                }
+            )
+            try {
+                while (!stopping.get() && !loopClosing.get()) {
+                    val first = writeQueue.take()
+                    if (stopping.get() || loopClosing.get()) break
+                    writeTunPacket(fd, first, nonBlocking, writePollFds, outStream, loopClosing)
+                    batch.clear()
+                    val drained = writeQueue.drainTo(batch, 64)
+                    for (i in 0 until drained) {
+                        if (stopping.get() || loopClosing.get()) break
+                        writeTunPacket(fd, batch[i], nonBlocking, writePollFds, outStream, loopClosing)
+                    }
+                }
+            } catch (_: InterruptedException) {
+            } catch (e: Exception) {
+                if (!stopping.get() && !loopClosing.get()) Log.w(TAG, "TUN write loop ended: ${e.message}")
+            }
+        }, "yamabiko-tun-wr").apply {
+            priority = Thread.MAX_PRIORITY - 1
+            start()
+        }
+
+        readerThread = Thread({
+            val buf = ByteArray(8192)
+            val tunBatch = ArrayList<ByteArray>(32)
+            var v6Replies: ArrayList<ByteArray>? = null
+            var rxPkts = 0L
+            val readPollFds = arrayOf(
+                StructPollfd().apply {
+                    this.fd = fd
+                    this.events = OsConstants.POLLIN.toShort()
+                }
+            )
+
+            fun handleOneTunPacket(n: Int) {
+                if (n <= 0) return
+                val version = (buf[0].toInt() ushr 4) and 0x0F
+                if (!linkOnly.allowOutbound(buf, n)) return
+                if (version == 4) {
+                    rxPkts += 1L
+                    val pkt = buf.copyOf(n)
+                    if (interceptor != null && interceptor.interceptOutboundSingle(pkt)) return
+                    if (mRouter != null && mRouter.interceptOutbound(pkt)) return
+                    tunBatch.add(pkt)
+                } else if (version == 6) {
+                    refuser6.refuse(buf.copyOf(n), System.nanoTime())?.let { reply ->
+                        val list = v6Replies ?: ArrayList<ByteArray>(4).also { v6Replies = it }
+                        list.add(reply)
+                    }
+                }
+            }
+
+            try {
+                while (!stopping.get() && !loopClosing.get()) {
+                    // Wait in kernel poll(-1): 0 Hz / 0% CPU when idle; wakes immediately on packet or fd close.
+                    readPollFds[0].revents = 0
+                    val ready = try {
+                        Os.poll(readPollFds, -1)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR) continue
+                        throw e
+                    }
+                    if (stopping.get() || loopClosing.get()) break
+                    if (ready <= 0) continue
+                    val revents = readPollFds[0].revents.toInt()
+                    if ((revents and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0 &&
+                        (revents and OsConstants.POLLIN) == 0
+                    ) {
+                        break
+                    }
+
+                    tunBatch.clear()
+                    v6Replies?.clear()
+                    var burstRead = 0
+                    while (burstRead < 32 && !stopping.get() && !loopClosing.get()) {
+                        if (!nonBlocking && burstRead > 0) {
+                            readPollFds[0].revents = 0
+                            val more = try {
+                                Os.poll(readPollFds, 0)
+                            } catch (e: ErrnoException) {
+                                if (e.errno == OsConstants.EINTR) continue else 0
+                            }
+                            if (more <= 0 || (readPollFds[0].revents.toInt() and OsConstants.POLLIN) == 0) break
+                        }
+                        val n = try {
+                            if (nonBlocking) Os.read(fd, buf, 0, buf.size) else inStream.read(buf)
+                        } catch (e: ErrnoException) {
+                            if (e.errno == OsConstants.EAGAIN) break
+                            if (e.errno == OsConstants.EINTR) continue
+                            throw e
+                        }
+                        if (n < 0) {
+                            if (tunBatch.isNotEmpty()) {
+                                eng.pushPackets(tunBatch)
+                                tunBatch.clear()
+                            }
+                            return@Thread
+                        }
+                        if (n == 0) break
+                        burstRead += 1
+                        handleOneTunPacket(n)
+                    }
+
+                    val replies = v6Replies
+                    if (replies != null && replies.isNotEmpty()) {
+                        enqueueToTun(ArrayList(replies))
+                        replies.clear()
+                    }
+                    if (tunBatch.size == 1) {
+                        eng.pushPacket(tunBatch[0])
+                    } else if (tunBatch.size > 1) {
+                        eng.pushPackets(tunBatch)
+                    }
+                }
+            } catch (e: Exception) {
+                if (!stopping.get() && !loopClosing.get()) Log.w(TAG, "TUN read loop ended: ${e.message}")
+            } finally {
+                Log.i(TAG, "TUN read loop exited (stopping=${stopping.get()}, swapped=${loopClosing.get()}, tunRxPkts=$rxPkts, nonBlock=$nonBlocking)")
+            }
+        }, "yamabiko-tun-rd").apply {
+            priority = Thread.MAX_PRIORITY - 1
+            start()
+        }
+    }
+
     private fun startTunnelBlocking(cfg: TunnelConfig, appPackages: List<String>, appRoutingMode: String) {
         stopTunnelInternal(null)
         stopping.set(false)
@@ -303,11 +662,20 @@ class YamabikoVpnService : VpnService() {
             val ep = ServerEndpoint.parse(cfg.server)
                 ?: throw IllegalArgumentException("服务器地址格式无效")
 
-            // 1. Start engine first so initial handshake succeeds before hijacking system routes.
+            // 1. Pre-resolve primary server host AND any `also=` domains ONCE via the active physical
+            //    Network before starting the engine or building TUN exclusions (eliminates GeoDNS mismatch).
+            val physicalDns: (String) -> List<InetAddress> = { host -> resolveViaPhysicalNetwork(host) }
+            val preResolved = preResolveEndpoints(cfg.server, cfg.also, physicalDns)
+            if (preResolved.bypassDomains.isNotEmpty()) {
+                Log.i(TAG, "Pre-resolved ${ep.host} via physical network -> ${preResolved.primaryIps.size} IP(s), bypassDomains=${preResolved.bypassDomains}")
+            }
+
+            // 2. Start engine first so initial handshake succeeds before hijacking system routes.
             val eng = TsubasaEngine(
                 logSink = { msg -> Log.i(TAG, msg) },
                 udpProtector = { sock -> protect(sock) },
-                tcpProtector = { sock -> protect(sock) }
+                tcpProtector = { sock -> protect(sock) },
+                dnsResolver = physicalDns
             )
             val mesh = meshRuntime
             mesh?.protectAllSockets { sock -> protect(sock) }
@@ -330,6 +698,8 @@ class YamabikoVpnService : VpnService() {
                     strictPrivacyDNS = !cfg.isRuleMode || cfg.strictPrivacyDNS,
                     enforceBlockRules = cfg.isRuleMode,
                     meshHostResolver = if (mesh != null) { q -> mesh.resolveInternalHost(q, selfTunIp4) } else null,
+                    bypassDomains = preResolved.bypassDomains,
+                    physicalAddressResolver = physicalDns,
                     udpProtector = { sock -> protect(sock) },
                     sendToTunnel = { pkt -> eng.pushPacket(pkt) },
                     deliverToTUN = { pkts -> enqueueToTun(pkts) }
@@ -337,9 +707,19 @@ class YamabikoVpnService : VpnService() {
             } else null
             dnsInterceptor = interceptor
             val linkOnly = LinkOnlyFilter(cfg.tunAddr)
+            activeLinkOnly = linkOnly
 
             val effectiveMTU = effectiveAndroidTunMTU(cfg.tunMTU)
-            val effectiveCfg = if (effectiveMTU != cfg.tunMTU) cfg.copy(tunMTU = effectiveMTU) else cfg
+            val effectiveCfg = cfg.copy(
+                tunMTU = effectiveMTU,
+                resolvedServerIps = preResolved.primaryIps,
+                resolvedAlsoIps = preResolved.alsoIps
+            )
+            activeTunnelCfg = effectiveCfg
+            activeAppPackages = appPackages
+            activeAppRoutingMode = appRoutingMode
+            activeExcludedV4 = preResolved.excludedV4
+            activeExcludedV6 = preResolved.excludedV6
 
             val mRouter = if (mesh != null && hasMesh) {
                 MeshTunRouter(
@@ -361,85 +741,25 @@ class YamabikoVpnService : VpnService() {
             engine = eng
             TunnelRuntime.setMeshOnlyVpn(false)
 
-            // 2. Establish Android TUN interface with Rule Mode or Global Mode routing.
-            val pfd = buildTunInterface(effectiveCfg, ep.host, appPackages, appRoutingMode)
-                ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
+            // 3. Establish Android TUN interface with the EXACT pre-resolved server IP exclusions.
+            val pfd = buildTunInterface(
+                effectiveCfg,
+                preResolved.excludedV4,
+                preResolved.excludedV6,
+                appPackages,
+                appRoutingMode
+            ) ?: throw IllegalStateException("VpnService.Builder.establish() 返回 null，请先授予 VPN 权限")
             tunFd = pfd
 
-            // 3. Start dedicated TUN reader & writer threads.
-            writeQueue.clear()
-            val outStream = FileOutputStream(pfd.fileDescriptor)
-            val inStream = FileInputStream(pfd.fileDescriptor)
+            // 4. Start dedicated TUN reader & writer threads.
+            startTunLoops(pfd, eng, linkOnly, interceptor, mRouter)
 
-            writerThread = Thread({
-                val batch = ArrayList<ByteArray>(64)
-                try {
-                    while (!stopping.get()) {
-                        val first = writeQueue.take()
-                        if (stopping.get()) break
-                        outStream.write(first)
-                        batch.clear()
-                        val drained = writeQueue.drainTo(batch, 64)
-                        for (i in 0 until drained) {
-                            outStream.write(batch[i])
-                        }
-                    }
-                } catch (_: InterruptedException) {
-                } catch (e: Exception) {
-                    if (!stopping.get()) Log.w(TAG, "TUN write loop ended: ${e.message}")
-                }
-            }, "yamabiko-tun-wr").apply {
-                priority = Thread.MAX_PRIORITY - 1
-                start()
-            }
-
-            readerThread = Thread({
-                val buf = ByteArray(8192)
-                var rxPkts = 0L
-                try {
-                    while (!stopping.get()) {
-                        val n = inStream.read(buf)
-                        if (n < 0) break
-                        if (n == 0) {
-                            Thread.sleep(1)
-                            continue
-                        }
-                        val version = (buf[0].toInt() ushr 4) and 0x0F
-                        if (!linkOnly.allowOutbound(buf, n)) {
-                            continue
-                        }
-                        if (version == 4) {
-                            rxPkts += 1L
-                            val pkt = buf.copyOf(n)
-                            if (interceptor != null && interceptor.interceptOutboundSingle(pkt)) {
-                                continue
-                            }
-                            if (mRouter != null && mRouter.interceptOutbound(pkt)) {
-                                continue
-                            }
-                            eng.pushPacket(pkt)
-                        } else if (version == 6) {
-                            refuser6.refuse(buf.copyOf(n), System.nanoTime())?.let { reply ->
-                                enqueueToTun(listOf(reply))
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    if (!stopping.get()) Log.w(TAG, "TUN read loop ended: ${e.message}")
-                } finally {
-                    Log.i(TAG, "TUN read loop exited (stopping=${stopping.get()}, tunRxPkts=$rxPkts)")
-                }
-            }, "yamabiko-tun-rd").apply {
-                priority = Thread.MAX_PRIORITY - 1
-                start()
-            }
-
-            // 4. Observe underlying Wi-Fi <-> 5G transitions (`onAvailable` + `onLost` + `setUnderlyingNetworks`)
+            // 5. Observe underlying Wi-Fi <-> 5G transitions (`onAvailable` + `onLost` + `setUnderlyingNetworks`)
             //    and Android Doze idle transitions (`handleSleep` / `handleWake`).
             registerNetworkObserver()
             registerDozeObserver()
 
-            // 5. Start 1 Hz telemetry loop only while UI is in the foreground (0 Hz when backgrounded).
+            // 6. Start 1 Hz telemetry loop only while UI is in the foreground (0 Hz when backgrounded).
             telemetryLock.withLock {
                 telemetryExec = Executors.newSingleThreadScheduledExecutor { r ->
                     Thread(r, "yamabiko-telemetry").apply { isDaemon = true }
@@ -727,7 +1047,8 @@ class YamabikoVpnService : VpnService() {
 
     private fun buildTunInterface(
         cfg: TunnelConfig,
-        serverHost: String,
+        excludedServerV4: Set<Long>,
+        excludedServerV6: Set<InetAddress>,
         appPackages: List<String>,
         appRoutingMode: String
     ): ParcelFileDescriptor? {
@@ -746,7 +1067,7 @@ class YamabikoVpnService : VpnService() {
         var lastError: Throwable? = null
         for ((maxPref, maxRoutes) in budgets) {
             try {
-                val pfd = tryBuildTunInterface(cfg, serverHost, appPackages, appRoutingMode, maxPref, maxRoutes)
+                val pfd = tryBuildTunInterface(cfg, excludedServerV4, excludedServerV6, appPackages, appRoutingMode, maxPref, maxRoutes)
                 if (pfd != null) return pfd
             } catch (t: Throwable) {
                 lastError = t
@@ -761,7 +1082,8 @@ class YamabikoVpnService : VpnService() {
 
     private fun tryBuildTunInterface(
         cfg: TunnelConfig,
-        serverHost: String,
+        excludedServerV4: Set<Long>,
+        excludedServerV6: Set<InetAddress>,
         appPackages: List<String>,
         appRoutingMode: String,
         cnMaxPrefixLen: Int,
@@ -784,39 +1106,7 @@ class YamabikoVpnService : VpnService() {
             .setMtu(mtu)
             .addAddress(tunIP, prefixLen)
 
-        // Collect primary + also= server IPv4/IPv6 addresses so multipath & IPv6 endpoints never loop into TUN.
-        val primaryPort = ServerEndpoint.parse(cfg.server)?.port ?: 15300
-        val endpointHosts = LinkedHashSet<String>()
-        if (serverHost.isNotBlank()) endpointHosts.add(serverHost.trim())
-        for (extra in cfg.also) {
-            ServerEndpoint.parseWithDefaultPort(extra, primaryPort)?.host?.takeIf { it.isNotBlank() }?.let {
-                endpointHosts.add(it)
-            }
-        }
-        val excludedServerV4 = LinkedHashSet<Long>()
-        val excludedServerV6 = LinkedHashSet<InetAddress>()
-        for (host in endpointHosts) {
-            val v4 = SplitRules.parseIPv4HostOrder(host)
-            if (v4 != null) {
-                excludedServerV4.add(v4)
-            } else {
-                try {
-                    for (addr in InetAddress.getAllByName(host)) {
-                        val raw = addr.address
-                        if (raw.size == 4) {
-                            val ip4 = ((raw[0].toLong() and 0xFF) shl 24) or
-                                ((raw[1].toLong() and 0xFF) shl 16) or
-                                ((raw[2].toLong() and 0xFF) shl 8) or
-                                (raw[3].toLong() and 0xFF)
-                            excludedServerV4.add(ip4)
-                        } else if (raw.size == 16) {
-                            excludedServerV6.add(addr)
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
+        // Exact pre-resolved primary + also= server IPv4/IPv6 exclusions (single-resolution parity with TsubasaEngine).
         // Add IPv6 sink address & route so IPv6 traffic enters TUN (answered immediately by Refuser6
         // with TCPv6 RST / ICMPv6 Unreachable instead of leaking outside VPN).
         try {
@@ -952,10 +1242,15 @@ class YamabikoVpnService : VpnService() {
             } catch (_: Exception) {}
 
             if (triggerReconnectIfChanged && prevHandle != -1L && newHandle != -1L && prevHandle != newHandle) {
-                Log.i(TAG, "Active physical network changed ($prevHandle -> $newHandle) -> triggering make-before-break reconnect")
-                engine?.handleNetworkPathChange()
-                meshRuntime?.handleNetworkChange()
-                meshRuntime?.protectAllSockets { sock -> protect(sock) }
+                Log.i(TAG, "Active physical network changed ($prevHandle -> $newHandle) -> refreshing server DNS & make-before-break reconnect")
+                val targetNet = chosen
+                serviceExec.execute {
+                    if (stopping.get()) return@execute
+                    refreshServerResolutionOnNetworkChange(targetNet)
+                    engine?.handleNetworkPathChange()
+                    meshRuntime?.handleNetworkChange()
+                    meshRuntime?.protectAllSockets { sock -> protect(sock) }
+                }
             }
         }
 
@@ -989,6 +1284,53 @@ class YamabikoVpnService : VpnService() {
             cm.registerNetworkCallback(req, cb)
             networkCallback = cb
         } catch (_: Exception) {}
+    }
+
+    /**
+     * Re-resolves domain server endpoints via the newly active physical [Network] (Wi-Fi <-> 5G),
+     * pushes fresh IP(s) into [TsubasaEngine], and rebuilds TUN route exclusions if any IP changed.
+     */
+    private fun refreshServerResolutionOnNetworkChange(newNetwork: Network?) {
+        val cfg = activeTunnelCfg ?: return
+        val eng = engine ?: return
+        if (stopping.get()) return
+        val fresh = preResolveEndpoints(cfg.server, cfg.also) { host ->
+            resolveViaPhysicalNetwork(host, preferredNetwork = newNetwork)
+        }
+        if (fresh.primaryIps.isEmpty() && fresh.alsoIps.isEmpty()) return
+        eng.updateResolvedServerIps(fresh.primaryIps, fresh.alsoIps)
+        val updatedCfg = cfg.copy(
+            resolvedServerIps = fresh.primaryIps.ifEmpty { cfg.resolvedServerIps },
+            resolvedAlsoIps = fresh.alsoIps.ifEmpty { cfg.resolvedAlsoIps }
+        )
+        activeTunnelCfg = updatedCfg
+        if (fresh.excludedV4 != activeExcludedV4 || fresh.excludedV6 != activeExcludedV6) {
+            Log.i(TAG, "Server domain IP changed on new network -> rebuilding TUN exclusions (${fresh.primaryIps})")
+            val newPfd = buildTunInterface(
+                updatedCfg,
+                fresh.excludedV4,
+                fresh.excludedV6,
+                activeAppPackages,
+                activeAppRoutingMode
+            )
+            if (newPfd != null) {
+                activeExcludedV4 = fresh.excludedV4
+                activeExcludedV6 = fresh.excludedV6
+                val oldClosing = tunLoopClosing
+                val oldFd = tunFd
+                val oldWr = writerThread
+                val oldRd = readerThread
+                oldClosing.set(true)
+                tunFd = newPfd
+                val linkOnly = activeLinkOnly ?: LinkOnlyFilter(updatedCfg.tunAddr)
+                startTunLoops(newPfd, eng, linkOnly, dnsInterceptor, meshRouter)
+                oldWr?.interrupt()
+                oldRd?.interrupt()
+                try { oldFd?.close() } catch (_: Exception) {}
+            } else {
+                Log.w(TAG, "TUN rebuild after server IP change returned null; keeping previous TUN")
+            }
+        }
     }
 
     private fun registerDozeObserver() {
@@ -1031,6 +1373,11 @@ class YamabikoVpnService : VpnService() {
 
     private fun stopTunnelInternal(errorMsg: String?) {
         stopping.set(true)
+        tunLoopClosing.set(true)
+        activeTunnelCfg = null
+        activeExcludedV4 = emptySet()
+        activeExcludedV6 = emptySet()
+        activeLinkOnly = null
         unregisterDozeObserver()
         networkCallback?.let { cb ->
             try {

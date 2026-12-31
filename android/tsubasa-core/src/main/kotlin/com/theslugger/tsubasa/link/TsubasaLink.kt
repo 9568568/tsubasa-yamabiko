@@ -1104,6 +1104,156 @@ class TsubasaLink(
         return sealAs(path, plain, flags = 0, traffic = true, filler = filler)
     }
 
+    /**
+     * High-throughput batch stream encoder (`v3.5.8` hot-path speedup):
+     * - Snapshots `streamParams()` and `streamHdr(token)` ONCE.
+     * - Reserves `N` sequential AES-GCM counters under ONE `session.lock` acquisition.
+     * - Encrypts `[2B STREAM_SHORT or 7B STREAM prefix] + packet` directly into the wire buffer
+     *   with ZERO intermediate 1.3 KB `FrameCodec.buildStreamShort` copy whenever unpadded.
+     * - Calls `estimators[path].onSendBatch(...)` and `pathSet.noteSend(...)` ONCE per burst.
+     */
+    fun encodeStreamBatch(
+        token: Long,
+        packets: List<ByteArray>,
+        fillers: BooleanArray,
+        path: Int = pathSet.pickSteady()
+    ): List<ByteArray> {
+        if (pqPending) throw LinkNotReadyException()
+        val n = packets.size
+        if (n == 0) return emptyList()
+
+        val p = streamParams()
+        val sHdr = streamHdr(token)
+        val useShorts = BooleanArray(n)
+        val padTos = IntArray(n)
+        var fallbackParams: SizingParams? = null
+        var validCount = 0
+        var anyNonFiller = false
+        for (i in 0 until n) {
+            val pkt = packets[i]
+            var (chunks, useShort) = planned(p, sHdr, pkt.size)
+            if (chunks.size != 1 || chunks[0].isFrag) {
+                val fp = fallbackParams ?: run {
+                    val fbMax = longest()
+                    if (fbMax > p.maxWire) p.copy(maxWire = fbMax) else p
+                }.also { fallbackParams = it }
+                if (fp !== p) {
+                    val retry = planned(fp, sHdr, pkt.size)
+                    chunks = retry.first
+                    useShort = retry.second
+                }
+                if (chunks.size != 1 || chunks[0].isFrag) break
+            }
+            useShorts[validCount] = useShort
+            padTos[validCount] = chunks[0].padTo
+            if (i >= fillers.size || !fillers[i]) anyNonFiller = true
+            validCount += 1
+        }
+        if (validCount == 0) return emptyList()
+
+        saidTokens.add(token)
+        if (anyNonFiller && pathSet.isWatched) {
+            pathSet.noteDataActivity()
+        }
+
+        val reserved = session.reserveSendCounters(path, validCount)
+        val isTimed = timed.get()
+        val now = if (isTimed) System.nanoTime() else 0L
+        val out = ArrayList<ByteArray>(validCount)
+        val ctrs = if (isTimed) LongArray(validCount) else null
+        val sizes = if (isTimed) IntArray(validCount) else null
+        val prefixBuf = ByteArray(FrameCodec.STREAM_HDR)
+        val emptyPayload = ByteArray(0)
+        val baseOv = p.overhead
+        val win = p.win
+        val baseMax = p.maxWire
+
+        for (i in 0 until validCount) {
+            val pkt = packets[i]
+            val useShort = useShorts[i]
+            val padTo = padTos[i]
+            val plainLen = if (useShort) FrameCodec.STREAM_SHORT_HDR + pkt.size else maxOf(padTo, FrameCodec.STREAM_HDR + pkt.size)
+
+            var fields: ByteArray? = null
+            if ((ctl.owed.get() != 0 || ctl.due.get() != 0) && !pqPending) {
+                val at = if (isTimed) now else System.nanoTime()
+                var room = baseMax - baseOv - plainLen - 2
+                if (win.isActive && baseOv + plainLen < win.lo) {
+                    room = minOf(room, win.lo - 1 - baseOv - plainLen - 2)
+                }
+                if (room > 0) {
+                    val gathered = ctl.gather(path, at, room, alone = false, hsRttNanos = hsRttNanos.get()) { rp, avail ->
+                        claimReportForPath(rp, avail)
+                    }
+                    if (gathered.isNotEmpty()) fields = gathered
+                }
+            }
+
+            val num = reserved.firstNum + i.toLong()
+            val (wire, ctr) = if (useShort) {
+                val code = FrameType.STREAM_SHORT.code.toInt() and 0xFF
+                prefixBuf[0] = (if (fields != null) code or FrameCodec.FLAG_FIELDS else code).toByte()
+                prefixBuf[1] = (token and 0xFFL).toByte()
+                session.sealChunkedPreReserved(
+                    path = path,
+                    ph = reserved.ph,
+                    k = reserved.keys,
+                    num = num,
+                    prefix = prefixBuf,
+                    prefixLen = FrameCodec.STREAM_SHORT_HDR,
+                    payload = pkt,
+                    trailingFields = fields
+                )
+            } else if (plainLen == FrameCodec.STREAM_HDR + pkt.size) {
+                val code = FrameType.STREAM.code.toInt() and 0xFF
+                prefixBuf[0] = (if (fields != null) code or FrameCodec.FLAG_FIELDS else code).toByte()
+                FrameCodec.putBE16(prefixBuf, 1, pkt.size)
+                FrameCodec.putBE32(prefixBuf, 3, token)
+                session.sealChunkedPreReserved(
+                    path = path,
+                    ph = reserved.ph,
+                    k = reserved.keys,
+                    num = num,
+                    prefix = prefixBuf,
+                    prefixLen = FrameCodec.STREAM_HDR,
+                    payload = pkt,
+                    trailingFields = fields
+                )
+            } else {
+                val padded = FrameCodec.buildStream(token, pkt, padTo)
+                if (fields != null) {
+                    padded[0] = ((padded[0].toInt() and 0xFF) or FrameCodec.FLAG_FIELDS).toByte()
+                }
+                session.sealChunkedPreReserved(
+                    path = path,
+                    ph = reserved.ph,
+                    k = reserved.keys,
+                    num = num,
+                    prefix = padded,
+                    prefixLen = padded.size,
+                    payload = emptyPayload,
+                    trailingFields = fields
+                )
+            }
+            out.add(wire)
+            if (ctrs != null && sizes != null) {
+                ctrs[i] = ctr
+                sizes[i] = wire.size
+            }
+        }
+
+        if (isTimed && ctrs != null && sizes != null) {
+            estimators[path].onSendBatch(ctrs, sizes, fillers, validCount, now, kindWhenNonFiller = PathEstimator.SendKind.OFFERED)
+            if (usesAlong) {
+                for (i in 0 until validCount) {
+                    fates.onSend(path, ctrs[i] and TsubasaCrypto.NUMBER_MASK, now)
+                }
+            }
+            pathSet.noteSend(path, now)
+        }
+        return out
+    }
+
     fun isSilent(nowNanos: Long = System.nanoTime()): Boolean = goneFlag.get() || pathSet.isSilent(nowNanos)
     fun allPathsDead(nowNanos: Long = System.nanoTime()): Boolean = isSilent(nowNanos)
 
@@ -1506,6 +1656,11 @@ class TsubasaLink(
             }
         }
 
+        // v314.03 PR #98: zero-intermediate-copy fast path for non-FEC short DATA frames.
+        if (!ps.fecOn && useShortData && chunks.size == 1 && !chunks[0].isFrag) {
+            return listOf(sealDataShortFast(pathSet.pick(), seq, app))
+        }
+
         val inners = ArrayList<ByteArray>(chunks.size)
         if (chunks.size == 1 && !chunks[0].isFrag) {
             inners.add(
@@ -1590,6 +1745,37 @@ class TsubasaLink(
             out
         }
         return plains.map { seal(it) }
+    }
+
+    private fun sealDataShortFast(path: Int, seq: Long, app: ByteArray): ByteArray {
+        val isTimed = timed.get()
+        val now = if (isTimed) System.nanoTime() else 0L
+        val plainLen = FrameCodec.DATA_SHORT_HDR + app.size
+        var fields: ByteArray? = null
+        if ((ctl.owed.get() != 0 || ctl.due.get() != 0) && !pqPending) {
+            val at = if (isTimed) now else System.nanoTime()
+            val room = roomBehind(plainLen)
+            if (room > 0) {
+                val gathered = ctl.gather(path, at, room, alone = false, hsRttNanos = hsRttNanos.get()) { p, avail ->
+                    claimReportForPath(p, avail)
+                }
+                if (gathered.isNotEmpty()) fields = gathered
+            }
+        }
+        val prefix = ByteArray(FrameCodec.DATA_SHORT_HDR)
+        val firstByte = FrameType.DATA_SHORT.code.toInt() and 0xFF
+        prefix[0] = (if (fields != null) firstByte or FrameCodec.FLAG_FIELDS else firstByte).toByte()
+        prefix[1] = (seq ushr 16).toByte()
+        prefix[2] = (seq ushr 8).toByte()
+        prefix[3] = seq.toByte()
+        val (wire, ctr) = session.sealChunkedWithCounter(path, prefix, app, fields)
+        if (!isTimed) return wire
+        estimators[path].onSendKind(ctr, wire.size, now, kind = PathEstimator.SendKind.UNSAID)
+        if (usesAlong) {
+            fates.onSend(path, TsubasaPacketHeader.parse(ctr).number, now)
+        }
+        pathSet.noteSend(path, now)
+        return wire
     }
 
     private fun sizeAlongLocked(a: AlongState, now: Long) {
@@ -2107,7 +2293,7 @@ class TsubasaLink(
 
     fun decodeOn(wire: ByteArray): DecodedPacket = decodeLock.withLock {
         val opened = session.openPacket(wire)
-        val split = FrameCodec.splitFields(opened.plaintext)
+        val split = FrameCodec.splitFieldsInPlace(opened.plaintext)
         var parsed = try {
             FrameCodec.parse(split.body)
         } catch (_: UnknownFrameTypeException) {

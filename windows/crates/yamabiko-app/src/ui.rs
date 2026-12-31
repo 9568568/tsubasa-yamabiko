@@ -110,6 +110,7 @@ pub struct YamabikoRoot {
     edit_server: Entity<TextField>,
     edit_password: Entity<TextField>,
     edit_port_hop: Entity<TextField>,
+    edit_ports: Entity<TextField>,
     edit_also: Entity<TextField>,
     edit_sni: Entity<TextField>,
     edit_look: String,
@@ -140,8 +141,9 @@ impl YamabikoRoot {
         let edit_server = cx.new(|cx| TextField::new("例如：example.com:15300", false, cx));
         let edit_password = cx.new(|cx| TextField::new("输入连接密钥", true, cx));
         let edit_port_hop = cx.new(|cx| TextField::new("15000-15999（可留空）", false, cx));
+        let edit_ports = cx.new(|cx| TextField::new("可选指定 UDP 端口（如 443,8443）", false, cx));
         let edit_also = cx.new(|cx| {
-            TextField::new("可选多路附加地址（逗号分隔，如 [2001:db8::1]:15300）", false, cx)
+            TextField::new("可选多路附加地址（IP 或域名，逗号分隔）", false, cx)
         });
         let edit_sni = cx.new(|cx| TextField::new("可选，留空自动轮换 29 站点池", false, cx));
         let default_host = tsubasa_core::mesh::sanitize_hostname();
@@ -185,10 +187,11 @@ impl YamabikoRoot {
             edit_server,
             edit_password,
             edit_port_hop,
+            edit_ports,
             edit_also,
             edit_sni,
-            edit_look: String::new(),
-            edit_obfs: "quic".into(),
+            edit_look: "quic".into(),
+            edit_obfs: "off".into(),
             edit_transport: "auto".into(),
             edit_paths: 4,
             edit_enable_pq: true,
@@ -218,6 +221,7 @@ impl YamabikoRoot {
             &self.edit_server,
             &self.edit_password,
             &self.edit_port_hop,
+            &self.edit_ports,
             &self.edit_also,
             &self.edit_sni,
             &self.mesh_name_field,
@@ -241,13 +245,15 @@ impl YamabikoRoot {
         self.edit_password.update(cx, |f, cx| f.set_text("", cx));
         self.edit_port_hop
             .update(cx, |f, cx| f.set_text(tpl.port_hop.clone(), cx));
+        self.edit_ports
+            .update(cx, |f, cx| f.set_text(tpl.ports.clone(), cx));
         self.edit_also.update(cx, |f, cx| f.set_text("", cx));
         self.edit_sni.update(cx, |f, cx| f.set_text("", cx));
-        self.edit_look.clear();
-        self.edit_obfs = "quic".into();
-        self.edit_transport = "auto".into();
-        self.edit_paths = 4;
-        self.edit_enable_pq = true;
+        self.edit_look = tpl.look;
+        self.edit_obfs = "off".into();
+        self.edit_transport = tpl.transport;
+        self.edit_paths = tpl.paths;
+        self.edit_enable_pq = tpl.enable_pq;
         self.show_editor = true;
         cx.notify();
     }
@@ -262,6 +268,8 @@ impl YamabikoRoot {
             .update(cx, |f, cx| f.set_text(node.password.clone(), cx));
         self.edit_port_hop
             .update(cx, |f, cx| f.set_text(node.port_hop.clone(), cx));
+        self.edit_ports
+            .update(cx, |f, cx| f.set_text(node.ports.clone(), cx));
         self.edit_also
             .update(cx, |f, cx| f.set_text(node.also.clone(), cx));
         let sni_val = if !node.look.trim().is_empty() && !node.look_name.trim().is_empty() {
@@ -306,6 +314,7 @@ impl YamabikoRoot {
         node.server = self.edit_server.read(cx).text();
         node.password = self.edit_password.read(cx).text();
         node.port_hop = self.edit_port_hop.read(cx).text();
+        node.ports = self.edit_ports.read(cx).text();
         node.also = self.edit_also.read(cx).text();
         let sni_text = self.edit_sni.read(cx).text();
         node.look = self.edit_look.clone();
@@ -313,6 +322,10 @@ impl YamabikoRoot {
             node.look_name = sni_text.clone();
             node.tcp_sni = sni_text;
             node.obfs_enabled = false;
+            node.obfs_prefix.clear();
+            if node.look == "quic" && self.editing_node_id.is_none() {
+                node.hello_browser = true;
+            }
         } else if self.edit_obfs == "off" {
             node.look_name.clear();
             node.tcp_sni = sni_text;
@@ -1639,6 +1652,15 @@ impl YamabikoRoot {
                                 self.edit_sni.clone(),
                             ))
                             .child(field_box("附加多路地址 also（可选）", self.edit_also.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(12.0))
+                            .child(field_box(
+                                "指定 UDP 端口 ports（可选，如 443,8443）",
+                                self.edit_ports.clone(),
+                            )),
                     )
                     .child(
                         div()

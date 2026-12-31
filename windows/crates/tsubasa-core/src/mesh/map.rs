@@ -154,7 +154,11 @@ impl NodeState {
         }
         let mut best: Option<SocketAddr> = None;
         for p in &self.rec.at {
-            if !p.seen && !p.near && (best.is_none() || p.addr.is_ipv4()) {
+            if !p.seen
+                && !p.near
+                && crate::mesh::runtime::is_open_ip(p.addr.ip())
+                && (best.is_none() || p.addr.is_ipv4())
+            {
                 best = Some(p.addr);
             }
         }
