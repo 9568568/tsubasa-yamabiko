@@ -67,6 +67,15 @@ android {
         }
     }
 
+    flavorDimensions += "form"
+    productFlavors {
+        create("phone") { dimension = "form" }
+        create("tv") {
+            dimension = "form"
+            applicationIdSuffix = ".tv"
+        }
+    }
+
     if (enableNativeGF256) {
         externalNativeBuild {
             cmake {
