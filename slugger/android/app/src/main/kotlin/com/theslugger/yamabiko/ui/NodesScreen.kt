@@ -1,7 +1,8 @@
 package com.theslugger.yamabiko.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -40,6 +41,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -152,7 +157,7 @@ fun NodesScreen(
         } else {
             for (node in appConfig.nodes) {
                 val isSelected = node.id == appConfig.activeNode?.id
-                NodeCard(
+                SwipeNodeCard(
                     node = node,
                     selected = isSelected,
                     probeResult = probeResults[node.id],
@@ -189,7 +194,59 @@ fun NodesScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+
+/** 左滑删除（EndToStart），长按编辑（NodeCard 内 combinedClickable）。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeNodeCard(
+    node: NodeConfig,
+    selected: Boolean,
+    probeResult: NodeProbeResult?,
+    onClick: () -> Unit,
+    onCopyUri: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            if (value == SwipeToDismissBoxValue.EndToStart) {
+                onDelete()
+                true
+            } else false
+        }
+    )
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromStartToEnd = false,
+        backgroundContent = {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.errorContainer
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.DeleteOutline,
+                        contentDescription = "删除",
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    ) {
+        NodeCard(node, selected, probeResult, onClick, onCopyUri, onEdit, onDelete)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun NodeCard(
     node: NodeConfig,
@@ -203,7 +260,7 @@ private fun NodeCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onEdit),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null

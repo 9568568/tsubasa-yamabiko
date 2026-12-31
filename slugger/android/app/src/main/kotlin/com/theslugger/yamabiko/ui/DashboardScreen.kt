@@ -1,6 +1,7 @@
 package com.theslugger.yamabiko.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +24,8 @@ import androidx.compose.material.icons.rounded.AddCircle
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -33,7 +36,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,12 +70,15 @@ import java.util.Locale
 @Composable
 fun DashboardScreen(
     activeNode: NodeConfig?,
+    nodes: List<NodeConfig> = emptyList(),
     routingPolicy: RoutingPolicy,
     runtime: RuntimeUiState,
     onToggleConnection: () -> Unit,
     onSetRoutingPolicy: (RoutingPolicy) -> Unit,
-    onSwitchToNodes: () -> Unit
+    onSwitchToNodes: () -> Unit,
+    onSelectNode: (String) -> Unit = {}
 ) {
+    var showNodeSheet by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -73,7 +86,7 @@ fun DashboardScreen(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        HeroCard(activeNode, runtime, onToggleConnection, onSwitchToNodes)
+        HeroCard(activeNode, runtime, onToggleConnection, onSwitchToNodes, onNodeClick = { if (nodes.isNotEmpty()) showNodeSheet = true })
         runtime.lastError?.takeIf { it.isNotBlank() }?.let { err ->
             ErrorBannerCard(err)
         }
@@ -83,6 +96,86 @@ fun DashboardScreen(
         MetricsGrid(runtime)
         MultiPathTracksCard(runtime)
         Spacer(Modifier.height(12.dp))
+    }
+
+    if (showNodeSheet) {
+        NodePickerSheet(
+            nodes = nodes,
+            activeNodeId = activeNode?.id,
+            onDismiss = { showNodeSheet = false },
+            onSelect = { id ->
+                showNodeSheet = false
+                onSelectNode(id)
+            }
+        )
+    }
+}
+
+/** 运行页点当前节点弹出的节点列表，点选即切换（运行中自动重连）。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NodePickerSheet(
+    nodes: List<NodeConfig>,
+    activeNodeId: String?,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("选择节点", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            for (node in nodes) {
+                val selected = node.id == activeNodeId
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant
+                        )
+                        .clickable { onSelect(node.id) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (selected) {
+                        Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = node.name.ifEmpty { node.server },
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = node.server,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    CapabilityChip(node.obfsShortName, highlighted = selected)
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
     }
 }
 
@@ -173,7 +266,8 @@ private fun HeroCard(
     activeNode: NodeConfig?,
     runtime: RuntimeUiState,
     onToggleConnection: () -> Unit,
-    onSwitchToNodes: () -> Unit
+    onSwitchToNodes: () -> Unit,
+    onNodeClick: () -> Unit = {}
 ) {
     val isActive = runtime.vpnState == VpnState.CONNECTED || runtime.vpnState == VpnState.CONNECTING
     val isBusy = runtime.vpnState == VpnState.CONNECTING || runtime.vpnState == VpnState.DISCONNECTING
@@ -190,14 +284,32 @@ private fun HeroCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = activeNode?.name?.ifEmpty { activeNode.server } ?: "尚未添加节点",
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = activeNode != null, onClick = onNodeClick)
+                        .padding(vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = activeNode?.name?.ifEmpty { activeNode.server } ?: "尚未添加节点",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (activeNode != null) {
+                            Icon(
+                                Icons.Rounded.ExpandMore,
+                                contentDescription = "选择节点",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                     Text(
                         text = activeNode?.server ?: "前往「节点」导入 tsubasa:// 链接",
                         style = MaterialTheme.typography.bodySmall,

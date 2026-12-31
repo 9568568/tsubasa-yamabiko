@@ -14,6 +14,7 @@ import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,6 +60,8 @@ import com.theslugger.yamabiko.model.NodeConfig
 import com.theslugger.yamabiko.model.RoutingPolicy
 import com.theslugger.yamabiko.model.ShinkansenLine
 import com.theslugger.yamabiko.vpn.RuntimeUiState
+import com.theslugger.yamabiko.vpn.VpnState
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,6 +77,7 @@ fun YamabikoRoot(
     onConfirmPendingImport: (NodeConfig, Boolean) -> Unit = { _, _ -> },
     onDismissPendingImport: () -> Unit = {},
     onToggleConnection: () -> Unit,
+    onRestartConnection: () -> Unit = {},
     onSelectNode: (String) -> Unit,
     onUpsertNode: (NodeConfig) -> Unit,
     onImportNodes: (List<NodeConfig>) -> Unit = { list -> list.forEach(onUpsertNode) },
@@ -157,6 +161,23 @@ fun YamabikoRoot(
                     containerColor = MaterialTheme.colorScheme.background
                 ),
                 actions = {
+                    if (runtime.vpnState == VpnState.CONNECTED) {
+                        Text(
+                            text = String.format(
+                                Locale.US, "↓%.1f ↑%.1f Mbps",
+                                runtime.currentDownMbps, runtime.currentUpMbps
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        IconButton(onClick = onRestartConnection) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestartAlt,
+                                contentDescription = "重启连接"
+                            )
+                        }
+                    }
                     IconButton(onClick = {
                         val next = when (appConfig.look.appearance) {
                             AppearancePreference.SYSTEM -> if (darkTheme) AppearancePreference.LIGHT else AppearancePreference.DARK
@@ -206,11 +227,13 @@ fun YamabikoRoot(
             when (selectedTab) {
                 0 -> DashboardScreen(
                     activeNode = appConfig.activeNode,
+                    nodes = appConfig.nodes,
                     routingPolicy = appConfig.routingPolicy,
                     runtime = runtime,
                     onToggleConnection = onToggleConnection,
                     onSetRoutingPolicy = onSetRoutingPolicy,
-                    onSwitchToNodes = { selectedTab = 1 }
+                    onSwitchToNodes = { selectedTab = 1 },
+                    onSelectNode = onSelectNode
                 )
                 1 -> NodesScreen(
                     appConfig = appConfig,

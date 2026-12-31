@@ -164,6 +164,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onDismissPendingImport = { pendingImportNode.value = null },
                     onToggleConnection = { toggleConnection() },
+                    onRestartConnection = { restartConnection() },
                     onSelectNode = { id -> selectNode(id) },
                     onUpsertNode = { node ->
                         app.store.upsertNode(node, selectAsActive = true)
@@ -335,6 +336,13 @@ class MainActivity : ComponentActivity() {
             YamabikoVpnService.stop(this)
             return
         }
+        connectWithConsentCheck()
+    }
+
+    /** 状态栏/通知栏重启：运行中按当前节点与策略重新连接。 */
+    private fun restartConnection() {
+        if (!isTunnelActive()) return
+        toastMessage.value = "正在重启连接…"
         connectWithConsentCheck()
     }
 

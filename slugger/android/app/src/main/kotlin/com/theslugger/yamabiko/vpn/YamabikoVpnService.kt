@@ -172,6 +172,7 @@ class YamabikoVpnService : VpnService() {
         const val ACTION_CONNECT = "com.theslugger.yamabiko.ACTION_CONNECT"
         const val ACTION_CONNECT_MESH = "com.theslugger.yamabiko.ACTION_CONNECT_MESH"
         const val ACTION_DISCONNECT = "com.theslugger.yamabiko.ACTION_DISCONNECT"
+        const val ACTION_RESTART = "com.theslugger.yamabiko.ACTION_RESTART"
         const val EXTRA_CONFIG_JSON = "config_json"
         const val EXTRA_BYPASS_PACKAGES = "bypass_packages"
         const val EXTRA_APP_ROUTING_MODE = "app_routing_mode"
@@ -284,6 +285,8 @@ class YamabikoVpnService : VpnService() {
     private var activeExcludedV4: Set<Long> = emptySet()
     private var activeExcludedV6: Set<InetAddress> = emptySet()
     private var activeLinkOnly: LinkOnlyFilter? = null
+    @Volatile private var notifStatusText: String = ""
+    @Volatile private var notifTickerRunning = false
 
     override fun onCreate() {
         super.onCreate()
@@ -301,6 +304,16 @@ class YamabikoVpnService : VpnService() {
                     stopSelf()
                 }
                 return START_NOT_STICKY
+            }
+            ACTION_RESTART -> {
+                val cfg = activeTunnelCfg
+                if (cfg != null) {
+                    promoteToForeground("正在重启 · ${cfg.name.ifEmpty { cfg.server }}…")
+                    val pkgs = activeAppPackages
+                    val mode = activeAppRoutingMode
+                    serviceExec.execute { startTunnelBlocking(cfg, pkgs, mode) }
+                }
+                return START_STICKY
             }
             ACTION_CONNECT -> {
                 val raw = intent.getStringExtra(EXTRA_CONFIG_JSON)
@@ -1372,6 +1385,7 @@ class YamabikoVpnService : VpnService() {
     }
 
     private fun stopTunnelInternal(errorMsg: String?) {
+        notifTickerRunning = false
         stopping.set(true)
         tunLoopClosing.set(true)
         activeTunnelCfg = null
@@ -1439,7 +1453,7 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
-    private fun promoteToForeground(statusText: String) {
+    private fun buildNotification(statusText: String): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -1452,6 +1466,12 @@ class YamabikoVpnService : VpnService() {
             Intent(this, YamabikoVpnService::class.java).setAction(ACTION_DISCONNECT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val restartIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, YamabikoVpnService::class.java).setAction(ACTION_RESTART),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -1459,19 +1479,60 @@ class YamabikoVpnService : VpnService() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        val notif = builder
+        return builder
             .setContentTitle("Yamabiko")
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_qs_tile)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
+            .addAction(Notification.Action.Builder(null, "重启", restartIntent).build())
             .addAction(Notification.Action.Builder(null, "断开", stopIntent).build())
             .build()
+    }
 
+    private fun promoteToForeground(statusText: String) {
+        notifStatusText = statusText
+        val notif = buildNotification(statusText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIF_ID, notif)
         }
+        startNotifSpeedTicker()
+    }
+
+    /** 状态栏通知网速：连接期间每 2 秒按引擎字节计数刷新 ↓/↑ Mbps。 */
+    private fun startNotifSpeedTicker() {
+        if (notifTickerRunning) return
+        notifTickerRunning = true
+        Thread({
+            var prevDown = -1L
+            var prevUp = -1L
+            var prevMs = 0L
+            while (notifTickerRunning) {
+                try { Thread.sleep(2000) } catch (_: Exception) { break }
+                val eng = engine ?: continue
+                if (stopping.get()) continue
+                try {
+                    val stats = eng.telemetrySnapshot().stats
+                    val now = System.currentTimeMillis()
+                    if (prevMs > 0L && now > prevMs) {
+                        val dt = (now - prevMs) / 1000.0
+                        val down = maxOf(0L, stats.bytesDown - prevDown) * 8.0 / dt / 1_000_000.0
+                        val up = maxOf(0L, stats.bytesUp - prevUp) * 8.0 / dt / 1_000_000.0
+                        val text = String.format(
+                            java.util.Locale.US, "%s · ↓%.1f ↑%.1f Mbps",
+                            notifStatusText, down, up
+                        )
+                        getSystemService(NotificationManager::class.java)
+                            ?.notify(NOTIF_ID, buildNotification(text))
+                    }
+                    prevDown = stats.bytesDown
+                    prevUp = stats.bytesUp
+                    prevMs = now
+                } catch (_: Exception) {}
+            }
+        }, "yamabiko-notif-speed").apply { isDaemon = true }.start()
     }
 }
