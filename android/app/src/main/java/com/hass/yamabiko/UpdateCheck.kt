@@ -66,6 +66,28 @@ object UpdateCheck {
         return sb.toString()
     }
 
+    /** 手写提取 JSON 里 "key": "..." 的字符串值（处理转义），无正则回溯。 */
+    private fun extractJsonString(json: String, key: String): String? {
+        val keyIdx = json.indexOf("\"$key\"")
+        if (keyIdx < 0) return null
+        var i = json.indexOf(':', keyIdx + key.length + 2)
+        if (i < 0) return null
+        i++
+        while (i < json.length && json[i].isWhitespace()) i++
+        if (i >= json.length || json[i] != '"') return null
+        i++
+        val sb = StringBuilder()
+        while (i < json.length) {
+            val c = json[i]
+            if (c == '\\' && i + 1 < json.length) {
+                sb.append(c).append(json[i + 1]); i += 2
+            } else if (c == '"') {
+                return unescapeJson(sb.toString())
+            } else { sb.append(c); i++ }
+        }
+        return null
+    }
+
     /** 从 GitHub Releases API 的 JSON 文本里挑 android-vN 版本最大的一条。
      *  desktop/server 等其它 Release 忽略。找不到返回 null。 */
     fun parseReleases(json: String, tv: Boolean = false): ReleaseInfo? {
@@ -86,10 +108,10 @@ object UpdateCheck {
             // 草稿/预发布跳过
             if (Regex(""""draft"\s*:\s*true""").containsMatchIn(chunk)) continue
             if (Regex(""""prerelease"\s*:\s*true""").containsMatchIn(chunk)) continue
-            val name = Regex(""""name"\s*:\s*"((?:[^"\\]|\\.)*)"""")
-                .find(chunk)?.groupValues?.get(1)?.let { unescapeJson(it) } ?: m.groupValues[1]
-            val body = Regex(""""body"\s*:\s*"((?:[^"\\]|\\.)*)"""")
-                .find(chunk)?.groupValues?.get(1)?.let { unescapeJson(it) } ?: ""
+            // v33 修：长 body 用正则 ((?:[^"\\]|\\.)*) 会栈溢出
+            // （真实 Releases 接口实测），改手写 JSON 字符串扫描。
+            val name = extractJsonString(chunk, "name") ?: m.groupValues[1]
+            val body = extractJsonString(chunk, "body") ?: ""
             val pageUrl = "$RELEASES_PAGE/tag/${m.groupValues[1]}"
             // APK 资产：browser_download_url 以 .apk 结尾
             var apkUrl = ""; var apkName = ""

@@ -31,5 +31,16 @@ fun main() {
     // 手机版只认 android-vN，不串 TV 包
     val phone = UpdateCheck.parseReleases(json, tv = false)
     checkU("phone picks v22", phone?.version == 22 && phone.apkName == "yamabiko-android-v22.apk")
+
+    // v33 回归：长 body（真实 Release 说明数千字带转义）不得栈溢出
+    val longBody = "说明\\n".repeat(3000) + "尾"
+    val longJson = """[{"tag_name": "android-v33", "name": "v33", "draft": false,
+        "prerelease": false, "body": "$longBody",
+        "assets": [{"browser_download_url":
+        "https://github.com/9568568/tsubasa-yamabiko/releases/download/android-v33/yamabiko-android-v33.apk"}]}]"""
+    val longInfo = UpdateCheck.parseReleases(longJson, tv = false)
+    checkU("long body no stack overflow",
+        longInfo?.version == 33 && longInfo.apkName == "yamabiko-android-v33.apk" &&
+            longInfo.notes.isNotEmpty())
     println("ALL PASS")
 }
