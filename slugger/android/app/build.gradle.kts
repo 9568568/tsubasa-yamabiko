@@ -10,6 +10,7 @@ plugins {
 android {
     namespace = "com.theslugger.yamabiko"
     compileSdk = 35
+    ndkVersion = "27.2.12479018"
 
     val requireNativeBuild = System.getenv("CI").equals("true", ignoreCase = true) ||
         System.getenv("ANDROID_REQUIRE_NATIVE").equals("true", ignoreCase = true)
@@ -49,7 +50,7 @@ android {
     val enableNativeGF256 = requireNativeBuild || detectAndroidNdk()
 
     defaultConfig {
-        applicationId = "com.theslugger.yamabiko"
+        applicationId = "com.hass.yamabiko"
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("YAMABIKO_BUILD")?.toIntOrNull() ?: 49)

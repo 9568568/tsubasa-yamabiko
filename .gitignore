@@ -2,3 +2,7 @@ android/build/
 *.apk
 *.keystore
 *.aar
+
+# slugger 本机构建产物
+slugger/android/app/.cxx/
+slugger/android/local.properties
