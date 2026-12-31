@@ -683,13 +683,13 @@ private fun MetricsGrid(runtime: RuntimeUiState) {
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             KpiCard(
-                title = "累计下行",
+                title = "↓",
                 value = Formatters.bytes(st.bytesDown),
                 sub = if (running) "已交付 ${Formatters.compactCount(st.delivered)} 包" else "未运行",
                 modifier = Modifier.weight(1f)
             )
             KpiCard(
-                title = "累计上行",
+                title = "↑",
                 value = Formatters.bytes(st.bytesUp),
                 sub = if (running) "运行 ${Formatters.duration(runtime.telemetry.uptimeSeconds)}" else "未运行",
                 modifier = Modifier.weight(1f)

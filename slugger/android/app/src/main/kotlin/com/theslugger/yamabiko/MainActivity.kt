@@ -21,6 +21,7 @@ import com.theslugger.tsubasa.mesh.runtime.MeshExitSpec
 import com.theslugger.tsubasa.transport.NodeProbeResult
 import com.theslugger.tsubasa.transport.NodeProber
 import com.theslugger.yamabiko.data.AppListPermissionHelper
+import com.theslugger.yamabiko.data.AppUpdater
 import com.theslugger.yamabiko.data.AppListPermissionStatus
 import com.theslugger.yamabiko.data.CommonBypassApps
 import com.theslugger.yamabiko.data.CommonProxyApps
@@ -98,6 +99,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 启动时静默检查在线升级，有新版才提示
+        lifecycleScope.launch {
+            runCatching { AppUpdater.checkUpdate(this@MainActivity) }.getOrNull()?.let { info ->
+                toastMessage.value = "发现新版本 v${info.versionCode}，去「设置 → 在线升级」下载安装"
+            }
+        }
         handleIncomingIntent(intent)
         requestNotificationPermissionIfNeeded()
 

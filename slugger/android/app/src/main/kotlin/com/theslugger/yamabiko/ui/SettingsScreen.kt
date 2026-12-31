@@ -35,12 +35,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +60,8 @@ import androidx.compose.ui.unit.sp
 import com.theslugger.tsubasa.routing.RoutingAction
 import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.transport.TsubasaEngine
+import com.theslugger.yamabiko.BuildConfig
+import com.theslugger.yamabiko.data.AppUpdater
 import com.theslugger.yamabiko.data.AppListLoadResult
 import com.theslugger.yamabiko.data.AppListPermissionHelper
 import com.theslugger.yamabiko.data.AppListPermissionStatus
@@ -72,6 +77,7 @@ import com.theslugger.yamabiko.model.ShinkansenLine
 import com.theslugger.yamabiko.vpn.RuntimeUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(
@@ -411,6 +417,96 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("通过 Root 静默授予 VPN 权限 (appops)")
+                    }
+                }
+            }
+        }
+
+        // 在线升级
+        SettingsSectionCard("在线升级") {
+            val scope = rememberCoroutineScope()
+            var checking by remember { mutableStateOf(false) }
+            var updateInfo by remember { mutableStateOf<AppUpdater.UpdateInfo?>(null) }
+            var updateMsg by remember { mutableStateOf<String?>(null) }
+            var downloading by remember { mutableStateOf(false) }
+            var progress by remember { mutableIntStateOf(0) }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("当前版本", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                updateInfo?.let { info ->
+                    Text(
+                        text = "发现新版本 v${info.versionCode}（${info.tag}）",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (info.notes.isNotBlank()) {
+                        Text(
+                            text = info.notes.take(300),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                updateMsg?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (downloading) {
+                    LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                    Text("下载中 $progress%", style = MaterialTheme.typography.bodySmall)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            checking = true; updateMsg = null
+                            scope.launch {
+                                try {
+                                    val info = AppUpdater.checkUpdate(context)
+                                    updateInfo = info
+                                    if (info == null) updateMsg = "已是最新版本"
+                                } catch (e: Exception) {
+                                    updateMsg = "检查失败：${e.message}"
+                                }
+                                checking = false
+                            }
+                        },
+                        enabled = !checking && !downloading,
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (checking) "检查中…" else "检查更新") }
+                    if (updateInfo != null) {
+                        Button(
+                            onClick = {
+                                val info = updateInfo ?: return@Button
+                                downloading = true; progress = 0; updateMsg = null
+                                scope.launch {
+                                    try {
+                                        val file = AppUpdater.downloadApk(context, info) { progress = it }
+                                        downloading = false
+                                        if (!AppUpdater.installApk(context, file)) {
+                                            updateMsg = "请先允许「安装未知应用」，然后再点一次下载安装"
+                                        }
+                                    } catch (e: Exception) {
+                                        downloading = false
+                                        updateMsg = "下载失败：${e.message}"
+                                    }
+                                }
+                            },
+                            enabled = !downloading,
+                            shape = CircleShape,
+                            modifier = Modifier.weight(1f)
+                        ) { Text("下载并安装") }
                     }
                 }
             }
