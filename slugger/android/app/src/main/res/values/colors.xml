@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#008803</color>
+    <color name="ic_launcher_wing_background">#06303A</color>
 </resources>

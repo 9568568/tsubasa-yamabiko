@@ -1482,7 +1482,7 @@ class YamabikoVpnService : VpnService() {
         return builder
             .setContentTitle("Yamabiko")
             .setContentText(statusText)
-            .setSmallIcon(R.drawable.ic_qs_tile)
+            .setSmallIcon(R.drawable.ic_stat_wing)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
