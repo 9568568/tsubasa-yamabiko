@@ -1,0 +1,110 @@
+name: Bug Report
+description: Report a bug in a Yamabiko native client (iOS, macOS, Android, Windows), native Mesh, or Linux server installer
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **Yamabiko (`v3.5.0+` / `tsubasa v313.33`)**!
+        - **Security vulnerabilities**: Do **not** report security issues publicly — use [GitHub Security Advisories](https://github.com/theslugger/yamabiko-slugger/security/advisories/new) per [`SECURITY.md`](https://github.com/theslugger/yamabiko-slugger/blob/main/SECURITY.md).
+        - **Upstream protocol bugs**: Core `tsubasa` wire protocol issues should be verified against [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
+        - **Privacy reminder**: Redact all PSKs, `tsubasa-owner:` / `tsubasa-join:` keys, Bearer tokens, private hostnames, and real VPS IP addresses before submitting.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Component
+      options:
+        - iOS (SwiftUI / NEPacketTunnelProvider)
+        - macOS (SwiftUI / YamabikoDaemon)
+        - Android (Jetpack Compose / VpnService)
+        - Windows (Rust GPUI / yamabiko-daemon / YamabikoService)
+        - Linux Server (scripts/install-node.sh / third_party/tsubasa)
+        - Native Mesh / Machines UI (Cross-platform)
+        - Cross-platform Core (Swift / Kotlin / Rust)
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: Client Version & OS Version
+      description: Example — `Yamabiko v3.5.0 on macOS 15.3 (arm64)` or `iOS 18.2 (TrollStore)` or `Windows 11 24H2 (x64)`
+      placeholder: "v3.5.0 / OS ..."
+    validations:
+      required: true
+
+  - type: input
+    id: server_version
+    attributes:
+      label: Server Version
+      description: Output of `/usr/local/bin/tsubasa-tun -version` (write `N/A` for Mesh-only issues)
+      placeholder: "tsubasa-tun 313.33-yamabiko (wire protocol 2)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: routing_mode
+    attributes:
+      label: Routing & Tunnel Mode
+      options:
+        - Rule Mode (TUN)
+        - Global Mode (TUN)
+        - Mesh-only (*.internal / Machines)
+        - Rule Mode (Desktop Proxy)
+        - Global Mode (Desktop Proxy)
+        - Not applicable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Active Transport & Disguise Mode
+      options:
+        - UDP+BBR (Chrome 159 look=quic / CapAlong)
+        - UDP+BBR (obfs / plain / Streams)
+        - TCP/TLS Fallback (Chrome 159 look=tls)
+        - TCP/TLS Fallback (Standard TLS / Masquerade)
+        - Fake-TCP (macOS Root / Windows user-supplied WinDivert)
+        - Native Mesh (Direct UDP / 1-Hop Blind Relay)
+        - Unknown / Fails before connect
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Configure node with ...
+        2. Connect using ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs / Diagnostics
+      description: Paste relevant client logs or redacted `sudo ./yamabiko-node-install.sh --status` output (never include PSKs, Mesh keys, or real VPS IPs).
+      render: text
+
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I have redacted all PSKs, `tsubasa-owner:`/`tsubasa-join:` keys, Bearer tokens, and personal IP addresses from this report.
+          required: true
+        - label: I understand this is an independent, unofficial client for AFK-in-RL/tsubasa governed by PolyForm Noncommercial License 1.0.0.
+          required: true

@@ -1,0 +1,58 @@
+# Build outputs
+.build/
+packages/*/.build/
+macos/.build/
+macos/dist/
+ios/*.xcodeproj/
+*.xcodeproj/
+build/
+dist/
+.mygo/
+.swiftpm/
+DerivedData/
+*.xcarchive
+*.dSYM
+
+# Packaged binaries & installers
+*.ipa
+*.dmg
+*.apk
+*.aab
+*.exe
+*.msi
+*.dll
+
+# Certificates, keys, secrets & local signing config
+*.p12
+*.p8
+*.pfx
+*.key
+*.pem
+*.cer
+*.crt
+*.jks
+*.keystore
+*.mobileprovision
+Local.xcconfig
+.env
+.env.*
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/dist/
+android/**/build/
+
+# Windows / Rust
+windows/target/
+windows/dist/
+
+# Logs, editors & OS artifacts
+*.log
+*.xcuserstate
+xcuserdata/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

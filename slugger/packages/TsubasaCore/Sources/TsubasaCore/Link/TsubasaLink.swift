@@ -1,0 +1,2352 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+import Foundation
+import os
+
+public enum TsubasaLinkError: Error, LocalizedError, Equatable {
+    case notReady
+    case firstKeys
+    case pqAlreadyInitiated
+
+    public var errorDescription: String? {
+        switch self {
+        case .notReady: return "link: the post-quantum exchange has not finished"
+        case .firstKeys: return "link: frame under the wrong keys for a post-quantum session"
+        case .pqAlreadyInitiated: return "link: the post-quantum exchange was begun already"
+        }
+    }
+}
+
+public enum LinkEvent: Sendable {
+    case data(payload: Data, seq: UInt32, ordered: Bool)
+    case stream(token: UInt32, data: Data)
+    case probeReq(gen: UInt32, specs: [ProbeSpec])
+    case probe(gen: UInt32, size: Int)
+    case shapeCfg(win: DropWindow, maxWire: Int)
+    case fecCfg(redundancy: Int, lossPPM: Int)
+    case nack(entries: [NackEntry])
+    case ack(path: UInt8, number: UInt64)
+    case keepalive(token: UInt32)
+    case keepOver(anew: Bool)
+    case map([Data])
+    case via(node: Data, how: UInt8, datagram: Data)
+    case have(digest: Data, half: UInt32)
+    case from(ip: Data, port: UInt16)
+    case reply([Data])
+    case carry(Int)
+    case ports([UInt16])
+    case addrs(prefixes: [String], isIPv6: Bool)
+    case place(Data)
+    case hops([HopStatus])
+    case answer(path: UInt8)
+}
+
+/// Optional peer-to-peer mesh transport callbacks invoked on inbound mesh frames/fields (`v313.05`).
+public struct MeshCallbacks: Sendable {
+    public var onMap: (@Sendable ([Data]) -> Void)?
+    public var onVia: (@Sendable (_ node: Data, _ how: UInt8, _ datagram: Data) -> Void)?
+    public var onHave: (@Sendable (_ digest: Data, _ half: UInt32) -> Void)?
+    public var onFrom: (@Sendable (_ ip: Data, _ port: UInt16) -> Void)?
+
+    public init(
+        onMap: (@Sendable ([Data]) -> Void)? = nil,
+        onVia: (@Sendable (_ node: Data, _ how: UInt8, _ datagram: Data) -> Void)? = nil,
+        onHave: (@Sendable (_ digest: Data, _ half: UInt32) -> Void)? = nil,
+        onFrom: (@Sendable (_ ip: Data, _ port: UInt16) -> Void)? = nil
+    ) {
+        self.onMap = onMap
+        self.onVia = onVia
+        self.onHave = onHave
+        self.onFrom = onFrom
+    }
+}
+
+public struct HARQConfig: Sendable {
+    public var deadline: Duration = .milliseconds(400)
+    public var settle: Duration = .milliseconds(50)
+    public var tries: Int = 3
+    #if os(iOS)
+    public var keepBytes: Int = 2 * 1024 * 1024      // 2 MiB encoder cap on iOS 50 MiB extension ceiling
+    public var decodeMaxBytes: Int = 4 * 1024 * 1024 // 4 MiB decoder cap on iOS 50 MiB extension ceiling
+    #else
+    public var keepBytes: Int = 6 * 1024 * 1024
+    public var decodeMaxBytes: Int = 12 * 1024 * 1024
+    #endif
+    public var share: Double = 0.5
+
+    public init() {}
+}
+
+/// Wire v2 protocol link binding sizing, inner framing, trailing TLV fields, FEC + HARQ,
+/// unified per-path CC (`PathEstimator`), statistical `10^-6` failover (`PathSet`),
+/// and AEAD session — matching `third_party/tsubasa/link/{link,fields,paths}.go` (v310.29).
+public final class TsubasaLink: @unchecked Sendable {
+    private static let fecLongMTUReserve = (FrameCodec.fecRepairHdr - FrameCodec.fecDataHdr) + FECConstants.symOverhead // 8
+    private static let fecShortMTUReserve = (FrameCodec.fecRepairShortHdr - FrameCodec.fecDataShortHdr) + FECConstants.symOverhead // 3
+    private static let alongMTUReserve = (FrameCodec.repairHdr - FrameCodec.sourceHdr) + 2 // 3
+    /// Mesh relay MTU headroom reserved on peer-to-peer mesh sessions (`v313_mesh_spec.md`).
+    public static let wayRoom = 80
+    /// Maximum wire payload budget for a single `TypeMap (0x11)` frame (`v313_mesh_spec.md`).
+    public static let mapRoom = 1100
+    #if os(iOS)
+    private static let harqKeepGens = 256
+    #else
+    private static let harqKeepGens = 1024
+    #endif
+    private static let harqBurst = 256.0
+    private static let harqSparePPM = 30000 // 3%
+    private static let harqCopyGap: Duration = .milliseconds(20)
+    private static let harqMinWait: Duration = .milliseconds(60)
+    private static let nackScanMax = 64
+    private static let nackPerFrame = 32
+    private static let wideGen = 128
+    private static let busyAt: Double = 16.0
+
+    // Two-step post-quantum KEM exchange constants (`third_party/tsubasa/link/pq.go`).
+    public static let pqFrame = TsubasaCrypto.hsPadMin - TsubasaCrypto.overhead     // 100
+    public static let pqFrameMax = TsubasaCrypto.hsPadMax - TsubasaCrypto.overhead  // 252
+    public static let pqSymbol = pqFrame - FrameCodec.kemHdr - 2                    // 89
+    public static let pqExtra = 8
+    public static let pqTimeoutSeconds: Double = 8.0
+
+    /// 8-slot MRU ring of stream connection tokens for `Cap312` `TypeStreamShort` compression.
+    private final class TokenRing: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<[UInt32]>(initialState: [])
+
+        func has(_ token: UInt32) -> Bool {
+            lock.withLock { $0.contains(token) }
+        }
+
+        func add(_ token: UInt32) {
+            guard token != 0 else { return }
+            lock.withLock { ring in
+                if ring.first == token { return }
+                ring.removeAll { $0 == token }
+                ring.insert(token, at: 0)
+                if ring.count > 8 {
+                    ring.removeLast(ring.count - 8)
+                }
+            }
+        }
+
+        func ending(_ lastByte: UInt8) -> UInt32? {
+            lock.withLock { ring in
+                for tok in ring where tok != 0 && UInt8(truncatingIfNeeded: tok) == lastByte {
+                    return tok
+                }
+                return nil
+            }
+        }
+    }
+
+    public static func pqWaitSeconds(rttSeconds: Double) -> Double {
+        min(max(rttSeconds + rttSeconds / 4.0 + 0.020, 0.060), 1.0)
+    }
+
+    private final class PQSender {
+        let frames: [Data]
+        let n: Int
+        var next: Int = 0
+
+        init(blob: Data, sourceKind: UInt8, repairKind: UInt8) {
+            let sym = TsubasaLink.pqSymbol
+            let count = (blob.count + sym - 1) / sym
+            var padded = Data(count: count * sym)
+            if !blob.isEmpty {
+                padded.replaceSubrange(0..<blob.count, with: blob)
+            }
+            self.n = count
+            let enc = FECEncoder()
+            enc.mixed = false
+            var built: [Data] = []
+            built.reserveCapacity(2 * count + TsubasaLink.pqExtra)
+            for i in 0..<count {
+                let start = i * sym
+                let src = Data(padded[start..<(start + sym)])
+                _ = enc.addSource(src)
+                let padTo = Int.random(in: TsubasaLink.pqFrame...TsubasaLink.pqFrameMax)
+                let f = try! FrameCodec.buildKEM(kind: sourceKind, n: UInt8(count), idx: UInt8(i), seed: 0, data: src, padTo: padTo)
+                built.append(f)
+            }
+            let (metas, coded) = enc.seal(repairs: count + TsubasaLink.pqExtra)
+            for (i, m) in metas.enumerated() {
+                let padTo = Int.random(in: TsubasaLink.pqFrame...TsubasaLink.pqFrameMax)
+                let f = try! FrameCodec.buildKEM(kind: repairKind, n: UInt8(count), idx: 0, seed: m.seed, data: coded[i], padTo: padTo)
+                built.append(f)
+            }
+            self.frames = built
+        }
+
+        func take(_ count: Int) -> [Data] {
+            var out: [Data] = []
+            out.reserveCapacity(count)
+            for _ in 0..<count {
+                out.append(frames[next % frames.count])
+                next += 1
+            }
+            return out
+        }
+    }
+
+    private final class PQReceiver {
+        let n: Int
+        let size: Int
+        let sourceKind: UInt8
+        let repairKind: UInt8
+        let dec = FECDecoder(maxGens: 1)
+        var got: [Int: Data] = [:]
+        var seen: Set<UInt32> = []
+
+        init(size: Int, sourceKind: UInt8, repairKind: UInt8) {
+            let sym = TsubasaLink.pqSymbol
+            self.n = (size + sym - 1) / sym
+            self.size = size
+            self.sourceKind = sourceKind
+            self.repairKind = repairKind
+        }
+
+        func add(_ f: ParsedFrame) -> Bool {
+            if Int(f.kemN) != n || got.count == n {
+                return got.count == n
+            }
+            let sym = TsubasaLink.pqSymbol
+            var recs: [RecoveredSymbol] = []
+            if f.kemKind == sourceKind {
+                guard f.data.count == sym, Int(f.kemIdx) < n else { return false }
+                if got[Int(f.kemIdx)] != nil { return false }
+                recs = dec.addSource(gen: 0, idx: Int(f.kemIdx), payload: f.data)
+            } else if f.kemKind == repairKind {
+                guard f.data.count == sym + 2 else { return false }
+                seen.insert(f.kemSeed)
+                let meta = RepairMeta(gen: 0, k: UInt16(n), e: UInt16(f.data.count), seed: f.kemSeed, mixed: false)
+                recs = dec.addRepair(meta, coded: f.data)
+            }
+            for rec in recs {
+                if rec.idx < n && rec.payload.count == sym {
+                    got[rec.idx] = rec.payload
+                }
+            }
+            return got.count == n
+        }
+
+        func held() -> Int {
+            if got.count == n { return n }
+            return min(got.count + seen.count, n - 1)
+        }
+
+        func blob() -> Data {
+            var b = Data(capacity: n * TsubasaLink.pqSymbol)
+            for i in 0..<n {
+                if let s = got[i] {
+                    b.append(s)
+                }
+            }
+            return Data(b.prefix(size))
+        }
+    }
+
+    private final class PQState: @unchecked Sendable {
+        struct Inner {
+            var initiator: Bool = false
+            var dk: MLKEM768.DecapsulationKey?
+            var key: Data = Data()
+            var tryNum: UInt8 = 0
+            var out: PQSender?
+            var inp: PQReceiver?
+            var done: Bool = false
+            var confirmed: Bool = false
+            var answered: Set<UInt8> = []
+            var failed: Error?
+            var lossless: Bool = false
+        }
+
+        let lock = OSAllocatedUnfairLock(initialState: Inner())
+
+        var isDone: Bool { lock.withLock { $0.done } }
+        var error: Error? { lock.withLock { $0.failed } }
+
+        func setLossless(_ v: Bool) {
+            lock.withLock { $0.lossless = v }
+        }
+
+        static func flightLocked(_ st: Inner) -> Int {
+            guard let out = st.out else { return 0 }
+            if st.lossless { return out.n }
+            return 2 * out.n + Int.random(in: 0...(TsubasaLink.pqExtra / 2))
+        }
+
+        func confirm() {
+            lock.withLock { st in
+                if st.confirmed { return }
+                if st.done {
+                    st.out = nil
+                    st.answered.removeAll()
+                    st.confirmed = true
+                }
+            }
+        }
+    }
+
+    private struct RepairItem {
+        let gen: UInt32
+        let k: UInt16
+        let e: UInt16
+        let seed: UInt32
+        let r: Int
+        let coded: Data
+    }
+
+    struct NackState {
+        var tryNum: Int = 0
+        var sent: Int = 0
+        var last: ContinuousClock.Instant = .now
+    }
+
+    struct PathRecv {
+        var high: UInt64 = 0
+        var highAt: ContinuousClock.Instant = .now
+        var dataAt: ContinuousClock.Instant?
+        var toldAt: ContinuousClock.Instant?
+        var toldPkts: UInt64 = 0
+        var toldBytes: UInt64 = 0
+        var pkts: UInt64 = 0
+        var bytes: UInt64 = 0
+        var came0: UInt64 = 0
+        var came1: UInt64 = 0
+        var coded: Bool = false
+        var inbound = CCTally()
+    }
+
+    struct RecvState {
+        var paths: [PathRecv] = [PathRecv](repeating: PathRecv(), count: TsubasaCrypto.maxPaths)
+        var retold: UInt32 = 0
+        var useGot: UInt64 = 0
+        var useOf: UInt64 = 0
+    }
+
+    struct ParamsState {
+        var params: SizingParams
+        var baseMaxWire: Int
+        var fecOn: Bool = false
+        var obfsOverhead: Int = 0
+    }
+
+    struct SendState {
+        var nextMsgID: UInt16 = 0
+        var sendSeq: UInt32 = 0
+        var enc: FECEncoder?
+        var maxGen: Int = 16
+        var redundancy: Int = 1
+        var egressPPM: Int = 0
+        var rest: Bool = false
+        var wide: Bool = false
+        var sinceFlush: Int = 0
+        var perFlush: Double = 0
+        var harqOn: Bool = false
+        var harq = HARQConfig()
+        var answered: [UInt32: Int] = [:]
+        var harqTokens: Double = 0
+        var nGensSealed: UInt64 = 0
+        var nSourcesSealed: UInt64 = 0
+        var nRepairsMade: UInt64 = 0
+        var nAnswered: UInt64 = 0
+    }
+
+    struct DecodeState {
+        let reassembler = Reassembler()
+        var dec: FECDecoder?
+        var nacks: [UInt32: NackState] = [:]
+    }
+
+    struct Counters {
+        var timed: Bool = false
+        var hsRTTNs: Int64 = 0
+        var peerHARQ: Bool = false
+        var nDelivered: UInt64 = 0
+        var nRecovered: UInt64 = 0
+        var nRebuilt: UInt64 = 0
+        var nNacks: UInt64 = 0
+        var symbolsIn: UInt64 = 0
+        var peerSent: UInt64 = 0
+        var vanishedLength: Int = 0
+        var lastStreamRecvPath: UInt8 = 0
+        var gone: Bool = false
+        var anew: Bool = false
+    }
+
+    struct ReachState {
+        let reach = PathReach()
+        var routeCeiling: Int = 0
+        var pendingProbes: [(path: UInt8, probes: [PathReach.ProbeSpecOut])] = []
+    }
+
+    /// Struct wrapper prevents Swift reabstraction-thunk stack overflow when storing
+    /// closures inside `OSAllocatedUnfairLock`.
+    struct ReportCallbackBox {
+        var callbacks: [@Sendable () -> Void] = []
+    }
+
+    struct MeshCallbacksBox {
+        var callbacks = MeshCallbacks()
+        var hasAny: Bool = false
+    }
+
+    /// v313.90 `link/flow.go`: per-path flow packet credit & carried counters (`CapCredit`, bit 28).
+    public static let onTrialCredit: Int = 1
+    public static let creditMost: Int = 0xFFFF
+    public static let creditKept: Int = 4
+
+    /// Packets an end may send on a flow with `credit` total both-way packets (`link.Spends`, v313.90).
+    @inline(__always)
+    public static func spends(credit: Int) -> Int {
+        guard credit > 0 else { return 0 }
+        return max((credit - max(credit / 5, creditKept)) / 2, 1)
+    }
+
+    struct FlowSlot {
+        var credit: Int = 0
+        var outNum: UInt64 = 0
+        var inPkts: UInt64 = 0
+        var had: UInt64 = 0
+        var settled: Bool = false
+        var has: UInt64 = 0
+        var came: UInt64 = 0
+        var prior: UInt64 = 0
+    }
+
+    struct FlowState {
+        var slots: [FlowSlot] = [FlowSlot](repeating: FlowSlot(), count: TsubasaCrypto.maxPaths)
+    }
+
+    public let session: TsubasaSession
+    let epoch: ContinuousClock.Instant = .now
+    let estimators: [PathEstimator]
+    let pathSet = PathSet()
+    let ctl = LinkControl()
+    let shortFramesEnabled: Bool
+    private let saidTokens = TokenRing()
+    private let heardTokens = TokenRing()
+
+    let paramsLock: OSAllocatedUnfairLock<ParamsState>
+    let sendLock = OSAllocatedUnfairLock(initialState: SendState())
+    let decodeLock = OSAllocatedUnfairLock(initialState: DecodeState())
+    let recvLock = OSAllocatedUnfairLock(initialState: RecvState())
+    let counterLock = OSAllocatedUnfairLock(initialState: Counters())
+    let onReportLock = OSAllocatedUnfairLock(initialState: ReportCallbackBox())
+    let alongLock = OSAllocatedUnfairLock<AlongLinkState?>(initialState: nil)
+    let reachLock = OSAllocatedUnfairLock<ReachState>(initialState: ReachState())
+    let flowLock = OSAllocatedUnfairLock<FlowState>(initialState: FlowState())
+    private let meshCallbacksLock = OSAllocatedUnfairLock(initialState: MeshCallbacksBox())
+    private let pq: PQState?
+
+    public init(
+        session: TsubasaSession,
+        win: DropWindow = DropWindow(),
+        maxWire: Int = 1360,
+        policy: SizingPolicy = .auto
+    ) throws {
+        let p = SizingParams(
+            overhead: session.overhead,
+            dataHdr: FrameCodec.dataHdr,
+            fragHdr: FrameCodec.fragHdr,
+            maxWire: maxWire,
+            win: win,
+            policy: policy
+        )
+        try p.validate()
+        self.session = session
+        self.shortFramesEnabled = session.hasCapability(TsubasaCrypto.cap312) && !session.hasCapability(TsubasaCrypto.capCarry)
+        let sharedEpoch = self.epoch
+        self.estimators = (0..<TsubasaCrypto.maxPaths).map { _ in
+            let est = PathEstimator(epoch: sharedEpoch)
+            est.sizes(mss: maxWire)
+            return est
+        }
+        self.paramsLock = OSAllocatedUnfairLock(initialState: ParamsState(params: p, baseMaxWire: maxWire))
+        if session.hasCapability(TsubasaCrypto.capPQ) && !session.isUpgraded {
+            self.pq = PQState()
+        } else {
+            self.pq = nil
+        }
+    }
+
+    /// Overhead around an inner plaintext frame (`session.overhead + obfsOverhead`), caller holds `paramsLock`.
+    func aroundLocked(_ ps: ParamsState) -> Int {
+        session.overhead + ps.obfsOverhead
+    }
+
+    private var fecReserve: Int {
+        if isAlongFEC {
+            return Self.alongMTUReserve
+        }
+        return session.hasCapability(TsubasaCrypto.cap312) ? Self.fecShortMTUReserve : Self.fecLongMTUReserve
+    }
+
+    public var isAlongFEC: Bool {
+        alongLock.withLock { $0 != nil }
+    }
+
+    public var isGone: Bool {
+        counterLock.withLock { $0.gone }
+    }
+
+    public var isAnew: Bool {
+        counterLock.withLock { $0.anew }
+    }
+
+    public func setMeshCallbacks(_ callbacks: MeshCallbacks) {
+        let any = callbacks.onMap != nil || callbacks.onVia != nil || callbacks.onHave != nil || callbacks.onFrom != nil
+        meshCallbacksLock.withLock {
+            $0.callbacks = callbacks
+            $0.hasAny = any
+        }
+    }
+
+    public func setPathByWay(_ path: UInt8, isRelay: Bool) {
+        pathSet.setByWay(path: path, isRelay: isRelay)
+    }
+
+    public func pickDirectPath() -> UInt8? {
+        pathSet.pickDirect()
+    }
+
+    private var fecSourceHdr: Int {
+        session.hasCapability(TsubasaCrypto.cap312) ? FrameCodec.fecDataShortHdr : FrameCodec.fecDataHdr
+    }
+
+    private var fecRepairHdr: Int {
+        session.hasCapability(TsubasaCrypto.cap312) ? FrameCodec.fecRepairShortHdr : FrameCodec.fecRepairHdr
+    }
+
+    private func streamHdrLen(for token: UInt32) -> Int {
+        if shortFramesEnabled && heardTokens.has(token) {
+            return FrameCodec.streamShortHdr
+        }
+        return FrameCodec.streamHdr
+    }
+
+    /// Plans `n` bytes using `shortHdr` when `shortHdr < p.dataHdr` and no padding is needed
+    /// (matching `third_party/tsubasa/link/link.go:planned`).
+    private static func planned(params: SizingParams, shortHdr: Int, length n: Int) throws -> (chunks: [SizingChunk], short: Bool) {
+        let longHdr = params.dataHdr
+        var p = params
+        if shortHdr < longHdr {
+            p.dataHdr = shortHdr
+            let chunks = try p.plan(appLength: n)
+            if chunks.count != 1 || chunks[0].isFrag || chunks[0].padTo == shortHdr + n {
+                return (chunks, true)
+            }
+            p.dataHdr = longHdr
+        }
+        return (try p.plan(appLength: n), false)
+    }
+
+    public var id: UInt32 { session.id }
+    public var isMultipath: Bool { pathSet.isMultipath }
+    public var isTimed: Bool { counterLock.withLock { $0.timed } }
+    public var isSecured: Bool { session.isUpgraded }
+    public var isPQPending: Bool {
+        guard let pq else { return false }
+        return !pq.isDone
+    }
+    public func pqError() -> Error? { pq?.error }
+
+    public func pqInitiate() throws -> [Data] {
+        guard let pq else { return [] }
+        let frames: [Data] = try pq.lock.withLock { st in
+            if st.initiator {
+                throw TsubasaLinkError.pqAlreadyInitiated
+            }
+            let dk = try MLKEM768.generateKey()
+            st.initiator = true
+            st.dk = dk
+            st.key = dk.encapsulationKey.bytes
+            let sender = PQSender(blob: st.key, sourceKind: FrameCodec.kemKeySource, repairKind: FrameCodec.kemKeyRepair)
+            st.out = sender
+            st.inp = PQReceiver(size: MLKEM768.ciphertextSize, sourceKind: FrameCodec.kemCipherSource, repairKind: FrameCodec.kemCipherRepair)
+            return sender.take(PQState.flightLocked(st))
+        }
+        return sealInitialFrames(frames)
+    }
+
+    public func pqTick() -> [Data] {
+        guard let pq else { return [] }
+        let frames: [Data] = pq.lock.withLock { st in
+            guard st.initiator, !st.done, let inp = st.inp, let out = st.out else { return [] }
+            var list: [Data] = []
+            let held = inp.held()
+            if held == 0 {
+                list.append(contentsOf: out.take((out.n + 1) / 2))
+            }
+            st.tryNum &+= 1
+            let padTo = Int.random(in: Self.pqFrame...Self.pqFrameMax)
+            let have = try! FrameCodec.buildKEM(kind: FrameCodec.kemHave, n: UInt8(held), idx: st.tryNum, seed: 0, data: Data(), padTo: padTo)
+            list.append(have)
+            return list
+        }
+        return sealInitialFrames(frames)
+    }
+
+    private func sealInitialFrames(_ frames: [Data]) -> [Data] {
+        frames.map { session.sealInitial(plaintext: $0) }
+    }
+
+    private func pqHandle(_ f: ParsedFrame, pq: PQState) -> [Data] {
+        enum Action {
+            case none
+            case initial([Data])
+            case confirmPhase1
+        }
+        let action: Action = pq.lock.withLock { st in
+            if st.failed != nil { return .none }
+            switch f.kemKind {
+            case FrameCodec.kemKeySource, FrameCodec.kemKeyRepair:
+                if st.initiator || st.done { return .none }
+                if st.inp == nil {
+                    st.inp = PQReceiver(size: MLKEM768.encapsulationKeySize, sourceKind: FrameCodec.kemKeySource, repairKind: FrameCodec.kemKeyRepair)
+                }
+                guard let inp = st.inp, inp.add(f) else { return .none }
+                let key = inp.blob()
+                do {
+                    let ek = try MLKEM768.EncapsulationKey(bytes: key)
+                    let (shared, ct) = try ek.encapsulate()
+                    var transcript = Data(capacity: key.count + ct.count)
+                    transcript.append(key)
+                    transcript.append(ct)
+                    try session.upgrade(shared: shared, transcript: transcript)
+                    let sender = PQSender(blob: ct, sourceKind: FrameCodec.kemCipherSource, repairKind: FrameCodec.kemCipherRepair)
+                    st.out = sender
+                    st.inp = nil
+                    st.answered.removeAll()
+                    st.done = true
+                    return .initial(sender.take(PQState.flightLocked(st)))
+                } catch {
+                    st.failed = error
+                    return .none
+                }
+
+            case FrameCodec.kemHave:
+                if st.initiator || !st.done || st.out == nil || st.answered.contains(f.kemIdx) {
+                    return .none
+                }
+                st.answered.insert(f.kemIdx)
+                guard let out = st.out else { return .none }
+                let missing = out.n - Int(f.kemN)
+                if missing <= 0 { return .none }
+                return .initial(out.take(missing + 2))
+
+            case FrameCodec.kemCipherSource, FrameCodec.kemCipherRepair:
+                if !st.initiator || st.done { return .none }
+                guard let inp = st.inp, inp.add(f), let dk = st.dk else { return .none }
+                let ct = inp.blob()
+                do {
+                    let shared = try dk.decapsulate(ciphertext: ct)
+                    var transcript = Data(capacity: st.key.count + ct.count)
+                    transcript.append(st.key)
+                    transcript.append(ct)
+                    try session.upgrade(shared: shared, transcript: transcript)
+                    st.dk = nil
+                    st.out = nil
+                    st.inp = nil
+                    st.done = true
+                    return .confirmPhase1
+                } catch {
+                    st.failed = error
+                    return .none
+                }
+
+            default:
+                return .none
+            }
+        }
+
+        switch action {
+        case .none:
+            return []
+        case .initial(let frames):
+            return sealInitialFrames(frames)
+        case .confirmPhase1:
+            return [sealWith(path: pathSet.pick(), payload: FrameCodec.buildNone(padTo: 1), flags: 0, traffic: false)]
+        }
+    }
+
+    func setTimed(_ v: Bool) {
+        counterLock.withLock { $0.timed = v }
+    }
+
+    public func hasCapability(_ cap: UInt64) -> Bool { session.hasCapability(cap) }
+    public func peerAnnounced(_ cap: UInt64) -> Bool { session.peerAnnounced(cap) }
+
+    public func setHandshakeRTT(_ seconds: Double) {
+        let ns = Int64(max(0.0, seconds) * 1e9)
+        counterLock.withLock { $0.hsRTTNs = ns }
+        estimators[0].seed(rttSeconds: seconds)
+    }
+
+    public func handshakeRTTSeconds() -> Double {
+        Double(handshakeRTTNanos()) * 1e-9
+    }
+
+    func handshakeRTTNanos() -> Int64 {
+        counterLock.withLock { $0.hsRTTNs }
+    }
+
+    /// Marks the underlying wire as a lossless stream (TCP/TLS) whose unanswered
+    /// questions back off exponentially up to `waitMostSeconds` (e.g. `5.0`).
+    public func setLossless(waitMostSeconds: Double = 5.0) {
+        pq?.setLossless(true)
+        pathSet.setLossless(waitMostNanos: Int64(max(0.020, waitMostSeconds) * 1e9))
+    }
+
+    public func lateness() -> (late: UInt64, answers: UInt64) {
+        pathSet.lateness()
+    }
+
+    public func seedLateness(late: UInt64, answers: UInt64) {
+        pathSet.seedLateness(late: late, answers: answers)
+    }
+
+    public func sentAt() -> ContinuousClock.Instant? {
+        pathSet.sentAt()
+    }
+
+    public func arrived() -> (got: UInt64, of: UInt64) {
+        if pathSet.isWatched {
+            return recvLock.withLock { ($0.useGot, $0.useOf) }
+        }
+        return session.arrived()
+    }
+
+    public var isResting: Bool { sendLock.withLock { $0.rest } }
+
+    /// Unified CC estimator of the steady path used by `StreamConn`.
+    public func steadyEstimator() -> PathEstimator {
+        estimators[Int(pathSet.pickSteady())]
+    }
+
+    /// Per-path CC estimator (`Link.Account(path)`).
+    public func estimator(on path: UInt8) -> PathEstimator {
+        estimators[min(Int(path), estimators.count - 1)]
+    }
+
+    /// Active stream paths available for `Cap312` multi-path stream striping (`Link.StreamPaths`).
+    public func streamPaths() -> (paths: [UInt8], most: Int) {
+        pathSet.streamPaths(cap312: session.hasCapability(TsubasaCrypto.cap312))
+    }
+
+    /// Consumes a passive length-drop detection (`vanished` wire size) reported by `PathEstimator`, or `0` if none.
+    public func popVanishedLength() -> Int {
+        counterLock.withLock { c in
+            let v = c.vanishedLength
+            c.vanishedLength = 0
+            return v
+        }
+    }
+
+    /// Path ID on which the most recent `.stream` frame was decoded.
+    public func lastStreamReceivePath() -> UInt8 {
+        counterLock.withLock { $0.lastStreamRecvPath }
+    }
+
+    private func streamParams(hdr: Int = FrameCodec.streamHdr) -> SizingParams {
+        let effMax = effectiveMaxWire()
+        return paramsLock.withLock { ps in
+            var p = ps.params
+            p.maxWire = effMax
+            p.overhead = aroundLocked(ps)
+            p.dataHdr = hdr
+            return p
+        }
+    }
+
+    public func streamOverhead() -> Int {
+        let hdr = shortFramesEnabled ? FrameCodec.streamShortHdr : FrameCodec.streamHdr
+        let p = streamParams(hdr: hdr)
+        return p.overhead + hdr
+    }
+
+    /// Bytes required for currently owed `FieldReport` TLVs (`link.Owed()`, v313.05).
+    /// Reserved once per send turn on the first cuttable stream packet instead of shrinking `maxStreamPayload()`.
+    public func owedBytes() -> Int {
+        let owed = ctl.owedMask
+        guard owed != 0 else { return 0 }
+        let repLen = (isAlongFEC || session.hasCapability(TsubasaCrypto.capProbed))
+            ? FrameCodec.ackCameLen
+            : FrameCodec.ackLen
+        return (2 + repLen) * owed.nonzeroBitCount + 2
+    }
+
+    /// Largest stream-layer payload fitting in one datagram (v313.05: does NOT subtract `owedBytes()`).
+    public func maxStreamPayload(token: UInt32 = 0) -> Int {
+        let hdr = token != 0 ? streamHdrLen(for: token) : FrameCodec.streamHdr
+        let p = streamParams(hdr: hdr)
+        var top = p.maxWire
+        if p.win.isActive && p.win.hi >= top {
+            top = p.win.lo - 1
+        }
+        return max(0, top - p.overhead - hdr)
+    }
+
+    /// Current effective wire MTU accounting for `baseMaxWire`, local `routeMTU` (`fits`), and `CapProbed` `PathReach`.
+    public func effectiveMaxWire() -> Int {
+        let base = paramsLock.withLock { $0.baseMaxWire }
+        let active = pathSet.activeIDs()
+        return reachLock.withLock { rs in
+            var eff = rs.reach.effectiveMaxWire(activePaths: active, baseMaxWire: base)
+            if rs.routeCeiling > 0 && rs.routeCeiling < eff {
+                eff = rs.routeCeiling
+            }
+            return eff
+        }
+    }
+
+    /// Clamps the link's wire ceiling to the local interface/route MTU (`routeMTU`, v313.05).
+    public func fits(_ maxWire: Int) {
+        guard maxWire >= PathReach.reachMin else { return }
+        reachLock.withLock { rs in
+            if rs.routeCeiling == 0 || maxWire < rs.routeCeiling {
+                rs.routeCeiling = maxWire
+            }
+        }
+        applyEffectiveCeiling()
+    }
+
+    /// Reports whether an unfragmented application payload of `appLen` bytes fits inside a single
+    /// wire datagram under the current effective MTU (`link.Whole()`, used for QUIC `>1200B` PMTU drop).
+    public func whole(_ appLen: Int) -> Bool {
+        let eff = effectiveMaxWire()
+        let hdr = session.hasCapability(TsubasaCrypto.cap312) ? FrameCodec.dataShortHdr : FrameCodec.dataHdr
+        let ov = paramsLock.withLock { aroundLocked($0) }
+        return ov + hdr + appLen <= eff
+    }
+
+    func applyEffectiveCeiling() {
+        let base = paramsLock.withLock { $0.baseMaxWire }
+        let eff = effectiveMaxWire()
+        let reserve = fecReserve
+        paramsLock.withLock { ps in
+            ps.params.maxWire = ps.fecOn ? max(PathReach.reachMin, eff - reserve) : eff
+        }
+        for i in 0..<estimators.count {
+            let pathCeiling = reachLock.withLock { rs -> Int in
+                var c = rs.reach.ceiling(for: UInt8(i), baseMaxWire: base)
+                if rs.routeCeiling > 0 && rs.routeCeiling < c { c = rs.routeCeiling }
+                return c
+            }
+            estimators[i].sizes(mss: pathCeiling)
+            estimators[i].setLongest(pathCeiling < base ? pathCeiling : 0)
+        }
+    }
+
+    /// Inherits discovered `PathReach` MTU ceilings from a prior link across session hops.
+    public func inheritReach(from old: TsubasaLink, now: ContinuousClock.Instant = .now) {
+        let oldRoute = old.reachLock.withLock { $0.routeCeiling }
+        let oldReach = old.reachLock.withLock { $0.reach }
+        reachLock.withLock { rs in
+            if oldRoute > 0 && (rs.routeCeiling == 0 || oldRoute < rs.routeCeiling) {
+                rs.routeCeiling = oldRoute
+            }
+            rs.reach.inherit(from: oldReach, now: now)
+        }
+        applyEffectiveCeiling()
+    }
+
+    /// Drains any pending `CapProbed` 10-probe PMTU bursts and periodic re-probes, sealing them
+    /// as `TypeProbe (gen = 0xFFFFFFFF)` datagrams and recording their packet numbers.
+    public func reachProbes(now: ContinuousClock.Instant = .now) -> [(path: UInt8, wire: Data)] {
+        guard !isPQPending else { return [] }
+        let base = paramsLock.withLock { $0.baseMaxWire }
+        let ov = paramsLock.withLock { aroundLocked($0) }
+        let jobs: [(path: UInt8, probes: [PathReach.ProbeSpecOut])] = reachLock.withLock { rs in
+            var list = rs.pendingProbes
+            rs.pendingProbes.removeAll(keepingCapacity: true)
+            if session.hasCapability(TsubasaCrypto.capProbed) {
+                list.append(contentsOf: rs.reach.dueReprobes(baseMaxWire: base, now: now))
+            }
+            return list
+        }
+        guard !jobs.isEmpty else { return [] }
+        var out: [(path: UInt8, wire: Data)] = []
+        for job in jobs {
+            var sentNums: [(number: UInt64, size: Int)] = []
+            sentNums.reserveCapacity(job.probes.count)
+            for spec in job.probes {
+                let tw = min(0xFFFF, max(PathReach.reachMin, spec.size))
+                let plainLen = tw - ov
+                guard plainLen >= FrameCodec.probeHdr else { continue }
+                let payload = FrameCodec.buildProbe(gen: PathReach.reachRun, size: UInt16(tw), padTo: plainLen)
+                let flags: UInt8 = spec.want ? FrameCodec.flagWant : 0
+                let (wire, ctr) = sealAsWithCounter(path: job.path, payload: payload, flags: flags, traffic: false, kind: .filler)
+                let num = TsubasaPacketHeader.parse(counter: ctr).number
+                sentNums.append((number: num, size: tw))
+                out.append((path: job.path, wire: wire))
+            }
+            if !sentNums.isEmpty {
+                let recorded = sentNums
+                reachLock.withLock { $0.reach.recordSentProbes(path: job.path, sent: recorded, now: now) }
+                // v313.90 (`link/reach.go:357`): exclude intentional oversize probes from weather loss.
+                alongLock.withLock { $0?.fates.pass(path: job.path) }
+            }
+        }
+        return out
+    }
+
+    // MARK: - v313.90 Per-Flow Packet Credit (`CapCredit`, bit 28, `FieldCredit = 0x1a`)
+
+    /// Opens a fresh flow epoch on `path` without resetting measured path RTT/BDP (`link/flow.go:flowBegins`).
+    public func flowBegins(path: UInt8) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        let outNum = session.sealedCount(path: path)
+        let (inPkts, ended): (UInt64, Bool) = recvLock.withLock { st in
+            let p = st.paths[idx].pkts
+            let missing = st.paths[idx].inbound.skip()
+            return (p, missing)
+        }
+        let credit = flowLock.withLock { st -> Int in
+            st.slots[idx].prior = st.slots[idx].had
+            st.slots[idx].came = inPkts >= st.slots[idx].inPkts ? (inPkts - st.slots[idx].inPkts) : 0
+            st.slots[idx].outNum = outNum
+            st.slots[idx].inPkts = inPkts
+            st.slots[idx].had = st.slots[idx].has
+            st.slots[idx].settled = false
+            return st.slots[idx].credit
+        }
+        if ended {
+            estimators[idx].skipOutage()
+        }
+        if credit > 0 {
+            lendFlowCredit(path: path)
+        }
+    }
+
+    func flowTold(path: UInt8, ctr: UInt64, packets: UInt64) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        let num = ctr & TsubasaCrypto.numberMask
+        flowLock.withLock { st in
+            if packets > st.slots[idx].has {
+                st.slots[idx].has = packets
+            }
+            if !st.slots[idx].settled && num >= st.slots[idx].outNum {
+                let delta = num - st.slots[idx].outNum + 1
+                let prior = packets >= delta ? (packets - delta) : 0
+                if prior > st.slots[idx].had {
+                    st.slots[idx].had = prior
+                }
+                st.slots[idx].settled = true
+            }
+        }
+    }
+
+    /// Both-way packets carried on the current flow of `path` (`link.Carried`, v313.90).
+    public func carried(path: UInt8) -> Int {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return 0 }
+        let inPkts = recvLock.withLock { $0.paths[idx].pkts }
+        return flowLock.withLock { st in
+            var n = inPkts >= st.slots[idx].inPkts ? (inPkts - st.slots[idx].inPkts) : 0
+            if st.slots[idx].settled && st.slots[idx].has > st.slots[idx].had {
+                n &+= (st.slots[idx].has - st.slots[idx].had)
+            }
+            return Int(min(n, UInt64(Int.max)))
+        }
+    }
+
+    /// Both-way packets carried by the previous flow before `flowBegins(path:)` (`link.LastFlow`).
+    public func previousFlowCarried(path: UInt8) -> Int {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return 0 }
+        return flowLock.withLock { st in
+            let s = st.slots[idx]
+            let outDelta = s.had >= s.prior ? (s.had - s.prior) : 0
+            return Int(min(s.came &+ outDelta, UInt64(Int.max)))
+        }
+    }
+
+    /// Sets `path`'s per-flow both-way packet credit (`0` = uncapped) and declares `FieldCredit (0x1a)` if `CapCredit` is negotiated.
+    @discardableResult
+    public func setCredit(path: UInt8, credit rawCredit: Int) -> Bool {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return false }
+        let credit = min(max(0, rawCredit), Self.creditMost)
+        let changed = flowLock.withLock { st -> Bool in
+            if st.slots[idx].credit == credit { return false }
+            st.slots[idx].credit = credit
+            return true
+        }
+        guard changed else { return false }
+        lendFlowCredit(path: path)
+        guard session.hasCapability(TsubasaCrypto.capCredit) else { return true }
+        let v: [UInt8] = flowLock.withLock { st in
+            var buf: [UInt8] = []
+            for i in 0..<st.slots.count where st.slots[i].credit > 0 {
+                buf.append(UInt8(i))
+                FrameCodec.appendBE16(&buf, UInt16(st.slots[i].credit))
+            }
+            return buf
+        }
+        return ctl.declare(tag: FrameCodec.fieldCredit, val: v)
+    }
+
+    /// Encodes a standalone `FieldCredit (0x1a)` declaration datagram if changed.
+    public func encodeCredit(path: UInt8, credit: Int) -> Data? {
+        guard setCredit(path: path, credit: credit) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    /// Current flow credit for `path` (`0` = uncapped).
+    public func credit(for path: UInt8) -> Int {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return 0 }
+        return flowLock.withLock { $0.slots[idx].credit }
+    }
+
+    func credited(_ v: Data) {
+        var parsed = [Int](repeating: 0, count: TsubasaCrypto.maxPaths)
+        var pos = v.startIndex
+        while pos + 3 <= v.endIndex {
+            let p = Int(v[pos])
+            let n = Int(FrameCodec.readBE16(v, pos + 1))
+            if p < TsubasaCrypto.maxPaths {
+                parsed[p] = n
+            }
+            pos += 3
+        }
+        let immutableParsed = parsed
+        let changedPaths: [UInt8] = flowLock.withLock { st in
+            var out: [UInt8] = []
+            for i in 0..<TsubasaCrypto.maxPaths {
+                if st.slots[i].credit != immutableParsed[i] {
+                    st.slots[i].credit = immutableParsed[i]
+                    out.append(UInt8(i))
+                }
+            }
+            return out
+        }
+        for p in changedPaths {
+            lendFlowCredit(path: p)
+        }
+    }
+
+    private func lendFlowCredit(path: UInt8) {
+        let idx = Int(path)
+        guard idx < TsubasaCrypto.maxPaths else { return }
+        let (outNum, credit) = flowLock.withLock { ($0.slots[idx].outNum, $0.slots[idx].credit) }
+        let share = credit > 0 ? Self.spends(credit: credit) : 0
+        estimators[idx].lend(from: outNum, n: share)
+        let cbs = onReportLock.withLock { $0.callbacks }
+        for cb in cbs {
+            cb()
+        }
+    }
+
+    /// Frees idle per-path CC ring buffers (`cc.Estimator.Rest`, v313.05).
+    public func rest(now: ContinuousClock.Instant = .now) {
+        for est in estimators {
+            est.rest(now: now)
+        }
+    }
+
+    public func encodeStream(token: UInt32, packet: Data, filler: Bool = false) throws -> Data {
+        try encodeStream(on: pathSet.pickSteady(), token: token, packet: packet, filler: filler)
+    }
+
+    public func encodeStream(on path: UInt8, token: UInt32, packet: Data, filler: Bool = false) throws -> Data {
+        if isPQPending {
+            throw TsubasaLinkError.notReady
+        }
+        let shortHdr = streamHdrLen(for: token)
+        var (chunks, isShort) = try Self.planned(
+            params: streamParams(hdr: FrameCodec.streamHdr),
+            shortHdr: shortHdr,
+            length: packet.count
+        )
+        if chunks.count != 1 || chunks[0].isFrag {
+            // v313.90 (`link/link.go:1093`): packet was cut before a temporary PMTU drop; retry at `longest`
+            // so streams never stall behind a false 508B probe answer.
+            var fullParams = streamParams(hdr: FrameCodec.streamHdr)
+            fullParams.maxWire = paramsLock.withLock { $0.baseMaxWire }
+            (chunks, isShort) = try Self.planned(params: fullParams, shortHdr: shortHdr, length: packet.count)
+        }
+        guard chunks.count == 1, !chunks[0].isFrag else {
+            throw FrameError.outOfBounds
+        }
+        saidTokens.add(token)
+        let plain: Data
+        if isShort {
+            plain = FrameCodec.buildStreamShort(token: token, data: packet)
+        } else {
+            plain = try FrameCodec.buildStream(token: token, data: packet, padTo: chunks[0].padTo)
+        }
+        if !filler {
+            pathSet.noteDataActivity()
+        }
+        return sealAs(path: path, payload: plain, flags: 0, traffic: true, filler: filler)
+    }
+
+    public func encodeStreamBatch(token: UInt32, packets: [Data], fillers: [Bool]? = nil) -> [Data] {
+        encodeStreamBatch(on: pathSet.pickSteady(), token: token, packets: packets, fillers: fillers)
+    }
+
+    public func encodeStreamBatch(on path: UInt8, token: UInt32, packets: [Data], fillers: [Bool]? = nil) -> [Data] {
+        guard !packets.isEmpty, !isPQPending else { return [] }
+        let baseParams = streamParams(hdr: FrameCodec.streamHdr)
+        let shortHdr = streamHdrLen(for: token)
+        let now: ContinuousClock.Instant = .now
+        saidTokens.add(token)
+
+        let bit = UInt32(1) << UInt32(path)
+        let canFastBatch = !baseParams.win.isActive && !isAlongFEC
+            && (ctl.owedMask & bit) == 0 && ctl.dueMask == 0
+
+        if canFastBatch {
+            let useShort = shortHdr < FrameCodec.streamHdr
+            let longestMaxWire = paramsLock.withLock { $0.baseMaxWire }
+            let maxBody = max(baseParams.maxWire, longestMaxWire) - baseParams.overhead - (useShort ? shortHdr : FrameCodec.streamHdr)
+            var plains: [Data] = []
+            var kinds: [CCSendKind] = []
+            plains.reserveCapacity(packets.count)
+            kinds.reserveCapacity(packets.count)
+            var noted = false
+            for (i, pkt) in packets.enumerated() {
+                guard pkt.count <= maxBody else { continue }
+                let plain: Data
+                if useShort {
+                    plain = FrameCodec.buildStreamShort(token: token, data: pkt)
+                } else if let full = try? FrameCodec.buildStream(token: token, data: pkt, padTo: FrameCodec.streamHdr + pkt.count) {
+                    plain = full
+                } else {
+                    continue
+                }
+                let isFiller = (fillers != nil && i < fillers!.count) ? fillers![i] : false
+                if !isFiller && !noted {
+                    pathSet.noteDataActivity(now: now)
+                    noted = true
+                }
+                plains.append(plain)
+                kinds.append(isFiller ? .filler : .offered)
+            }
+            guard !plains.isEmpty else { return [] }
+            let sealedPairs = session.sealBatchWithCounters(path: path, plaintexts: plains)
+            var out: [Data] = []
+            out.reserveCapacity(sealedPairs.count)
+            if isTimed {
+                var ccEntries: [(ctr: UInt64, bytes: Int, kind: CCSendKind)] = []
+                ccEntries.reserveCapacity(sealedPairs.count)
+                for i in 0..<sealedPairs.count {
+                    let pair = sealedPairs[i]
+                    out.append(pair.wire)
+                    ccEntries.append((ctr: pair.counter, bytes: pair.wire.count, kind: kinds[i]))
+                }
+                estimators[Int(path)].onSendBatch(ccEntries, now: now)
+                pathSet.noteSend(path: path, now: now)
+            } else {
+                for pair in sealedPairs {
+                    out.append(pair.wire)
+                }
+            }
+            return out
+        }
+
+        var noted = false
+        var out: [Data] = []
+        out.reserveCapacity(packets.count)
+        var fullParams = baseParams
+        fullParams.maxWire = paramsLock.withLock { $0.baseMaxWire }
+        for (i, pkt) in packets.enumerated() {
+            var plannedRes = try? Self.planned(params: baseParams, shortHdr: shortHdr, length: pkt.count)
+            if plannedRes == nil || plannedRes!.chunks.count != 1 || plannedRes!.chunks[0].isFrag {
+                plannedRes = try? Self.planned(params: fullParams, shortHdr: shortHdr, length: pkt.count)
+            }
+            guard let (chunks, isShort) = plannedRes,
+                  chunks.count == 1, !chunks[0].isFrag else {
+                continue
+            }
+            let plain: Data
+            if isShort {
+                plain = FrameCodec.buildStreamShort(token: token, data: pkt)
+            } else if let full = try? FrameCodec.buildStream(token: token, data: pkt, padTo: chunks[0].padTo) {
+                plain = full
+            } else {
+                continue
+            }
+            let isFiller = (fillers != nil && i < fillers!.count) ? fillers![i] : false
+            if !isFiller && !noted {
+                pathSet.noteDataActivity(now: now)
+                noted = true
+            }
+            out.append(sealAs(path: path, payload: plain, flags: 0, traffic: true, filler: isFiller))
+        }
+        return out
+    }
+
+    public var isSilent: Bool {
+        counterLock.withLock { $0.gone } || pathSet.silent()
+    }
+    public func allPathsDead() -> Bool { isSilent }
+    public var isAsking: Bool { pathSet.asking(timed: isTimed) }
+
+    public func answerTimeSeconds() -> Double {
+        let inbound = inboundLossSnapshot()
+        let timed = isTimed
+        let retell1 = retellNanos(tries: 1)
+        var maxNs: Int64 = 0
+        for p in pathSet.openIDs() {
+            let (_, w) = pathSet.questionTerms(
+                path: Int(p),
+                timed: timed,
+                retell1Ns: retell1,
+                estimators: estimators,
+                inboundLosses: inbound
+            )
+            if w > maxNs { maxNs = w }
+        }
+        return Double(maxNs) * 1e-9
+    }
+
+    public func currentParams() -> SizingParams {
+        paramsLock.withLock { $0.params }
+    }
+
+    public func enableFEC(maxGen rawMaxGen: Int, redundancy rawRedundancy: Int) {
+        if session.hasCapability(TsubasaCrypto.capAlong) {
+            let eff = effectiveMaxWire()
+            alongLock.withLock { st in
+                if st == nil { st = AlongLinkState() }
+            }
+            paramsLock.withLock { ps in
+                ps.fecOn = true
+                ps.params.overhead = aroundLocked(ps) + FrameCodec.sourceHdr
+                ps.params.maxWire = max(PathReach.reachMin, eff - Self.alongMTUReserve)
+            }
+            return
+        }
+        var mg = rawMaxGen < 1 ? 8 : min(rawMaxGen, FECConstants.maxGenK)
+        if session.hasCapability(TsubasaCrypto.cap312) {
+            mg = min(mg, 256)
+        }
+        let red = max(0, min(rawRedundancy, mg))
+        let srcHdr = fecSourceHdr
+        let reserve = fecReserve
+        paramsLock.withLock { ps in
+            ps.fecOn = true
+            ps.params.overhead = aroundLocked(ps) + srcHdr
+            ps.params.maxWire = ps.baseMaxWire - reserve
+        }
+        let finalMG = mg
+        sendLock.withLock { st in
+            st.enc = FECEncoder()
+            st.maxGen = finalMG
+            st.redundancy = red
+        }
+        decodeLock.withLock { dst in
+            #if os(iOS)
+            dst.dec = FECDecoder(maxGens: 64, maxBytes: 4 * 1024 * 1024)
+            #else
+            dst.dec = FECDecoder(maxGens: 64, maxBytes: 12 * 1024 * 1024)
+            #endif
+        }
+    }
+
+    public func enableHARQ(_ cfg: HARQConfig = HARQConfig()) {
+        let hasEnc = sendLock.withLock { st -> Bool in
+            guard let enc = st.enc else { return false }
+            st.harqOn = true
+            st.harq = cfg
+            enc.setRetention(gens: Self.harqKeepGens, maxBytes: cfg.keepBytes, maxAge: cfg.deadline * 2)
+            st.answered.removeAll()
+            st.harqTokens = Self.harqBurst
+            return true
+        }
+        guard hasEnc else { return }
+        decodeLock.withLock { dst in
+            dst.dec?.setRetention(maxGens: Self.harqKeepGens, maxAge: cfg.deadline, maxBytes: cfg.decodeMaxBytes)
+            dst.nacks.removeAll()
+        }
+    }
+
+    public func enableObfs(overhead: Int) {
+        setObfsOverhead(overhead)
+    }
+
+    /// Sets the outer obfuscation/shaper overhead in place (replacing any prior value, matching Go `Link.EnableObfs`).
+    public func setObfsOverhead(_ overhead: Int) {
+        let clamped = max(0, overhead)
+        paramsLock.withLock { ps in
+            ps.params.overhead += (clamped - ps.obfsOverhead)
+            ps.obfsOverhead = clamped
+        }
+    }
+
+    public func openPaths(_ n: Int) {
+        pathSet.openPaths(n)
+        if n > 1 {
+            wantReports(PathSet.reportEverySeconds)
+        }
+    }
+
+    public func setWindow(_ win: DropWindow, maxWire: Int) throws {
+        let reserve = fecReserve
+        let base = try paramsLock.withLock { ps -> Int in
+            let b = maxWire > 0 ? maxWire : ps.baseMaxWire
+            var np = ps.params
+            np.win = win
+            np.maxWire = ps.fecOn ? (b - reserve) : b
+            try np.validate()
+            ps.baseMaxWire = b
+            ps.params = np
+            return b
+        }
+        for est in estimators {
+            est.sizes(mss: base)
+        }
+        applyEffectiveCeiling()
+    }
+
+    public func setRedundancy(_ n: Int) {
+        sendLock.withLock { st in
+            st.redundancy = max(0, min(n, st.maxGen))
+        }
+    }
+
+    public func setEgressLoss(ppm: Int) {
+        sendLock.withLock { st in
+            st.egressPPM = ppm
+        }
+    }
+
+    public func inheritRate(from old: TsubasaLink) {
+        var best = CCResume()
+        for est in old.estimators {
+            if let r = est.retained(), r.bandwidth > best.bandwidth {
+                best = r
+            }
+        }
+        if best.bandwidth > 0 {
+            steadyEstimator().resume(best)
+        }
+    }
+
+    // MARK: - Sealing & Metrics
+
+    private func seal(_ payload: Data) -> Data {
+        sealOn(path: pathSet.pick(), payload: payload)
+    }
+
+    private func sealOn(path: UInt8, payload: Data) -> Data {
+        sealWith(path: path, payload: payload, flags: 0, traffic: true)
+    }
+
+    func sealWith(path: UInt8, payload: Data, flags: UInt8, traffic: Bool) -> Data {
+        sealWithCounter(path: path, payload: payload, flags: flags, traffic: traffic).wire
+    }
+
+    func sealWithCounter(path: UInt8, payload: Data, flags: UInt8, traffic: Bool) -> (wire: Data, counter: UInt64) {
+        var kind: CCSendKind = .filler
+        if let ft = FrameCodec.canonicalType(of: payload) {
+            switch ft {
+            case .stream:
+                kind = .offered
+            case .data, .frag, .fecData, .fecRepair, .source, .repair:
+                kind = .unsaid
+            default:
+                kind = .filler
+            }
+        }
+        return sealAsWithCounter(path: path, payload: payload, flags: flags, traffic: traffic, kind: kind)
+    }
+
+    func sealAs(path: UInt8, payload rawPayload: Data, flags: UInt8, traffic: Bool, filler: Bool) -> Data {
+        sealAsWithCounter(path: path, payload: rawPayload, flags: flags, traffic: traffic, kind: filler ? .filler : .offered).wire
+    }
+
+    func sealAsWithCounter(path: UInt8, payload rawPayload: Data, flags: UInt8, traffic: Bool, filler: Bool) -> (wire: Data, counter: UInt64) {
+        sealAsWithCounter(path: path, payload: rawPayload, flags: flags, traffic: traffic, kind: filler ? .filler : .offered)
+    }
+
+    func sealAsWithCounter(path: UInt8, payload rawPayload: Data, flags: UInt8, traffic: Bool, kind: CCSendKind) -> (wire: Data, counter: UInt64) {
+        let timed = isTimed
+        let now: ContinuousClock.Instant = .now
+        var pl = rawPayload
+
+        if traffic && !isPQPending {
+            let bit = UInt32(1) << UInt32(path)
+            if (ctl.owedMask & bit) != 0 || ctl.dueMask != 0 {
+                let room = roomBehind(pl.count)
+                if room > 0 {
+                    let fields = gather(path: path, now: now, room: room, alone: false)
+                    if !fields.isEmpty {
+                        pl = FrameCodec.joinFields(body: pl, fields: fields)
+                    }
+                }
+            }
+        }
+
+        if flags != 0 && !pl.isEmpty {
+            pl[pl.startIndex] |= flags
+        }
+        let (wire, ctr) = session.sealWithCounter(path: path, plaintext: pl)
+        let wantsAnswer = (flags & FrameCodec.flagWant) != 0
+
+        if isAlongFEC {
+            let pktNum = TsubasaPacketHeader.parse(counter: ctr).number
+            alongLock.withLock { $0?.fates.onSend(path: path, number: pktNum, now: now) }
+        }
+
+        if !timed {
+            if wantsAnswer {
+                pathSet.asked(
+                    path: path,
+                    now: now,
+                    timed: false,
+                    retell1Ns: retellNanos(tries: 1),
+                    estimators: estimators,
+                    inboundLosses: inboundLossSnapshot()
+                )
+            }
+            return (wire, ctr)
+        }
+
+        estimators[Int(path)].onSend(ctr: ctr, bytes: wire.count, now: now, kind: kind)
+        if traffic {
+            pathSet.noteSend(path: path, now: now)
+        }
+        if wantsAnswer {
+            pathSet.asked(
+                path: path,
+                now: now,
+                timed: true,
+                retell1Ns: retellNanos(tries: 1),
+                estimators: estimators,
+                inboundLosses: inboundLossSnapshot()
+            )
+        }
+        return (wire, ctr)
+    }
+
+    private func inboundLossSnapshot() -> [(loss: Double, n: Double)] {
+        recvLock.withLock { st in
+            st.paths.map {
+                let (l, n, _) = $0.inbound.loss()
+                return (l, n)
+            }
+        }
+    }
+
+    public func hasReceived() -> Bool {
+        recvLock.withLock { st in st.paths.contains { $0.pkts > 0 } }
+    }
+
+    /// Reports whether any short-timescale work still needs the fast timer.
+    /// Includes `isDue || isAsking` so coarse NAT keepalives (`FlagWant`) and
+    /// unacknowledged declarations finish promptly, then disarm back to strict **0 Hz**!
+    public func hasPendingFastWork() -> Bool {
+        let hasSendWork = sendLock.withLock { st -> Bool in
+            if let enc = st.enc, enc.pending > 0 { return true }
+            return false
+        }
+        if hasSendWork { return true }
+
+        let hasDecodeWork = decodeLock.withLock { dst -> Bool in
+            if !dst.nacks.isEmpty { return true }
+            if let dec = dst.dec, !dec.shortfalls(max: 1).isEmpty { return true }
+            return false
+        }
+        if hasDecodeWork { return true }
+
+        let hasAlongWork = alongLock.withLock { $0?.hasPendingWork ?? false }
+        if hasAlongWork { return true }
+
+        let hasReachWork = reachLock.withLock { !$0.pendingProbes.isEmpty }
+        if hasReachWork { return true }
+
+        return isDue || isAsking
+    }
+
+    public func minRTTSeconds() -> Double {
+        let active = pathSet.activeIDs()
+        var m = 0.0
+        for id in active {
+            let r = estimators[Int(id)].minRTTSeconds()
+            if r > 0 && (m == 0 || r < m) { m = r }
+        }
+        return m
+    }
+
+    public func lastRTTSeconds() -> Double {
+        let active = pathSet.activeIDs()
+        guard let first = active.first else { return 0 }
+        return estimators[Int(first)].lastRTTSeconds()
+    }
+
+    public func btlBwBytesPerSec() -> Double {
+        var sum = 0.0
+        for id in pathSet.activeIDs() {
+            sum += estimators[Int(id)].btlBwBytesPerSec()
+        }
+        return sum
+    }
+
+    public func pacingRateBytesPerSec() -> Double {
+        var sum = 0.0
+        for id in pathSet.activeIDs() {
+            let est = estimators[Int(id)]
+            if est.minRTTSeconds() <= 0 { return 0 }
+            sum += est.pacingRate()
+        }
+        return sum
+    }
+
+    private func slowestRTTSeconds() -> Double {
+        var m = 0.0
+        for id in pathSet.activeIDs() {
+            let r = estimators[Int(id)].minRTTSeconds()
+            if r > m { m = r }
+        }
+        return m
+    }
+
+    public func inboundLoss() -> Double { decodeLock.withLock { $0.dec?.loss() ?? 0 } }
+    public func inboundLossSample() -> (loss: Double, symbols: Int) { decodeLock.withLock { $0.dec?.lossSample() ?? (0, 0) } }
+    public func peerGenerationSize() -> Double { decodeLock.withLock { $0.dec?.sourceK() ?? 0 } }
+    public func deliveryStats() -> (delivered: UInt64, recovered: UInt64) { counterLock.withLock { ($0.nDelivered, $0.nRecovered) } }
+    public func repairStats() -> (gens: UInt64, sources: UInt64, repairs: UInt64, redundancy: Int, answered: UInt64) {
+        if let alongStats: (UInt64, UInt64, UInt64, Int, UInt64) = alongLock.withLock({ st in
+            guard let st else { return nil }
+            return (0, st.sourcesSent, st.repairsMade, 0, st.harqAnswered)
+        }) {
+            return alongStats
+        }
+        return sendLock.withLock { ($0.nGensSealed, $0.nSourcesSealed, $0.nRepairsMade, $0.redundancy, $0.nAnswered) }
+    }
+    public func nackCount() -> UInt64 { counterLock.withLock { $0.nNacks } }
+
+    public func pathsSnapshot() -> [PathStat] {
+        let (counts, bytes) = recvLock.withLock { ($0.paths.map(\.pkts), $0.paths.map(\.bytes)) }
+        return pathSet.snapshot(estimators: estimators, recvCounts: counts, recvBytes: bytes)
+    }
+
+    // MARK: - Encoding
+
+    public func encode(_ app: Data) throws -> [Data] {
+        guard app.count <= 0xFFFF else { throw FrameError.outOfBounds }
+        if isPQPending {
+            throw TsubasaLinkError.notReady
+        }
+        pathSet.noteDataActivity()
+        let ps = paramsLock.withLock { $0 }
+        let shortDataHdr = session.hasCapability(TsubasaCrypto.cap312) ? FrameCodec.dataShortHdr : FrameCodec.dataHdr
+        let (chunks, useShortData) = try Self.planned(params: ps.params, shortHdr: shortDataHdr, length: app.count)
+
+        let (seq, msgID): (UInt32, UInt16) = sendLock.withLock { st in
+            let s = st.sendSeq
+            st.sendSeq &+= 1
+            var m: UInt16 = 0
+            if chunks.count > 1 || (chunks.count == 1 && chunks[0].isFrag) {
+                m = st.nextMsgID
+                st.nextMsgID &+= 1
+            }
+            return (s, m)
+        }
+
+        var inners: [Data] = []
+        inners.reserveCapacity(chunks.count)
+        if chunks.count == 1 && !chunks[0].isFrag {
+            if useShortData {
+                inners.append(FrameCodec.buildDataShort(app, seq: seq))
+            } else {
+                inners.append(try FrameCodec.buildData(app, seq: seq, padTo: chunks[0].padTo))
+            }
+        } else {
+            let total = UInt16(app.count)
+            for c in chunks {
+                let slice = app[app.startIndex.advanced(by: c.offset)..<app.startIndex.advanced(by: c.offset + c.length)]
+                inners.append(try FrameCodec.buildFrag(
+                    msgID: msgID, seq: seq, off: UInt16(c.offset), total: total,
+                    data: Data(slice), padTo: c.padTo
+                ))
+            }
+        }
+
+        let finalInners = inners
+        if !ps.fecOn {
+            return finalInners.map { seal($0) }
+        }
+
+        // CapAlong streaming UDP FEC (`v313.05`)
+        if isAlongFEC {
+            let needReports = alongLock.withLock { $0?.markReportsRequested() ?? false }
+            if needReports {
+                wantReports(AlongLinkState.reportsEverySec)
+            }
+            let active = pathSet.activeIDs()
+            let effMaxWire = effectiveMaxWire()
+            let around = paramsLock.withLock { aroundLocked($0) }
+            let now: ContinuousClock.Instant = .now
+            let frames: [Data] = alongLock.withLock { along in
+                guard let along else { return finalInners }
+                var out: [Data] = []
+                out.reserveCapacity(finalInners.count + 2)
+                for inner in finalInners {
+                    let (built, _) = along.encodeSource(
+                        inner: inner,
+                        activePaths: active,
+                        maxWire: effMaxWire,
+                        overhead: around,
+                        now: now
+                    )
+                    out.append(contentsOf: built)
+                }
+                return out
+            }
+            return frames.map { sealAsWithCounter(path: pathSet.pick(), payload: $0, flags: 0, traffic: true, kind: .unsaid).wire }
+        }
+
+        let useShortFEC = (fecSourceHdr == FrameCodec.fecDataShortHdr)
+        let plains: [Data] = sendLock.withLock { st in
+            guard let enc = st.enc else { return finalInners }
+            st.sinceFlush += finalInners.count
+            var genLimit = st.maxGen
+            if st.wide {
+                if st.perFlush >= Self.busyAt {
+                    genLimit = max(Self.wideGen, st.maxGen)
+                } else if st.rest && enc.pending == 0 {
+                    return finalInners
+                }
+            }
+            var out: [Data] = []
+            out.reserveCapacity(finalInners.count + 2)
+            for f in finalInners {
+                let (gen, idx) = enc.addSource(f)
+                if useShortFEC {
+                    out.append(FrameCodec.buildFecDataShort(gen: gen, idx: UInt8(truncatingIfNeeded: idx), inner: f))
+                } else {
+                    out.append(FrameCodec.buildFecData(gen: gen, idx: UInt16(idx), inner: f))
+                }
+                if enc.pending >= genLimit {
+                    let items = closeGenLocked(st: &st, enc: enc)
+                    for it in items {
+                        out.append(buildRepairPlain(it, ps: ps))
+                    }
+                }
+            }
+            return out
+        }
+        return plains.map { seal($0) }
+    }
+
+    public func flush() -> [Data] {
+        let ps = paramsLock.withLock { $0 }
+        guard ps.fecOn else { return [] }
+        if isAlongFEC {
+            let active = pathSet.activeIDs()
+            let effMaxWire = effectiveMaxWire()
+            let around = paramsLock.withLock { aroundLocked($0) }
+            let now: ContinuousClock.Instant = .now
+            let repairs = alongLock.withLock {
+                $0?.flush(activePaths: active, maxWire: effMaxWire, overhead: around, now: now) ?? []
+            }
+            return repairs.map { sealAsWithCounter(path: pathSet.pick(), payload: $0, flags: 0, traffic: true, kind: .unsaid).wire }
+        }
+        let plains: [Data] = sendLock.withLock { st in
+            st.perFlush += (Double(st.sinceFlush) - st.perFlush) / 4.0
+            st.sinceFlush = 0
+            guard let enc = st.enc else { return [] }
+            if st.harqOn { enc.expire() }
+            var out: [Data] = []
+            if enc.pending > 0 {
+                let items = closeGenLocked(st: &st, enc: enc)
+                for it in items {
+                    out.append(buildRepairPlain(it, ps: ps))
+                }
+            }
+            return out
+        }
+        return plains.map { seal($0) }
+    }
+
+    /// Seals a keepalive (`0x43 = TypeKeepalive | FlagWant`) that asks for an immediate `FieldReport`.
+    public func keepalive() -> Data {
+        keepaliveOn(path: pathSet.pick()).wire
+    }
+
+    /// Post-1-RTT confirmation datagram (`link.Here(want)`, v313.05): seals a 1-byte `TypeNone (0x00)`
+    /// on path 0 with optional `FlagWant` so the responder learns the initiator's winning port and seeds RTT.
+    public func here(want: Bool) -> Data {
+        let flags: UInt8 = want ? FrameCodec.flagWant : 0
+        return sealAsWithCounter(path: 0, payload: FrameCodec.buildNone(padTo: 1), flags: flags, traffic: true, kind: .filler).wire
+    }
+
+    /// Seals a `KeepOver = 0x02` keepalive signalling planned shutdown (`anew: false`) or live reload (`anew: true`).
+    public func encodeKeepOver(anew: Bool) -> Data {
+        sealAsWithCounter(path: pathSet.pick(), payload: FrameCodec.buildKeepOver(anew: anew), flags: 0, traffic: false, kind: .filler).wire
+    }
+
+    /// Encodes mesh map sync messages (`kindCert` / `kindRecord` / `kindList`) into a `TypeMap (0x11)` datagram.
+    public func encodeMap(_ messages: [Data]) throws -> Data {
+        if isPQPending { throw TsubasaLinkError.notReady }
+        let plain = try FrameCodec.buildMap(messages)
+        return sealAsWithCounter(path: pathSet.pick(), payload: plain, flags: 0, traffic: true, kind: .filler).wire
+    }
+
+    /// Encodes a blind-relayed datagram (`TypeVia = 0x12`) onto a direct (non-relayed) path.
+    /// Returns `nil` if no direct path exists (preventing nested relay loops).
+    public func encodeVia(node: Data, how: UInt8, datagram: Data) throws -> Data? {
+        if isPQPending { throw TsubasaLinkError.notReady }
+        guard let directPath = pathSet.pickDirect() else { return nil }
+        let plain = try FrameCodec.buildVia(node: node, how: how, datagram: datagram)
+        pathSet.noteDataActivity()
+        return sealAsWithCounter(path: directPath, payload: plain, flags: 0, traffic: true, kind: .unsaid).wire
+    }
+
+    /// Seals a `TypeKeepalive | FlagWant` (`0x43`) specifically on `path` and returns `(wire, packetNumber)`.
+    public func keepaliveOn(path: UInt8) -> (wire: Data, number: UInt64) {
+        let (wire, ctr) = sealWithCounter(path: path, payload: FrameCodec.buildKeepalive(padTo: 1), flags: FrameCodec.flagWant, traffic: true)
+        return (wire, TsubasaPacketHeader.parse(counter: ctr).number)
+    }
+
+    /// Sends a `FlagWant` keepalive on every open path.
+    public func ask() -> [Data] {
+        pathSet.openIDs().map { keepaliveOn(path: $0).wire }
+    }
+
+    public static func packetNumber(_ wire: Data) -> UInt64 {
+        guard wire.count >= 12 else { return 0 }
+        var ctr: UInt64 = 0
+        for i in 0..<8 {
+            ctr = (ctr << 8) | UInt64(wire[wire.startIndex + 4 + i])
+        }
+        return TsubasaPacketHeader.parse(counter: ctr).number
+    }
+
+    /// Emits active `FlagWant` failover questions and (when busy) standby path probes.
+    public func pathProbes() -> [Data] {
+        let (askPaths, probePaths) = pathSet.dueProbes(
+            timed: isTimed,
+            retell1Ns: retellNanos(tries: 1),
+            estimators: estimators,
+            inboundLosses: inboundLossSnapshot()
+        )
+        if askPaths.isEmpty && probePaths.isEmpty { return [] }
+        var out: [Data] = []
+        out.reserveCapacity(askPaths.count + probePaths.count)
+        for p in askPaths {
+            out.append(keepaliveOn(path: p).wire)
+        }
+        if !probePaths.isEmpty {
+            let ka = FrameCodec.buildKeepalive(padTo: 1)
+            for p in probePaths {
+                out.append(sealOn(path: p, payload: ka))
+            }
+        }
+        return out
+    }
+
+    // MARK: - Declaration Helpers (return nil if unchanged, else standalone TypeNone datagram)
+
+    public func encodeFecCfg(redundancy: Int, lossPPM: Int) -> Data? {
+        guard askFEC(redundancy: redundancy, lossPPM: lossPPM, flags: 0) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    public func encodeFecWide(redundancy: Int, lossPPM: Int) -> Data? {
+        guard askFEC(redundancy: redundancy, lossPPM: lossPPM, flags: FrameCodec.fecCfgWide) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    public func encodeFecRest(redundancy: Int) -> Data? {
+        guard askFEC(redundancy: redundancy, lossPPM: 0, flags: FrameCodec.fecCfgRest) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    public func encodeFecKeep(least: Int, wide: Bool = false) -> Data? {
+        var flags = FrameCodec.fecCfgKeep
+        if wide { flags |= FrameCodec.fecCfgWide }
+        guard askFEC(redundancy: least, lossPPM: 0, flags: flags) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    public func encodeShapeCfg(win: DropWindow, maxWire: Int) -> Data? {
+        guard askShape(win: win, maxWire: maxWire) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    public func encodePortsAsk(carry: Int) -> Data? {
+        guard sayCarry(carry) else { return nil }
+        return tellOn(path: pathSet.pick())
+    }
+
+    public func encodeProbeReq(gen: UInt32, specs: [ProbeSpec]) throws -> Data {
+        seal(try FrameCodec.buildProbeReq(gen: gen, specs: specs))
+    }
+
+    public func encodeProbe(gen: UInt32, targetWire: Int) -> Data? {
+        let tw = min(0xFFFF, targetWire)
+        let ps = paramsLock.withLock { $0 }
+        let plain = tw - aroundLocked(ps)
+        guard plain >= 0 else { return nil }
+        // Exact wire size probe: nothing rides behind it (`traffic: false`).
+        return sealWith(path: pathSet.pick(), payload: FrameCodec.buildProbe(gen: gen, size: UInt16(tw), padTo: plain), flags: 0, traffic: false)
+    }
+
+    public func answerNack(_ entries: [NackEntry]) -> [Data] {
+        if isAlongFEC {
+            let active = pathSet.activeIDs()
+            let effMaxWire = effectiveMaxWire()
+            let around = paramsLock.withLock { aroundLocked($0) }
+            let now: ContinuousClock.Instant = .now
+            let repairs = alongLock.withLock {
+                $0?.answerLots(entries, activePaths: active, maxWire: effMaxWire, overhead: around, now: now) ?? []
+            }
+            return repairs.map { sealAsWithCounter(path: pathSet.pick(), payload: $0, flags: 0, traffic: true, kind: .unsaid).wire }
+        }
+        let ps = paramsLock.withLock { $0 }
+        let plains: [Data] = sendLock.withLock { st in
+            guard st.harqOn, let enc = st.enc else { return [] }
+            let spare = st.egressPPM >= Self.harqSparePPM ? 1 : 0
+            var out: [Data] = []
+            for e in entries {
+                if Int(e.tryNum) < (st.answered[e.gen] ?? 0) { continue }
+                guard let k = enc.keptSourceCount(for: e.gen) else { continue }
+                var n = k - Int(e.have) + spare
+                if e.tryNum > 0 { n += 1 }
+                if n < 1 { n = 1 }
+                let budget = Int(st.harqTokens)
+                if n > budget { n = budget }
+                if n <= 0 { break }
+                let (metas, coded) = enc.moreRepairs(gen: e.gen, count: n)
+                if metas.isEmpty { continue }
+                st.answered[e.gen] = Int(e.tryNum) + 1
+                st.harqTokens -= Double(metas.count)
+                st.nAnswered &+= UInt64(metas.count)
+                for (i, m) in metas.enumerated() {
+                    out.append(buildRepairPlain(RepairItem(gen: m.gen, k: m.k, e: m.e, seed: m.seed, r: m.r, coded: coded[i]), ps: ps))
+                }
+            }
+            if st.answered.count > Self.harqKeepGens {
+                st.answered = st.answered.filter { enc.keptSourceCount(for: $0.key) != nil }
+            }
+            return out
+        }
+        return plains.map { seal($0) }
+    }
+
+    public func nackScan() -> [Data] {
+        if isAlongFEC {
+            let now: ContinuousClock.Instant = .now
+            let entries = alongLock.withLock { $0?.askLots(slowestRTTSeconds: slowestRTTSeconds(), now: now) ?? [] }
+            guard !entries.isEmpty else { return [] }
+            counterLock.withLock { $0.nNacks &+= UInt64(entries.count) }
+            let ps = paramsLock.withLock { $0 }
+            var out: [Data] = []
+            var idx = 0
+            while idx < entries.count {
+                let end = min(idx + Self.nackPerFrame, entries.count)
+                if let sealed = sealNack(Array(entries[idx..<end]), ps: ps) {
+                    out.append(sealed)
+                }
+                idx = end
+            }
+            return out
+        }
+        let (harqOn, settleSec, tries) = sendLock.withLock { ($0.harqOn, durationSeconds($0.harq.settle), $0.harq.tries) }
+        let peerHARQ = counterLock.withLock { $0.peerHARQ }
+        guard harqOn && peerHARQ else { return [] }
+
+        let now: ContinuousClock.Instant = .now
+        let waitSec = max(durationSeconds(Self.harqMinWait), 2.0 * slowestRTTSeconds())
+
+        let entries: [NackEntry] = decodeLock.withLock { dst in
+            guard let dec = dst.dec else { return [] }
+            dec.expire()
+            let short = dec.shortfalls(max: Self.nackScanMax)
+            let (newest, _) = dec.newestGen()
+            var live = Set<UInt32>()
+            live.reserveCapacity(short.count)
+            var list: [NackEntry] = []
+
+            for s in short {
+                live.insert(s.gen)
+                if (newest &- s.gen) < 2 && (s.unseen || s.idle < settleSec) { continue }
+                var st = dst.nacks[s.gen] ?? NackState()
+                if st.sent == 1 && (now - st.last) < Self.harqCopyGap {
+                    continue
+                } else if st.sent >= 2 && durationSeconds(now - st.last) < waitSec {
+                    continue
+                } else if st.sent >= 2 {
+                    st.tryNum += 1
+                    st.sent = 0
+                }
+                if st.tryNum >= tries {
+                    dst.nacks[s.gen] = st
+                    continue
+                }
+                list.append(NackEntry(
+                    gen: s.gen,
+                    have: UInt16(max(0, min(0xFFFF, s.have))),
+                    tryNum: UInt8(st.tryNum)
+                ))
+                st.sent += 1
+                st.last = now
+                dst.nacks[s.gen] = st
+            }
+            for g in Array(dst.nacks.keys) where !live.contains(g) {
+                dst.nacks.removeValue(forKey: g)
+            }
+            return list
+        }
+
+        guard !entries.isEmpty else { return [] }
+        counterLock.withLock { $0.nNacks &+= UInt64(entries.count) }
+
+        let ps = paramsLock.withLock { $0 }
+        var out: [Data] = []
+        var idx = 0
+        while idx < entries.count {
+            let end = min(idx + Self.nackPerFrame, entries.count)
+            let batch = Array(entries[idx..<end])
+            if let sealed = sealNack(batch, ps: ps) {
+                out.append(sealed)
+            }
+            idx = end
+        }
+        return out
+    }
+
+    // MARK: - Decoding (Wire v2)
+
+    private func expand(_ f: inout ParsedFrame, newestGen: UInt32? = nil) -> Bool {
+        guard f.isShort else { return true }
+        func near(_ at: UInt32, _ last: UInt32, bits: Int) -> UInt32 {
+            let shift = 32 - bits
+            let diff = Int32(bitPattern: (last &- at) << shift) >> shift
+            return at &+ UInt32(bitPattern: diff)
+        }
+        switch f.type {
+        case .stream:
+            guard let fullTok = saidTokens.ending(UInt8(truncatingIfNeeded: f.token)) else {
+                return false
+            }
+            f.token = fullTok
+        case .data:
+            let cur = counterLock.withLock { UInt32(truncatingIfNeeded: $0.peerSent) }
+            f.seq = near(cur, f.seq, bits: 24)
+        case .fecData, .fecRepair:
+            let newest = newestGen ?? decodeLock.withLock { $0.dec?.newestGen().0 ?? 0 }
+            f.fecGen = near(newest, f.fecGen, bits: 16)
+            f.fecSeed = FECEncoder.repairSeed(gen: f.fecGen, r: Int(f.fecIdx))
+        default:
+            break
+        }
+        return true
+    }
+
+    private func notePeerSent(_ seq: UInt32) {
+        counterLock.withLock { c in
+            let now = c.peerSent
+            let delta = Int64(Int32(bitPattern: (seq &+ 1) &- UInt32(truncatingIfNeeded: now)))
+            if delta > 0 {
+                c.peerSent = now &+ UInt64(delta)
+            }
+        }
+    }
+
+    public func decode(_ wire: Data) throws -> [LinkEvent] {
+        try decodeWithPath(wire).events
+    }
+
+    public func decodeWithPath(_ wire: Data) throws -> (path: UInt8, events: [LinkEvent]) {
+        let (plain, pk) = try session.openPacket(wire)
+        let (body, fields, want) = try FrameCodec.splitFields(plain)
+        var parsed = try? FrameCodec.parse(body)
+        if var p = parsed {
+            if expand(&p) {
+                parsed = p
+                if p.type == .stream {
+                    heardTokens.add(p.token)
+                    counterLock.withLock { $0.lastStreamRecvPath = pk.path }
+                }
+            } else {
+                parsed = nil
+            }
+        }
+        if let pq {
+            let isKEM = (parsed?.type == .kem)
+            if isKEM != !pk.upgraded {
+                throw TsubasaLinkError.firstKeys
+            }
+            if isKEM, let frame = parsed {
+                let reply = pqHandle(frame, pq: pq)
+                if !reply.isEmpty {
+                    return (pk.path, [.reply(reply)])
+                }
+                return (pk.path, [])
+            }
+            pq.confirm()
+        }
+        let now: ContinuousClock.Instant = .now
+
+        do {
+            let ctr = pk.counter
+            let newNum = TsubasaPacketHeader.parse(counter: ctr).number
+            var isTraffic = false
+            var markCoded = false
+            if let f = parsed {
+                switch f.type {
+                case .data, .frag, .fecData, .fecRepair, .stream, .via:
+                    isTraffic = true
+                case .source, .repair:
+                    isTraffic = true
+                    markCoded = true
+                case .probe:
+                    if f.gen == PathReach.reachRun || session.hasCapability(TsubasaCrypto.capProbed) {
+                        markCoded = true
+                    }
+                default:
+                    break
+                }
+            }
+            if parsed?.type == .stream && !isTimed {
+                wantReports(PathSet.reportEverySeconds)
+            }
+            pathSet.noteRecvWall(path: pk.path)
+            let watched = pathSet.isWatched
+            let everyNs = ctl.everyNanos
+            let hasParsed = (parsed != nil)
+            let isTypeNone = (parsed?.type == FrameType.none)
+            let traffic = isTraffic
+            let codedNow = markCoded
+
+            recvLock.withLock { st in
+                let idx = Int(pk.path)
+                var ahead: UInt64 = 0
+                if st.paths[idx].pkts == 0 {
+                    ahead = 1
+                    st.paths[idx].high = ctr
+                    st.paths[idx].highAt = now
+                    st.paths[idx].came0 = 1
+                    st.paths[idx].came1 = 0
+                } else if ctr > st.paths[idx].high {
+                    let oldNum = TsubasaPacketHeader.parse(counter: st.paths[idx].high).number
+                    ahead = newNum >= oldNum ? (newNum - oldNum) : 0
+                    let shift = newNum &- oldNum
+                    if shift >= 128 {
+                        st.paths[idx].came1 = 0
+                        st.paths[idx].came0 = 1
+                    } else if shift >= 64 {
+                        st.paths[idx].came1 = st.paths[idx].came0 << (shift - 64)
+                        st.paths[idx].came0 = 1
+                    } else if shift > 0 {
+                        st.paths[idx].came1 = (st.paths[idx].came1 << shift) | (st.paths[idx].came0 >> (64 - shift))
+                        st.paths[idx].came0 = (st.paths[idx].came0 << shift) | 1
+                    }
+                    st.paths[idx].high = ctr
+                    st.paths[idx].highAt = now
+                } else {
+                    let oldNum = TsubasaPacketHeader.parse(counter: st.paths[idx].high).number
+                    if oldNum >= newNum {
+                        let d = oldNum - newNum
+                        if d < 64 {
+                            st.paths[idx].came0 |= (UInt64(1) << d)
+                        } else if d < 128 {
+                            st.paths[idx].came1 |= (UInt64(1) << (d - 64))
+                        }
+                    }
+                }
+                if codedNow {
+                    st.paths[idx].coded = true
+                }
+                st.paths[idx].pkts &+= 1
+                st.paths[idx].bytes &+= UInt64(wire.count)
+
+                // TypeNone (0x00) NEVER triggers periodic FieldReports (avoids idle ping-pong!).
+                // v313.33 (PROTOCOL.md §5.3): where < 3200 bytes arrived since last report, defer
+                // until at least 250ms have passed even if peer requested a shorter interval.
+                let periodicDue: Bool
+                if everyNs > 0 && hasParsed && !isTypeNone {
+                    if let lastTold = st.paths[idx].toldAt {
+                        let sinceBytes = st.paths[idx].bytes &- st.paths[idx].toldBytes
+                        let minIntervalNs = sinceBytes < 3200 ? max(everyNs, 250_000_000) : everyNs
+                        periodicDue = durationNanos(now - lastTold) >= minIntervalNs
+                    } else {
+                        periodicDue = true
+                    }
+                } else {
+                    periodicDue = false
+                }
+                if want || periodicDue {
+                    ctl.orOwed(UInt32(1) << UInt32(pk.path))
+                }
+
+                let highNum = TsubasaPacketHeader.parse(counter: st.paths[idx].high).number
+                st.paths[idx].inbound.add(sent: highNum, recv: st.paths[idx].pkts, now: now)
+
+                if watched {
+                    if traffic {
+                        st.paths[idx].dataAt = now
+                    }
+                    if let dAt = st.paths[idx].dataAt, durationSeconds(now - dAt) < PathSet.busyForSeconds {
+                        st.useGot &+= 1
+                        st.useOf &+= ahead
+                    }
+                }
+            }
+            if pathSet.pathHeard(pk.path) {
+                wantReports(PathSet.reportEverySeconds)
+            }
+            if isTraffic && watched {
+                pathSet.noteDataActivity(now: now)
+            }
+        }
+
+        guard let frame = parsed else {
+            throw FrameError.unknownType(body.first ?? 0)
+        }
+
+        var evs = route(frame)
+        if !fields.isEmpty || want {
+            let wake = frame.type != .stream
+            let (more, fresh, repeatDecl) = told(fields: fields, path: pk.path, now: now, wake: wake)
+            evs.append(contentsOf: more)
+            if want || fresh || (repeatDecl && frame.type == .none) {
+                evs.append(.answer(path: pk.path))
+            }
+        }
+        let meshCB: MeshCallbacks? = meshCallbacksLock.withLock { $0.hasAny ? $0.callbacks : nil }
+        if let meshCB {
+            for ev in evs {
+                switch ev {
+                case .map(let msgs):
+                    meshCB.onMap?(msgs)
+                case .via(let node, let how, let dgram):
+                    meshCB.onVia?(node, how, dgram)
+                case .have(let digest, let half):
+                    meshCB.onHave?(digest, half)
+                case .from(let ip, let port):
+                    meshCB.onFrom?(ip, port)
+                default:
+                    break
+                }
+            }
+        }
+        return (pk.path, evs)
+    }
+
+    private func route(_ f: ParsedFrame) -> [LinkEvent] {
+        switch f.type {
+        case .none:
+            return []
+        case .data, .frag:
+            let evs = decodeLock.withLock { routeDataLocked(f, dst: &$0) }
+            countDelivered(evs, reconstructed: false)
+            return evs
+        case .probeReq:
+            return [.probeReq(gen: f.gen, specs: f.specs)]
+        case .probe:
+            return [.probe(gen: f.gen, size: Int(f.probeSize))]
+        case .nack:
+            return [.nack(entries: f.nacks)]
+        case .keepalive:
+            if f.keep == FrameCodec.keepOver {
+                counterLock.withLock { c in
+                    c.gone = true
+                    c.anew = f.anew
+                }
+                return [.keepOver(anew: f.anew)]
+            }
+            return [.keepalive(token: f.keep == FrameCodec.keepMoved ? f.token : 0)]
+        case .stream:
+            return [.stream(token: f.token, data: f.data)]
+        case .map:
+            return [.map(f.mapMessages)]
+        case .via:
+            return [.via(node: f.viaNode, how: f.viaHow, datagram: f.data)]
+        case .source:
+            let now: ContinuousClock.Instant = .now
+            let (deliver, recovered): ([Data], [Data]) = alongLock.withLock { st in
+                if st == nil && session.hasCapability(TsubasaCrypto.capAlong) {
+                    st = AlongLinkState()
+                }
+                guard let along = st else { return ([f.data], []) }
+                return along.onSource(num: f.sourceNum, inner: f.data, now: now)
+            }
+            var out: [LinkEvent] = []
+            for inner in deliver {
+                let evs = decodeLock.withLock { routeInnerLocked(inner, dst: &$0) }
+                countDelivered(evs, reconstructed: false)
+                out.append(contentsOf: evs)
+            }
+            for inner in recovered {
+                let evs = decodeLock.withLock { routeInnerLocked(inner, dst: &$0) }
+                countDelivered(evs, reconstructed: true)
+                out.append(contentsOf: evs)
+            }
+            return out
+        case .repair:
+            let now: ContinuousClock.Instant = .now
+            let recovered: [Data] = alongLock.withLock { st in
+                if st == nil && session.hasCapability(TsubasaCrypto.capAlong) {
+                    st = AlongLinkState()
+                }
+                guard let along = st else { return [] }
+                return along.onRepair(last: f.repairLast, how: f.repairHow, coded: f.data, now: now)
+            }
+            var out: [LinkEvent] = []
+            for inner in recovered {
+                let evs = decodeLock.withLock { routeInnerLocked(inner, dst: &$0) }
+                countDelivered(evs, reconstructed: true)
+                out.append(contentsOf: evs)
+            }
+            return out
+        case .kem:
+            return []
+        case .fecData:
+            let results: [(events: [LinkEvent], reconstructed: Bool)] = decodeLock.withLock { dst in
+                guard let dec = dst.dec else {
+                    return [(routeInnerLocked(f.data, dst: &dst), false)]
+                }
+                guard Int(f.fecIdx) < FECConstants.maxGenK else { return [] }
+                counterLock.withLock { $0.symbolsIn &+= 1 }
+                let recs = dec.addSource(gen: f.fecGen, idx: Int(f.fecIdx), payload: f.data)
+                return recs.map { (routeInnerLocked($0.payload, dst: &dst), $0.reconstructed) }
+            }
+            var out: [LinkEvent] = []
+            for r in results {
+                countDelivered(r.events, reconstructed: r.reconstructed)
+                out.append(contentsOf: r.events)
+            }
+            return out
+        case .fecRepair:
+            let results: [(events: [LinkEvent], reconstructed: Bool)] = decodeLock.withLock { dst in
+                guard let dec = dst.dec, Int(f.fecK) <= FECConstants.maxGenK else { return [] }
+                counterLock.withLock { $0.symbolsIn &+= 1 }
+                let meta = RepairMeta(gen: f.fecGen, k: f.fecK, e: f.fecE, seed: f.fecSeed)
+                let recs = dec.addRepair(meta, coded: f.data)
+                return recs.map { (routeInnerLocked($0.payload, dst: &dst), $0.reconstructed) }
+            }
+            var out: [LinkEvent] = []
+            for r in results {
+                countDelivered(r.events, reconstructed: r.reconstructed)
+                out.append(contentsOf: r.events)
+            }
+            return out
+        case .streamShort, .dataShort, .fecDataShort, .fecRepairShort:
+            return []
+        }
+    }
+
+    private func routeDataLocked(_ f: ParsedFrame, dst: inout DecodeState) -> [LinkEvent] {
+        switch f.type {
+        case .data:
+            return [.data(payload: f.data, seq: f.seq, ordered: true)]
+        case .frag:
+            if let msg = dst.reassembler.push(f) {
+                return [.data(payload: msg, seq: f.seq, ordered: true)]
+            }
+            return []
+        default:
+            return []
+        }
+    }
+
+    private func routeInnerLocked(_ inner: Data, dst: inout DecodeState) -> [LinkEvent] {
+        guard var f = try? FrameCodec.parse(inner) else { return [] }
+        // Only .data and .frag are valid inside FEC; reject nested FEC/control frames so
+        // expand() can never re-enter decodeLock on a crafted payload.
+        guard f.type == .data || f.type == .frag else { return [] }
+        guard expand(&f, newestGen: dst.dec?.newestGen().0 ?? 0) else { return [] }
+        return routeDataLocked(f, dst: &dst)
+    }
+
+    private func countDelivered(_ evs: [LinkEvent], reconstructed: Bool) {
+        if reconstructed {
+            counterLock.withLock { $0.nRebuilt &+= 1 }
+        }
+        var dataCount: UInt64 = 0
+        for ev in evs {
+            if case .data(_, let seq, _) = ev {
+                notePeerSent(seq)
+                dataCount &+= 1
+            }
+        }
+        let deliveredDelta = dataCount
+        guard deliveredDelta > 0 else { return }
+        counterLock.withLock { c in
+            c.nDelivered &+= deliveredDelta
+            if reconstructed { c.nRecovered &+= deliveredDelta }
+        }
+    }
+
+    // MARK: - FEC / HARQ Internals
+
+    private func closeGenLocked(st: inout SendState, enc: FECEncoder) -> [RepairItem] {
+        let k = enc.pending
+        let (metas, coded) = enc.seal(repairs: st.redundancy)
+        if st.harqOn {
+            st.harqTokens = min(Self.harqBurst, st.harqTokens + st.harq.share * Double(k))
+        }
+        guard !metas.isEmpty else { return [] }
+        st.nGensSealed &+= 1
+        st.nSourcesSealed &+= UInt64(k)
+        st.nRepairsMade &+= UInt64(metas.count)
+        var items: [RepairItem] = []
+        items.reserveCapacity(metas.count)
+        for (i, m) in metas.enumerated() {
+            items.append(RepairItem(gen: m.gen, k: m.k, e: m.e, seed: m.seed, r: m.r, coded: coded[i]))
+        }
+        return items
+    }
+
+    private func buildRepairPlain(_ it: RepairItem, ps: ParamsState) -> Data {
+        let rp = SizingParams(
+            overhead: aroundLocked(ps),
+            dataHdr: FrameCodec.fecRepairHdr,
+            fragHdr: FrameCodec.fecRepairHdr,
+            maxWire: ps.baseMaxWire,
+            win: ps.params.win,
+            policy: .padUp
+        )
+        let shortHdr = it.r <= 255 ? fecRepairHdr : FrameCodec.fecRepairHdr
+        if let (plan, isShort) = try? Self.planned(params: rp, shortHdr: shortHdr, length: Int(it.e)) {
+            if isShort {
+                return FrameCodec.buildFecRepairShort(gen: it.gen, k: it.k, idx: UInt8(it.r), coded: it.coded)
+            }
+            let padTo = plan.count == 1 ? plan[0].padTo : (FrameCodec.fecRepairHdr + Int(it.e))
+            return FrameCodec.buildFecRepair(gen: it.gen, k: it.k, e: it.e, seed: it.seed, coded: it.coded, padTo: padTo)
+        }
+        return FrameCodec.buildFecRepair(gen: it.gen, k: it.k, e: it.e, seed: it.seed, coded: it.coded, padTo: FrameCodec.fecRepairHdr + Int(it.e))
+    }
+
+    private func sealNack(_ entries: [NackEntry], ps: ParamsState) -> Data? {
+        let payload = FrameCodec.nackEntryLen * entries.count
+        let rp = SizingParams(
+            overhead: aroundLocked(ps),
+            dataHdr: FrameCodec.nackHdr,
+            fragHdr: FrameCodec.nackHdr,
+            maxWire: ps.baseMaxWire,
+            win: ps.params.win,
+            policy: .padUp
+        )
+        var padTo = FrameCodec.nackHdr + payload
+        if let plan = try? rp.plan(appLength: payload), plan.count == 1 {
+            padTo = plan[0].padTo
+        }
+        guard let pl = try? FrameCodec.buildNack(entries, padTo: padTo) else { return nil }
+        return seal(pl)
+    }
+
+    static func lossPPMToQ16(_ ppm: Int) -> UInt16 {
+        if ppm <= 0 { return 0 }
+        if ppm >= 1_000_000 { return 0xFFFF }
+        return UInt16((Int64(ppm) * 0xFFFF + 500_000) / 1_000_000)
+    }
+
+    static func lossQ16ToPPM(_ q: UInt16) -> Int {
+        Int((Int64(q) * 1_000_000 + 0x7FFF) / 0xFFFF)
+    }
+
+    private func durationSeconds(_ d: Duration) -> Double {
+        let (s, a) = d.components
+        return Double(s) + Double(a) * 1e-18
+    }
+}

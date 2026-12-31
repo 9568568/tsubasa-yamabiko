@@ -1,0 +1,940 @@
+import Darwin
+import Foundation
+import os
+import SystemConfiguration
+import TsubasaCore
+
+/// Pure Swift macOS `utun` virtual interface & route manager.
+///
+/// Supports two instant-switchable operating modes on Apple's native XNU kernel TCP/IP stack:
+/// 1. **Proxy Mode (一般/代理模式)**: Creates `utunX` with a `-ifscope utunX` scoped default route ONLY.
+///    Normal macOS traffic is completely untouched; only sockets explicitly bound via `IP_BOUND_IF`
+///    (our local SOCKS5/HTTP proxy & tunnel DNS resolver) route through the tunnel.
+/// 2. **Global TUN Mode (全局 TUN 模式)**: Installs split-default routes (`0.0.0.0/1` + `128.0.0.0/1`)
+///    into `utunX` with physical-gateway bypasses for the VPS endpoint and LAN subnets.
+final class UTUNDevice: @unchecked Sendable {
+    private static let utunControlName = "com.apple.net.utun_control"
+    private static let sysprotoControl: Int32 = 2
+    private static let afSysControl: UInt16 = 2
+    private static let utunOptIfname: Int32 = 2
+    // CTLIOCGINFO = _IOWR('N', 3, struct ctl_info) = 0xC0644E03
+    private static let ctlIOCGInfo: UInt = 0xC064_4E03
+
+    let fd: Int32
+    let name: String
+    let ifIndex: UInt32
+    let tunIP: String
+    let tunMask: String
+    let tunNetwork: String
+    let prefixLen: Int
+
+    private let readSource: DispatchSourceRead
+    private let queue: DispatchQueue
+    private let refuser6 = Refuser6()
+    private let linkOnly: LinkOnlyFilter
+
+    private struct RouteState {
+        var closed: Bool = false
+        var globalEnabled: Bool = false
+        var ruleRoutesEnabled: Bool = false
+        var installedRuleCIDRs: [IPv4CIDR] = []
+        var installedMeshCIDRs: [String] = []
+        var internalResolverActive: Bool = false
+        var installedInternalDNS: String? = nil
+        var physGateway: String?
+        var physGatewayV6: String?
+        var bypassServerIPs: [String] = []
+        var bypassServerIPv6s: [String] = []
+        var modifiedNetworkService: String?
+        var previousDNS: [String]?
+    }
+    private let stateLock = OSAllocatedUnfairLock(initialState: RouteState())
+
+    init(
+        tunAddrCIDR: String,
+        mtu: Int,
+        queue: DispatchQueue,
+        onIPv4Packet: @escaping @Sendable ([Data]) -> Void
+    ) throws {
+        guard ControlInputValidator.isValidTunCIDR(tunAddrCIDR) else {
+            throw NSError(domain: "UTUN", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效的 TUN 地址配置"])
+        }
+        let parts = tunAddrCIDR.split(separator: "/")
+        let ip = String(parts[0])
+        let prefix = Int(parts[1]) ?? 24
+        let mask = Self.prefixToMask(prefix)
+        let net = Self.networkAddress(ip: ip, mask: mask)
+        let peerIP = Self.gatewayPeerIP(network: net, localIP: ip)
+
+        // 1. Open PF_SYSTEM control socket for utun
+        let sock = Darwin.socket(PF_SYSTEM, SOCK_DGRAM, Self.sysprotoControl)
+        guard sock >= 0 else {
+            throw NSError(domain: "UTUN", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket(PF_SYSTEM) failed (errno=\(errno)); root privilege required"])
+        }
+
+        var info = ctl_info()
+        withUnsafeMutableBytes(of: &info.ctl_name) { dst in
+            let bytes = Array(Self.utunControlName.utf8)
+            for i in 0..<min(bytes.count, dst.count - 1) {
+                dst[i] = bytes[i]
+            }
+        }
+        guard Darwin.ioctl(sock, Self.ctlIOCGInfo, &info) == 0 else {
+            let e = errno
+            Darwin.close(sock)
+            throw NSError(domain: "UTUN", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "ioctl(CTLIOCGINFO) failed (errno=\(e))"])
+        }
+
+        var sc = sockaddr_ctl(
+            sc_len: UInt8(MemoryLayout<sockaddr_ctl>.size),
+            sc_family: UInt8(AF_SYSTEM),
+            ss_sysaddr: Self.afSysControl,
+            sc_id: info.ctl_id,
+            sc_unit: 0, // kernel auto-assigns next free utunN
+            sc_reserved: (0, 0, 0, 0, 0)
+        )
+        let rc = withUnsafePointer(to: &sc) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(sock, sa, socklen_t(MemoryLayout<sockaddr_ctl>.size))
+            }
+        }
+        guard rc == 0 else {
+            let e = errno
+            Darwin.close(sock)
+            throw NSError(domain: "UTUN", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "connect(utun_control) failed (errno=\(e)); root privilege required"])
+        }
+
+        var nameBuf = [CChar](repeating: 0, count: 64)
+        var nameLen = socklen_t(nameBuf.count)
+        guard Darwin.getsockopt(sock, Self.sysprotoControl, Self.utunOptIfname, &nameBuf, &nameLen) == 0 else {
+            let e = errno
+            Darwin.close(sock)
+            throw NSError(domain: "UTUN", code: Int(e), userInfo: [NSLocalizedDescriptionKey: "getsockopt(UTUN_OPT_IFNAME) failed (errno=\(e))"])
+        }
+        let ifName = String(cString: nameBuf)
+        let idx = Darwin.if_nametoindex(ifName)
+        guard idx > 0 else {
+            Darwin.close(sock)
+            throw NSError(domain: "UTUN", code: 2, userInfo: [NSLocalizedDescriptionKey: "if_nametoindex(\(ifName)) returned 0"])
+        }
+
+        // Non-blocking fd for DispatchSourceRead burst draining
+        let flags = fcntl(sock, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        self.fd = sock
+        self.name = ifName
+        self.ifIndex = idx
+        self.tunIP = ip
+        self.tunMask = mask
+        self.tunNetwork = net
+        self.prefixLen = prefix
+        self.queue = queue
+        self.linkOnly = LinkOnlyFilter(tunAddrCIDR: tunAddrCIDR)
+
+        // 2. Configure interface address, MTU, subnet route, and scoped default route for IP_BOUND_IF
+        let effMTU = max(1200, min(1500, mtu))
+        let cfgStatus = Self.runCmd("/sbin/ifconfig", [ifName, "inet", ip, peerIP, "netmask", mask, "mtu", "\(effMTU)", "up"])
+        guard cfgStatus.code == 0 else {
+            Darwin.close(sock)
+            throw NSError(domain: "UTUN", code: Int(cfgStatus.code), userInfo: [NSLocalizedDescriptionKey: "ifconfig \(ifName) failed: \(cfgStatus.err)"])
+        }
+        _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "\(net)/\(prefix)", "-interface", ifName])
+        // Scoped default route: ONLY used by sockets explicitly bound via IP_BOUND_IF (Proxy Mode)!
+        _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "default", "-interface", ifName, "-ifscope", ifName])
+
+        // 3. Start event-driven utun reader (strips 4-byte BE AF_INET header)
+        let src = DispatchSource.makeReadSource(fileDescriptor: sock, queue: queue)
+        self.readSource = src
+        final class ReadBufferBox: @unchecked Sendable {
+            var bytes = [UInt8](repeating: 0, count: 4096)
+        }
+        let readBufBox = ReadBufferBox()
+        let refuser = self.refuser6
+        let linkFilter = self.linkOnly
+        src.setEventHandler {
+            autoreleasepool {
+                var batch: [Data] = []
+                batch.reserveCapacity(32)
+                for _ in 0..<64 {
+                    let n = readBufBox.bytes.withUnsafeMutableBytes { raw in
+                        Darwin.read(sock, raw.baseAddress, raw.count)
+                    }
+                    if n <= 4 { break }
+                    guard readBufBox.bytes[0] == 0 && readBufBox.bytes[1] == 0 && readBufBox.bytes[2] == 0 else {
+                        continue
+                    }
+                    let fam = readBufBox.bytes[3]
+                    if fam == UInt8(AF_INET) {
+                        let pkt = readBufBox.bytes.withUnsafeBytes { raw in
+                            Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
+                        }
+                        if linkFilter.shouldForwardOutbound(pkt) {
+                            batch.append(pkt)
+                        }
+                    } else if fam == UInt8(AF_INET6) {
+                        let pkt = readBufBox.bytes.withUnsafeBytes { raw in
+                            Data(bytes: raw.baseAddress!.advanced(by: 4), count: n - 4)
+                        }
+                        guard linkFilter.shouldForwardOutbound(pkt) else { continue }
+                        if let reply = refuser.refuse(pkt) {
+                            var hdr6: [UInt8] = [0, 0, 0, UInt8(AF_INET6)]
+                            reply.withUnsafeBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                hdr6.withUnsafeMutableBytes { hdrRaw in
+                                    var iov = [
+                                        iovec(iov_base: hdrRaw.baseAddress, iov_len: 4),
+                                        iovec(iov_base: UnsafeMutableRawPointer(mutating: base), iov_len: reply.count),
+                                    ]
+                                    _ = Darwin.writev(sock, &iov, 2)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !batch.isEmpty {
+                    onIPv4Packet(batch)
+                }
+            }
+        }
+        src.setCancelHandler {
+            Darwin.close(sock)
+        }
+        src.resume()
+    }
+
+    /// Writes decoded IPv4 packets from `TsubasaEngine` into `utun` with 4-byte BE `AF_INET` header.
+    func writeIPv4Packets(_ packets: [Data]) {
+        let isClosed = stateLock.withLock { $0.closed }
+        guard !isClosed else { return }
+        var hdr: [UInt8] = [0, 0, 0, UInt8(AF_INET)]
+        for pkt in packets {
+            guard !pkt.isEmpty, pkt.count <= 4096 else { continue }
+            pkt.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                hdr.withUnsafeMutableBytes { hdrRaw in
+                    var iov = [
+                        iovec(iov_base: hdrRaw.baseAddress, iov_len: 4),
+                        iovec(iov_base: UnsafeMutableRawPointer(mutating: base), iov_len: pkt.count),
+                    ]
+                    _ = Darwin.writev(fd, &iov, 2)
+                }
+            }
+        }
+    }
+
+    private static let globalBypassSubnets = [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+    ]
+
+    /// Live-switches between Proxy Mode (scoped route only) and Global TUN Mode (system-wide split default routes),
+    /// and supports live-toggling Rule Mode (`ruleMode`) bypass routes + Smart-DNS without tearing down `utun`.
+    /// Passing `preResolvedV4` / `preResolvedV6` reuses the exact IPs already resolved for `TsubasaEngine`,
+    /// eliminating double-`getaddrinfo` GeoDNS / round-robin IP mismatches on domain+port nodes.
+    func setGlobalTUN(
+        enabled: Bool,
+        serverHost: String,
+        alsoHosts: [String] = [],
+        preResolvedV4: [String] = [],
+        preResolvedV6: [String] = [],
+        dnsServers: [String],
+        ruleMode: Bool = true
+    ) throws {
+        if enabled {
+            if !serverHost.isEmpty {
+                guard ControlInputValidator.isValidHost(serverHost) else {
+                    throw NSError(domain: "UTUN", code: 11, userInfo: [NSLocalizedDescriptionKey: "无效的服务器主机名"])
+                }
+            }
+            guard alsoHosts.allSatisfy({ ControlInputValidator.isValidHost($0) }) else {
+                throw NSError(domain: "UTUN", code: 13, userInfo: [NSLocalizedDescriptionKey: "无效的备用服务器主机名"])
+            }
+            guard dnsServers.allSatisfy({ ControlInputValidator.isValidIPv4($0) }) else {
+                throw NSError(domain: "UTUN", code: 12, userInfo: [NSLocalizedDescriptionKey: "无效的 DNS 服务器地址"])
+            }
+        }
+        let cur = stateLock.withLock { ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.modifiedNetworkService, $0.installedRuleCIDRs) }
+        if enabled == cur.0 {
+            if enabled && ruleMode != cur.1, let gw = cur.2 {
+                // Live-toggle rule bypass routes & system DNS while staying in TUN mode.
+                if ruleMode {
+                    let cidrs = SplitRules.shared.bypassCIDRs(maxPrefixLen: 32)
+                    Self.applyBulkRoutesViaPFRoute(cidrs: cidrs, gatewayIP: gw, add: true)
+                    let vdns = SplitRules.virtualDNSIP(for: "\(tunIP)/\(prefixLen)")
+                    if let svc = cur.3 {
+                        _ = Self.runCmd("/usr/sbin/networksetup", ["-setdnsservers", svc, vdns])
+                    }
+                    stateLock.withLock { st in
+                        st.ruleRoutesEnabled = true
+                        st.installedRuleCIDRs = cidrs
+                    }
+                } else {
+                    if !cur.4.isEmpty {
+                        Self.applyBulkRoutesViaPFRoute(cidrs: cur.4, gatewayIP: gw, add: false)
+                    }
+                    let targetDNS = dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers
+                    if let svc = cur.3 {
+                        _ = Self.runCmd("/usr/sbin/networksetup", ["-setdnsservers", svc] + targetDNS)
+                    }
+                    stateLock.withLock { st in
+                        st.ruleRoutesEnabled = false
+                        st.installedRuleCIDRs = []
+                    }
+                }
+            }
+            return
+        }
+
+        if enabled {
+            var serverIPs: [String] = []
+            var seenV4 = Set<String>()
+            var serverIPv6s: [String] = []
+            var seenV6 = Set<String>()
+            for ip4 in preResolvedV4 where seenV4.insert(ip4).inserted {
+                serverIPs.append(ip4)
+            }
+            for ip6 in preResolvedV6 where seenV6.insert(ip6).inserted {
+                serverIPv6s.append(ip6)
+            }
+            if serverIPs.isEmpty && serverIPv6s.isEmpty {
+                let allHosts = (serverHost.isEmpty ? [] : [serverHost]) + alsoHosts
+                for h in allHosts {
+                    let (v4s, v6s) = Self.resolveEndpointLiterals(h)
+                    for ip4 in v4s where seenV4.insert(ip4).inserted {
+                        serverIPs.append(ip4)
+                    }
+                    for ip6 in v6s where seenV6.insert(ip6).inserted {
+                        serverIPv6s.append(ip6)
+                    }
+                }
+            }
+            guard let gw = Self.detectDefaultGateway() else {
+                throw NSError(domain: "UTUN", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法检测当前物理默认网关，无法开启全局 TUN"])
+            }
+            let primarySvc = Self.primaryNetworkService()
+            for serverIP in serverIPs {
+                _ = Self.runCmd("/sbin/route", ["-n", "delete", "-host", serverIP])
+                _ = Self.runCmd("/sbin/route", ["-n", "add", "-host", serverIP, gw])
+            }
+            var pinnedV6: [String] = []
+            let gw6 = !serverIPv6s.isEmpty ? Self.detectPhysicalIPv6Gateway() : nil
+            if !serverIPv6s.isEmpty, let gw6 {
+                for serverIP6 in serverIPv6s {
+                    _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "-host", serverIP6])
+                    if Self.runCmd("/sbin/route", ["-n", "add", "-inet6", "-host", serverIP6, gw6]).code == 0 {
+                        pinnedV6.append(serverIP6)
+                    }
+                }
+            }
+            for lan in Self.globalBypassSubnets {
+                _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", lan, gw])
+            }
+            var ruleCIDRs: [IPv4CIDR] = []
+            if ruleMode {
+                ruleCIDRs = SplitRules.shared.bypassCIDRs(maxPrefixLen: 32)
+                Self.applyBulkRoutesViaPFRoute(cidrs: ruleCIDRs, gatewayIP: gw, add: true)
+            }
+            // Ensure tunnel virtual subnet and Mesh inside routes stay bound to utunX (override 10.0.0.0/8).
+            _ = Self.runCmd("/sbin/route", ["-n", "change", "-net", "\(tunNetwork)/\(prefixLen)", "-interface", name])
+            let curMeshCIDRs = stateLock.withLock { $0.installedMeshCIDRs }
+            for cidr in curMeshCIDRs {
+                _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", cidr])
+                _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", cidr, "-interface", name])
+            }
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "0.0.0.0/1", "-interface", name])
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", "128.0.0.0/1", "-interface", name])
+            // Sink global IPv6 traffic into utunX so Refuser6 returns instant TCPv6 RST / ICMPv6 Unreachable
+            // and macOS Happy Eyeballs falls back to IPv4 in <1 ms instead of leaking or stalling on IPv6.
+            _ = Self.runCmd("/sbin/ifconfig", [name, "inet6", "fd00:10:9::2/64", "up"])
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-inet6", "::/1", "-interface", name])
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-inet6", "8000::/1", "-interface", name])
+
+            // Update DNS on primary network service: virtual Smart-DNS in Rule Mode, remote DNS in Global Mode.
+            let targetDNS = ruleMode
+                ? [SplitRules.virtualDNSIP(for: "\(tunIP)/\(prefixLen)")]
+                : (dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers)
+            let (svc, prevDNS) = Self.applyTunnelDNS(service: primarySvc, servers: targetDNS)
+
+            let finalRuleCIDRs = ruleCIDRs
+            let finalServerIPs = serverIPs
+            let finalPinnedV6 = pinnedV6
+            stateLock.withLock { st in
+                st.globalEnabled = true
+                st.ruleRoutesEnabled = ruleMode
+                st.installedRuleCIDRs = finalRuleCIDRs
+                st.physGateway = gw
+                st.physGatewayV6 = gw6
+                st.bypassServerIPs = finalServerIPs
+                st.bypassServerIPv6s = finalPinnedV6
+                st.modifiedNetworkService = svc
+                st.previousDNS = prevDNS
+            }
+        } else {
+            teardownGlobalRoutes()
+        }
+    }
+
+    /// Reconciles installed Rule-mode kernel bypass CIDRs in place when custom rules or the CN table change.
+    func refreshRuleRoutes() {
+        let cur = stateLock.withLock { ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.installedRuleCIDRs) }
+        guard cur.0, cur.1, let gw = cur.2, !gw.isEmpty else { return }
+        let next = SplitRules.shared.bypassCIDRs(maxPrefixLen: 32)
+        guard next != cur.3 else { return }
+        let oldSet = Set(cur.3)
+        let newSet = Set(next)
+        let removed = Array(oldSet.subtracting(newSet))
+        let added = Array(newSet.subtracting(oldSet))
+        if !removed.isEmpty {
+            Self.applyBulkRoutesViaPFRoute(cidrs: removed, gatewayIP: gw, add: false)
+        }
+        if !added.isEmpty {
+            Self.applyBulkRoutesViaPFRoute(cidrs: added, gatewayIP: gw, add: true)
+        }
+        stateLock.withLock { $0.installedRuleCIDRs = next }
+    }
+
+    /// Refreshes physical gateway bypass routes when macOS switches Wi-Fi <-> Hotspot / Ethernet while in TUN mode
+    /// (matching v313.05 `netcfg.Routes` dynamic network recovery), preserving installed Mesh inside routes.
+    /// Returns freshly resolved `(v4, v6)` primary server IPs if a domain re-resolution occurred while DNS was un-hijacked.
+    @discardableResult
+    func refreshPhysicalGatewayIfNeeded(serverHost: String, alsoHosts: [String] = [], dnsServers: [String]) -> (v4: [String], v6: [String])? {
+        let cur = stateLock.withLock {
+            ($0.globalEnabled, $0.ruleRoutesEnabled, $0.physGateway, $0.physGatewayV6, $0.bypassServerIPv6s, $0.installedMeshCIDRs)
+        }
+        guard cur.0 else { return nil }
+        guard let newGW = Self.detectDefaultGateway(), !newGW.isEmpty else { return nil }
+        let newGW6 = cur.4.isEmpty ? cur.3 : Self.detectPhysicalIPv6Gateway()
+        let isDomainServer = !serverHost.isEmpty && !ControlInputValidator.isValidIPv4(serverHost) && !serverHost.contains(":")
+        guard newGW != cur.2 || (!cur.4.isEmpty && newGW6 != cur.3) || isDomainServer else { return nil }
+        teardownGlobalRoutes()
+        // Resolve domain endpoints cleanly now that physical DNS is temporarily restored.
+        let primaryResolved = serverHost.isEmpty ? ([String](), [String]()) : Self.resolveEndpointLiterals(serverHost)
+        var allV4 = primaryResolved.0
+        var seenV4 = Set(allV4)
+        var allV6 = primaryResolved.1
+        var seenV6 = Set(allV6)
+        for h in alsoHosts {
+            let (v4s, v6s) = Self.resolveEndpointLiterals(h)
+            for ip4 in v4s where seenV4.insert(ip4).inserted { allV4.append(ip4) }
+            for ip6 in v6s where seenV6.insert(ip6).inserted { allV6.append(ip6) }
+        }
+        try? setGlobalTUN(
+            enabled: true,
+            serverHost: serverHost,
+            alsoHosts: alsoHosts,
+            preResolvedV4: allV4,
+            preResolvedV6: allV6,
+            dnsServers: dnsServers,
+            ruleMode: cur.1
+        )
+        if !cur.5.isEmpty {
+            // Re-assert Mesh inside routes over 10.0.0.0/8 LAN bypasses.
+            for cidr in cur.5 {
+                _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", cidr])
+                _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", cidr, "-interface", name])
+            }
+        }
+        return primaryResolved
+    }
+
+    // MARK: - v313.05 Mesh Inside Routes & `/etc/resolver/internal` Scoped Split DNS
+
+    /// Dynamically reconciles Mesh peer inside IPv4 `/32` and `Behind` subnet routes onto `utunX`.
+    func setMeshRoutes(_ desiredCIDRs: [String]) {
+        let valid = Array(Set(desiredCIDRs.filter { ControlInputValidator.isValidMeshRouteCIDR($0) })).sorted()
+        let prev = stateLock.withLock { st -> [String] in
+            let old = st.installedMeshCIDRs
+            st.installedMeshCIDRs = valid
+            return old
+        }
+        let prevSet = Set(prev)
+        let nextSet = Set(valid)
+        for removed in prevSet.subtracting(nextSet) {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", removed, "-interface", name])
+        }
+        for added in nextSet.subtracting(prevSet) {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", added])
+            _ = Self.runCmd("/sbin/route", ["-n", "add", "-net", added, "-interface", name])
+        }
+    }
+
+    /// Configures macOS `/etc/resolver/internal` and `/etc/resolver/search.internal` (`netcfg/names_darwin.go`).
+    /// Never overwrites files lacking our `# yamabiko\n` header; skips redundant disk writes when unchanged.
+    func setInternalResolver(dnsIP: String?) {
+        let normalized: String? = (dnsIP?.isEmpty == false) ? dnsIP : nil
+        let unchanged = stateLock.withLock { st -> Bool in
+            if st.installedInternalDNS == normalized && st.internalResolverActive == (normalized != nil) {
+                return true
+            }
+            return false
+        }
+        if unchanged { return }
+        if let normalized {
+            guard ControlInputValidator.isValidIPv4(normalized) else { return }
+            Self.writeManagedResolverFile(name: "internal", content: "nameserver \(normalized)\n")
+            Self.writeManagedResolverFile(name: "search.internal", content: "search internal\n")
+            stateLock.withLock {
+                $0.internalResolverActive = true
+                $0.installedInternalDNS = normalized
+            }
+        } else {
+            Self.writeManagedResolverFile(name: "internal", content: "")
+            Self.writeManagedResolverFile(name: "search.internal", content: "")
+            stateLock.withLock {
+                $0.internalResolverActive = false
+                $0.installedInternalDNS = nil
+            }
+        }
+    }
+
+    /// Crash-safe cleanup of stale `# yamabiko`-owned `/etc/resolver/{internal,search.internal}` files at boot/exit.
+    static func cleanupStaleInternalResolver() {
+        writeManagedResolverFile(name: "internal", content: "")
+        writeManagedResolverFile(name: "search.internal", content: "")
+    }
+
+    private static func writeManagedResolverFile(name: String, content: String) {
+        let header = "# yamabiko\n"
+        let dirPath = "/etc/resolver"
+        let filePath = "\(dirPath)/\(name)"
+        let fm = FileManager.default
+        if let existing = try? Data(contentsOf: URL(fileURLWithPath: filePath)) {
+            guard existing.starts(with: Data(header.utf8)) else {
+                // Respect third-party / user-managed `/etc/resolver` files.
+                return
+            }
+        } else if content.isEmpty {
+            return
+        }
+        if content.isEmpty {
+            try? fm.removeItem(atPath: filePath)
+            return
+        }
+        try? fm.createDirectory(atPath: dirPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let payload = Data((header + content).utf8)
+        try? payload.write(to: URL(fileURLWithPath: filePath), options: [.atomic])
+        _ = Darwin.chmod(filePath, mode_t(0o644))
+    }
+
+    /// Returns the active physical network interface index (`en0`, etc.) so Mesh UDP sockets can bind via `IP_BOUND_IF`.
+    static func physicalInterfaceIndex() -> UInt32? {
+        guard let iface = detectPhysicalDefaultRoute()?.iface, !iface.isEmpty else { return nil }
+        let idx = Darwin.if_nametoindex(iface)
+        return idx > 0 ? idx : nil
+    }
+
+    func close() {
+        setInternalResolver(dnsIP: nil)
+        setMeshRoutes([])
+        teardownGlobalRoutes()
+        let shouldCancel = stateLock.withLock { st -> Bool in
+            if st.closed { return false }
+            st.closed = true
+            return true
+        }
+        if shouldCancel {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "default", "-interface", name, "-ifscope", name])
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "\(tunNetwork)/\(prefixLen)", "-interface", name])
+            readSource.cancel()
+        }
+    }
+
+    private func teardownGlobalRoutes() {
+        let info = stateLock.withLock { st -> (Bool, String?, [String], [String], String?, [String]?, [IPv4CIDR]) in
+            let was = st.globalEnabled
+            let gw = st.physGateway
+            let sips = st.bypassServerIPs
+            let sip6s = st.bypassServerIPv6s
+            let svc = st.modifiedNetworkService
+            let prev = st.previousDNS
+            let ruleCIDRs = st.installedRuleCIDRs
+            st.globalEnabled = false
+            st.ruleRoutesEnabled = false
+            st.installedRuleCIDRs = []
+            st.physGateway = nil
+            st.physGatewayV6 = nil
+            st.bypassServerIPs = []
+            st.bypassServerIPv6s = []
+            st.modifiedNetworkService = nil
+            st.previousDNS = nil
+            return (was, gw, sips, sip6s, svc, prev, ruleCIDRs)
+        }
+        guard info.0 else { return }
+        _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "0.0.0.0/1", "-interface", name])
+        _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", "128.0.0.0/1", "-interface", name])
+        _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "::/1", "-interface", name])
+        _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "8000::/1", "-interface", name])
+        if let gw = info.1 {
+            if !info.6.isEmpty {
+                Self.applyBulkRoutesViaPFRoute(cidrs: info.6, gatewayIP: gw, add: false)
+            }
+            for lan in Self.globalBypassSubnets {
+                _ = Self.runCmd("/sbin/route", ["-n", "delete", "-net", lan, gw])
+            }
+        }
+        for sip in info.2 {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-host", sip])
+        }
+        for sip6 in info.3 {
+            _ = Self.runCmd("/sbin/route", ["-n", "delete", "-inet6", "-host", sip6])
+        }
+        if let svc = info.4 {
+            Self.restoreDNS(service: svc, previous: info.5)
+        }
+    }
+
+    /// Millisecond-fast BSD `PF_ROUTE` bulk route installation/removal (avoids forking `/sbin/route` 4,000+ times).
+    private static func applyBulkRoutesViaPFRoute(cidrs: [IPv4CIDR], gatewayIP: String, add: Bool) {
+        guard let gwHost = SplitRules.parseIPv4HostOrder(gatewayIP) else { return }
+        let sock = Darwin.socket(PF_ROUTE, SOCK_RAW, AF_INET)
+        guard sock >= 0 else { return }
+        defer { Darwin.close(sock) }
+
+        // Disable kernel loopback echo on this routing socket so bulk writes never stall.
+        var off: Int32 = 0
+        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_USELOOPBACK, &off, socklen_t(MemoryLayout<Int32>.size))
+
+        let hdrSize = MemoryLayout<rt_msghdr>.size
+        let saSize = MemoryLayout<sockaddr_in>.size // 16 bytes (already 4-byte aligned on Darwin)
+        let totalLen = hdrSize + saSize * 3
+        var buf = [UInt8](repeating: 0, count: totalLen)
+        let pid = getpid()
+
+        var gw = sockaddr_in()
+        gw.sin_len = UInt8(saSize)
+        gw.sin_family = sa_family_t(AF_INET)
+        gw.sin_addr = in_addr(s_addr: gwHost.bigEndian)
+
+        var seq: Int32 = 1
+        for cidr in cidrs {
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(saSize)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_addr = in_addr(s_addr: cidr.network.bigEndian)
+
+            var mask = sockaddr_in()
+            mask.sin_len = UInt8(saSize)
+            mask.sin_family = sa_family_t(AF_INET)
+            mask.sin_addr = in_addr(s_addr: cidr.mask.bigEndian)
+
+            var hdr = rt_msghdr()
+            hdr.rtm_msglen = UInt16(totalLen)
+            hdr.rtm_version = UInt8(RTM_VERSION)
+            hdr.rtm_type = UInt8(add ? RTM_ADD : RTM_DELETE)
+            hdr.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC
+            hdr.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK
+            hdr.rtm_pid = pid
+            hdr.rtm_seq = seq
+            seq &+= 1
+
+            buf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                memcpy(base, &hdr, hdrSize)
+                memcpy(base.advanced(by: hdrSize), &dst, saSize)
+                memcpy(base.advanced(by: hdrSize + saSize), &gw, saSize)
+                memcpy(base.advanced(by: hdrSize + saSize * 2), &mask, saSize)
+                _ = Darwin.write(sock, base, totalLen)
+            }
+        }
+    }
+
+    // MARK: - System Routing & Network Helpers
+
+    private static func isPhysicalInterface(_ iface: String) -> Bool {
+        let ignored = ["utun", "lo", "gif", "stf", "awdl", "llw", "anpi", "ipsec", "ppp", "bridge"]
+        return !iface.isEmpty && !ignored.contains(where: { iface.hasPrefix($0) })
+    }
+
+    private static func isIPv4Literal(_ s: String) -> Bool {
+        var addr = in_addr()
+        return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    /// Instant, zero-subprocess lookup of the active physical IPv4 gateway, interface, and macOS service name
+    /// via `SCDynamicStore`. Immune to both VPN `utun` default routes and 4,500+ CN bypass routes in the routing table.
+    private static func queryPhysicalNetworkViaSCDynamicStore() -> (gateway: String, iface: String, serviceName: String?)? {
+        guard let store = SCDynamicStoreCreate(nil, "com.yamabiko.daemon" as CFString, nil, nil) else {
+            return nil
+        }
+
+        var orderedUUIDs: [String] = []
+        var seen = Set<String>()
+        if let globalSetup = SCDynamicStoreCopyValue(store, "Setup:/Network/Global/IPv4" as CFString) as? [String: Any],
+           let order = globalSetup["ServiceOrder"] as? [String] {
+            for u in order where seen.insert(u).inserted {
+                orderedUUIDs.append(u)
+            }
+        }
+        if let stateKeys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv4" as CFString) as? [String] {
+            let prefix = "State:/Network/Service/"
+            let suffix = "/IPv4"
+            for key in stateKeys where key.hasPrefix(prefix) && key.hasSuffix(suffix) {
+                let u = String(key.dropFirst(prefix.count).dropLast(suffix.count))
+                if !u.isEmpty, seen.insert(u).inserted {
+                    orderedUUIDs.append(u)
+                }
+            }
+        }
+
+        for uuid in orderedUUIDs {
+            guard let ipv4 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(uuid)/IPv4" as CFString) as? [String: Any],
+                  let iface = ipv4["InterfaceName"] as? String,
+                  let router = ipv4["Router"] as? String,
+                  isPhysicalInterface(iface),
+                  isIPv4Literal(router) else {
+                continue
+            }
+            let setup = SCDynamicStoreCopyValue(store, "Setup:/Network/Service/\(uuid)" as CFString) as? [String: Any]
+            let svcName = setup?["UserDefinedName"] as? String
+            return (router, iface, svcName)
+        }
+        return nil
+    }
+
+    /// Finds the underlying physical default IPv4 gateway & interface even when a virtual VPN `utun` holds the top `default` route.
+    private static func detectPhysicalDefaultRoute() -> (gateway: String, iface: String)? {
+        if let sc = queryPhysicalNetworkViaSCDynamicStore() {
+            return (sc.gateway, sc.iface)
+        }
+        let netstat = runCmd("/usr/sbin/netstat", ["-rn", "-f", "inet"])
+        if netstat.code == 0 {
+            for line in netstat.out.components(separatedBy: .newlines) {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 4, parts[0] == "default" {
+                    let gw = String(parts[1])
+                    let iface = String(parts[3])
+                    if isPhysicalInterface(iface), isIPv4Literal(gw) {
+                        return (gw, iface)
+                    }
+                }
+            }
+        }
+        let res = runCmd("/sbin/route", ["-n", "get", "default"])
+        guard res.code == 0 else { return nil }
+        var gw: String?
+        var iface: String?
+        for line in res.out.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("gateway:") {
+                gw = t.dropFirst("gateway:".count).trimmingCharacters(in: .whitespaces)
+            } else if t.hasPrefix("interface:") {
+                iface = t.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        if let gw, let iface, !gw.isEmpty, isPhysicalInterface(iface) {
+            return (gw, iface)
+        }
+        return nil
+    }
+
+    private static func detectDefaultGateway() -> String? {
+        detectPhysicalDefaultRoute()?.gateway
+    }
+
+    private static func isIPv6Literal(_ s: String) -> Bool {
+        var addr = in6_addr()
+        let base = s.split(separator: "%", maxSplits: 1).first.map(String.init) ?? s
+        return base.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
+
+    /// Detects the underlying physical IPv6 default gateway (including scoped link-local `fe80::...%en0`)
+    /// so IPv6 primary/`also=` endpoints stay pinned outside `utun` when `::/1` + `8000::/1` are sunk into `utun`.
+    private static func detectPhysicalIPv6Gateway() -> String? {
+        if let store = SCDynamicStoreCreate(nil, "com.yamabiko.daemon" as CFString, nil, nil) {
+            var orderedUUIDs: [String] = []
+            var seen = Set<String>()
+            if let globalSetup = SCDynamicStoreCopyValue(store, "Setup:/Network/Global/IPv4" as CFString) as? [String: Any],
+               let order = globalSetup["ServiceOrder"] as? [String] {
+                for u in order where seen.insert(u).inserted { orderedUUIDs.append(u) }
+            }
+            if let stateKeys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/.*/IPv6" as CFString) as? [String] {
+                let prefix = "State:/Network/Service/"
+                let suffix = "/IPv6"
+                for key in stateKeys where key.hasPrefix(prefix) && key.hasSuffix(suffix) {
+                    let u = String(key.dropFirst(prefix.count).dropLast(suffix.count))
+                    if !u.isEmpty, seen.insert(u).inserted { orderedUUIDs.append(u) }
+                }
+            }
+            for uuid in orderedUUIDs {
+                guard let ipv6 = SCDynamicStoreCopyValue(store, "State:/Network/Service/\(uuid)/IPv6" as CFString) as? [String: Any],
+                      let iface = ipv6["InterfaceName"] as? String,
+                      let router = ipv6["Router"] as? String,
+                      isPhysicalInterface(iface),
+                      isIPv6Literal(router) else {
+                    continue
+                }
+                if router.lowercased().hasPrefix("fe80:") && !router.contains("%") {
+                    return "\(router)%\(iface)"
+                }
+                return router
+            }
+        }
+        let netstat = runCmd("/usr/sbin/netstat", ["-rn", "-f", "inet6"])
+        if netstat.code == 0 {
+            for line in netstat.out.components(separatedBy: .newlines) {
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 4, parts[0] == "default" {
+                    let gw = String(parts[1])
+                    let iface = String(parts[3])
+                    if isPhysicalInterface(iface), isIPv6Literal(gw) {
+                        return (gw.lowercased().hasPrefix("fe80:") && !gw.contains("%")) ? "\(gw)%\(iface)" : gw
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func resolveEndpointLiterals(_ host: String) -> ([String], [String]) {
+        if isIPv4Literal(host) {
+            return ([host], [])
+        }
+        if isIPv6Literal(host) {
+            return ([], [host])
+        }
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_DGRAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return ([], []) }
+        defer { freeaddrinfo(res) }
+        var v4s: [String] = []
+        var v6s: [String] = []
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let node = cur {
+            if node.pointee.ai_family == AF_INET, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    var ip = sin.pointee.sin_addr
+                    if inet_ntop(AF_INET, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v4s.append(String(cString: buf))
+                    }
+                }
+            } else if node.pointee.ai_family == AF_INET6, let sa = node.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    var ip = sin6.pointee.sin6_addr
+                    if inet_ntop(AF_INET6, &ip, &buf, socklen_t(buf.count)) != nil {
+                        v6s.append(String(cString: buf))
+                    }
+                }
+            }
+            cur = node.pointee.ai_next
+        }
+        return (v4s, v6s)
+    }
+
+    private static func applyTunnelDNS(service svc: String?, servers: [String]) -> (String?, [String]?) {
+        guard let svc else { return (nil, nil) }
+        let cur = runCmd("/usr/sbin/networksetup", ["-getdnsservers", svc])
+        var prev: [String]? = nil
+        if cur.code == 0 {
+            let lines = cur.out.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if lines.first?.contains("There aren't any DNS Servers") == true {
+                prev = []
+            } else {
+                prev = lines
+            }
+        }
+        _ = runCmd("/usr/sbin/networksetup", ["-setdnsservers", svc] + servers)
+        return (svc, prev)
+    }
+
+    private static func restoreDNS(service: String, previous: [String]?) {
+        if let prev = previous, !prev.isEmpty {
+            _ = runCmd("/usr/sbin/networksetup", ["-setdnsservers", service] + prev)
+        } else {
+            _ = runCmd("/usr/sbin/networksetup", ["-setdnsservers", service, "Empty"])
+        }
+    }
+
+    private static func primaryNetworkService() -> String? {
+        if let svc = queryPhysicalNetworkViaSCDynamicStore()?.serviceName, !svc.isEmpty {
+            return svc
+        }
+        guard let iface = detectPhysicalDefaultRoute()?.iface, !iface.isEmpty else { return nil }
+        let order = runCmd("/usr/sbin/networksetup", ["-listnetworkserviceorder"])
+        var lastService: String?
+        for line in order.out.components(separatedBy: .newlines) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("(") && !t.contains("Hardware Port:") {
+                if let close = t.firstIndex(of: ")") {
+                    lastService = String(t[t.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+                }
+            } else if t.contains("Device: \(iface))") {
+                return lastService
+            }
+        }
+        return nil
+    }
+
+    private static func prefixToMask(_ prefix: Int) -> String {
+        let p = max(0, min(32, prefix))
+        let mask: UInt32 = p == 0 ? 0 : (~UInt32(0) << UInt32(32 - p))
+        return "\((mask >> 24) & 0xFF).\((mask >> 16) & 0xFF).\((mask >> 8) & 0xFF).\(mask & 0xFF)"
+    }
+
+    private static func networkAddress(ip: String, mask: String) -> String {
+        var ipAddr = in_addr()
+        var maskAddr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &ipAddr) == 1 }),
+              mask.withCString({ inet_pton(AF_INET, $0, &maskAddr) == 1 }) else {
+            return "10.9.0.0"
+        }
+        let net = UInt32(bigEndian: ipAddr.s_addr) & UInt32(bigEndian: maskAddr.s_addr)
+        return "\((net >> 24) & 0xFF).\((net >> 16) & 0xFF).\((net >> 8) & 0xFF).\(net & 0xFF)"
+    }
+
+    private static func gatewayPeerIP(network: String, localIP: String) -> String {
+        var netAddr = in_addr()
+        guard network.withCString({ inet_pton(AF_INET, $0, &netAddr) == 1 }) else { return "10.9.0.1" }
+        let base = UInt32(bigEndian: netAddr.s_addr)
+        let candidate = base | 1
+        let gwStr = "\((candidate >> 24) & 0xFF).\((candidate >> 16) & 0xFF).\((candidate >> 8) & 0xFF).\(candidate & 0xFF)"
+        if gwStr != localIP { return gwStr }
+        let alt = base | 2
+        return "\((alt >> 24) & 0xFF).\((alt >> 16) & 0xFF).\((alt >> 8) & 0xFF).\(alt & 0xFF)"
+    }
+
+    @discardableResult
+    static func runCmd(_ path: String, _ args: [String]) -> (code: Int32, out: String, err: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+        // Drain stdout and stderr concurrently BEFORE waitUntilExit() so outputs exceeding the
+        // 64 KB macOS pipe buffer (e.g., `netstat -rn` with 4,500+ CN bypass routes) never deadlock.
+        let outBox = OSAllocatedUnfairLock(initialState: Data())
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.withLock { $0 = data }
+            group.leave()
+        }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        group.wait()
+        proc.waitUntilExit()
+        let out = String(data: outBox.withLock { $0 }, encoding: .utf8) ?? ""
+        let err = String(data: errData, encoding: .utf8) ?? ""
+        return (proc.terminationStatus, out, err)
+    }
+}

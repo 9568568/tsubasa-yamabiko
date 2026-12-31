@@ -1,0 +1,1614 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+use crate::transport::{ServerEndpoint, TelemetrySnapshot, TunnelConfig};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_SUBSCRIPTION_NODES: usize = 4096;
+static NODE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoutingPolicy {
+    #[default]
+    Rule,
+    Global,
+}
+
+impl RoutingPolicy {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Rule => "规则模式",
+            Self::Global => "全局模式",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Rule => "智能分流本地直连与远端隧道流量",
+            Self::Global => "所有公网流量均经隧道传输",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Global => "global",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearancePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearancePreference {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShinkansenLine {
+    pub id: usize,
+    pub name: &'static str,
+    pub kana: &'static str,
+    pub light_hex: u32,
+    pub dark_hex: u32,
+}
+
+impl ShinkansenLine {
+    pub const ALL: [ShinkansenLine; 6] = [
+        ShinkansenLine {
+            id: 0,
+            name: "Yamabiko",
+            kana: "やまびこ",
+            light_hex: 0x008803,
+            dark_hex: 0x30D158,
+        },
+        ShinkansenLine {
+            id: 1,
+            name: "Tsubasa",
+            kana: "つばさ",
+            light_hex: 0x6A3D9A,
+            dark_hex: 0xBF5AF2,
+        },
+        ShinkansenLine {
+            id: 2,
+            name: "Hayabusa",
+            kana: "はやぶさ",
+            light_hex: 0x00866B,
+            dark_hex: 0x40C8E0,
+        },
+        ShinkansenLine {
+            id: 3,
+            name: "Komachi",
+            kana: "こまち",
+            light_hex: 0xC8102E,
+            dark_hex: 0xFF375F,
+        },
+        ShinkansenLine {
+            id: 4,
+            name: "Kagayaki",
+            kana: "かがやき",
+            light_hex: 0x0071E3,
+            dark_hex: 0x0A84FF,
+        },
+        ShinkansenLine {
+            id: 5,
+            name: "Toki",
+            kana: "とき",
+            light_hex: 0xD9457A,
+            dark_hex: 0xFF6482,
+        },
+    ];
+
+    pub fn at(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::ALL[0])
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LookConfig {
+    #[serde(default)]
+    pub line: usize,
+    #[serde(default)]
+    pub appearance: AppearancePreference,
+}
+
+impl Default for LookConfig {
+    fn default() -> Self {
+        Self {
+            line: 0,
+            appearance: AppearancePreference::System,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct NodeConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub tun_addr: String,
+    #[serde(default)]
+    pub tun_addr6: String,
+    #[serde(default = "default_mtu")]
+    pub tun_mtu: usize,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub tcp_sni: String,
+    #[serde(default)]
+    pub tcp_insecure: bool,
+    #[serde(default = "default_port_hop")]
+    pub port_hop: String,
+    #[serde(default = "default_hop_interval")]
+    pub port_hop_interval: String,
+    #[serde(default = "default_paths")]
+    pub paths: usize,
+    #[serde(default = "default_true")]
+    pub obfs_enabled: bool,
+    #[serde(default = "default_obfs")]
+    pub obfs_prefix: String,
+    #[serde(default = "default_true")]
+    pub fec_enabled: bool,
+    #[serde(default = "default_fec_gen")]
+    pub fec_gen: usize,
+    #[serde(default = "default_fec_min")]
+    pub fec_min: usize,
+    #[serde(default = "default_fec_target")]
+    pub fec_target: f64,
+    #[serde(default = "default_true")]
+    pub fec_harq: bool,
+    #[serde(default = "default_true")]
+    pub reorder: bool,
+    #[serde(default = "default_keepalive")]
+    pub keepalive: String,
+    #[serde(default = "default_dns")]
+    pub dns: Vec<String>,
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub look_name: String,
+    #[serde(default = "default_true")]
+    pub renew_flows: bool,
+    #[serde(default = "default_true")]
+    pub enable_pq: bool,
+    #[serde(default)]
+    pub fake_tcp_port: u16,
+    #[serde(default)]
+    pub also: String,
+    /// Multi-port UDP targets (`ports=443,8443`, `v313.91` + `v314.03`, max 8 unique ports).
+    #[serde(default)]
+    pub ports: String,
+    #[serde(default)]
+    pub hello_browser: bool,
+}
+
+/// Maximum number of explicit server UDP ports allowed in `ports=` (`subscribe/subscribe.go:portsMost`).
+pub const PORTS_MOST: usize = 8;
+
+fn default_mtu() -> usize { 1280 }
+fn default_transport() -> String { "auto".into() }
+fn default_port_hop() -> String { "15000-15999".into() }
+fn default_hop_interval() -> String { "120s".into() }
+fn default_paths() -> usize { 4 }
+fn default_true() -> bool { true }
+fn default_obfs() -> String { "quic".into() }
+fn default_fec_gen() -> usize { 16 }
+fn default_fec_min() -> usize { 0 }
+fn default_fec_target() -> f64 { 0.001 }
+fn default_keepalive() -> String { "15s".into() }
+fn default_dns() -> Vec<String> { vec!["1.1.1.1".into(), "8.8.8.8".into()] }
+
+impl fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("server", &self.server)
+            .field("password", &"[REDACTED]")
+            .field("tun_addr", &self.tun_addr)
+            .field("tun_addr6", &self.tun_addr6)
+            .field("tun_mtu", &self.tun_mtu)
+            .field("transport", &self.transport)
+            .field("tcp_sni", &self.tcp_sni)
+            .field("tcp_insecure", &self.tcp_insecure)
+            .field("port_hop", &self.port_hop)
+            .field("port_hop_interval", &self.port_hop_interval)
+            .field("paths", &self.paths)
+            .field("obfs_enabled", &self.obfs_enabled)
+            .field("obfs_prefix", &self.obfs_prefix)
+            .field("fec_enabled", &self.fec_enabled)
+            .field("fec_gen", &self.fec_gen)
+            .field("fec_min", &self.fec_min)
+            .field("fec_target", &self.fec_target)
+            .field("fec_harq", &self.fec_harq)
+            .field("reorder", &self.reorder)
+            .field("keepalive", &self.keepalive)
+            .field("dns", &self.dns)
+            .field("look", &self.look)
+            .field("look_name", &self.look_name)
+            .field("renew_flows", &self.renew_flows)
+            .field("enable_pq", &self.enable_pq)
+            .field("fake_tcp_port", &self.fake_tcp_port)
+            .field("also", &self.also)
+            .field("ports", &self.ports)
+            .field("hello_browser", &self.hello_browser)
+            .finish()
+    }
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self::empty_template()
+    }
+}
+
+impl NodeConfig {
+    /// Creates a new QUIC-compatible default node (`v3.5.8`: `look="quic"`, `hello="browser"`,
+    /// `obfs_enabled=false`, `obfs_prefix=""`, `look_name=""` for 29-site Akamai rotation).
+    pub fn empty_template() -> Self {
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0);
+        let seq = NODE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            id: format!("node-{micros}-{seq}"),
+            name: String::new(),
+            server: String::new(),
+            password: String::new(),
+            tun_addr: String::new(),
+            tun_addr6: String::new(),
+            tun_mtu: 1280,
+            transport: "auto".into(),
+            tcp_sni: String::new(),
+            tcp_insecure: false,
+            port_hop: String::new(),
+            port_hop_interval: "120s".into(),
+            paths: 4,
+            obfs_enabled: false,
+            obfs_prefix: String::new(),
+            fec_enabled: true,
+            fec_gen: 16,
+            fec_min: 0,
+            fec_target: 0.001,
+            fec_harq: true,
+            reorder: true,
+            keepalive: "15s".into(),
+            dns: default_dns(),
+            look: "quic".into(),
+            look_name: String::new(),
+            renew_flows: true,
+            enable_pq: true,
+            fake_tcp_port: 0,
+            also: String::new(),
+            ports: String::new(),
+            hello_browser: true,
+        }
+    }
+
+    pub fn obfs_display_name(&self) -> &'static str {
+        match self.look.trim().to_ascii_lowercase().as_str() {
+            "quic" => return "QUIC 浏览器拟态 (Chrome)",
+            "tls" => return "TLS 浏览器拟态 (Chrome)",
+            _ => {}
+        }
+        if !self.obfs_enabled {
+            return "无混淆 (直连)";
+        }
+        match self.obfs_prefix.to_ascii_lowercase().as_str() {
+            "quic" => "QUIC 伪装",
+            "dtls" => "DTLS 伪装",
+            "tls" => "TLS 伪装",
+            "none" | "plain" => "随机流",
+            _ => "QUIC 伪装",
+        }
+    }
+
+    pub fn share_uri(&self) -> String {
+        let mut out = String::from("tsubasa://");
+        if !self.password.is_empty() {
+            out.push_str(&url_encode_component(&self.password));
+            out.push('@');
+        }
+        out.push_str(&self.server);
+        let mut q = Vec::new();
+        let look = self.look.trim().to_ascii_lowercase();
+        if !look.is_empty() {
+            q.push(format!("look={}", url_encode_component(&look)));
+        } else if self.obfs_enabled {
+            let p = if self.obfs_prefix.is_empty() {
+                "quic"
+            } else {
+                self.obfs_prefix.as_str()
+            };
+            q.push(format!("obfs={}", p.to_ascii_lowercase()));
+        } else {
+            q.push("obfs=off".into());
+        }
+        let tr = self.transport.trim().to_ascii_lowercase();
+        if matches!(tr.as_str(), "tcp" | "udp" | "faketcp" | "faketcp-auto") {
+            q.push(format!("transport={tr}"));
+        }
+        if self.fake_tcp_port > 0 {
+            q.push(format!("faketcp={}", self.fake_tcp_port));
+        }
+        let hop = self.port_hop.trim();
+        if !hop.is_empty() {
+            q.push(format!("hop={hop}"));
+        } else {
+            q.push("hop=off".into());
+        }
+        let sni = if !look.is_empty() && !self.look_name.trim().is_empty() {
+            self.look_name.trim()
+        } else {
+            self.tcp_sni.trim()
+        };
+        if !sni.is_empty() {
+            q.push(format!("sni={}", url_encode_component(sni)));
+        }
+        if !self.enable_pq {
+            q.push("pq=0".into());
+        }
+        let also = self.also.trim();
+        if !also.is_empty() {
+            q.push(format!("also={}", url_encode_component(also)));
+        }
+        let ports = self.ports.trim();
+        if !ports.is_empty() {
+            q.push(format!("ports={}", url_encode_component(ports)));
+        }
+        if self.hello_browser {
+            q.push("hello=browser".into());
+        }
+        if !q.is_empty() {
+            out.push('?');
+            out.push_str(&q.join("&"));
+        }
+        if !self.name.is_empty() {
+            out.push('#');
+            out.push_str(&url_encode_component(&self.name));
+        }
+        out
+    }
+
+    /// Upstream-aligned alias for [`Self::share_uri`].
+    pub fn to_uri(&self) -> String {
+        self.share_uri()
+    }
+
+    /// Imports a single node, multi-line `tsubasa://` list (including `tsubasa-tun -link -peers`
+    /// lines of the form `<peerName>  tsubasa://...`), or Base64-encoded subscription
+    /// (Std/URL/Raw, matching upstream `subscribe.ParseSubscription`).
+    pub fn parse_import_batch(raw: &str, custom_name: &str) -> Result<Vec<Self>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("请输入 tsubasa:// 节点链接或 主机:端口".into());
+        }
+        let decoded = try_decode_base64_subscription(trimmed);
+        let text = decoded.as_deref().unwrap_or(trimmed);
+
+        let uri_lines: Vec<&str> = text
+            .split(|c| c == '\n' || c == '\r')
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter(|line| split_peers_prefix(line).1.to_ascii_lowercase().starts_with("tsubasa://"))
+            .collect();
+
+        if !uri_lines.is_empty() {
+            if uri_lines.len() > MAX_SUBSCRIPTION_NODES {
+                return Err(format!("订阅节点数量超出上限（最多 {MAX_SUBSCRIPTION_NODES} 个）"));
+            }
+            let single_custom = if uri_lines.len() == 1 { custom_name } else { "" };
+            let mut nodes = Vec::with_capacity(uri_lines.len());
+            for line in uri_lines {
+                nodes.push(Self::parse_import(line, single_custom)?);
+            }
+            return Ok(nodes);
+        }
+
+        // Single non-tsubasa line (e.g. `example.com:15300` or `Tokyo=example.com:15300`):
+        // preserve manual host:port quick import.
+        if !text.contains('\n') && !text.contains('\r') {
+            return Self::parse_import(text, custom_name).map(|n| vec![n]);
+        }
+        Err("未找到有效的 tsubasa:// 节点链接".into())
+    }
+
+    pub fn parse_import(raw: &str, custom_name: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("请输入 tsubasa:// 节点链接或 主机:端口".into());
+        }
+        let (peer_prefix, candidate) = split_peers_prefix(s);
+        let mut n = Self::empty_template();
+        if candidate.to_ascii_lowercase().starts_with("tsubasa://") {
+            let parsed = url::Url::parse(candidate)
+                .map_err(|_| "无效的 tsubasa:// 链接，请检查主机与端口".to_string())?;
+            let host = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| "无效的 tsubasa:// 链接：缺少主机名".to_string())?;
+            let port = parsed
+                .port()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "无效的 tsubasa:// 链接：缺少端口".to_string())?;
+            n.server = format!("{host}:{port}");
+            let user = url_decode_component(parsed.username());
+            if let Some(pw) = parsed.password() {
+                n.password = format!("{user}:{}", url_decode_component(pw));
+            } else if !user.is_empty() {
+                n.password = user;
+            }
+            let mut explicit_obfs: Option<String> = None;
+            let mut explicit_look: Option<String> = None;
+            let mut explicit_transport = false;
+            let mut explicit_hop = false;
+            let mut explicit_hello = false;
+            // Reset URI-controlled fields so `tsubasa://` imports remain 100% faithful to URI parameters
+            // even though `empty_template()` now defaults new nodes to `look=quic&hello=browser`.
+            n.look.clear();
+            n.hello_browser = false;
+            for (k, v) in parsed.query_pairs() {
+                let val = v.trim();
+                match k.to_ascii_lowercase().as_str() {
+                    "via" if !val.is_empty() => {
+                        return Err("暂不支持多跳中继链参数 via=".into());
+                    }
+                    "obfs" if !val.is_empty() => {
+                        explicit_obfs = Some(val.to_ascii_lowercase());
+                    }
+                    "look" if !val.is_empty() => {
+                        explicit_look = Some(val.to_ascii_lowercase());
+                    }
+                    "transport" if !val.is_empty() => {
+                        let tr = val.to_ascii_lowercase();
+                        if !matches!(tr.as_str(), "auto" | "udp" | "tcp" | "faketcp" | "faketcp-auto") {
+                            return Err(format!("不支持的传输通道: {tr}"));
+                        }
+                        n.transport = tr;
+                        explicit_transport = true;
+                    }
+                    "faketcp" if !val.is_empty() => {
+                        let p = if let Some(single) = val.parse::<u16>().ok().filter(|&p| p > 0) {
+                            single
+                        } else if let Some((a, b)) = val.split_once('-') {
+                            let lo = a.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                            let hi = b.trim().parse::<u16>().ok().filter(|&p| p > 0);
+                            match (lo, hi) {
+                                (Some(lo), Some(hi)) if lo < hi && (hi - lo) < 64 => lo,
+                                _ => return Err(format!("无效的 Fake-TCP 端口范围: {val}")),
+                            }
+                        } else {
+                            return Err(format!("无效的 Fake-TCP 端口: {val}"));
+                        };
+                        n.fake_tcp_port = p;
+                    }
+                    "sni" if !val.is_empty() => {
+                        n.tcp_sni = val.to_string();
+                        n.tcp_insecure = false;
+                    }
+                    "look_name" | "lookname" if !val.is_empty() => {
+                        n.look_name = val.to_string();
+                    }
+                    "hop" => {
+                        explicit_hop = true;
+                        if val.eq_ignore_ascii_case("off") || val.eq_ignore_ascii_case("none") {
+                            n.port_hop.clear();
+                        } else {
+                            n.port_hop = val.to_string();
+                        }
+                    }
+                    "tun" | "ip" if !val.is_empty() => {
+                        n.tun_addr = normalize_imported_tun_addr(val);
+                        n.tun_addr6 = crate::transport::parse_dual_stack_tun_addrs(val).1;
+                    }
+                    "renew" | "renew_flows" if !val.is_empty() => {
+                        n.renew_flows = !matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        );
+                    }
+                    "also" if !val.is_empty() => {
+                        // Validate syntax immediately; accepts both IP literals and domain hostnames.
+                        parse_also_endpoints(val, port)?;
+                        n.also = val.to_string();
+                    }
+                    "ports" if !val.is_empty() => {
+                        // Validate `ports=443,8443` (`v313.91` + `v314.03`: 1..=65535 unique, max 8).
+                        parse_ports(val)?;
+                        n.ports = val.to_string();
+                    }
+                    "hello" if !val.is_empty() => {
+                        explicit_hello = true;
+                        n.hello_browser = val.eq_ignore_ascii_case("browser");
+                    }
+                    "pq" if !val.is_empty() => {
+                        n.enable_pq = !matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off" | "no"
+                        );
+                    }
+                    "paths" => {
+                        if let Ok(p) = val.parse::<usize>() {
+                            n.paths = p.clamp(1, 8);
+                        }
+                    }
+                    "insecure" => n.tcp_insecure = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+                    _ => {}
+                }
+            }
+            if let Some(look) = explicit_look {
+                if look == "none" || look == "off" {
+                    // Explicit `look=none` disables browser mimicry cleanly (backward compatibility).
+                    n.look.clear();
+                    n.look_name.clear();
+                    if let Some(o) = explicit_obfs {
+                        if o == "off" || o == "0" || o == "false" {
+                            n.obfs_enabled = false;
+                            n.obfs_prefix.clear();
+                        } else {
+                            n.obfs_enabled = true;
+                            n.obfs_prefix = o;
+                        }
+                    } else {
+                        n.obfs_enabled = false;
+                        n.obfs_prefix.clear();
+                    }
+                } else if look != "quic" && look != "tls" {
+                    return Err(format!("不支持的浏览器拟态模式: {look}（仅支持 quic / tls / none）"));
+                } else {
+                    if let Some(ref o) = explicit_obfs {
+                        if o != "none" && o != "plain" && o != "off" && o != "0" && o != "false" {
+                            return Err(format!("look={look} 已替代外层混淆，不能与 obfs={o} 同时使用"));
+                        }
+                    }
+                    let effective_cover = if !n.look_name.trim().is_empty() {
+                        n.look_name.trim().to_string()
+                    } else {
+                        n.tcp_sni.trim().to_string()
+                    };
+                    // Leave `look_name` empty when omitted so 29-site Akamai HTTP/3 rotation activates;
+                    // NEVER overwrite `look_name` with the user's server domain.
+                    n.look = look.clone();
+                    n.look_name = effective_cover.clone();
+                    if !effective_cover.is_empty() && n.tcp_sni.trim().is_empty() {
+                        n.tcp_sni = effective_cover;
+                    }
+                    n.obfs_enabled = false;
+                    n.obfs_prefix.clear();
+                    if look == "tls" && !explicit_transport {
+                        n.transport = "tcp".into();
+                    }
+                }
+            } else if let Some(o) = explicit_obfs {
+                if o == "off" || o == "0" || o == "false" {
+                    n.obfs_enabled = false;
+                    n.obfs_prefix.clear();
+                } else {
+                    n.obfs_enabled = true;
+                    n.obfs_prefix = o;
+                }
+            } else {
+                // Official `subscribe.go`: when neither `obfs=` nor `look=` is present, obfs is off.
+                n.obfs_enabled = false;
+                n.obfs_prefix.clear();
+            }
+            let _ = explicit_hello;
+            // `v313.91` + `v314.03`: `ports=` is UDP-only (`udp` / `auto` / `faketcp-auto`).
+            if !n.ports.trim().is_empty()
+                && !matches!(n.transport.as_str(), "udp" | "auto" | "faketcp-auto")
+            {
+                return Err(format!(
+                    "ports= 仅适用于 UDP 传输通道（不支持 transport={}）",
+                    n.transport
+                ));
+            }
+            // Official `subscribe.go`: NEVER inject a default `15000-15999` hop range when `hop=`
+            // is omitted in any `tsubasa://` URI.
+            if !explicit_hop {
+                n.port_hop.clear();
+            }
+            // Never let `&insecure=1` override strict TLS verification when `sni` is set,
+            // regardless of query parameter ordering.
+            if !n.tcp_sni.trim().is_empty() {
+                n.tcp_insecure = false;
+            }
+            if !custom_name.trim().is_empty() {
+                n.name = custom_name.trim().to_string();
+            } else if let Some(frag) = parsed.fragment() {
+                let dec = url_decode_component(frag);
+                if !dec.is_empty() {
+                    n.name = dec;
+                } else if let Some(peer) = peer_prefix {
+                    n.name = peer.to_string();
+                } else {
+                    n.name = host.to_string();
+                }
+            } else if let Some(peer) = peer_prefix {
+                n.name = peer.to_string();
+            } else {
+                n.name = host.to_string();
+            }
+            return Ok(n);
+        }
+
+        let (label, addr) = if let Some((l, r)) = s.split_once('=') {
+            (l.trim(), r.trim())
+        } else {
+            ("", s)
+        };
+        let ep = ServerEndpoint::parse(addr)
+            .ok_or_else(|| "服务器地址格式应为 主机:端口 或 tsubasa:// 链接".to_string())?;
+        n.server = addr.to_string();
+        n.name = if !custom_name.trim().is_empty() {
+            custom_name.trim().to_string()
+        } else if !label.is_empty() {
+            label.to_string()
+        } else {
+            ep.host
+        };
+        Ok(n)
+    }
+
+    pub fn to_tunnel_config(
+        &self,
+        psk_hex: String,
+        device_tun_addr: &str,
+        routing_policy: RoutingPolicy,
+    ) -> TunnelConfig {
+        let addr = resolve_effective_tun_addr(&self.tun_addr, device_tun_addr);
+        // v313 §4.3: `?obfs=tls` in a URI means "obfs enabled, wire-adaptive prefix" (`""`),
+        // letting `ObfsMode::for_wire` select Plain on UDP and TLS on Fake-TCP.
+        let obfs_prefix = if self.obfs_prefix.trim().eq_ignore_ascii_case("tls") {
+            String::new()
+        } else {
+            self.obfs_prefix.clone()
+        };
+        TunnelConfig {
+            name: self.name.clone(),
+            server: self.server.clone(),
+            psk_hex,
+            tun_addr: addr,
+            tun_addr6: self.tun_addr6.clone(),
+            tun_mtu: if self.tun_mtu > 0 { self.tun_mtu } else { 1280 },
+            transport: self.transport.clone(),
+            tcp_sni: self.tcp_sni.clone(),
+            tcp_insecure: self.tcp_insecure,
+            port_hop: self.port_hop.clone(),
+            port_hop_interval: self.port_hop_interval.clone(),
+            paths: self.paths.clamp(1, 8),
+            obfs_enabled: self.obfs_enabled,
+            obfs_prefix,
+            fec_enabled: self.fec_enabled,
+            fec_gen: self.fec_gen,
+            fec_min: self.fec_min,
+            fec_max: 4,
+            fec_target: self.fec_target,
+            fec_harq: self.fec_harq,
+            reorder: self.reorder,
+            keepalive: self.keepalive.clone(),
+            dns: if self.dns.is_empty() {
+                default_dns()
+            } else {
+                self.dns.clone()
+            },
+            max_wire: 1360,
+            routing_policy: routing_policy.as_str().to_string(),
+            look: self.look.clone(),
+            look_name: self.look_name.clone(),
+            renew_flows: self.renew_flows,
+            enable_pq: self.enable_pq,
+            fake_tcp_port: self.fake_tcp_port,
+            also: self.also.clone(),
+            server_ports: parse_ports(&self.ports).unwrap_or_default(),
+            resolved_server_ips: Vec::new(),
+            resolved_also_addrs: Vec::new(),
+            allow_http3: false,
+            hello_browser: self.hello_browser,
+            custom_rules: Vec::new(),
+            custom_direct_domains: Vec::new(),
+            custom_proxy_domains: Vec::new(),
+        }
+    }
+}
+
+/// Parses comma-separated explicit UDP server ports (`ports=443,8443`, `v313.91` + `v314.03`).
+/// Enforces 1..=65535, uniqueness, and at most `PORTS_MOST` (8) ports.
+pub fn parse_ports(raw: &str) -> Result<Vec<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ports = Vec::new();
+    for one in trimmed.split(',') {
+        let item = one.trim();
+        let p: u16 = item
+            .parse()
+            .map_err(|_| format!("ports={raw} 格式无效：端口必须为 1..=65535 且不可重复（错误项: {item}）"))?;
+        if p == 0 || ports.contains(&p) {
+            return Err(format!(
+                "ports={raw} 格式无效：端口必须为 1..=65535 且不可重复（错误项: {item}）"
+            ));
+        }
+        ports.push(p);
+    }
+    if ports.len() > PORTS_MOST {
+        return Err(format!(
+            "ports= 指定了 {} 个端口，最多支持 {PORTS_MOST} 个端口",
+            ports.len()
+        ));
+    }
+    Ok(ports)
+}
+
+fn is_valid_also_domain(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    let mut labels = h.split('.').peekable();
+    let mut last_label = "";
+    while let Some(lbl) = labels.next() {
+        if lbl.is_empty() || lbl.len() > 63 {
+            return false;
+        }
+        let b = lbl.as_bytes();
+        if b[0] == b'-' || b[b.len() - 1] == b'-' {
+            return false;
+        }
+        if !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-') {
+            return false;
+        }
+        last_label = lbl;
+    }
+    // Reject all-numeric last label (e.g. malformed IPv4 like "999.999.999.999" or "1.2.3")
+    last_label.bytes().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Parses comma-separated `also=` extra server endpoints supporting BOTH IP literals
+/// (`198.51.100.1`, `198.51.100.1:8443`, `2001:db8::2`, `[::1]:443`) AND domain hostnames
+/// (`backup.example.com`, `backup.example.com:8443`).
+/// When a port is omitted, `default_port` (the primary server's port) is used.
+pub fn parse_also_endpoints(raw: &str, default_port: u16) -> Result<Vec<ServerEndpoint>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            return Err(format!("also={raw} 包含空地址项"));
+        }
+        if let Ok(sa) = item.parse::<std::net::SocketAddr>() {
+            if sa.port() == 0 {
+                return Err(format!("also= 地址端口无效: {item}"));
+            }
+            out.push(ServerEndpoint {
+                host: sa.ip().to_string(),
+                port: sa.port(),
+            });
+            continue;
+        }
+        let bare = item
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(item);
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            if default_port == 0 {
+                return Err(format!("also= 缺少默认端口: {item}"));
+            }
+            out.push(ServerEndpoint {
+                host: ip.to_string(),
+                port: default_port,
+            });
+            continue;
+        }
+        if let Some(ep) = ServerEndpoint::parse_with_default_port(item, default_port) {
+            if ep.port > 0 && is_valid_also_domain(&ep.host) {
+                out.push(ep);
+                continue;
+            }
+        }
+        return Err(format!(
+            "also={raw} 格式无效：需使用逗号分隔的 IP、域名或 主机:端口（错误项: {item}）"
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_ipv4_cidr(raw: &str) -> Option<(u32, u8)> {
+    let (ip_str, pref_str) = raw.trim().split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
+    let pref: u8 = pref_str.trim().parse().ok()?;
+    if pref > 32 {
+        return None;
+    }
+    Some((u32::from(ip), pref))
+}
+
+fn pick_random_host_in_prefix(net_u32: u32, prefix: u8) -> String {
+    let size: u32 = 1u32 << (32 - prefix);
+    let from = 64u32.min(size / 2).max(2);
+    let span = size.saturating_sub(1).saturating_sub(from).max(1);
+    let offset = from + (rand::random::<u32>() % span);
+    let picked = std::net::Ipv4Addr::from(net_u32 + offset);
+    format!("{picked}/{prefix}")
+}
+
+/// Strips an upstream `tsubasa-tun -link -peers` prefix (`<peerName>  tsubasa://...`)
+/// when present, returning `(Some(peer_name), uri)`.
+fn split_peers_prefix(line: &str) -> (Option<&str>, &str) {
+    let s = line.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("tsubasa://") {
+        return (None, s);
+    }
+    if let Some(pos) = lower.find("tsubasa://") {
+        let before = &s[..pos];
+        if before.chars().last().is_some_and(|c| c.is_whitespace()) {
+            let peer = before.trim();
+            if !peer.is_empty() && !peer.contains("://") {
+                return (Some(peer), s[pos..].trim());
+            }
+        }
+    }
+    (None, s)
+}
+
+/// Attempts to decode a Base64-wrapped subscription body (Standard, RawStandard, URL, RawURL,
+/// matching upstream `subscribe.go:tryBase64`). Only returns `Some` if the decoded UTF-8 text
+/// contains a `tsubasa://` URI so plaintext inputs are left untouched.
+fn try_decode_base64_subscription(text: &str) -> Option<String> {
+    if text.to_ascii_lowercase().contains("tsubasa://") {
+        return None;
+    }
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let engines = [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ];
+    for eng in engines {
+        if let Ok(bytes) = eng.decode(&compact) {
+            if let Ok(s) = String::from_utf8(bytes) {
+                if s.to_ascii_lowercase().contains("tsubasa://") {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Normalizes an imported `ip=`/`tun=` CIDR value (supporting dual-stack comma-separated
+/// upstream values like `10.9.0.2/24,fd09::2/64`):
+/// - Extracts the first IPv4 CIDR part (ignoring IPv6-only entries so Windows IPv4 TUN is never corrupted).
+/// - If host bits are non-zero (specific client IP like `10.9.0.55/24`), keep verbatim.
+/// - If it is the default network prefix `10.9.0.0/24` (host bits == 0), return empty so
+///   `to_tunnel_config` falls back to the device's stable random `device_tun_addr`.
+/// - If it is any other masked IPv4 network prefix (`8 <= prefix <= 29`, host bits == 0),
+///   pick a valid random host IP within that prefix (matching upstream `init.go:firstTunAddr`).
+fn normalize_imported_tun_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let v4_part = trimmed
+        .split(',')
+        .map(str::trim)
+        .find(|part| parse_ipv4_cidr(part).is_some());
+    let Some(candidate) = v4_part else {
+        // IPv6-only CIDR (e.g. `fd09::2/64`): fall back to device IPv4 TUN address cleanly.
+        if trimmed.contains(':') {
+            return String::new();
+        }
+        return trimmed.to_string();
+    };
+    if let Some((ip_u32, pref)) = parse_ipv4_cidr(candidate) {
+        if (8..=29).contains(&pref) {
+            let mask = !0u32 << (32 - pref);
+            if (ip_u32 & !mask) == 0 {
+                if ip_u32 == u32::from(std::net::Ipv4Addr::new(10, 9, 0, 0)) && pref == 24 {
+                    return String::new();
+                }
+                return pick_random_host_in_prefix(ip_u32, pref);
+            }
+        }
+    }
+    candidate.to_string()
+}
+
+fn resolve_effective_tun_addr(node_tun: &str, device_tun: &str) -> String {
+    let n = node_tun.trim();
+    let d = device_tun.trim();
+    if !n.is_empty() {
+        if let Some((ip_u32, pref)) = parse_ipv4_cidr(n) {
+            if (8..=29).contains(&pref) {
+                let mask = !0u32 << (32 - pref);
+                if (ip_u32 & !mask) == 0 {
+                    // Saved legacy network address (host bits == 0): reuse device_tun if in same prefix.
+                    if let Some((dev_u32, dev_pref)) = parse_ipv4_cidr(d) {
+                        if dev_pref == pref && (dev_u32 & mask) == ip_u32 && (dev_u32 & !mask) != 0 {
+                            return d.to_string();
+                        }
+                    }
+                    return pick_random_host_in_prefix(ip_u32, pref);
+                }
+            }
+        }
+        return n.to_string();
+    }
+    if !d.is_empty() {
+        d.to_string()
+    } else {
+        "10.9.0.42/24".to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub nodes: Vec<NodeConfig>,
+    #[serde(default)]
+    pub active_id: String,
+    #[serde(default)]
+    pub look: LookConfig,
+    #[serde(default = "default_device_tun")]
+    pub device_tun_addr: String,
+    #[serde(default)]
+    pub routing_policy: RoutingPolicy,
+    #[serde(default)]
+    pub allow_http3: bool,
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
+    #[serde(default)]
+    pub custom_direct_domains: Vec<String>,
+    #[serde(default)]
+    pub custom_proxy_domains: Vec<String>,
+}
+
+fn default_device_tun() -> String {
+    let octet = 16 + (rand::random::<u8>() % 220);
+    format!("10.9.0.{octet}/24")
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            active_id: String::new(),
+            look: LookConfig::default(),
+            device_tun_addr: default_device_tun(),
+            routing_policy: RoutingPolicy::Rule,
+            allow_http3: false,
+            custom_rules: Vec::new(),
+            custom_direct_domains: Vec::new(),
+            custom_proxy_domains: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn active_node(&self) -> Option<&NodeConfig> {
+        self.nodes
+            .iter()
+            .find(|n| n.id == self.active_id)
+            .or_else(|| self.nodes.first())
+    }
+}
+
+// MARK: - 60s Rolling Scorecard (mirrors iOS/macOS/Android)
+
+#[derive(Debug, Clone, Default)]
+pub struct Scorecard {
+    pub has_samples: bool,
+    pub grade: &'static str,
+    pub score: i32,
+    pub summary: &'static str,
+    pub raw_loss_pct: f64,
+    pub residual_loss_pct: f64,
+    pub fec_recovery_pct: f64,
+    pub delta_recovered: u64,
+    pub delta_delivered: u64,
+    pub p95_jitter_ms: i32,
+    /// PR #59: measured active duration (rounded to nearest second).
+    pub measured_secs: u64,
+}
+
+impl Scorecard {
+    /// PR #59 (`internal/report/card.go`): measured active time `round((up_s + down_s) * 1s)`.
+    pub fn measured_duration(up_s: f64, down_s: f64) -> std::time::Duration {
+        let secs = (up_s.max(0.0) + down_s.max(0.0)).round();
+        std::time::Duration::from_secs(secs as u64)
+    }
+}
+
+struct SamplePoint {
+    delivered: u64,
+    recovered: u64,
+    loss_pct: f64,
+    rtt_ms: f64,
+    min_rtt_ms: f64,
+}
+
+#[derive(Default)]
+pub struct ScorecardEvaluator {
+    ring: VecDeque<SamplePoint>,
+}
+
+impl ScorecardEvaluator {
+    const WINDOW: usize = 60;
+
+    pub fn reset(&mut self) {
+        self.ring.clear();
+    }
+
+    pub fn push(&mut self, snap: &TelemetrySnapshot) -> Scorecard {
+        if !snap.running {
+            self.reset();
+            return Scorecard::default();
+        }
+        self.ring.push_back(SamplePoint {
+            delivered: snap.stats.delivered,
+            recovered: snap.stats.recovered,
+            loss_pct: snap.stats.loss_pct,
+            rtt_ms: snap.stats.rtt_ms,
+            min_rtt_ms: snap.stats.min_rtt_ms,
+        });
+        while self.ring.len() > Self::WINDOW {
+            self.ring.pop_front();
+        }
+        let first = self.ring.front().unwrap();
+        let last = self.ring.back().unwrap();
+        let dd = last.delivered.saturating_sub(first.delivered);
+        let dr = last.recovered.saturating_sub(first.recovered);
+
+        // Align formula & A..F grade scale with Apple (NodeConfig.swift) & Android (ScorecardSummary).
+        let avg_loss_ratio = self
+            .ring
+            .iter()
+            .map(|s| (s.loss_pct / 100.0).clamp(0.0, 1.0))
+            .sum::<f64>()
+            / (self.ring.len() as f64);
+
+        let masked_ratio = if dd >= 10 {
+            ((dr as f64) / (dd as f64)).clamp(0.0, 1.0)
+        } else if last.delivered > 0 {
+            ((last.recovered as f64) / (last.delivered as f64)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let residual_ratio = (avg_loss_ratio - masked_ratio).max(0.0);
+
+        let mut rtts: Vec<f64> = self
+            .ring
+            .iter()
+            .map(|s| s.rtt_ms)
+            .filter(|&r| r > 0.0)
+            .collect();
+        rtts.sort_by(|a, b| a.total_cmp(b));
+        let p95_rtt = if rtts.is_empty() {
+            last.rtt_ms
+        } else {
+            let idx = ((rtts.len() as f64) * 0.95) as usize;
+            rtts[idx.min(rtts.len() - 1)]
+        };
+
+        let mut win_min = last.min_rtt_ms;
+        for s in &self.ring {
+            if s.min_rtt_ms > 0.0 && (win_min <= 0.0 || s.min_rtt_ms < win_min) {
+                win_min = s.min_rtt_ms;
+            }
+        }
+
+        let mut score_f = 100.0 - (residual_ratio * 100.0 * 12.0).min(60.0);
+        let mut jitter_ms = 0.0;
+        if win_min > 0.0 && p95_rtt > win_min {
+            jitter_ms = p95_rtt - win_min;
+            score_f -= ((jitter_ms / win_min) * 100.0 * 0.5).min(25.0);
+        }
+        let score = score_f.round().clamp(0.0, 100.0) as i32;
+        let (grade, summary) = match score {
+            90..=100 => ("A", "链路健康"),
+            75..=89 => ("B", "链路良好"),
+            60..=74 => ("C", "链路可用"),
+            40..=59 => ("D", "链路降级"),
+            _ => ("F", "链路较差"),
+        };
+
+        Scorecard {
+            has_samples: self.ring.len() >= 2,
+            grade,
+            score,
+            summary,
+            raw_loss_pct: avg_loss_ratio * 100.0,
+            residual_loss_pct: residual_ratio * 100.0,
+            fec_recovery_pct: masked_ratio * 100.0,
+            delta_recovered: dr,
+            delta_delivered: dd,
+            p95_jitter_ms: jitter_ms.round() as i32,
+            measured_secs: self.ring.len() as u64,
+        }
+    }
+}
+
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn url_decode_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{parse_port_range, TunnelStatsSnapshot};
+
+    #[test]
+    fn parse_import_normalizes_hop_tun_and_protects_sni_from_insecure() {
+        let n1 = NodeConfig::parse_import(
+            "tsubasa://my-top-secret@example.com:15300?obfs=quic&hop=off&tun=10.9.0.77/24&sni=tls.example.com&insecure=1#Tokyo",
+            "",
+        )
+        .expect("parse import");
+        assert_eq!(n1.port_hop, "");
+        assert_eq!(n1.tun_addr, "10.9.0.77/24");
+        assert_eq!(n1.tcp_sni, "tls.example.com");
+        assert!(!n1.tcp_insecure, "insecure=1 must not override strict SNI verification");
+        assert_eq!(parse_port_range(&n1.port_hop).unwrap(), None);
+
+        let n2 = NodeConfig::parse_import(
+            "tsubasa://secret2@example.com:15300?hop=NONE&insecure=1&sni=tls.example.com",
+            "",
+        )
+        .expect("parse import none");
+        assert_eq!(n2.port_hop, "");
+        assert!(!n2.tcp_insecure);
+
+        // Redacted Debug must never expose passwords or PSKs.
+        let dbg_node = format!("{n1:?}");
+        assert!(!dbg_node.contains("my-top-secret"));
+        assert!(dbg_node.contains("[REDACTED]"));
+
+        let tc = n1.to_tunnel_config("deadbeef".repeat(8), "10.9.0.42/24", RoutingPolicy::Rule);
+        let dbg_tc = format!("{tc:?}");
+        assert!(!dbg_tc.contains("deadbeef"));
+        assert!(dbg_tc.contains("[REDACTED]"));
+        assert!(tc.enable_pq);
+        assert!(tc.look.is_empty());
+    }
+
+    #[test]
+    fn parse_import_supports_v320_look_ip_alias_faketcp_and_legacy_obfs() {
+        // 1. look=quic + sni + ip= alias + share_uri roundtrip (omits obfs=)
+        let n_quic = NodeConfig::parse_import(
+            "tsubasa://pw123@edge.example.com:443?look=quic&sni=www.cloudflare.com&hop=15000-15999&ip=10.9.0.55/24#ChromeEdge",
+            "",
+        )
+        .expect("parse look=quic");
+        assert_eq!(n_quic.look, "quic");
+        assert_eq!(n_quic.look_name, "www.cloudflare.com");
+        assert_eq!(n_quic.tcp_sni, "www.cloudflare.com");
+        assert!(!n_quic.obfs_enabled);
+        assert_eq!(n_quic.tun_addr, "10.9.0.55/24");
+        assert!(n_quic.enable_pq);
+        assert_eq!(n_quic.obfs_display_name(), "QUIC 浏览器拟态 (Chrome)");
+        let uri = n_quic.share_uri();
+        assert!(uri.contains("look=quic"));
+        assert!(uri.contains("sni=www.cloudflare.com"));
+        assert!(!uri.contains("obfs="), "look URI must omit obfs=: {uri}");
+        let round = NodeConfig::parse_import(&uri, "").expect("roundtrip look=quic");
+        assert_eq!(round.look, "quic");
+        assert_eq!(round.look_name, "www.cloudflare.com");
+
+        // 2. look=tls defaults transport to tcp
+        let n_tls = NodeConfig::parse_import(
+            "tsubasa://pw123@edge.example.com:443?look=tls&sni=www.cloudflare.com",
+            "",
+        )
+        .expect("parse look=tls");
+        assert_eq!(n_tls.look, "tls");
+        assert_eq!(n_tls.transport, "tcp");
+        assert!(!n_tls.obfs_enabled);
+
+        // 3. v313.33: look=quic / look=tls without sni -> allowed (16-site SNI pool activates automatically);
+        // look + obfs -> error; unknown look -> error
+        let n_quic_auto =
+            NodeConfig::parse_import("tsubasa://pw@edge.example.com:443?look=quic", "")
+                .expect("look=quic without sni must succeed in v313.33");
+        assert_eq!(n_quic_auto.look, "quic");
+        assert!(n_quic_auto.look_name.is_empty());
+        assert!(n_quic_auto.tcp_sni.is_empty());
+        assert!(n_quic_auto.port_hop.is_empty());
+        assert!(!n_quic_auto.obfs_enabled);
+        assert!(n_quic_auto.obfs_prefix.is_empty());
+
+        let n_tls_auto = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=tls&transport=faketcp",
+            "",
+        )
+        .expect("look=tls without sni must succeed in v313.33");
+        assert_eq!(n_tls_auto.look, "tls");
+        assert_eq!(n_tls_auto.transport, "faketcp");
+        assert!(n_tls_auto.look_name.is_empty());
+        assert!(n_tls_auto.tcp_sni.is_empty());
+        assert!(n_tls_auto.port_hop.is_empty());
+        assert!(!n_tls_auto.obfs_enabled);
+
+        assert!(NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=quic&obfs=quic&sni=www.cloudflare.com",
+            ""
+        )
+        .is_err());
+        assert!(NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=http3&sni=www.cloudflare.com",
+            ""
+        )
+        .is_err());
+
+        // 4. faketcp port + transport=faketcp-auto + pq=0
+        let n_ftcp = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:15300?transport=faketcp-auto&faketcp=25443&obfs=dtls&pq=0",
+            "",
+        )
+        .expect("parse faketcp-auto");
+        assert_eq!(n_ftcp.transport, "faketcp-auto");
+        assert_eq!(n_ftcp.fake_tcp_port, 25443);
+        assert_eq!(n_ftcp.obfs_prefix, "dtls");
+        assert!(n_ftcp.obfs_enabled);
+        assert!(!n_ftcp.enable_pq);
+        let ftcp_uri = n_ftcp.share_uri();
+        assert!(ftcp_uri.contains("transport=faketcp-auto"));
+        assert!(ftcp_uri.contains("faketcp=25443"));
+        assert!(ftcp_uri.contains("pq=0"));
+        let tc = n_ftcp.to_tunnel_config("11".repeat(32), "10.9.0.42/24", RoutingPolicy::Rule);
+        assert_eq!(tc.fake_tcp_port, 25443);
+        assert!(!tc.enable_pq);
+
+        // 5. Legacy obfs=quic|dtls|tls|none 100% backward compatibility
+        for obfs in ["quic", "dtls", "tls", "none"] {
+            let n = NodeConfig::parse_import(
+                &format!("tsubasa://pw@example.com:15300?obfs={obfs}"),
+                "",
+            )
+            .expect("legacy obfs");
+            assert!(n.look.is_empty());
+            assert!(n.obfs_enabled);
+            assert_eq!(n.obfs_prefix, obfs);
+            assert_eq!(n.fec_min, 0, "v312.25 default fec_min must be 0");
+        }
+
+        // 6. v312.25 ip= masked network prefixes (host bits == 0) + also= multi-endpoint
+        let n_net = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?ip=10.9.0.0/24&also=198.51.100.2,203.0.113.5:15301,[2001:db8::2]",
+            "",
+        )
+        .expect("parse masked default prefix and also=");
+        assert!(
+            n_net.tun_addr.is_empty(),
+            "10.9.0.0/24 must fall back to device_tun_addr"
+        );
+        let tc_net = n_net.to_tunnel_config("11".repeat(32), "10.9.0.88/24", RoutingPolicy::Rule);
+        assert_eq!(tc_net.tun_addr, "10.9.0.88/24");
+        assert_eq!(tc_net.fec_min, 0);
+        assert!(!tc_net.allow_http3);
+        let also_eps = parse_also_endpoints(&n_net.also, 443).expect("parse also endpoints");
+        assert_eq!(also_eps.len(), 3);
+        assert_eq!(also_eps[0].to_string(), "198.51.100.2:443");
+        assert_eq!(also_eps[1].to_string(), "203.0.113.5:15301");
+        assert_eq!(also_eps[2].to_string(), "[2001:db8::2]:443");
+        let uri_also = n_net.share_uri();
+        assert!(uri_also.contains("also="));
+        let round_also = NodeConfig::parse_import(&uri_also, "").expect("roundtrip also");
+        assert_eq!(round_also.also, n_net.also);
+
+        // Non-default masked prefix picks a valid host IP (never .0 or .255)
+        let n_custom_net = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?ip=10.20.0.0/24",
+            "",
+        )
+        .expect("parse custom masked prefix");
+        assert!(n_custom_net.tun_addr.starts_with("10.20.0."));
+        assert_ne!(n_custom_net.tun_addr, "10.20.0.0/24");
+        assert_ne!(n_custom_net.tun_addr, "10.20.0.255/24");
+
+        // look=tls with explicit transport=faketcp preserves faketcp
+        let n_tls_ftcp = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=tls&sni=www.cloudflare.com&transport=faketcp",
+            "",
+        )
+        .expect("parse look=tls + faketcp");
+        assert_eq!(n_tls_ftcp.transport, "faketcp");
+
+        // 7. Audit regressions: faketcp=FIRST-LAST range, hop=off + obfs=off lossless share_uri, look_name alias, bare IPv6 ServerEndpoint
+        let n_range = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:15300?faketcp=15400-15463&hop=off&obfs=off#Direct",
+            "",
+        )
+        .expect("parse faketcp range + hop=off + obfs=off");
+        assert_eq!(n_range.fake_tcp_port, 15400);
+        assert!(n_range.port_hop.is_empty());
+        assert!(!n_range.obfs_enabled);
+        let range_uri = n_range.share_uri();
+        assert!(range_uri.contains("hop=off"), "share_uri must preserve hop=off: {range_uri}");
+        assert!(range_uri.contains("obfs=off"), "share_uri must preserve obfs=off: {range_uri}");
+        let range_rt = NodeConfig::parse_import(&range_uri, "").expect("roundtrip hop=off + obfs=off");
+        assert!(range_rt.port_hop.is_empty());
+        assert!(!range_rt.obfs_enabled);
+        assert!(NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:15300?faketcp=15400-15500",
+            ""
+        )
+        .is_err());
+
+        let n_lookname = NodeConfig::parse_import(
+            "tsubasa://pw@edge.example.com:443?look=quic&look_name=www.cloudflare.com",
+            "",
+        )
+        .expect("parse look_name alias");
+        assert_eq!(n_lookname.look_name, "www.cloudflare.com");
+        assert_eq!(n_lookname.tcp_sni, "www.cloudflare.com");
+
+        assert!(ServerEndpoint::parse("2001:db8::2").is_none());
+        let ep_v6 = ServerEndpoint::parse("[2001:db8::2]:15301").expect("bracketed IPv6");
+        assert_eq!(ep_v6.host, "2001:db8::2");
+        assert_eq!(ep_v6.port, 15301);
+        let ep_v6_def = ServerEndpoint::parse_with_default_port("2001:db8::2", 15300).expect("bare IPv6 default port");
+        assert_eq!(ep_v6_def.host, "2001:db8::2");
+        assert_eq!(ep_v6_def.port, 15300);
+        assert!(ServerEndpoint::parse_with_default_port("198.51.100.2:99999", 15300).is_none());
+        assert_eq!(n_range.obfs_display_name(), "无混淆 (直连)");
+        assert_eq!(n_lookname.port_hop, "", "upstream look= without hop= must not inject 15000-15999");
+        assert_eq!(n_net.port_hop, "", "upstream ip= without hop= must not inject 15000-15999");
+
+        // 8. IPv6 server URI round-trip
+        let n_v6 = NodeConfig::parse_import("tsubasa://pw@[2001:db8::2]:15300?obfs=off&hop=off#V6", "")
+            .expect("parse IPv6 URI");
+        assert_eq!(n_v6.server, "[2001:db8::2]:15300");
+        assert!(!n_v6.obfs_enabled);
+        let v6_uri = n_v6.share_uri();
+        assert!(v6_uri.contains("@[2001:db8::2]:15300?"), "IPv6 share_uri: {v6_uri}");
+        let n_v6_rt = NodeConfig::parse_import(&v6_uri, "").expect("roundtrip IPv6 URI");
+        assert_eq!(n_v6_rt.server, "[2001:db8::2]:15300");
+        assert_eq!(n_v6_rt.password, "pw");
+        assert!(!n_v6_rt.obfs_enabled);
+        assert!(n_v6_rt.port_hop.is_empty());
+    }
+
+    #[test]
+    fn scorecard_evaluator_matches_swift_kotlin_a_to_f_grades() {
+        let mut ev = ScorecardEvaluator::default();
+        let make_snap = |loss_pct: f64, rtt_ms: f64, min_rtt_ms: f64, delivered: u64, recovered: u64| {
+            TelemetrySnapshot {
+                running: true,
+                stats: TunnelStatsSnapshot {
+                    loss_pct,
+                    rtt_ms,
+                    min_rtt_ms,
+                    delivered,
+                    recovered,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        };
+
+        // Healthy link -> A
+        ev.push(&make_snap(0.2, 42.0, 40.0, 100, 0));
+        let sc_a = ev.push(&make_snap(0.2, 43.0, 40.0, 200, 1));
+        assert!(sc_a.has_samples);
+        assert_eq!(sc_a.grade, "A");
+        assert!(sc_a.score >= 90);
+
+        // Severely degraded link (10% unrecovered residual loss + high jitter) -> F
+        ev.reset();
+        ev.push(&make_snap(10.0, 150.0, 50.0, 100, 0));
+        let sc_f = ev.push(&make_snap(10.0, 160.0, 50.0, 200, 0));
+        assert_eq!(sc_f.grade, "F");
+        assert!(sc_f.score < 40);
+    }
+
+    #[test]
+    fn upstream_v31333_uri_and_subscription_import_compatibility() {
+        // 1. Omitted obfs= and hop= on plain upstream tsubasa:// URI -> obfs off, hop empty.
+        let plain = NodeConfig::parse_import("tsubasa://secret@ex.example:15300#Osaka", "")
+            .expect("plain upstream URI");
+        assert_eq!(plain.name, "Osaka");
+        assert_eq!(plain.server, "ex.example:15300");
+        assert_eq!(plain.password, "secret");
+        assert!(!plain.obfs_enabled, "omitted obfs= must disable obfs");
+        assert!(plain.obfs_prefix.is_empty());
+        assert!(plain.port_hop.is_empty(), "omitted hop= must NEVER inject 15000-15999");
+
+        // Omitted hop= on obfs=tls URI also stays empty.
+        let obfs_tls = NodeConfig::parse_import("tsubasa://pw@1.1.1.1:443?obfs=tls#TLS", "")
+            .expect("obfs=tls URI");
+        assert!(obfs_tls.obfs_enabled);
+        assert_eq!(obfs_tls.obfs_prefix, "tls");
+        assert!(obfs_tls.port_hop.is_empty());
+
+        // Explicit obfs=plain and obfs=off still work cleanly.
+        let obfs_plain = NodeConfig::parse_import("tsubasa://pw@1.1.1.1:443?obfs=plain", "")
+            .expect("obfs=plain");
+        assert!(obfs_plain.obfs_enabled);
+        assert_eq!(obfs_plain.obfs_prefix, "plain");
+        let obfs_off = NodeConfig::parse_import("tsubasa://pw@1.1.1.1:443?obfs=off", "")
+            .expect("obfs=off");
+        assert!(!obfs_off.obfs_enabled);
+        assert!(obfs_off.obfs_prefix.is_empty());
+
+        // 2. look=quic + obfs=none without sni -> allowed, 16-site pool activates automatically.
+        let look_none = NodeConfig::parse_import(
+            "tsubasa://pw@198.51.100.4:443?look=quic&obfs=none&hello=browser",
+            "",
+        )
+        .expect("look=quic with obfs=none and no sni");
+        assert_eq!(look_none.look, "quic");
+        assert!(look_none.look_name.is_empty());
+        assert!(look_none.tcp_sni.is_empty());
+        assert!(!look_none.obfs_enabled);
+        assert!(look_none.hello_browser);
+        assert!(look_none.port_hop.is_empty());
+        assert!(!look_none.share_uri().contains("sni="));
+
+        // 3. Upstream `-link -peers` prefix (`<peerName>  tsubasa://...`):
+        // uses `<peerName>` when fragment is empty, keeps `#fragment` when present.
+        let peer_no_frag = NodeConfig::parse_import(
+            "alice  tsubasa://pw-alice@vpn.example.com:443?look=quic&hello=browser&ip=10.9.0.2/24,fd09::2/64",
+            "",
+        )
+        .expect("-peers line without fragment");
+        assert_eq!(peer_no_frag.name, "alice");
+        assert_eq!(peer_no_frag.password, "pw-alice");
+        assert_eq!(peer_no_frag.tun_addr, "10.9.0.2/24");
+        assert!(peer_no_frag.look_name.is_empty());
+        assert!(peer_no_frag.port_hop.is_empty());
+
+        let peer_with_frag = NodeConfig::parse_import(
+            "bob  tsubasa://pw-bob@vpn.example.com:443?obfs=tls#TokyoEdge",
+            "",
+        )
+        .expect("-peers line with fragment");
+        assert_eq!(peer_with_frag.name, "TokyoEdge");
+
+        // 4. Dual-stack comma-separated ip= extraction & IPv6-only fallback.
+        let dual_rev = NodeConfig::parse_import(
+            "tsubasa://pw@1.2.3.4:443?ip=fd09::5/64,10.9.0.5/24",
+            "",
+        )
+        .expect("reversed dual-stack ip=");
+        assert_eq!(dual_rev.tun_addr, "10.9.0.5/24");
+
+        let dual_masked = NodeConfig::parse_import(
+            "tsubasa://pw@1.2.3.4:443?ip=10.9.0.0/24,fd09::/64",
+            "",
+        )
+        .expect("masked dual-stack ip=");
+        assert!(dual_masked.tun_addr.is_empty());
+
+        let v6_only_ip = NodeConfig::parse_import(
+            "tsubasa://pw@1.2.3.4:443?ip=fd09::9/64",
+            "",
+        )
+        .expect("ipv6-only ip=");
+        assert!(v6_only_ip.tun_addr.is_empty());
+
+        // 5. Bare IPv6 in also= (exact upstream subscribe_test.go vector).
+        let also_node = NodeConfig::parse_import(
+            "tsubasa://pw@192.0.2.7:15300?also=2001:db8::7,198.51.100.4:15320,[2001:db8::9]:443#TwoWays",
+            "",
+        )
+        .expect("also= with bare IPv6");
+        let ways = parse_also_endpoints(&also_node.also, 15300).expect("parse also");
+        assert_eq!(ways.len(), 3);
+        assert_eq!(ways[0].to_string(), "[2001:db8::7]:15300");
+        assert_eq!(ways[1].to_string(), "198.51.100.4:15320");
+        assert_eq!(ways[2].to_string(), "[2001:db8::9]:443");
+
+        // 6. Reject non-empty via= with clear Chinese error.
+        let via_err = NodeConfig::parse_import(
+            "tsubasa://own@relay.example:15300?obfs=tls&via=chain-secret#home",
+            "",
+        )
+        .unwrap_err();
+        assert!(
+            via_err.contains("暂不支持多跳中继链参数 via="),
+            "unexpected via error: {via_err}"
+        );
+
+        // 7. Batch import: multi-line + `-peers` + comments + Base64 (Std / RawStd / URL / RawURL).
+        let multi = "# Subscription header\n\n\
+            alice  tsubasa://a@h1.example:443?look=quic\n\
+            other://ignored-scheme\r\n\
+            tsubasa://b@h2.example:15300?obfs=tls#Osaka\n";
+        let batch_plain = NodeConfig::parse_import_batch(multi, "").expect("plain multi-line batch");
+        assert_eq!(batch_plain.len(), 2);
+        assert_eq!(batch_plain[0].name, "alice");
+        assert_eq!(batch_plain[0].look, "quic");
+        assert!(batch_plain[0].look_name.is_empty());
+        assert_eq!(batch_plain[1].name, "Osaka");
+        assert!(batch_plain[1].obfs_enabled);
+        assert_ne!(batch_plain[0].id, batch_plain[1].id, "batch nodes must have distinct IDs");
+
+        for eng in [
+            &base64::engine::general_purpose::STANDARD,
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
+            &base64::engine::general_purpose::URL_SAFE,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            let encoded = eng.encode(multi.as_bytes());
+            // Insert line wrapping inside base64 payload to test whitespace tolerance.
+            let wrapped = encoded
+                .as_bytes()
+                .chunks(24)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let parsed = NodeConfig::parse_import_batch(&wrapped, "").expect("base64 batch");
+            assert_eq!(parsed.len(), 2);
+            assert_eq!(parsed[0].name, "alice");
+            assert_eq!(parsed[1].name, "Osaka");
+        }
+
+        // Batch rejects malformed tsubasa:// line.
+        let bad_batch = "tsubasa://a@h1:443#ok\ntsubasa://bad@h2:443?transport=quic#bad\n";
+        assert!(NodeConfig::parse_import_batch(bad_batch, "").is_err());
+
+        // Single manual host:port still works via parse_import_batch.
+        let manual = NodeConfig::parse_import_batch("example.com:15300", "MyNode")
+            .expect("manual host:port batch");
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0].name, "MyNode");
+        assert_eq!(manual[0].server, "example.com:15300");
+    }
+}

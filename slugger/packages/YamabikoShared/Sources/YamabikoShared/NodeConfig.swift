@@ -1,0 +1,986 @@
+import Foundation
+import TsubasaCore
+
+/// One user-configured exit node. Stored cleanly with zero pre-populated servers or secrets.
+public struct NodeConfig: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var server: String
+    public var also: [String]
+    public var serverPorts: String
+    public var password: String
+    public var tunAddr: String
+    public var tunMTU: Int
+    public var transport: String
+    public var tcpSNI: String
+    public var tcpInsecure: Bool
+    public var portHop: String
+    public var portHopInterval: String
+    public var paths: Int
+    public var obfsEnabled: Bool
+    public var obfsPrefix: String
+    public var look: String
+    public var lookName: String
+    public var renewFlows: Bool
+    public var hello: String
+    public var pqEnabled: Bool
+    public var fakeTCPPort: Int
+    public var fecEnabled: Bool
+    public var fecGen: Int
+    public var fecMin: Int
+    public var fecTarget: Double
+    public var fecHARQ: Bool
+    public var reorder: Bool
+    public var keepalive: String
+    public var dns: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, server, also
+        case serverPorts = "server_ports"
+        case password
+        case tunAddr = "tun_addr"
+        case tunMTU = "tun_mtu"
+        case transport
+        case tcpSNI = "tcp_sni"
+        case tcpInsecure = "tcp_insecure"
+        case portHop = "port_hop"
+        case portHopInterval = "port_hop_interval"
+        case paths
+        case obfsEnabled = "obfs_enabled"
+        case obfsPrefix = "obfs_prefix"
+        case look
+        case lookName = "look_name"
+        case renewFlows = "renew_flows"
+        case hello
+        case pqEnabled = "pq_enabled"
+        case fakeTCPPort = "faketcp_port"
+        case fecEnabled = "fec_enabled"
+        case fecGen = "fec_gen"
+        case fecMin = "fec_min"
+        case fecTarget = "fec_target"
+        case fecHARQ = "fec_harq"
+        case reorder, keepalive, dns
+    }
+
+    public static func emptyTemplate() -> NodeConfig {
+        NodeConfig(
+            id: "node-\(Int64(Date().timeIntervalSince1970 * 1_000_000))",
+            name: "",
+            server: "",
+            also: [],
+            serverPorts: "",
+            password: "",
+            tunAddr: "",
+            tunMTU: 1280,
+            transport: "auto",
+            tcpSNI: "",
+            tcpInsecure: false,
+            portHop: "15000-15999",
+            portHopInterval: "120s",
+            paths: 4,
+            obfsEnabled: false,
+            obfsPrefix: "",
+            look: "quic",
+            lookName: "",
+            renewFlows: true,
+            hello: "browser",
+            pqEnabled: true,
+            fakeTCPPort: 0,
+            fecEnabled: true,
+            fecGen: 16,
+            fecMin: 0,
+            fecTarget: 0.001,
+            fecHARQ: true,
+            reorder: true,
+            keepalive: "15s",
+            dns: ["1.1.1.1", "8.8.8.8"]
+        )
+    }
+
+    public init(
+        id: String,
+        name: String,
+        server: String,
+        also: [String] = [],
+        serverPorts: String = "",
+        password: String,
+        tunAddr: String = "",
+        tunMTU: Int = 1280,
+        transport: String = "auto",
+        tcpSNI: String = "",
+        tcpInsecure: Bool = false,
+        portHop: String = "15000-15999",
+        portHopInterval: String = "120s",
+        paths: Int = 4,
+        obfsEnabled: Bool = false,
+        obfsPrefix: String = "",
+        look: String = "quic",
+        lookName: String = "",
+        renewFlows: Bool = true,
+        hello: String = "browser",
+        pqEnabled: Bool = true,
+        fakeTCPPort: Int = 0,
+        fecEnabled: Bool = true,
+        fecGen: Int = 16,
+        fecMin: Int = 0,
+        fecTarget: Double = 0.001,
+        fecHARQ: Bool = true,
+        reorder: Bool = true,
+        keepalive: String = "15s",
+        dns: [String] = ["1.1.1.1", "8.8.8.8"]
+    ) {
+        self.id = id
+        self.name = name
+        self.server = server
+        self.also = also
+        self.serverPorts = serverPorts
+        self.password = password
+        self.tunAddr = tunAddr
+        self.tunMTU = tunMTU
+        self.transport = transport
+        self.tcpSNI = tcpSNI
+        self.tcpInsecure = tcpInsecure
+        self.portHop = portHop
+        self.portHopInterval = portHopInterval
+        self.paths = paths
+        self.obfsEnabled = obfsEnabled
+        self.obfsPrefix = obfsPrefix
+        self.look = look
+        self.lookName = lookName
+        self.renewFlows = renewFlows
+        self.hello = hello
+        self.pqEnabled = pqEnabled
+        self.fakeTCPPort = fakeTCPPort
+        self.fecEnabled = fecEnabled
+        self.fecGen = fecGen
+        self.fecMin = fecMin
+        self.fecTarget = fecTarget
+        self.fecHARQ = fecHARQ
+        self.reorder = reorder
+        self.keepalive = keepalive
+        self.dns = dns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? "node-\(UUID().uuidString.prefix(8))"
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        server = try c.decodeIfPresent(String.self, forKey: .server) ?? ""
+        also = try c.decodeIfPresent([String].self, forKey: .also) ?? []
+        serverPorts = try c.decodeIfPresent(String.self, forKey: .serverPorts) ?? ""
+        password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
+        tunAddr = try c.decodeIfPresent(String.self, forKey: .tunAddr) ?? ""
+        let mtu = try c.decodeIfPresent(Int.self, forKey: .tunMTU) ?? 1280
+        tunMTU = mtu > 0 ? mtu : 1280
+        transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "auto"
+        tcpSNI = try c.decodeIfPresent(String.self, forKey: .tcpSNI) ?? ""
+        tcpInsecure = try c.decodeIfPresent(Bool.self, forKey: .tcpInsecure) ?? false
+        portHop = try c.decodeIfPresent(String.self, forKey: .portHop) ?? "15000-15999"
+        portHopInterval = try c.decodeIfPresent(String.self, forKey: .portHopInterval) ?? "120s"
+        let p = try c.decodeIfPresent(Int.self, forKey: .paths) ?? 4
+        paths = max(1, min(8, p))
+        obfsEnabled = try c.decodeIfPresent(Bool.self, forKey: .obfsEnabled) ?? true
+        obfsPrefix = try c.decodeIfPresent(String.self, forKey: .obfsPrefix) ?? "quic"
+        look = try c.decodeIfPresent(String.self, forKey: .look) ?? ""
+        lookName = try c.decodeIfPresent(String.self, forKey: .lookName) ?? ""
+        renewFlows = try c.decodeIfPresent(Bool.self, forKey: .renewFlows) ?? true
+        hello = try c.decodeIfPresent(String.self, forKey: .hello) ?? ""
+        pqEnabled = try c.decodeIfPresent(Bool.self, forKey: .pqEnabled) ?? true
+        fakeTCPPort = try c.decodeIfPresent(Int.self, forKey: .fakeTCPPort) ?? 0
+        fecEnabled = try c.decodeIfPresent(Bool.self, forKey: .fecEnabled) ?? true
+        fecGen = try c.decodeIfPresent(Int.self, forKey: .fecGen) ?? 16
+        fecMin = try c.decodeIfPresent(Int.self, forKey: .fecMin) ?? 0
+        fecTarget = try c.decodeIfPresent(Double.self, forKey: .fecTarget) ?? 0.001
+        fecHARQ = try c.decodeIfPresent(Bool.self, forKey: .fecHARQ) ?? true
+        reorder = try c.decodeIfPresent(Bool.self, forKey: .reorder) ?? true
+        keepalive = try c.decodeIfPresent(String.self, forKey: .keepalive) ?? "15s"
+        dns = try c.decodeIfPresent([String].self, forKey: .dns) ?? ["1.1.1.1", "8.8.8.8"]
+    }
+
+    public var obfsDisplayName: String {
+        switch look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "quic": return "QUIC 浏览器拟态 (Chrome)"
+        case "tls": return "TLS 浏览器拟态 (Chrome)"
+        default: break
+        }
+        guard obfsEnabled else { return "无混淆 (直连)" }
+        switch obfsPrefix.lowercased() {
+        case "quic": return "QUIC 伪装"
+        case "dtls": return "DTLS 伪装"
+        case "tls": return "TLS 伪装"
+        case "none", "plain": return "随机流"
+        default: return "QUIC 伪装"
+        }
+    }
+
+    public var obfsShortName: String {
+        switch look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "quic": return "Chrome QUIC"
+        case "tls": return "Chrome TLS"
+        default: break
+        }
+        guard obfsEnabled else { return "无混淆" }
+        switch obfsPrefix.lowercased() {
+        case "quic": return "QUIC"
+        case "dtls": return "DTLS"
+        case "tls": return "TLS"
+        case "none", "plain": return "随机流"
+        default: return "QUIC"
+        }
+    }
+
+    /// Lossless `tsubasa://` share URI interoperable across iOS and macOS Yamabiko clients.
+    public var shareURI: String {
+        var comps = URLComponents()
+        comps.scheme = "tsubasa"
+        if let ep = ServerEndpoint.parse(server) {
+            // Apple Foundation URLComponents requires bracketed IPv6 literals when assigning `.host`;
+            // assigning a bare IPv6 literal causes `comps.string` to return nil!
+            comps.host = ep.host.contains(":") ? "[\(ep.host)]" : ep.host
+            comps.port = Int(ep.port)
+        } else {
+            comps.host = server
+        }
+        if !password.isEmpty {
+            comps.user = password
+        }
+        var items: [URLQueryItem] = []
+        let lookTrimmed = look.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lookNameTrimmed = lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sniTrimmed = tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lookTrimmed.isEmpty {
+            items.append(URLQueryItem(name: "look", value: lookTrimmed))
+            let helloTrimmed = hello.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if helloTrimmed == "browser" {
+                items.append(URLQueryItem(name: "hello", value: "browser"))
+            }
+        } else if obfsEnabled {
+            let p = obfsPrefix.isEmpty ? "tls" : obfsPrefix.lowercased()
+            items.append(URLQueryItem(name: "obfs", value: p))
+        } else {
+            items.append(URLQueryItem(name: "obfs", value: "off"))
+        }
+        let trLower = transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trLower == "tcp" || trLower == "udp" || trLower == "faketcp" || trLower == "faketcp-auto" {
+            items.append(URLQueryItem(name: "transport", value: trLower))
+        }
+        if fakeTCPPort > 0 && fakeTCPPort <= 65535 {
+            items.append(URLQueryItem(name: "faketcp", value: String(fakeTCPPort)))
+        }
+        if !pqEnabled {
+            items.append(URLQueryItem(name: "pq", value: "0"))
+        }
+        let hopTrimmed = portHop.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hopTrimmed.isEmpty {
+            items.append(URLQueryItem(name: "hop", value: hopTrimmed))
+        } else {
+            items.append(URLQueryItem(name: "hop", value: "off"))
+        }
+        let effectiveSNI = !lookNameTrimmed.isEmpty ? lookNameTrimmed : sniTrimmed
+        if !effectiveSNI.isEmpty {
+            items.append(URLQueryItem(name: "sni", value: effectiveSNI))
+        }
+        let cleanedAlso = also.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !cleanedAlso.isEmpty {
+            items.append(URLQueryItem(name: "also", value: cleanedAlso.joined(separator: ",")))
+        }
+        let cleanedPorts = serverPorts.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedPorts.isEmpty {
+            items.append(URLQueryItem(name: "ports", value: cleanedPorts))
+        }
+        if !items.isEmpty {
+            comps.queryItems = items
+        }
+        if !name.isEmpty {
+            comps.fragment = name
+        }
+        return comps.string ?? "tsubasa://\(server)"
+    }
+
+    /// Parses one or more `tsubasa://` share links (including upstream `tsubasa-tun -link -peers`
+    /// `<name>  tsubasa://...` lines, multi-line lists, and Base64-encoded subscriptions matching
+    /// `third_party/tsubasa/subscribe/subscribe.go`) or a single `Name=host:port` / `host:port`.
+    public static func parseImportBatch(_ raw: String, customName: String = "") throws -> [NodeConfig] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "Yamabiko", code: 1, userInfo: [NSLocalizedDescriptionKey: "请输入 tsubasa:// 节点链接或 主机:端口"])
+        }
+        let body = decodeBase64SubscriptionIfApplicable(trimmed) ?? trimmed
+        let lines = body
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if lines.count == 1 {
+            return [try parseImport(lines[0], customName: customName)]
+        }
+
+        var nodes: [NodeConfig] = []
+        let baseTs = Int64(Date().timeIntervalSince1970 * 1_000_000)
+        for (idx, line) in lines.enumerated() {
+            guard line.range(of: "tsubasa://", options: .caseInsensitive) != nil else { continue }
+            var node = try parseImport(line, customName: "")
+            node.id = "node-\(baseTs + Int64(idx))"
+            nodes.append(node)
+        }
+        guard !nodes.isEmpty else {
+            throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "未在订阅内容中找到有效的 tsubasa:// 节点链接"])
+        }
+        return nodes
+    }
+
+    private static func decodeBase64SubscriptionIfApplicable(_ text: String) -> String? {
+        if text.range(of: "tsubasa://", options: .caseInsensitive) != nil {
+            return nil
+        }
+        let compact = text.components(separatedBy: .whitespacesAndNewlines).joined()
+        guard !compact.isEmpty else { return nil }
+        let urlNormalized = compact
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let candidates = compact == urlNormalized ? [compact] : [compact, urlNormalized]
+        for cand in candidates {
+            let rem = cand.count % 4
+            let padded = rem == 0 ? cand : (cand + String(repeating: "=", count: (4 - rem) % 4))
+            if let data = Data(base64Encoded: padded),
+               let decoded = String(data: data, encoding: .utf8),
+               decoded.range(of: "tsubasa://", options: .caseInsensitive) != nil {
+                return decoded
+            }
+        }
+        return nil
+    }
+
+    /// Parses `tsubasa://password@host:port?...#Name` (including official `AFK-in-RL/tsubasa` v313.33
+    /// `-link` / `-peers` format, `look=quic|tls` with optional `sni=`, `hello=browser`,
+    /// `transport=udp|tcp|faketcp|faketcp-auto`, `faketcp=port`, dual-stack `ip=v4,v6`, `also=`, `pq=0`)
+    /// or `Name=host:port` or `host:port`.
+    public static func parseImport(_ raw: String, customName: String = "") throws -> NodeConfig {
+        let sRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sRaw.isEmpty else {
+            throw NSError(domain: "Yamabiko", code: 1, userInfo: [NSLocalizedDescriptionKey: "请输入 tsubasa:// 节点链接或 主机:端口"])
+        }
+        var n = NodeConfig.emptyTemplate()
+
+        var s = sRaw
+        var peerPrefixName = ""
+        if !s.lowercased().hasPrefix("tsubasa://"),
+           let range = s.range(of: "tsubasa://", options: .caseInsensitive) {
+            let prefix = String(s[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty && !prefix.contains("=") {
+                peerPrefixName = prefix
+                s = String(s[range.lowerBound...])
+            }
+        }
+
+        if s.lowercased().hasPrefix("tsubasa://") {
+            guard let comps = URLComponents(string: s),
+                  let rawHost = comps.host, !rawHost.isEmpty,
+                  let port = comps.port, port > 0 && port <= 65535 else {
+                throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的 tsubasa:// 链接，请检查主机与端口"])
+            }
+            // Apple Foundation URLComponents returns bracketed IPv6 (e.g. "[2001:db8::2]") in `.host`.
+            // Strip outer brackets before normalizing so we never produce double brackets "[[...]]".
+            let bareHost: String
+            if rawHost.hasPrefix("[") && rawHost.hasSuffix("]") {
+                bareHost = String(rawHost.dropFirst().dropLast())
+            } else {
+                bareHost = rawHost
+            }
+            guard !bareHost.isEmpty else {
+                throw NSError(domain: "Yamabiko", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的 tsubasa:// 链接，请检查主机与端口"])
+            }
+            n.server = bareHost.contains(":") ? "[\(bareHost)]:\(port)" : "\(bareHost):\(port)"
+            if let user = comps.user {
+                if let pw = comps.password {
+                    n.password = "\(user):\(pw)"
+                } else {
+                    n.password = user
+                }
+            }
+            // Official `subscribe.go` semantics: omitting `obfs=` means obfs is OFF; omitting `look=` means look is OFF; omitting `hop=` means no port hopping.
+            n.obfsEnabled = false
+            n.obfsPrefix = ""
+            n.look = ""
+            n.hello = ""
+            n.portHop = ""
+            n.serverPorts = ""
+
+            var sawLook = false
+            var sawTransport = false
+            if let q = comps.queryItems {
+                for item in q {
+                    let k = item.name.lowercased()
+                    let v = (item.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    switch k {
+                    case "look":
+                        let lv = v.lowercased()
+                        if lv == "quic" || lv == "tls" {
+                            n.look = lv
+                            n.obfsEnabled = false
+                            n.obfsPrefix = ""
+                            sawLook = true
+                        } else if !lv.isEmpty {
+                            throw NSError(domain: "Yamabiko", code: 4, userInfo: [NSLocalizedDescriptionKey: "不支持的拟态协议 look=\(v)（仅支持 quic 或 tls）"])
+                        }
+                    case "hello":
+                        let hv = v.lowercased()
+                        if hv == "browser" || hv == "legacy" || hv == "onekey" {
+                            n.hello = hv
+                        }
+                    case "obfs":
+                        let ov = v.lowercased()
+                        if !sawLook {
+                            if ov == "off" || ov == "0" || ov == "false" {
+                                n.obfsEnabled = false
+                                n.obfsPrefix = ""
+                            } else if !ov.isEmpty {
+                                // Note: obfs=none / obfs=plain selects ObfsMode.plain (random stream, NO protocol prefix).
+                                n.obfsEnabled = true
+                                n.obfsPrefix = ov
+                            }
+                        }
+                    case "transport":
+                        let tv = v.lowercased()
+                        if tv == "auto" || tv == "udp" || tv == "tcp" || tv == "faketcp" || tv == "faketcp-auto" {
+                            n.transport = tv
+                            sawTransport = true
+                        }
+                    case "faketcp":
+                        if let fp = Int(v), fp >= 1, fp <= 65535 {
+                            n.fakeTCPPort = fp
+                        } else if !v.isEmpty {
+                            let parts = v.split(separator: "-", omittingEmptySubsequences: false)
+                            if parts.count == 2,
+                               let lo = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+                               let hi = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+                               lo >= 1, hi <= 65535, lo < hi, (hi - lo) < 64 {
+                                n.fakeTCPPort = lo
+                            } else {
+                                throw NSError(domain: "Yamabiko", code: 6, userInfo: [NSLocalizedDescriptionKey: "无效的 Fake-TCP 端口或范围：faketcp=\(v)"])
+                            }
+                        }
+                    case "pq":
+                        let pv = v.lowercased()
+                        if pv == "0" || pv == "false" || pv == "off" || pv == "no" {
+                            n.pqEnabled = false
+                        } else if pv == "1" || pv == "true" || pv == "on" || pv == "yes" {
+                            n.pqEnabled = true
+                        }
+                    case "sni", "look_name", "lookname":
+                        if !v.isEmpty {
+                            n.tcpSNI = v
+                            n.lookName = v
+                            n.tcpInsecure = false
+                        }
+                    case "renew_flows", "renew-flows":
+                        let rv = v.lowercased()
+                        if rv == "0" || rv == "false" || rv == "off" || rv == "no" {
+                            n.renewFlows = false
+                        } else if rv == "1" || rv == "true" || rv == "on" || rv == "yes" {
+                            n.renewFlows = true
+                        }
+                    case "hop":
+                        if v.lowercased() == "none" || v.lowercased() == "off" {
+                            n.portHop = ""
+                        } else {
+                            n.portHop = v
+                        }
+                    case "tun", "ip":
+                        if !v.isEmpty {
+                            // Upstream `tsubasa-tun -link` can emit dual-stack `10.9.0.2/24,fd09::2/64`
+                            // or masked network CIDRs like `10.9.0.0/24`. Pick the IPv4 CIDR cleanly.
+                            let cidrs = v.split(separator: ",")
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                            let chosen = cidrs.first(where: { !$0.contains(":") }) ?? cidrs.first ?? v
+                            if TunAddressHelper.isMaskedIPv4Prefix(chosen) {
+                                if chosen == "10.9.0.0/24" {
+                                    n.tunAddr = ""
+                                } else {
+                                    n.tunAddr = TunAddressHelper.pickRandomHost(inMaskedPrefix: chosen)
+                                }
+                            } else if !chosen.contains(":") {
+                                n.tunAddr = chosen
+                            }
+                        }
+                    case "also":
+                        let extras = v.split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        if !extras.isEmpty {
+                            n.also = extras
+                        }
+                    case "ports":
+                        if !v.isEmpty {
+                            let parsed = try ConfigParsers.parsePorts(v)
+                            n.serverPorts = parsed.map(String.init).joined(separator: ",")
+                        }
+                    case "paths":
+                        if let p = Int(v), p >= 1, p <= 8 { n.paths = p }
+                    case "via":
+                        if !v.isEmpty {
+                            throw NSError(domain: "Yamabiko", code: 7, userInfo: [NSLocalizedDescriptionKey: "暂不支持多跳中继链参数 via="])
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+            if !n.look.isEmpty {
+                let cover = !n.lookName.isEmpty ? n.lookName : n.tcpSNI
+                // v313.33: `look=quic` and `look=tls` no longer require `sni=`; when empty,
+                // SiteChooser automatically selects from the built-in 16-site pool.
+                n.lookName = cover
+                n.tcpSNI = cover
+                n.obfsEnabled = false
+                if n.look == "tls" && !sawTransport {
+                    n.transport = "tcp"
+                }
+            }
+            let preferredName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preferredName.isEmpty {
+                n.name = preferredName
+            } else if let frag = comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines), !frag.isEmpty {
+                n.name = frag
+            } else if !peerPrefixName.isEmpty {
+                n.name = peerPrefixName
+            } else {
+                n.name = bareHost
+            }
+            return n
+        }
+
+        if let eq = s.firstIndex(of: "=") {
+            n.name = String(s[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+            n.server = String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            n.server = s
+            let preferredName = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+            n.name = preferredName.isEmpty ? (ServerEndpoint.parse(s)?.host ?? s) : preferredName
+        }
+        guard ServerEndpoint.parse(n.server) != nil else {
+            throw NSError(domain: "Yamabiko", code: 3, userInfo: [NSLocalizedDescriptionKey: "格式错误：需要包含 主机:端口"])
+        }
+        return n
+    }
+
+    public func toTunnelConfig(
+        pskHex: String,
+        deviceTunAddr: String,
+        routingPolicy: RoutingPolicy = .rule,
+        strictPrivacyDNS: Bool = false,
+        allowHTTP3: Bool = false,
+        customDirectDomains: [String] = [],
+        customProxyDomains: [String] = [],
+        customRules: [String] = []
+    ) -> TunnelConfig {
+        let rawTun = tunAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveTun: String
+        if rawTun.isEmpty {
+            effectiveTun = deviceTunAddr
+        } else if TunAddressHelper.isMaskedIPv4Prefix(rawTun) {
+            if TunAddressHelper.isHost(deviceTunAddr, insideSubnet: rawTun) {
+                effectiveTun = deviceTunAddr
+            } else {
+                effectiveTun = TunAddressHelper.pickRandomHost(inMaskedPrefix: rawTun)
+            }
+        } else {
+            effectiveTun = rawTun
+        }
+        if effectiveTun.isEmpty || TunAddressHelper.isMaskedIPv4Prefix(effectiveTun) {
+            effectiveTun = "10.9.0.42/24"
+        }
+        let effectiveLookName = lookName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? tcpSNI.trimmingCharacters(in: .whitespacesAndNewlines)
+            : lookName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedAlso = also.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let parsedServerPorts = (try? ConfigParsers.parsePorts(serverPorts)) ?? []
+        return TunnelConfig(
+            name: name.isEmpty ? server : name,
+            server: server,
+            also: cleanedAlso,
+            serverPorts: parsedServerPorts,
+            pskHex: pskHex,
+            tunAddr: effectiveTun,
+            tunMTU: tunMTU,
+            transport: transport,
+            tcpSNI: tcpSNI,
+            tcpInsecure: tcpInsecure,
+            portHop: portHop,
+            portHopInterval: portHopInterval,
+            paths: paths,
+            obfsEnabled: obfsEnabled,
+            obfsPrefix: obfsPrefix,
+            look: look,
+            lookName: effectiveLookName,
+            renewFlows: renewFlows,
+            hello: hello,
+            pqEnabled: pqEnabled,
+            fakeTCPPort: fakeTCPPort,
+            fecEnabled: fecEnabled,
+            fecGen: fecGen,
+            fecMin: fecMin,
+            fecMax: 4,
+            fecTarget: fecTarget,
+            fecHARQ: fecHARQ,
+            reorder: reorder,
+            keepalive: keepalive,
+            dns: dns,
+            maxWire: 1360,
+            routingPolicy: routingPolicy.rawValue,
+            strictPrivacyDNS: strictPrivacyDNS,
+            allowHTTP3: allowHTTP3,
+            customDirectDomains: customDirectDomains,
+            customProxyDomains: customProxyDomains,
+            customRules: customRules
+        )
+    }
+}
+
+extension NodeConfig: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { debugDescription }
+
+    public var debugDescription: String {
+        let pwState = password.isEmpty ? "<empty>" : "<redacted>"
+        let lookState = look.isEmpty ? (obfsEnabled ? obfsPrefix : "off") : "look:\(look)(\(lookName))"
+        return "NodeConfig(id: \(id), name: \(name), server: \(server), also: \(also), password: \(pwState), tunAddr: \(tunAddr), tunMTU: \(tunMTU), transport: \(transport), tcpSNI: \(tcpSNI), tcpInsecure: \(tcpInsecure), portHop: \(portHop), paths: \(paths), obfs: \(lookState), pq: \(pqEnabled), fakeTCPPort: \(fakeTCPPort), fecMin: \(fecMin))"
+    }
+}
+
+public enum RoutingPolicy: String, Codable, CaseIterable, Sendable {
+    case rule
+    case global
+
+    public var title: String {
+        switch self {
+        case .rule: return "规则模式"
+        case .global: return "全局模式"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .rule: return "智能分流本地直连与远端隧道流量"
+        case .global: return "所有公网流量均经隧道传输"
+        }
+    }
+}
+
+public enum AppearancePreference: String, Codable, CaseIterable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var title: String {
+        switch self {
+        case .system: return "自动"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+}
+
+public struct LookTheme: Codable, Equatable, Sendable {
+    public var line: Int = 0
+    public var appearance: AppearancePreference = .system
+    public var night: Bool?
+
+    public init(line: Int = 0, appearance: AppearancePreference = .system) {
+        self.line = line
+        self.appearance = appearance
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        line = try c.decodeIfPresent(Int.self, forKey: .line) ?? 0
+        if let app = try c.decodeIfPresent(AppearancePreference.self, forKey: .appearance) {
+            appearance = app
+        } else if let legacyNight = try c.decodeIfPresent(Bool.self, forKey: .night) {
+            appearance = legacyNight ? .dark : .light
+        } else {
+            appearance = .system
+        }
+        night = nil
+    }
+}
+
+public struct AppConfig: Codable, Equatable, Sendable {
+    public var activeID: String = ""
+    public var deviceTunAddr: String = AppConfig.generateDeviceTunAddr()
+    public var routingPolicy: RoutingPolicy = .rule
+    public var strictPrivacyDNS: Bool = false
+    public var allowHTTP3: Bool = false
+    public var customDirectDomains: [String] = []
+    public var customProxyDomains: [String] = []
+    public var customRules: [String] = []
+    public var nodes: [NodeConfig] = []
+    public var look: LookTheme = LookTheme()
+
+    enum CodingKeys: String, CodingKey {
+        case activeID = "active_id"
+        case deviceTunAddr = "device_tun_addr"
+        case routingPolicy = "routing_policy"
+        case strictPrivacyDNS = "strict_privacy_dns"
+        case allowHTTP3 = "allow_http3"
+        case customDirectDomains = "custom_direct_domains"
+        case customProxyDomains = "custom_proxy_domains"
+        case customRules = "custom_rules"
+        case nodes
+        case look
+    }
+
+    public init(
+        activeID: String = "",
+        deviceTunAddr: String = AppConfig.generateDeviceTunAddr(),
+        routingPolicy: RoutingPolicy = .rule,
+        strictPrivacyDNS: Bool = false,
+        allowHTTP3: Bool = false,
+        customDirectDomains: [String] = [],
+        customProxyDomains: [String] = [],
+        customRules: [String] = [],
+        nodes: [NodeConfig] = [],
+        look: LookTheme = LookTheme()
+    ) {
+        self.activeID = activeID
+        self.deviceTunAddr = deviceTunAddr
+        self.routingPolicy = routingPolicy
+        self.strictPrivacyDNS = strictPrivacyDNS
+        self.allowHTTP3 = allowHTTP3
+        self.customDirectDomains = customDirectDomains
+        self.customProxyDomains = customProxyDomains
+        self.customRules = customRules
+        self.nodes = nodes
+        self.look = look
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        activeID = try c.decodeIfPresent(String.self, forKey: .activeID) ?? ""
+        deviceTunAddr = try c.decodeIfPresent(String.self, forKey: .deviceTunAddr) ?? AppConfig.generateDeviceTunAddr()
+        routingPolicy = try c.decodeIfPresent(RoutingPolicy.self, forKey: .routingPolicy) ?? .rule
+        strictPrivacyDNS = try c.decodeIfPresent(Bool.self, forKey: .strictPrivacyDNS) ?? false
+        allowHTTP3 = try c.decodeIfPresent(Bool.self, forKey: .allowHTTP3) ?? false
+        customDirectDomains = try c.decodeIfPresent([String].self, forKey: .customDirectDomains) ?? []
+        customProxyDomains = try c.decodeIfPresent([String].self, forKey: .customProxyDomains) ?? []
+        customRules = try c.decodeIfPresent([String].self, forKey: .customRules) ?? []
+        nodes = try c.decodeIfPresent([NodeConfig].self, forKey: .nodes) ?? []
+        look = try c.decodeIfPresent(LookTheme.self, forKey: .look) ?? LookTheme()
+    }
+
+    /// Allocates a persistent per-device inner IP in 10.9.0.16–250/24 so multiple
+    /// devices sharing one VPS never collide without manual IP setup.
+    public static func generateDeviceTunAddr() -> String {
+        let host = Int.random(in: 16...250)
+        return "10.9.0.\(host)/24"
+    }
+
+    public var activeNode: NodeConfig? {
+        if let found = nodes.first(where: { $0.id == activeID }) {
+            return found
+        }
+        return nodes.first
+    }
+}
+
+// MARK: - Scorecard & Swift Charts Throughput Models
+
+public struct ScorecardSample: Sendable {
+    public let timestamp: Date
+    public let rttMs: Double
+    public let minRttMs: Double
+    public let lossRatio: Double
+    public let delivered: UInt64
+    public let recovered: UInt64
+
+    public init(timestamp: Date, rttMs: Double, minRttMs: Double, lossRatio: Double, delivered: UInt64, recovered: UInt64) {
+        self.timestamp = timestamp
+        self.rttMs = rttMs
+        self.minRttMs = minRttMs
+        self.lossRatio = lossRatio
+        self.delivered = delivered
+        self.recovered = recovered
+    }
+}
+
+public struct ScorecardSummary: Equatable, Sendable {
+    public var modeText: String = "未连接"
+    public var rawLossPct: Double = 0
+    public var maskedPct: Double = 0
+    public var residualLossPct: Double = 0
+    public var recoveredCount: UInt64 = 0
+    public var score: Int = 100
+    public var grade: String = "A"
+    public var verdict: String = "链路健康"
+    public var jitterMs: Double = 0
+    public var hasSamples: Bool = false
+
+    public init(
+        modeText: String = "未连接",
+        rawLossPct: Double = 0,
+        maskedPct: Double = 0,
+        residualLossPct: Double = 0,
+        recoveredCount: UInt64 = 0,
+        score: Int = 100,
+        grade: String = "A",
+        verdict: String = "链路健康",
+        jitterMs: Double = 0,
+        hasSamples: Bool = false
+    ) {
+        self.modeText = modeText
+        self.rawLossPct = rawLossPct
+        self.maskedPct = maskedPct
+        self.residualLossPct = residualLossPct
+        self.recoveredCount = recoveredCount
+        self.score = score
+        self.grade = grade
+        self.verdict = verdict
+        self.jitterMs = jitterMs
+        self.hasSamples = hasSamples
+    }
+
+    public static func compute(samples: [ScorecardSample]) -> ScorecardSummary {
+        guard let first = samples.first, let last = samples.last else {
+            return ScorecardSummary()
+        }
+        let avgLoss = samples.reduce(0.0) { $0 + $1.lossRatio } / Double(samples.count)
+        let dDel = last.delivered >= first.delivered ? (last.delivered - first.delivered) : 0
+        let dRec = last.recovered >= first.recovered ? (last.recovered - first.recovered) : 0
+
+        let masked: Double
+        let modeText: String
+        if dDel >= 10 {
+            masked = min(1.0, Double(dRec) / Double(dDel))
+            modeText = "60s Δ\(Formatters.compactCount(dRec))/\(Formatters.compactCount(dDel))"
+        } else if last.delivered > 0 {
+            masked = min(1.0, Double(last.recovered) / Double(last.delivered))
+            modeText = "累计 \(Formatters.compactCount(last.recovered))/\(Formatters.compactCount(last.delivered))"
+        } else {
+            masked = 0
+            modeText = "采样中…"
+        }
+
+        let residual = max(0.0, avgLoss - masked)
+
+        let rtts = samples.map(\.rttMs).filter { $0 > 0 }.sorted()
+        let p95 = rtts.isEmpty ? last.rttMs : rtts[min(rtts.count - 1, Int(Double(rtts.count) * 0.95))]
+        var winMin = last.minRttMs
+        for s in samples where s.minRttMs > 0 && (winMin == 0 || s.minRttMs < winMin) {
+            winMin = s.minRttMs
+        }
+
+        var scoreDouble = 100.0 - min(60.0, residual * 100.0 * 12.0)
+        var jitter = 0.0
+        if winMin > 0 && p95 > winMin {
+            jitter = p95 - winMin
+            scoreDouble -= min(25.0, (jitter / winMin) * 100.0 * 0.5)
+        }
+        let score = max(0, Int(scoreDouble.rounded()))
+
+        let grade: String
+        let verdict: String
+        if score >= 90 { grade = "A"; verdict = "链路健康" }
+        else if score >= 75 { grade = "B"; verdict = "链路良好" }
+        else if score >= 60 { grade = "C"; verdict = "链路可用" }
+        else if score >= 40 { grade = "D"; verdict = "链路降级" }
+        else { grade = "F"; verdict = "链路较差" }
+
+        return ScorecardSummary(
+            modeText: modeText,
+            rawLossPct: avgLoss * 100.0,
+            maskedPct: masked * 100.0,
+            residualLossPct: residual * 100.0,
+            recoveredCount: last.recovered,
+            score: score,
+            grade: grade,
+            verdict: verdict,
+            jitterMs: jitter,
+            hasSamples: true
+        )
+    }
+}
+
+public struct ThroughputPoint: Identifiable, Sendable {
+    public let id = UUID()
+    public let timestamp: Date
+    public let downMbps: Double
+    public let upMbps: Double
+
+    public init(timestamp: Date, downMbps: Double, upMbps: Double) {
+        self.timestamp = timestamp
+        self.downMbps = downMbps
+        self.upMbps = upMbps
+    }
+}
+
+// MARK: - Formatting Helpers
+
+public enum Formatters {
+    public static func bytes(_ n: UInt64) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var v = Double(n)
+        var i = 0
+        while v >= 1024.0 && i < units.count - 1 {
+            v /= 1024.0
+            i += 1
+        }
+        if i == 0 || v >= 100.0 {
+            return String(format: "%.0f %@", v, units[i])
+        }
+        return String(format: "%.1f %@", v, units[i])
+    }
+
+    public static func compactCount(_ n: UInt64) -> String {
+        if n < 10_000 { return "\(n)" }
+        let d = Double(n)
+        if d < 1_000_000 {
+            return String(format: d >= 100_000 ? "%.0fK" : "%.1fK", d / 1_000.0)
+        }
+        if d < 1_000_000_000 {
+            return String(format: d >= 100_000_000 ? "%.0fM" : "%.2fM", d / 1_000_000.0)
+        }
+        return String(format: "%.2fB", d / 1_000_000_000.0)
+    }
+
+    public static func rtt(_ ms: Double) -> String {
+        if ms <= 0 { return "-- ms" }
+        if ms >= 10_000 { return String(format: "%.1f s", ms / 1000.0) }
+        return "\(Int(ms.rounded())) ms"
+    }
+
+    public static func duration(_ sec: Int) -> String {
+        if sec <= 0 { return "--" }
+        let d = sec / 86400
+        let h = (sec % 86400) / 3600
+        let m = (sec % 3600) / 60
+        let s = sec % 60
+        if d > 0 { return "\(d)d \(h)h" }
+        if h > 0 { return "\(h)h \(m)m" }
+        if m > 0 { return "\(m)m \(s)s" }
+        return "\(s)s"
+    }
+
+    public static func speedMbps(_ mbps: Double) -> String {
+        if mbps < 0.001 { return "0 Kbps" }
+        if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded())) Kbps" }
+        if mbps < 10.0 { return String(format: "%.2f Mbps", mbps) }
+        if mbps < 100.0 { return String(format: "%.1f Mbps", mbps) }
+        return String(format: "%.0f Mbps", mbps)
+    }
+
+    public static func niceCeiling(_ peak: Double) -> Double {
+        let padded = max(0.1, peak * 1.25)
+        let steps: [Double] = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
+        for s in steps where padded <= s {
+            return s
+        }
+        return ceil(padded / 100.0) * 100.0
+    }
+
+    public static func axisSpeedLabel(_ mbps: Double) -> String {
+        if mbps <= 0.0001 { return "0" }
+        if mbps < 1.0 { return "\(Int((mbps * 1000.0).rounded()))K" }
+        if mbps < 10.0 { return String(format: "%.1fM", mbps) }
+        return "\(Int(mbps.rounded()))M"
+    }
+}

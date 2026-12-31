@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="Yamabiko — Native Multi-Platform Client &amp; Mesh Stack for tsubasa v313.33">
+  <defs>
+    <linearGradient id="bg-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="55%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#ECFDF5"/>
+    </linearGradient>
+    <linearGradient id="rail-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#008803"/>
+      <stop offset="48%" stop-color="#00866B"/>
+      <stop offset="100%" stop-color="#0071E3"/>
+    </linearGradient>
+    <linearGradient id="rail-accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#008803" stop-opacity="0.30"/>
+      <stop offset="50%" stop-color="#00866B" stop-opacity="0.70"/>
+      <stop offset="100%" stop-color="#6A3D9A" stop-opacity="0.80"/>
+    </linearGradient>
+    <linearGradient id="emblem-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="wave-1" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#30D158"/>
+      <stop offset="100%" stop-color="#40C8E0"/>
+    </linearGradient>
+    <linearGradient id="wave-2" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#40C8E0"/>
+      <stop offset="100%" stop-color="#0A84FF"/>
+    </linearGradient>
+    <radialGradient id="glow-r" cx="82%" cy="50%" r="38%">
+      <stop offset="0%" stop-color="#00866B" stop-opacity="0.11"/>
+      <stop offset="60%" stop-color="#0071E3" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#0071E3" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dot-grid-light" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#94A3B8" fill-opacity="0.28"/>
+    </pattern>
+    <clipPath id="card-clip">
+      <rect x="1" y="1" width="1198" height="298" rx="20" ry="20"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <!-- Base Surface -->
+    <rect width="1200" height="300" fill="url(#bg-light)"/>
+    <rect x="760" y="0" width="440" height="300" fill="url(#dot-grid-light)"/>
+    <rect width="1200" height="300" fill="url(#glow-r)"/>
+
+    <!-- Top Shinkansen Accent Bar -->
+    <rect x="0" y="0" width="1200" height="4" fill="url(#rail-grad)"/>
+
+    <!-- Right-side Geometric Speed Lines & Mesh Constellation -->
+    <g fill="none" stroke-linecap="round">
+      <path d="M 790 250 C 865 250, 910 154, 1005 134 C 1065 122, 1120 108, 1185 88" stroke="#008803" stroke-width="2" stroke-opacity="0.28"/>
+      <path d="M 810 264 C 885 264, 930 176, 1020 156 C 1080 144, 1130 134, 1190 124" stroke="#00866B" stroke-width="1.8" stroke-opacity="0.34"/>
+      <path d="M 835 278 C 910 278, 960 206, 1050 186 C 1105 174, 1150 170, 1195 166" stroke="#0071E3" stroke-width="1.6" stroke-opacity="0.30"/>
+
+      <!-- Mesh topology edges -->
+      <line x1="882" y1="88" x2="994" y2="146" stroke="url(#rail-accent)" stroke-width="1.6" stroke-dasharray="5 5"/>
+      <line x1="994" y1="146" x2="1108" y2="86" stroke="#0071E3" stroke-width="1.8" stroke-opacity="0.52"/>
+      <line x1="994" y1="146" x2="1084" y2="216" stroke="#6A3D9A" stroke-width="1.6" stroke-opacity="0.46" stroke-dasharray="4 4"/>
+      <line x1="882" y1="88" x2="920" y2="210" stroke="#008803" stroke-width="1.5" stroke-opacity="0.38"/>
+      <line x1="920" y1="210" x2="1084" y2="216" stroke="#00866B" stroke-width="1.6" stroke-opacity="0.42"/>
+      <line x1="1108" y1="86" x2="1084" y2="216" stroke="#0071E3" stroke-width="1.3" stroke-opacity="0.32" stroke-dasharray="3 5"/>
+    </g>
+
+    <!-- Mesh Constellation Nodes -->
+    <g>
+      <!-- Center Relay / Hub Node -->
+      <circle cx="994" cy="146" r="24" fill="#00866B" fill-opacity="0.10"/>
+      <circle cx="994" cy="146" r="14" fill="#FFFFFF" stroke="#00866B" stroke-width="2.4"/>
+      <circle cx="994" cy="146" r="5" fill="#008803"/>
+
+      <!-- Apple Node -->
+      <circle cx="882" cy="88" r="11" fill="#FFFFFF" stroke="#008803" stroke-width="2.2"/>
+      <circle cx="882" cy="88" r="3.8" fill="#008803"/>
+      <text x="882" y="67" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#475569">macOS · iOS</text>
+
+      <!-- Linux Server Node -->
+      <circle cx="1108" cy="86" r="12" fill="#FFFFFF" stroke="#0071E3" stroke-width="2.2"/>
+      <circle cx="1108" cy="86" r="4" fill="#0071E3"/>
+      <text x="1108" y="65" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#475569">tsubasa v313.33</text>
+
+      <!-- Android Node -->
+      <circle cx="920" cy="210" r="10" fill="#FFFFFF" stroke="#00866B" stroke-width="2.2"/>
+      <circle cx="920" cy="210" r="3.5" fill="#00866B"/>
+      <text x="920" y="236" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#475569">Android</text>
+
+      <!-- Windows Node -->
+      <circle cx="1084" cy="216" r="10" fill="#FFFFFF" stroke="#6A3D9A" stroke-width="2.2"/>
+      <circle cx="1084" cy="216" r="3.5" fill="#6A3D9A"/>
+      <text x="1084" y="242" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#475569">Windows · *.internal</text>
+    </g>
+
+    <!-- Left Original Geometric Emblem (Echo-Wave + Shinkansen Twin Rail) -->
+    <g transform="translate(52, 54)">
+      <rect width="100" height="100" rx="23" fill="url(#emblem-bg)"/>
+      <rect x="1" y="1" width="98" height="98" rx="22" fill="none" stroke="#334155" stroke-width="1.2"/>
+      <path d="M 27 69 C 29 44, 47 27, 73 25" fill="none" stroke="url(#wave-1)" stroke-width="6.2" stroke-linecap="round"/>
+      <path d="M 39 71 C 41 54, 54 41, 73 39" fill="none" stroke="url(#wave-2)" stroke-width="5.2" stroke-linecap="round"/>
+      <path d="M 53 73 C 55 62, 62 55, 73 54" fill="none" stroke="#BF5AF2" stroke-width="4.2" stroke-linecap="round"/>
+      <circle cx="28" cy="71" r="5.2" fill="#30D158"/>
+      <circle cx="74" cy="25" r="3.8" fill="#40C8E0"/>
+    </g>
+
+    <!-- Title & Tagline Block -->
+    <g transform="translate(174, 58)">
+      <!-- Eyebrow pill -->
+      <rect x="0" y="0" width="218" height="24" rx="12" fill="#008803" fill-opacity="0.10" stroke="#008803" stroke-opacity="0.28" stroke-width="1"/>
+      <circle cx="14" cy="12" r="4" fill="#008803"/>
+      <text x="26" y="16" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.5" fill="#006B02">WIRE PROTOCOL V2 · 313.33</text>
+
+      <!-- Main Wordmark -->
+      <text x="0" y="70" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="46" font-weight="800" letter-spacing="-1.0" fill="#0F172A">Yamabiko</text>
+      <text x="226" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'PingFang SC', 'Segoe UI', sans-serif" font-size="18" font-weight="600" letter-spacing="2" fill="#64748B">やまびこ</text>
+
+      <!-- Subtitle -->
+      <text x="0" y="99" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16.5" font-weight="500" fill="#334155">Native Multi-Platform Client &amp; Decentralized Mesh Stack for tsubasa</text>
+    </g>
+
+    <!-- Bottom Capability Pills (Clean sans-serif with generous padding) -->
+    <g transform="translate(52, 198)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">
+      <rect x="0" y="0" width="164" height="32" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+      <circle cx="16" cy="16" r="3.5" fill="#008803"/>
+      <text x="28" y="20.5" fill="#1E293B">Swift · Kotlin · Rust</text>
+
+      <rect x="176" y="0" width="180" height="32" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+      <circle cx="192" cy="16" r="3.5" fill="#00866B"/>
+      <text x="204" y="20.5" fill="#1E293B">1-RTT ML-KEM-768 PQ</text>
+
+      <rect x="368" y="0" width="186" height="32" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+      <circle cx="384" cy="16" r="3.5" fill="#0071E3"/>
+      <text x="396" y="20.5" fill="#1E293B">Chrome 159 Auto-Look</text>
+
+      <rect x="566" y="0" width="140" height="32" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+      <circle cx="582" cy="16" r="3.5" fill="#6A3D9A"/>
+      <text x="594" y="20.5" fill="#1E293B">*.internal Mesh</text>
+    </g>
+
+    <!-- Subtle Footer Caption -->
+    <text x="52" y="262" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#64748B">Zero Go runtime on clients · Zero Electron/WebView · &lt;15 MiB iOS memory budget · PolyForm Noncommercial 1.0.0</text>
+  </g>
+
+  <!-- Crisp Outer Border -->
+  <rect x="1" y="1" width="1198" height="298" rx="20" ry="20" fill="none" stroke="#CBD5E1" stroke-width="1.5"/>
+</svg>

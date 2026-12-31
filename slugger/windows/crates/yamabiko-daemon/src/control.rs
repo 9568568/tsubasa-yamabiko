@@ -1,0 +1,2601 @@
+use crate::netstack::UserspaceNetStack;
+use crate::proxy::LocalProxyServer;
+use crate::sysproxy;
+use crate::tun_win::{parse_strict_ipv4_dns, parse_strict_tun_cidr, WindowsTunDevice};
+use parking_lot::{Mutex, RwLock};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tsubasa_core::mesh::{Ask, MeshManager, MeshStatusView};
+use tsubasa_core::node::{parse_also_endpoints, PORTS_MOST};
+use tsubasa_core::transport::udp_multipath::UDPMultiPath;
+use tsubasa_core::{
+    decode_hex, derive_psk_hex, HostIpCache, ObfsMode, Obfuscator, ServerEndpoint, SplitRules,
+    TelemetrySnapshot, TsubasaEngine, TunnelConfig, WireShaper, PSK_SIZE,
+};
+
+pub const DAEMON_VERSION: &str = "3.5.8-rust";
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns the platform-appropriate Mesh data directory (`mesh/` + `shared/`).
+pub fn mesh_data_dir(is_service: bool) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if is_service {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            base.join("Yamabiko").join("mesh-data")
+        } else {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("Yamabiko").join("mesh-data")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".yamabiko-preview"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/yamabiko-preview"));
+        let name = if is_service {
+            "service-mesh-data"
+        } else {
+            "mesh-data"
+        };
+        base.join(name)
+    }
+}
+
+/// Returns the platform-appropriate control authentication token file path:
+/// - Windows Service mode: `%ProgramData%\Yamabiko\control.token`
+/// - Windows User mode: `%LOCALAPPDATA%\Yamabiko\control.token`
+/// - Non-Windows preview: `$HOME/.yamabiko-preview/{service-,}control.token`
+pub fn control_token_path(is_service: bool) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if is_service {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            base.join("Yamabiko").join("control.token")
+        } else {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("Yamabiko").join("control.token")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".yamabiko-preview"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/yamabiko-preview"));
+        let name = if is_service {
+            "service-control.token"
+        } else {
+            "control.token"
+        };
+        base.join(name)
+    }
+}
+
+/// Generates a 256-bit cryptographically random hex Bearer token using OS CSPRNG.
+pub fn generate_control_token() -> String {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let mut hex = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Constant-time byte-slice equality check (resistant to timing side-channels).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
+}
+
+fn reject_symlink_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("拒绝符号链接路径: {}", path.display()));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(format!("拒绝重解析点路径: {}", path.display()));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("检查路径失败 ({}): {e}", path.display())),
+    }
+}
+
+fn write_control_token_file(path: &Path, token: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        reject_symlink_path(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建控制令牌目录失败 ({}): {e}", parent.display()))?;
+        reject_symlink_path(parent)?;
+    }
+    reject_symlink_path(path)?;
+
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("control.token"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时控制令牌文件失败 ({}): {e}", tmp_path.display()))?;
+        f.write_all(token.as_bytes())
+            .and_then(|_| f.flush())
+            .map_err(|e| format!("写入控制令牌失败: {e}"))?;
+    }
+
+    #[cfg(windows)]
+    {
+        // On Windows `std::fs::rename` fails if the destination already exists.
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("原子更新控制令牌失败 ({}): {e}", path.display())
+    })?;
+    Ok(())
+}
+
+fn remove_control_token_if_owned(path: &Path, expected_token: &str) {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if constant_time_eq(existing.trim().as_bytes(), expected_token.as_bytes()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Validates a `/connect` payload before touching WinTun, `netsh.exe`, or local listeners.
+pub fn validate_connect_request(req: &DaemonConnectRequest) -> Result<(), String> {
+    if !req.mode.eq_ignore_ascii_case("proxy") && !req.mode.eq_ignore_ascii_case("tun") {
+        return Err(format!("无效的流量模式: {}", req.mode));
+    }
+    if req.socks_port != 0 && req.socks_port < 1024 {
+        return Err(format!("SOCKS5 端口必须为 0 或 >= 1024: {}", req.socks_port));
+    }
+    if req.http_port != 0 && req.http_port < 1024 {
+        return Err(format!("HTTP 端口必须为 0 或 >= 1024: {}", req.http_port));
+    }
+    let rp = req.tunnel.routing_policy.trim();
+    if !rp.is_empty() && !rp.eq_ignore_ascii_case("rule") && !rp.eq_ignore_ascii_case("global") {
+        return Err(format!("无效的分流策略: {}", req.tunnel.routing_policy));
+    }
+    let ep = ServerEndpoint::parse(&req.tunnel.server)
+        .ok_or_else(|| "服务器地址格式无效（需要 主机:端口）".to_string())?;
+    if ep.host.is_empty()
+        || ep.host.len() > 255
+        || !ep
+            .host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(format!("服务器主机名包含非法字符: {}", ep.host));
+    }
+    if ep.port == 0 {
+        return Err("服务器端口无效".into());
+    }
+    parse_strict_tun_cidr(&req.tunnel.tun_addr)?;
+    let tun6 = req.tunnel.tun_addr6.trim();
+    if !tun6.is_empty() {
+        let valid6 = tun6.split_once('/').is_some_and(|(ip_s, p_s)| {
+            ip_s.trim().parse::<std::net::Ipv6Addr>().is_ok()
+                && p_s.trim().parse::<u8>().is_ok_and(|p| p <= 128)
+        });
+        if !valid6 {
+            return Err(format!("IPv6 TUN 地址格式无效: {tun6}"));
+        }
+    }
+    parse_strict_ipv4_dns(&req.tunnel.dns)?;
+    if req.tunnel.tun_mtu != 0 && !(576..=1500).contains(&req.tunnel.tun_mtu) {
+        return Err(format!("TUN MTU 必须在 576..=1500 之间: {}", req.tunnel.tun_mtu));
+    }
+    let sni = req.tunnel.tcp_sni.trim();
+    if !sni.is_empty()
+        && (sni.len() > 255
+            || !sni
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    {
+        return Err(format!("TLS SNI 包含非法字符: {sni}"));
+    }
+    let tr = req.tunnel.transport.trim().to_ascii_lowercase();
+    if !tr.is_empty()
+        && !matches!(
+            tr.as_str(),
+            "auto" | "udp" | "tcp" | "faketcp" | "faketcp-auto"
+        )
+    {
+        return Err(format!("无效的传输通道: {}", req.tunnel.transport));
+    }
+    let look = req.tunnel.look.trim().to_ascii_lowercase();
+    if !look.is_empty() && look != "quic" && look != "tls" {
+        return Err(format!("无效的浏览器拟态模式: {}", req.tunnel.look));
+    }
+    let look_name = req.tunnel.look_name.trim();
+    if !look_name.is_empty() {
+        if look_name.len() > 1024 {
+            return Err("伪装域名列表 (look_name) 过长".into());
+        }
+        for token in look_name.split(|c: char| c == ',' || c.is_whitespace()) {
+            let item = token.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.len() > 255
+                || !item
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err(format!("伪装域名 (look_name) 包含非法字符: {item}"));
+            }
+        }
+    }
+    // v313.33+: empty look_name is valid for look=quic and look=tls (uses 29-site Akamai SNI pool).
+    if !req.tunnel.also.trim().is_empty() {
+        let extra_eps = parse_also_endpoints(&req.tunnel.also, ep.port)?;
+        if extra_eps.len() > 16 {
+            return Err(format!("备用地址数量过多（最多 16 个）: {}", extra_eps.len()));
+        }
+    }
+    if !req.tunnel.server_ports.is_empty() {
+        if req.tunnel.server_ports.len() > PORTS_MOST {
+            return Err(format!(
+                "指定服务器 UDP 端口数量过多（最多 {PORTS_MOST} 个）: {}",
+                req.tunnel.server_ports.len()
+            ));
+        }
+        if matches!(tr.as_str(), "tcp" | "faketcp") {
+            return Err(format!(
+                "server_ports 仅适用于 UDP 传输通道（不支持 transport={}）",
+                req.tunnel.transport
+            ));
+        }
+        let mut seen = Vec::with_capacity(req.tunnel.server_ports.len());
+        for &p in &req.tunnel.server_ports {
+            if p == 0 || seen.contains(&p) {
+                return Err(format!("server_ports 包含无效或重复端口: {p}"));
+            }
+            seen.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// Pre-resolved server & `also=` endpoints computed via untouched system DNS BEFORE any
+/// WinTun interface or DNS hijack occurs (`v3.5.8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreResolvedConnect {
+    pub primary_ips: Vec<IpAddr>,
+    pub also_addrs: Vec<SocketAddr>,
+    pub all_bypass_ips: Vec<IpAddr>,
+    pub bypass_domains: Vec<String>,
+}
+
+/// Resolves the primary server hostname AND any domain hostnames in `also=` ONCE using system
+/// DNS BEFORE starting `TsubasaEngine` or `WindowsTunDevice`.
+/// - If the primary `server` is a domain and DNS resolution fails, fails fast with a clear error.
+/// - Returns identical `all_bypass_ips` for both engine dialing and WinTun `/32`+`/128` routes,
+///   plus normalized `bypass_domains` for `PacketDNSInterceptor`.
+pub async fn pre_resolve_connect_targets(
+    server_ep: &ServerEndpoint,
+    also_raw: &str,
+) -> Result<PreResolvedConnect, String> {
+    let mut primary_ips: Vec<IpAddr> = Vec::new();
+    let mut also_addrs: Vec<SocketAddr> = Vec::new();
+    let mut all_bypass_ips: Vec<IpAddr> = Vec::new();
+    let mut bypass_domains: Vec<String> = Vec::new();
+
+    let mut push_domain = |host: &str| {
+        let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !norm.is_empty()
+            && norm.parse::<IpAddr>().is_err()
+            && !bypass_domains.iter().any(|d| d == &norm)
+        {
+            bypass_domains.push(norm);
+        }
+    };
+    let mut push_bypass_ip = |ip: IpAddr| {
+        if !all_bypass_ips.contains(&ip) {
+            all_bypass_ips.push(ip);
+        }
+    };
+
+    if let Some(sa) = server_ep.to_socket_addr() {
+        primary_ips.push(sa.ip());
+        push_bypass_ip(sa.ip());
+    } else {
+        push_domain(&server_ep.host);
+        let addrs = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((server_ep.host.as_str(), server_ep.port)),
+        )
+        .await
+        .map_err(|_| format!("解析服务器域名 {} 超时，请检查本地网络连接与 DNS", server_ep.host))?
+        .map_err(|e| format!("无法解析服务器域名 {}: {e}", server_ep.host))?;
+        let raw_ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+        primary_ips = HostIpCache::order_dedup_ips(&raw_ips);
+        if primary_ips.is_empty() {
+            return Err(format!("服务器域名 {} 未返回任何 IP 地址", server_ep.host));
+        }
+        HostIpCache::shared().remember(&server_ep.host, &primary_ips);
+        for &ip in &primary_ips {
+            push_bypass_ip(ip);
+        }
+    }
+
+    if !also_raw.trim().is_empty() {
+        let extra_eps = parse_also_endpoints(also_raw, server_ep.port)?;
+        for extra in extra_eps {
+            if let Some(sa) = extra.to_socket_addr() {
+                if !also_addrs.contains(&sa) {
+                    also_addrs.push(sa);
+                }
+                push_bypass_ip(sa.ip());
+            } else {
+                push_domain(&extra.host);
+                if let Ok(Ok(addrs)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    tokio::net::lookup_host((extra.host.as_str(), extra.port)),
+                )
+                .await
+                {
+                    let raw_ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+                    let ordered = HostIpCache::order_dedup_ips(&raw_ips);
+                    if !ordered.is_empty() {
+                        HostIpCache::shared().remember(&extra.host, &ordered);
+                        for &ip in &ordered {
+                            push_bypass_ip(ip);
+                        }
+                        if let Some(sa) = HostIpCache::pick_preferred(&ordered, extra.port) {
+                            if !also_addrs.contains(&sa) {
+                                also_addrs.push(sa);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PreResolvedConnect {
+        primary_ips,
+        also_addrs,
+        all_bypass_ips,
+        bypass_domains,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DaemonConnectRequest {
+    pub tunnel: TunnelConfig,
+    #[serde(default = "default_mode")]
+    pub mode: String, // "proxy" | "tun"
+    #[serde(default = "default_socks")]
+    pub socks_port: u16,
+    #[serde(default = "default_http")]
+    pub http_port: u16,
+}
+
+fn default_mode() -> String { "proxy".into() }
+fn default_socks() -> u16 { 1080 }
+fn default_http() -> u16 { 1081 }
+
+#[derive(Debug, Deserialize)]
+struct DaemonModeRequest {
+    mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonPolicyRequest {
+    policy: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonRulesRequest {
+    version: String,
+    #[serde(rename = "packedBase64")]
+    packed_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonCustomRulesRequest {
+    #[serde(default)]
+    custom_rules: Vec<String>,
+    #[serde(default)]
+    custom_direct_domains: Vec<String>,
+    #[serde(default)]
+    custom_proxy_domains: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonHttp3Request {
+    #[serde(alias = "allowHTTP3")]
+    allow_http3: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshNewRequest {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshJoinRequest {
+    line: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshLeaveRequest {
+    #[serde(default)]
+    shared_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshFindRequest {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshExitRequest {
+    #[serde(default)]
+    exit: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteInspectRequest {
+    target: String,
+    /// `"about"` | `"settings"` | `"connections"` | `"logs"` | `"things"` | `"update_check"`
+    kind: String,
+    #[serde(default)]
+    after: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteSetRequest {
+    target: String,
+    settings: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshRemoteTargetRequest {
+    target: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceBootRequest {
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeCheckSpec {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub server: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub psk_hex: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub look: String,
+    #[serde(default)]
+    pub look_name: String,
+    #[serde(default)]
+    pub tcp_sni: String,
+    #[serde(default = "default_true")]
+    pub obfs_enabled: bool,
+    #[serde(default)]
+    pub obfs_prefix: String,
+    #[serde(default = "default_true")]
+    pub enable_pq: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonNodeCheckRequest {
+    nodes: Vec<NodeCheckSpec>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeCheckResult {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    /// `"ok"` | `"unchecked"` | `"timeout"`
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonNodeCheckResponse {
+    ok: bool,
+    results: Vec<NodeCheckResult>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DaemonStatusResponse {
+    ok: bool,
+    running: bool,
+    mode: String,
+    #[serde(rename = "routingPolicy")]
+    routing_policy: String,
+    #[serde(rename = "tunName")]
+    tun_name: String,
+    #[serde(rename = "socksPort")]
+    socks_port: u16,
+    #[serde(rename = "httpPort")]
+    http_port: u16,
+    #[serde(rename = "isService")]
+    is_service: bool,
+    #[serde(rename = "bootStart")]
+    boot_start: bool,
+    version: String,
+    telemetry: TelemetrySnapshot,
+}
+
+#[derive(Debug, Serialize)]
+struct SimpleError {
+    ok: bool,
+    error: String,
+}
+
+struct ControllerState {
+    running: bool,
+    mode: String,
+    routing_policy: String,
+    socks_port: u16,
+    http_port: u16,
+    active_tunnel: Option<TunnelConfig>,
+    netstack: Option<Arc<UserspaceNetStack>>,
+    tun_dev: Option<Arc<WindowsTunDevice>>,
+}
+
+pub struct DaemonController {
+    rt: tokio::runtime::Handle,
+    is_service: bool,
+    engine: Arc<TsubasaEngine>,
+    proxy: Arc<LocalProxyServer>,
+    mesh: Arc<MeshManager>,
+    op_lock: tokio::sync::Mutex<()>,
+    state: Mutex<ControllerState>,
+}
+
+impl DaemonController {
+    pub fn new(rt: tokio::runtime::Handle, is_service: bool) -> Arc<Self> {
+        let engine = TsubasaEngine::new(rt.clone());
+        let proxy = LocalProxyServer::new();
+        let mesh = MeshManager::new(
+            mesh_data_dir(is_service),
+            rt.clone(),
+            tsubasa_core::mesh::MESH_RUNS_LABEL.to_string(),
+        );
+        proxy.set_mesh(Some(Arc::clone(&mesh)));
+        let ctrl = Arc::new(Self {
+            rt,
+            is_service,
+            engine,
+            proxy,
+            mesh,
+            op_lock: tokio::sync::Mutex::new(()),
+            state: Mutex::new(ControllerState {
+                running: false,
+                mode: "proxy".into(),
+                routing_policy: "rule".into(),
+                socks_port: 1080,
+                http_port: 1081,
+                active_tunnel: None,
+                netstack: None,
+                tun_dev: None,
+            }),
+        });
+        let ctrl_weak = Arc::downgrade(&ctrl);
+        ctrl.mesh.set_on_topology_change(Some(Arc::new(move || {
+            if let Some(c) = ctrl_weak.upgrade() {
+                c.sync_mesh_to_tun();
+            }
+        })));
+        ctrl
+    }
+
+    pub fn sync_mesh_to_tun(&self) {
+        let (tun_opt, local_ip) = {
+            let st = self.state.lock();
+            let ip = st
+                .active_tunnel
+                .as_ref()
+                .and_then(|t| parse_strict_tun_cidr(&t.tun_addr).ok())
+                .map(|(ip, _)| ip);
+            (st.tun_dev.clone(), ip)
+        };
+        if let Some(tun) = tun_opt {
+            let hosts = self.mesh.internal_dns_hosts(local_ip);
+            let routes = self.mesh.inside_ipv4_routes();
+            let active = self.mesh.has_any_network();
+            tun.update_mesh_state(hosts, routes, active, &self.rt);
+        }
+    }
+
+    pub fn mesh_status(&self) -> MeshStatusView {
+        self.mesh.status_view()
+    }
+
+    pub fn mesh_create(&self, name: &str) -> Result<(String, MeshStatusView), String> {
+        let (owner, status) = self
+            .mesh
+            .create_network(name)
+            .map_err(|e| e.to_string())?;
+        self.engine.log(format!(
+            "mesh: created new network {} as {}.internal",
+            status.network, status.self_name
+        ));
+        Ok((owner.to_line(), status))
+    }
+
+    pub fn mesh_join(&self, line: &str, name: &str) -> Result<MeshStatusView, String> {
+        let status = self
+            .mesh
+            .join_line(line, name)
+            .map_err(|e| e.to_string())?;
+        self.engine
+            .log(format!("mesh: joined via token (state={})", status.state));
+        Ok(status)
+    }
+
+    pub fn mesh_leave(&self, shared_id: Option<&str>) -> Result<MeshStatusView, String> {
+        let status = self.mesh.leave(shared_id).map_err(|e| e.to_string())?;
+        self.engine.log("mesh: left network / removed share");
+        Ok(status)
+    }
+
+    pub fn mesh_ask(&self, ask: Ask) -> Result<(tsubasa_core::mesh::Answer, MeshStatusView), String> {
+        let ans = self.mesh.do_ask(ask).map_err(|e| e.to_string())?;
+        Ok((ans, self.mesh.status_view()))
+    }
+
+    pub fn mesh_set_find(&self, enabled: bool) -> MeshStatusView {
+        self.mesh.set_find_enabled(enabled);
+        self.engine.log(format!(
+            "mesh: BitTorrent DHT find -> {}",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+        self.mesh.status_view()
+    }
+
+    pub fn mesh_set_exit(&self, exit_spec: &str) -> Result<(String, MeshStatusView), String> {
+        let normalized = self.mesh.set_active_exit(exit_spec)?;
+        self.engine.log(format!(
+            "mesh: active exit -> {}",
+            if normalized.is_empty() {
+                "Direct (no mesh exit)"
+            } else {
+                normalized.as_str()
+            }
+        ));
+        Ok((normalized, self.mesh.status_view()))
+    }
+
+    pub async fn mesh_remote_inspect(
+        &self,
+        target: &str,
+        kind: &str,
+        after: u64,
+    ) -> Result<serde_json::Value, String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        let timeout = std::time::Duration::from_secs(12);
+        match kind {
+            "about" => {
+                let about = rt.remote_about(peer_id).await?;
+                serde_json::to_value(about).map_err(|e| e.to_string())
+            }
+            "things" => {
+                let things = rt.remote_things(peer_id).await?;
+                serde_json::to_value(things).map_err(|e| e.to_string())
+            }
+            "update_check" => {
+                let info = rt.remote_check_update(peer_id).await?;
+                serde_json::to_value(info).map_err(|e| e.to_string())
+            }
+            "settings" => {
+                let resp = rt
+                    .remote_http(peer_id, "GET", "/v1/settings", None, &[], timeout)
+                    .await?;
+                if resp.status >= 400 {
+                    return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+                }
+                Ok(serde_json::from_slice(&resp.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": resp.body_text() })))
+            }
+            "connections" => {
+                let resp = rt
+                    .remote_http(peer_id, "GET", "/v1/flows", None, &[], timeout)
+                    .await?;
+                if resp.status >= 400 {
+                    return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+                }
+                Ok(serde_json::from_slice(&resp.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": resp.body_text() })))
+            }
+            "logs" => {
+                let path = format!("/v1/logs?after={after}");
+                let resp = rt.remote_http(peer_id, "GET", &path, None, &[], timeout).await?;
+                if resp.status >= 400 {
+                    return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+                }
+                Ok(serde_json::from_slice(&resp.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "lines": resp.body_text() })))
+            }
+            other => Err(format!("不支持的远程检查类型: {other}")),
+        }
+    }
+
+    pub async fn mesh_remote_set(
+        &self,
+        target: &str,
+        settings: serde_json::Value,
+    ) -> Result<tsubasa_core::mesh::RemoteTrialResult, String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        let body = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
+        rt.remote_try_set(peer_id, &body).await
+    }
+
+    pub async fn mesh_remote_update(
+        &self,
+        target: &str,
+    ) -> Result<tsubasa_core::mesh::RemoteTrialResult, String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        rt.remote_try_update(peer_id).await
+    }
+
+    pub async fn mesh_remote_restart(&self, target: &str) -> Result<(), String> {
+        let (rt, peer_id) = self
+            .mesh
+            .resolve_peer_by_name(target)
+            .ok_or_else(|| format!("未找到 Mesh 节点: {target}"))?;
+        let resp = rt
+            .remote_http(
+                peer_id,
+                "POST",
+                "/v1/restart",
+                None,
+                &[],
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        if resp.status >= 400 {
+            return Err(format!("HTTP {}: {}", resp.status, resp.body_text()));
+        }
+        Ok(())
+    }
+
+    pub async fn connect(&self, req: DaemonConnectRequest) -> Result<(), String> {
+        validate_connect_request(&req)?;
+        let _guard = self.op_lock.lock().await;
+        self.disconnect_locked().await;
+
+        let ep = ServerEndpoint::parse(&req.tunnel.server)
+            .ok_or_else(|| "服务器地址格式无效".to_string())?;
+        let tr = req.tunnel.transport.trim().to_ascii_lowercase();
+        if tr == "faketcp" || tr == "faketcp-auto" {
+            let probe = crate::faketcp_win::probe_windivert_availability(self.is_service, None);
+            let port_note = if req.tunnel.fake_tcp_port > 0 {
+                format!(" (fake_tcp_port={})", req.tunnel.fake_tcp_port)
+            } else {
+                String::new()
+            };
+            self.engine.log(format!(
+                "faketcp-win{port_note}: {}",
+                probe.status_message()
+            ));
+            let dialer = crate::faketcp_win::make_windivert_dialer(self.is_service, None);
+            self.engine.set_faketcp_dialer(dialer);
+        } else {
+            self.engine.set_faketcp_dialer(None);
+        }
+        let rule_mode = req.tunnel.is_rule_mode();
+        SplitRules::shared().set_custom_rules(
+            &req.tunnel.custom_rules,
+            &req.tunnel.custom_direct_domains,
+            &req.tunnel.custom_proxy_domains,
+        );
+        let want_tun = req.mode.eq_ignore_ascii_case("tun");
+        let socks_port = if req.socks_port > 0 { req.socks_port } else { 1080 };
+        let http_port = if req.http_port > 0 { req.http_port } else { 1081 };
+
+        // CRITICAL (`v3.5.8`): pre-resolve primary server + `also=` domain hostnames ONCE via
+        // untouched system DNS BEFORE starting `engine` or `WindowsTunDevice` (prevents TUN DNS
+        // deadlock and guarantees identical IPs for engine sockets and `/32`+`/128` bypass routes).
+        let pre_resolved = pre_resolve_connect_targets(&ep, &req.tunnel.also).await?;
+        if !pre_resolved.bypass_domains.is_empty() {
+            self.engine.log(format!(
+                "dns: pre-resolved {} -> {:?} (bypass domains: {:?})",
+                ep.host, pre_resolved.primary_ips, pre_resolved.bypass_domains
+            ));
+        }
+
+        let mut tunnel_cfg = req.tunnel;
+        tunnel_cfg.resolved_server_ips = pre_resolved.primary_ips.clone();
+        tunnel_cfg.resolved_also_addrs = pre_resolved.also_addrs.clone();
+
+        if want_tun {
+            let also_hosts: Vec<String> = parse_also_endpoints(&tunnel_cfg.also, ep.port)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| e.host)
+                .collect();
+
+            // CRITICAL (`v3.5.8`): start `self.engine.start()` BEFORE `WindowsTunDevice::start()`
+            // so the initial handshake completes over untouched physical routes & system DNS before
+            // WinTun installs `0.0.0.0/1`+`128.0.0.0/1` default routes and hijacks adapter DNS!
+            let tun_sink: Arc<RwLock<Option<Arc<WindowsTunDevice>>>> = Arc::new(RwLock::new(None));
+            let sink_cb = Arc::clone(&tun_sink);
+            self.engine
+                .start(
+                    tunnel_cfg.clone(),
+                    Arc::new(move |pkts| {
+                        if let Some(ref tun) = *sink_cb.read() {
+                            tun.deliver_inbound(pkts);
+                        }
+                    }),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // TUN mode: WinTun + iphlpapi routes (pinned to exact pre-resolved IPs) + Smart-DNS
+            // interceptor (with `bypass_domains`) + Mesh NRPT/.internal.
+            let tun = match WindowsTunDevice::start(
+                &tunnel_cfg.tun_addr,
+                tunnel_cfg.tun_mtu,
+                &ep.host,
+                &also_hosts,
+                &pre_resolved.all_bypass_ips,
+                &pre_resolved.bypass_domains,
+                &tunnel_cfg.dns,
+                rule_mode,
+                tunnel_cfg.allow_http3,
+                true,
+                Some(Arc::clone(&self.mesh)),
+                Arc::clone(&self.engine),
+                &self.rt,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.engine.stop();
+                    return Err(e);
+                }
+            };
+            *tun_sink.write() = Some(Arc::clone(&tun));
+
+            if !self.is_service {
+                let _ = sysproxy::disable();
+            }
+
+            let mut st = self.state.lock();
+            st.running = true;
+            st.mode = "tun".into();
+            st.routing_policy = if rule_mode { "rule".into() } else { "global".into() };
+            st.socks_port = socks_port;
+            st.http_port = http_port;
+            st.active_tunnel = Some(tunnel_cfg);
+            st.tun_dev = Some(tun);
+            st.netstack = None;
+            drop(st);
+            self.schedule_post_connect_trim();
+            Ok(())
+        } else {
+            // Proxy mode: Zero-Admin smoltcp userspace IPv4/TCP/UDP stack + SOCKS5/HTTP proxy
+            let eng_tx = Arc::clone(&self.engine);
+            let netstack = UserspaceNetStack::start(
+                &tunnel_cfg.tun_addr,
+                tunnel_cfg.tun_mtu,
+                &self.rt,
+                Arc::new(move |pkts| eng_tx.push_packets(pkts)),
+            );
+
+            let ns_rx = Arc::clone(&netstack);
+            if let Err(e) = self
+                .engine
+                .start(
+                    tunnel_cfg.clone(),
+                    Arc::new(move |pkts| ns_rx.inject_inbound(pkts)),
+                )
+                .await
+            {
+                netstack.stop();
+                return Err(e.to_string());
+            }
+
+            let bound = match self
+                .proxy
+                .start(
+                    socks_port,
+                    http_port,
+                    Arc::clone(&netstack),
+                    Arc::clone(&self.engine),
+                    &tunnel_cfg.dns,
+                    rule_mode,
+                    &self.rt,
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    self.engine.stop();
+                    netstack.stop();
+                    return Err(e);
+                }
+            };
+
+            let mut st = self.state.lock();
+            st.running = true;
+            st.mode = "proxy".into();
+            st.routing_policy = if rule_mode { "rule".into() } else { "global".into() };
+            st.socks_port = bound.socks_port;
+            st.http_port = bound.http_port;
+            st.active_tunnel = Some(tunnel_cfg);
+            st.netstack = Some(netstack);
+            st.tun_dev = None;
+            drop(st);
+            self.schedule_post_connect_trim();
+            Ok(())
+        }
+    }
+
+    fn schedule_post_connect_trim(&self) {
+        self.rt.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            crate::service_win::trim_working_set();
+        });
+    }
+
+    /// Probes candidate nodes concurrently over plain `tokio::net::UdpSocket` (NEVER loading
+    /// `WinDivert.dll`!). Matches upstream `yamabiko v312.25` `/nodes` behavior:
+    /// - Caps total probe wall time to 6 seconds with up to 16 concurrent workers.
+    /// - Leaves TCP-only (`tcp` / `look=tls`) and `faketcp + look` nodes `"unchecked"`.
+    /// - Marks unanswered `faketcp` / `faketcp-auto` nodes `"unchecked"` instead of dead.
+    pub async fn check_nodes(&self, nodes: Vec<NodeCheckSpec>) -> Vec<NodeCheckResult> {
+        let count = nodes.len().min(64);
+        let sem = Arc::new(tokio::sync::Semaphore::new(16));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut handles = Vec::with_capacity(count);
+
+        for (idx, spec) in nodes.into_iter().take(count).enumerate() {
+            let sem_c = Arc::clone(&sem);
+            handles.push(self.rt.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let res = probe_single_node(spec, deadline).await;
+                (idx, res)
+            }));
+        }
+
+        let mut ordered: Vec<Option<NodeCheckResult>> = vec![None; count];
+        for h in handles {
+            if let Ok((idx, res)) = h.await {
+                if idx < ordered.len() {
+                    ordered[idx] = Some(res);
+                }
+            }
+        }
+        ordered.into_iter().flatten().collect()
+    }
+
+    pub async fn disconnect(&self) {
+        let _guard = self.op_lock.lock().await;
+        self.disconnect_locked().await;
+    }
+
+    async fn disconnect_locked(&self) {
+        self.proxy.stop().await;
+        self.engine.stop();
+        let (old_ns, old_tun) = {
+            let mut st = self.state.lock();
+            st.running = false;
+            st.active_tunnel = None;
+            (st.netstack.take(), st.tun_dev.take())
+        };
+        if let Some(ns) = old_ns {
+            ns.stop();
+        }
+        if let Some(tun) = old_tun {
+            tun.stop();
+        }
+    }
+
+    pub async fn set_mode(&self, new_mode: String) -> Result<(), String> {
+        let (running, cur_tunnel, socks, http) = {
+            let st = self.state.lock();
+            (st.running, st.active_tunnel.clone(), st.socks_port, st.http_port)
+        };
+        if !running {
+            let mut st = self.state.lock();
+            st.mode = if new_mode.eq_ignore_ascii_case("tun") {
+                "tun".into()
+            } else {
+                "proxy".into()
+            };
+            return Ok(());
+        }
+        let Some(tunnel) = cur_tunnel else {
+            return Ok(());
+        };
+        self.connect(DaemonConnectRequest {
+            tunnel,
+            mode: new_mode,
+            socks_port: socks,
+            http_port: http,
+        })
+        .await
+    }
+
+    pub async fn set_policy(&self, policy: String) -> Result<(), String> {
+        let _guard = self.op_lock.lock().await;
+        let rule_mode = !policy.eq_ignore_ascii_case("global");
+        let (running, mode, tun_dev, active_tunnel) = {
+            let mut st = self.state.lock();
+            let pol = if rule_mode { "rule".to_string() } else { "global".to_string() };
+            st.routing_policy = pol.clone();
+            if let Some(ref mut t) = st.active_tunnel {
+                t.routing_policy = pol;
+            }
+            (st.running, st.mode.clone(), st.tun_dev.clone(), st.active_tunnel.clone())
+        };
+        if !running {
+            self.engine.set_routing_policy(rule_mode);
+            return Ok(());
+        }
+        // Keep LocalTCPBridge's virtual DNS IP synchronized with the active policy.
+        self.engine.set_routing_policy(rule_mode);
+        if mode == "proxy" {
+            self.proxy.set_rule_mode(rule_mode);
+        } else if let (Some(tun), Some(cfg)) = (tun_dev, active_tunnel) {
+            tun.set_rule_mode(
+                rule_mode,
+                &cfg.tun_addr,
+                &cfg.dns,
+                Arc::clone(&self.engine),
+                &self.rt,
+            )?;
+        }
+        self.engine.log(format!(
+            "routing policy switched -> {}",
+            if rule_mode { "rule" } else { "global" }
+        ));
+        Ok(())
+    }
+
+    pub async fn set_allow_http3(&self, allow: bool) -> bool {
+        let _guard = self.op_lock.lock().await;
+        let tun_dev = {
+            let mut st = self.state.lock();
+            if let Some(ref mut t) = st.active_tunnel {
+                t.allow_http3 = allow;
+            }
+            st.tun_dev.clone()
+        };
+        if let Some(tun) = tun_dev {
+            tun.set_allow_http3(allow);
+        }
+        self.engine.log(format!(
+            "http3 policy updated live -> {}",
+            if allow { "allow" } else { "refuse (TCP stream preferred)" }
+        ));
+        allow
+    }
+
+    pub async fn apply_rules(&self, version: String, packed_base64: String) -> Result<(String, usize), String> {
+        let count = SplitRules::shared()
+            .apply_packed_base64(&packed_base64, &version)
+            .ok_or_else(|| "规则数据无效".to_string())?;
+        let ver = SplitRules::shared().rule_version();
+        let (running, mode, policy) = {
+            let st = self.state.lock();
+            (st.running, st.mode.clone(), st.routing_policy.clone())
+        };
+        if running && policy == "rule" {
+            if mode == "proxy" {
+                self.proxy.set_rule_mode(true);
+            } else {
+                let _ = self.set_policy("rule".into()).await;
+            }
+        }
+        self.engine
+            .log(format!("split rules updated -> {ver} ({count} CIDRs)"));
+        Ok((ver, count))
+    }
+
+    pub async fn apply_custom_rules(
+        &self,
+        custom_rules: Vec<String>,
+        custom_direct_domains: Vec<String>,
+        custom_proxy_domains: Vec<String>,
+    ) -> Result<usize, String> {
+        let _guard = self.op_lock.lock().await;
+        SplitRules::shared().set_custom_rules(
+            &custom_rules,
+            &custom_direct_domains,
+            &custom_proxy_domains,
+        );
+        let count = SplitRules::shared().custom_rule_count();
+        self.proxy.clear_caches();
+        let (running, mode, tun_dev) = {
+            let mut st = self.state.lock();
+            if let Some(ref mut t) = st.active_tunnel {
+                t.custom_rules = custom_rules;
+                t.custom_direct_domains = custom_direct_domains;
+                t.custom_proxy_domains = custom_proxy_domains;
+            }
+            (st.running, st.mode.clone(), st.tun_dev.clone())
+        };
+        if running && mode == "tun" {
+            if let Some(tun) = tun_dev {
+                tun.refresh_custom_rules()?;
+            }
+        }
+        self.engine
+            .log(format!("custom split rules updated live -> {count} active"));
+        Ok(count)
+    }
+
+    pub fn status(&self) -> DaemonStatusResponse {
+        let st = self.state.lock();
+        DaemonStatusResponse {
+            ok: true,
+            running: st.running,
+            mode: st.mode.clone(),
+            routing_policy: st.routing_policy.clone(),
+            tun_name: st
+                .tun_dev
+                .as_ref()
+                .map(|t| t.adapter_name().to_string())
+                .unwrap_or_default(),
+            socks_port: st.socks_port,
+            http_port: st.http_port,
+            is_service: self.is_service,
+            boot_start: crate::service_win::is_service_boot_start(),
+            version: DAEMON_VERSION.to_string(),
+            telemetry: self.engine.telemetry_snapshot(),
+        }
+    }
+}
+
+pub async fn run_control_server(
+    port: u16,
+    is_service: bool,
+    stop_notify: Arc<Notify>,
+) -> Result<(), String> {
+    if !is_service {
+        sysproxy::recover_if_dirty();
+    }
+
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|e| format!("控制面端口 127.0.0.1:{port} 绑定失败: {e}"))?;
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+
+    let token_path = control_token_path(is_service);
+    let auth_token = Arc::new(generate_control_token());
+    write_control_token_file(&token_path, &auth_token)?;
+
+    let res = run_control_server_on_listener(
+        listener,
+        actual_port,
+        is_service,
+        Arc::clone(&auth_token),
+        stop_notify,
+    )
+    .await;
+    remove_control_token_if_owned(&token_path, &auth_token);
+    res
+}
+
+async fn run_control_server_on_listener(
+    listener: TcpListener,
+    expected_port: u16,
+    is_service: bool,
+    auth_token: Arc<String>,
+    stop_notify: Arc<Notify>,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Handle::current();
+    let controller = DaemonController::new(rt.clone(), is_service);
+
+    loop {
+        tokio::select! {
+            res = listener.accept() => {
+                match res {
+                    Ok((stream, _)) => {
+                        let ctrl = Arc::clone(&controller);
+                        let stop = Arc::clone(&stop_notify);
+                        let tok = Arc::clone(&auth_token);
+                        rt.spawn(async move {
+                            handle_http_conn(stream, expected_port, tok, ctrl, stop).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+            _ = stop_notify.notified() => break,
+        }
+    }
+
+    controller.disconnect().await;
+    Ok(())
+}
+
+fn is_allowed_host_header(host: &str, expected_port: u16) -> bool {
+    let h = host.trim();
+    let expected_ip = format!("127.0.0.1:{expected_port}");
+    let expected_local = format!("localhost:{expected_port}");
+    h.eq_ignore_ascii_case(&expected_ip) || h.eq_ignore_ascii_case(&expected_local)
+}
+
+async fn handle_http_conn(
+    mut stream: TcpStream,
+    expected_port: u16,
+    auth_token: Arc<String>,
+    ctrl: Arc<DaemonController>,
+    stop_notify: Arc<Notify>,
+) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            write_json(
+                &mut stream,
+                413,
+                &SimpleError {
+                    ok: false,
+                    error: "headers too large".into(),
+                },
+            )
+            .await;
+            return;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut tmp)).await {
+            Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+            _ => return,
+        }
+    };
+
+    let Ok(header_str) = std::str::from_utf8(&buf[..header_end - 4]) else {
+        write_json(
+            &mut stream,
+            400,
+            &SimpleError {
+                ok: false,
+                error: "invalid header encoding".into(),
+            },
+        )
+        .await;
+        return;
+    };
+
+    let mut lines = header_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(path), Some(_ver)) = (parts.next(), parts.next(), parts.next()) else {
+        write_json(
+            &mut stream,
+            400,
+            &SimpleError {
+                ok: false,
+                error: "malformed request line".into(),
+            },
+        )
+        .await;
+        return;
+    };
+    let method = method.to_string();
+    let path = path.to_string();
+
+    let mut host_hdr: Option<&str> = None;
+    let mut auth_hdr: Option<&str> = None;
+    let mut content_len_hdr: Option<usize> = None;
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            write_json(
+                &mut stream,
+                400,
+                &SimpleError {
+                    ok: false,
+                    error: "malformed header".into(),
+                },
+            )
+            .await;
+            return;
+        };
+        let key = k.trim();
+        let val = v.trim();
+
+        // Reject browser-originated cross-origin / fetch requests immediately (blocks CSRF & DNS rebinding).
+        if key.eq_ignore_ascii_case("origin")
+            || key.eq_ignore_ascii_case("sec-fetch-site")
+            || key.eq_ignore_ascii_case("sec-fetch-mode")
+            || key.eq_ignore_ascii_case("sec-fetch-dest")
+        {
+            write_json(
+                &mut stream,
+                403,
+                &SimpleError {
+                    ok: false,
+                    error: "browser cross-origin requests are forbidden".into(),
+                },
+            )
+            .await;
+            return;
+        }
+
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            write_json(
+                &mut stream,
+                400,
+                &SimpleError {
+                    ok: false,
+                    error: "transfer-encoding is not supported".into(),
+                },
+            )
+            .await;
+            return;
+        }
+
+        if key.eq_ignore_ascii_case("host") {
+            if host_hdr.is_some() {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "duplicate host header".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            host_hdr = Some(val);
+        } else if key.eq_ignore_ascii_case("authorization") {
+            if auth_hdr.is_some() {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "duplicate authorization header".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            auth_hdr = Some(val);
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if content_len_hdr.is_some() {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "duplicate content-length header".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: "invalid content-length".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            let Ok(cl) = val.parse::<usize>() else {
+                write_json(
+                    &mut stream,
+                    413,
+                    &SimpleError {
+                        ok: false,
+                        error: "payload too large".into(),
+                    },
+                )
+                .await;
+                return;
+            };
+            content_len_hdr = Some(cl);
+        }
+    }
+
+    // Strict Host validation (blocks DNS rebinding).
+    let Some(host_val) = host_hdr else {
+        write_json(
+            &mut stream,
+            403,
+            &SimpleError {
+                ok: false,
+                error: "missing host header".into(),
+            },
+        )
+        .await;
+        return;
+    };
+    if !is_allowed_host_header(host_val, expected_port) {
+        write_json(
+            &mut stream,
+            403,
+            &SimpleError {
+                ok: false,
+                error: "forbidden host header".into(),
+            },
+        )
+        .await;
+        return;
+    }
+
+    // Constant-time Bearer authentication required on ALL endpoints (including /health).
+    let authorized = auth_hdr
+        .and_then(|v| v.split_once(' '))
+        .is_some_and(|(scheme, tok)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(tok.trim().as_bytes(), auth_token.as_bytes())
+        });
+    if !authorized {
+        write_json(
+            &mut stream,
+            401,
+            &SimpleError {
+                ok: false,
+                error: "unauthorized".into(),
+            },
+        )
+        .await;
+        return;
+    }
+
+    let content_len = content_len_hdr.unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        write_json(
+            &mut stream,
+            413,
+            &SimpleError {
+                ok: false,
+                error: "payload too large".into(),
+            },
+        )
+        .await;
+        return;
+    }
+    let Some(total_needed) = header_end.checked_add(content_len) else {
+        write_json(
+            &mut stream,
+            413,
+            &SimpleError {
+                ok: false,
+                error: "payload too large".into(),
+            },
+        )
+        .await;
+        return;
+    };
+    while buf.len() < total_needed {
+        if buf.len() > header_end + MAX_BODY_BYTES {
+            write_json(
+                &mut stream,
+                413,
+                &SimpleError {
+                    ok: false,
+                    error: "payload too large".into(),
+                },
+            )
+            .await;
+            return;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut tmp)).await {
+            Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+            _ => return,
+        }
+    }
+    let body = &buf[header_end..total_needed];
+
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            #[derive(Serialize)]
+            struct Health {
+                ok: bool,
+                version: &'static str,
+                #[serde(rename = "isService")]
+                is_service: bool,
+            }
+            write_json(
+                &mut stream,
+                200,
+                &Health {
+                    ok: true,
+                    version: DAEMON_VERSION,
+                    is_service: ctrl.is_service,
+                },
+            )
+            .await;
+        }
+        ("GET", "/status") => {
+            write_json(&mut stream, 200, &ctrl.status()).await;
+        }
+        ("GET", "/logs") => {
+            write_json(&mut stream, 200, &ctrl.engine.logs_snapshot()).await;
+        }
+        ("POST", "/connect") => match serde_json::from_slice::<DaemonConnectRequest>(body) {
+            Ok(req) => {
+                if let Err(e) = validate_connect_request(&req) {
+                    write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await;
+                } else {
+                    match ctrl.connect(req).await {
+                        Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
+                        Err(e) => {
+                            write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/disconnect") => {
+            ctrl.disconnect().await;
+            write_json(&mut stream, 200, &ctrl.status()).await;
+        }
+        ("POST", "/mode") => match serde_json::from_slice::<DaemonModeRequest>(body) {
+            Ok(req) => {
+                if !req.mode.eq_ignore_ascii_case("proxy")
+                    && !req.mode.eq_ignore_ascii_case("tun")
+                {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid mode: {}", req.mode),
+                        },
+                    )
+                    .await;
+                } else {
+                    match ctrl.set_mode(req.mode).await {
+                        Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
+                        Err(e) => {
+                            write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/policy") => match serde_json::from_slice::<DaemonPolicyRequest>(body) {
+            Ok(req) => {
+                if !req.policy.eq_ignore_ascii_case("rule")
+                    && !req.policy.eq_ignore_ascii_case("global")
+                {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid policy: {}", req.policy),
+                        },
+                    )
+                    .await;
+                } else {
+                    match ctrl.set_policy(req.policy).await {
+                        Ok(()) => write_json(&mut stream, 200, &ctrl.status()).await,
+                        Err(e) => {
+                            write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/rules") => match serde_json::from_slice::<DaemonRulesRequest>(body) {
+            Ok(req) => match ctrl.apply_rules(req.version, req.packed_base64).await {
+                Ok((ver, count)) => {
+                    #[derive(Serialize)]
+                    struct RulesReply {
+                        ok: bool,
+                        version: String,
+                        count: usize,
+                    }
+                    write_json(
+                        &mut stream,
+                        200,
+                        &RulesReply {
+                            ok: true,
+                            version: ver,
+                            count,
+                        },
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/custom-rules") => match serde_json::from_slice::<DaemonCustomRulesRequest>(body)
+        {
+            Ok(req) => match ctrl
+                .apply_custom_rules(
+                    req.custom_rules,
+                    req.custom_direct_domains,
+                    req.custom_proxy_domains,
+                )
+                .await
+            {
+                Ok(count) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "count": count }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/http3") => match serde_json::from_slice::<DaemonHttp3Request>(body) {
+            Ok(req) => {
+                let allow = ctrl.set_allow_http3(req.allow_http3).await;
+                write_json(
+                    &mut stream,
+                    200,
+                    &serde_json::json!({ "ok": true, "allow_http3": allow }),
+                )
+                .await;
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/nodes/check") => match serde_json::from_slice::<DaemonNodeCheckRequest>(body) {
+            Ok(req) => {
+                let results = ctrl.check_nodes(req.nodes).await;
+                write_json(
+                    &mut stream,
+                    200,
+                    &DaemonNodeCheckResponse { ok: true, results },
+                )
+                .await;
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("GET", "/mesh") => {
+            write_json(
+                &mut stream,
+                200,
+                &serde_json::json!({ "ok": true, "mesh": ctrl.mesh_status() }),
+            )
+            .await;
+        }
+        ("POST", "/mesh/new") => match serde_json::from_slice::<MeshNewRequest>(body) {
+            Ok(req) => match ctrl.mesh_create(&req.name) {
+                Ok((owner_key, mesh)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "owner_key": owner_key,
+                            "mesh": mesh,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/join") => match serde_json::from_slice::<MeshJoinRequest>(body) {
+            Ok(req) => match ctrl.mesh_join(&req.line, &req.name) {
+                Ok(mesh) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "mesh": mesh }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/leave") => {
+            let req = serde_json::from_slice::<MeshLeaveRequest>(body)
+                .unwrap_or(MeshLeaveRequest { shared_id: None });
+            match ctrl.mesh_leave(req.shared_id.as_deref()) {
+                Ok(mesh) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "mesh": mesh }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            }
+        }
+        ("POST", "/mesh/ask") => match serde_json::from_slice::<Ask>(body) {
+            Ok(ask) => match ctrl.mesh_ask(ask) {
+                Ok((answer, mesh)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "answer": answer, "mesh": mesh }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/find") => match serde_json::from_slice::<MeshFindRequest>(body) {
+            Ok(req) => {
+                let mesh = ctrl.mesh_set_find(req.enabled);
+                write_json(
+                    &mut stream,
+                    200,
+                    &serde_json::json!({ "ok": true, "find_enabled": req.enabled, "mesh": mesh }),
+                )
+                .await;
+            }
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/exit") => match serde_json::from_slice::<MeshExitRequest>(body) {
+            Ok(req) => match ctrl.mesh_set_exit(&req.exit) {
+                Ok((active_exit, mesh)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "active_exit": active_exit,
+                            "mesh": mesh
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 400, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/remote/inspect") => {
+            match serde_json::from_slice::<MeshRemoteInspectRequest>(body) {
+                Ok(req) => match ctrl.mesh_remote_inspect(&req.target, &req.kind, req.after).await {
+                    Ok(data) => {
+                        write_json(
+                            &mut stream,
+                            200,
+                            &serde_json::json!({ "ok": true, "data": data }),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                    }
+                },
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid json: {e}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/mesh/remote/set") => match serde_json::from_slice::<MeshRemoteSetRequest>(body) {
+            Ok(req) => match ctrl.mesh_remote_set(&req.target, req.settings).await {
+                Ok(trial) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "trial": trial }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/mesh/remote/update") => {
+            match serde_json::from_slice::<MeshRemoteTargetRequest>(body) {
+                Ok(req) => match ctrl.mesh_remote_update(&req.target).await {
+                    Ok(trial) => {
+                        write_json(
+                            &mut stream,
+                            200,
+                            &serde_json::json!({ "ok": true, "trial": trial }),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                    }
+                },
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid json: {e}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/mesh/remote/restart") => {
+            match serde_json::from_slice::<MeshRemoteTargetRequest>(body) {
+                Ok(req) => match ctrl.mesh_remote_restart(&req.target).await {
+                    Ok(()) => {
+                        write_json(&mut stream, 200, &serde_json::json!({ "ok": true })).await;
+                    }
+                    Err(e) => {
+                        write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await
+                    }
+                },
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &SimpleError {
+                            ok: false,
+                            error: format!("invalid json: {e}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        ("POST", "/service/boot") => match serde_json::from_slice::<ServiceBootRequest>(body) {
+            Ok(req) => match crate::service_win::set_service_boot_start(req.enabled) {
+                Ok(boot_start) => {
+                    let mut prof = crate::service_win::load_boot_profile(ctrl.is_service);
+                    prof.auto_start_mesh = boot_start;
+                    let _ = crate::service_win::save_boot_profile(ctrl.is_service, &prof);
+                    write_json(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({ "ok": true, "boot_start": boot_start }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 500, &SimpleError { ok: false, error: e }).await,
+            },
+            Err(e) => {
+                write_json(
+                    &mut stream,
+                    400,
+                    &SimpleError {
+                        ok: false,
+                        error: format!("invalid json: {e}"),
+                    },
+                )
+                .await
+            }
+        },
+        ("POST", "/shutdown") => {
+            ctrl.disconnect().await;
+            ctrl.mesh.stop_all();
+            write_json(&mut stream, 200, &serde_json::json!({ "ok": true })).await;
+            stop_notify.notify_waiters();
+        }
+        _ => {
+            write_json(
+                &mut stream,
+                404,
+                &SimpleError {
+                    ok: false,
+                    error: "not found".into(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn write_json<T: Serialize>(stream: &mut TcpStream, status: u16, payload: &T) {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Internal Server Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&body).await;
+    let _ = stream.flush().await;
+}
+
+/// Non-WinDivert UDP handshake reachability probe for a single node (`yamabiko v312.25`).
+async fn probe_single_node(spec: NodeCheckSpec, deadline: std::time::Instant) -> NodeCheckResult {
+    let tr = spec.transport.trim().to_ascii_lowercase();
+    let look = spec.look.trim().to_ascii_lowercase();
+    let is_faketcp = tr == "faketcp" || tr == "faketcp-auto";
+    let base = |status: &'static str, rtt_ms: Option<u64>, error: Option<String>| NodeCheckResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        server: spec.server.clone(),
+        status,
+        rtt_ms,
+        error,
+    };
+
+    // Never probe TCP-only nodes or Fake-TCP + look (never load WinDivert for probes!).
+    if tr == "tcp" || look == "tls" || (is_faketcp && !look.is_empty()) {
+        return base("unchecked", None, None);
+    }
+    let Some(ep) = ServerEndpoint::parse(&spec.server) else {
+        return base("timeout", None, Some("服务器地址无效".into()));
+    };
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return base(if is_faketcp { "unchecked" } else { "timeout" }, None, None);
+    }
+
+    let psk_hex = if !spec.psk_hex.trim().is_empty() {
+        spec.psk_hex.trim().to_string()
+    } else if !spec.password.trim().is_empty() {
+        let pw = spec.password.trim().to_string();
+        match tokio::task::spawn_blocking(move || derive_psk_hex(&pw)).await {
+            Ok(h) => h,
+            Err(_) => return base("timeout", None, Some("密钥派生失败".into())),
+        }
+    } else {
+        return base("unchecked", None, Some("未配置密钥".into()));
+    };
+    let Some(psk) = decode_hex(&psk_hex).filter(|b| b.len() == PSK_SIZE) else {
+        return base("timeout", None, Some("密钥格式无效".into()));
+    };
+
+    let look_quic = look == "quic";
+    let look_name = if !spec.look_name.trim().is_empty() {
+        spec.look_name.trim().to_string()
+    } else {
+        spec.tcp_sni.trim().to_string()
+    };
+
+    let mode = ObfsMode::from_wire_name(&spec.obfs_prefix);
+    let allow_cap312 = look_quic || !spec.obfs_enabled || mode.supports_cap312();
+    let shaper: Option<Arc<dyn WireShaper>> = if !look_quic && spec.obfs_enabled {
+        Some(Arc::new(Obfuscator::new(&psk, mode)))
+    } else {
+        None
+    };
+
+    let rem_s = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_secs_f64()
+        .clamp(0.5, 3.5);
+    let cancel: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || std::time::Instant::now() >= deadline);
+
+    match UDPMultiPath::dial_path0(
+        &ep,
+        &psk,
+        shaper,
+        None,
+        spec.enable_pq,
+        allow_cap312,
+        false,
+        look_quic,
+        &look_name,
+        rem_s,
+        cancel,
+    )
+    .await
+    {
+        Ok((_, p0)) => base("ok", Some(p0.hs_rtt.as_millis().max(1) as u64), None),
+        Err(e) => {
+            if is_faketcp {
+                base("unchecked", None, None)
+            } else {
+                base("timeout", None, Some(e.to_string()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static SHARED_RULES_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn raw_http(port: u16, req: &str) -> String {
+        let mut s = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect");
+        s.write_all(req.as_bytes()).await.expect("write");
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn control_server_enforces_auth_host_origin_sec_fetch_body_and_input_validation() {
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_control_token();
+        assert_eq!(token.len(), 64);
+        assert!(constant_time_eq(token.as_bytes(), token.as_bytes()));
+        assert!(!constant_time_eq(token.as_bytes(), b"wrong"));
+
+        let stop = Arc::new(Notify::new());
+        let stop_srv = Arc::clone(&stop);
+        let tok_srv = Arc::new(token.clone());
+        let srv = tokio::spawn(async move {
+            let _ = run_control_server_on_listener(listener, port, false, tok_srv, stop_srv).await;
+        });
+
+        // 1. Unauthenticated GET /health -> 401
+        let r = raw_http(port, &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 401"), "got: {r}");
+
+        // 2. Wrong Bearer token -> 401
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer deadbeef\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 401"), "got: {r}");
+
+        // 3. Evil Host (DNS rebinding) even with valid token -> 403
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: evil.example:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "got: {r}");
+
+        // 4. Origin header (CSRF) even with valid token -> 403
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "got: {r}");
+
+        // 5. Sec-Fetch-Site header even with valid token -> 403
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "got: {r}");
+
+        // 6. Negative Content-Length -> 400
+        let r = raw_http(
+            port,
+            &format!("POST /policy HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: -1\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "got: {r}");
+
+        // 7. Oversized Content-Length -> 413
+        let r = raw_http(
+            port,
+            &format!("POST /rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 99999999\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 413"), "got: {r}");
+
+        // 8. Authenticated GET /health + localhost Host -> 200
+        let r = raw_http(
+            port,
+            &format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200"), "got: {r}");
+
+        // 9. Malicious /connect payloads (DNS injection, bad tunAddr, bad server, privileged port) -> 400
+        let bad_payloads = [
+            serde_json::json!({
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1 & calc.exe"] },
+                "mode": "tun", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "127.0.0.1/24", "dns": ["1.1.1.1"] },
+                "mode": "tun", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "evil.com;whoami:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"] },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"] },
+                "mode": "proxy", "socks_port": 80, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "http3", "look_name": "www.cloudflare.com" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "look": "quic", "look_name": "bad;host.com" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "transport": "kcp" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+            serde_json::json!({
+                "tunnel": { "server": "203.0.113.4:443", "psk_hex": "00", "tun_addr": "10.9.0.42/24", "dns": ["1.1.1.1"], "also": "not-an-ip;whoami" },
+                "mode": "proxy", "socks_port": 1080, "http_port": 1081
+            }),
+        ];
+        for p in bad_payloads {
+            let body = serde_json::to_string(&p).unwrap();
+            let req = format!(
+                "POST /connect HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let r = raw_http(port, &req).await;
+            assert!(r.starts_with("HTTP/1.1 400"), "expected 400 for {body}, got: {r}");
+        }
+
+        // 10. Valid v3.2.0 look=quic & faketcp-auto payloads pass validate_connect_request
+        let good_look: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "203.0.113.4:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "faketcp-auto",
+                "look": "quic",
+                "look_name": "www.cloudflare.com",
+                "fake_tcp_port": 25443,
+                "enable_pq": true
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&good_look).is_ok());
+        // v313.33: look=quic without look_name is valid (auto-selects from 16-site SNI pool).
+        let good_look_auto: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "203.0.113.4:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "udp",
+                "look": "quic",
+                "enable_pq": true
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&good_look_auto).is_ok());
+
+        // 11. POST /nodes/check leaves tcp & faketcp+look nodes "unchecked" (never loads WinDivert)
+        let check_body = serde_json::json!({
+            "nodes": [
+                {
+                    "id": "n-tcp",
+                    "name": "TCP Node",
+                    "server": "127.0.0.1:443",
+                    "password": "secret",
+                    "transport": "tcp"
+                },
+                {
+                    "id": "n-fake-look",
+                    "name": "FakeTCP Look",
+                    "server": "127.0.0.1:443",
+                    "password": "secret",
+                    "transport": "faketcp",
+                    "look": "tls",
+                    "look_name": "www.cloudflare.com"
+                }
+            ]
+        })
+        .to_string();
+        let req_check = format!(
+            "POST /nodes/check HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{check_body}",
+            check_body.len()
+        );
+        let r_check = raw_http(port, &req_check).await;
+        assert!(r_check.starts_with("HTTP/1.1 200"), "got: {r_check}");
+        assert!(r_check.contains("\"n-tcp\"") && r_check.contains("\"unchecked\""));
+        assert!(r_check.contains("\"n-fake-look\""));
+
+        // 12. POST /http3 toggles live HTTP/3 policy cleanly with valid auth
+        let h3_body = r#"{"allow_http3":true}"#;
+        let req_h3 = format!(
+            "POST /http3 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{h3_body}",
+            h3_body.len()
+        );
+        let r_h3 = raw_http(port, &req_h3).await;
+        assert!(r_h3.starts_with("HTTP/1.1 200"), "got: {r_h3}");
+        assert!(r_h3.contains("\"allow_http3\":true"));
+
+        // 13. Mesh IPC endpoints enforce Bearer auth and respond cleanly
+        let r_mesh_unauth = raw_http(
+            port,
+            &format!("GET /mesh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(r_mesh_unauth.starts_with("HTTP/1.1 401"), "got: {r_mesh_unauth}");
+
+        let r_mesh = raw_http(
+            port,
+            &format!("GET /mesh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"),
+        )
+        .await;
+        assert!(r_mesh.starts_with("HTTP/1.1 200"), "got: {r_mesh}");
+        assert!(r_mesh.contains("\"mesh\""));
+
+        let find_body = r#"{"enabled":false}"#;
+        let r_find = raw_http(
+            port,
+            &format!(
+                "POST /mesh/find HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{find_body}",
+                find_body.len()
+            ),
+        )
+        .await;
+        assert!(r_find.starts_with("HTTP/1.1 200"), "got: {r_find}");
+        assert!(r_find.contains("\"find_enabled\":false"));
+
+        // 14. POST /custom-rules updates unified rules live and requires Bearer auth
+        {
+            let _rules_guard = SHARED_RULES_TEST_LOCK.lock().await;
+            let custom_body = serde_json::json!({
+                "custom_rules": [
+                    "domain,ads.example.com,block",
+                    "port,25,block",
+                    "cidr,1.1.1.1/32,direct"
+                ],
+                "custom_direct_domains": [],
+                "custom_proxy_domains": []
+            })
+            .to_string();
+            let r_custom = raw_http(
+                port,
+                &format!(
+                    "POST /custom-rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{custom_body}",
+                    custom_body.len()
+                ),
+            )
+            .await;
+            assert!(r_custom.starts_with("HTTP/1.1 200"), "got: {r_custom}");
+            assert!(r_custom.contains("\"count\":3"));
+            assert!(SplitRules::shared().is_blocked_domain("ads.example.com"));
+            // Reset custom rules cleanly
+            let clear_body = r#"{"custom_rules":[],"custom_direct_domains":[],"custom_proxy_domains":[]}"#;
+            let r_clear = raw_http(
+                port,
+                &format!(
+                    "POST /custom-rules HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{clear_body}",
+                    clear_body.len()
+                ),
+            )
+            .await;
+            assert!(r_clear.starts_with("HTTP/1.1 200"), "got: {r_clear}");
+            assert!(r_clear.contains("\"count\":0"));
+        }
+
+        stop.notify_waiters();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn control_pre_resolve_connect_targets_and_server_ports_validation() {
+        assert_eq!(DAEMON_VERSION, "3.5.8-rust");
+
+        // 1. Pre-resolution of IP literal primary + mixed IP/domain `also=` populates exact bypass IPs & domains.
+        let ep_ip = ServerEndpoint::parse("192.0.2.5:443").unwrap();
+        let res = pre_resolve_connect_targets(
+            &ep_ip,
+            "198.51.100.8:8443, [2001:db8::7]:443, backup-unreachable.invalid:8443",
+        )
+        .await
+        .expect("IP primary with optional unresolvable also domain must succeed");
+        assert_eq!(res.primary_ips, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))]);
+        assert_eq!(res.also_addrs.len(), 2);
+        assert!(res.all_bypass_ips.contains(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))));
+        assert!(res.all_bypass_ips.contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))));
+        assert!(res
+            .all_bypass_ips
+            .contains(&IpAddr::V6("2001:db8::7".parse().unwrap())));
+        assert_eq!(res.bypass_domains, vec!["backup-unreachable.invalid".to_string()]);
+
+        // 2. Unresolvable primary domain fails fast BEFORE TUN/DNS hijack with clear error message.
+        let ep_bad = ServerEndpoint::parse("definitely-does-not-exist-yamabiko.invalid:443").unwrap();
+        let err = pre_resolve_connect_targets(&ep_bad, "")
+            .await
+            .expect_err("unresolvable primary domain must fail fast");
+        assert!(
+            err.contains("definitely-does-not-exist-yamabiko.invalid"),
+            "error should name the failed domain, got: {err}"
+        );
+
+        // 3. `validate_connect_request` validates domain `also=` and `server_ports` rules.
+        let ok_req: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "auto",
+                "look": "quic",
+                "also": "backup.example.com:8443,198.51.100.2",
+                "server_ports": [443, 8443]
+            },
+            "mode": "tun",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&ok_req).is_ok());
+
+        let bad_tcp_ports: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "tcp",
+                "server_ports": [443, 8443]
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&bad_tcp_ports).is_err());
+
+        let bad_dup_ports: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "udp",
+                "server_ports": [443, 443]
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&bad_dup_ports).is_err());
+
+        let bad_too_many: DaemonConnectRequest = serde_json::from_value(serde_json::json!({
+            "tunnel": {
+                "server": "vpn.example.com:443",
+                "psk_hex": "00",
+                "tun_addr": "10.9.0.42/24",
+                "dns": ["1.1.1.1"],
+                "transport": "udp",
+                "server_ports": [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            },
+            "mode": "proxy",
+            "socks_port": 1080,
+            "http_port": 1081
+        }))
+        .unwrap();
+        assert!(validate_connect_request(&bad_too_many).is_err());
+    }
+}

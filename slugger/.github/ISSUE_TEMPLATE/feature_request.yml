@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a new feature, UI/UX refinement, localization, or installer improvement for Yamabiko
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing your idea!
+        - **Scope**: This repository focuses on the unofficial native **iOS, macOS, Android, and Windows** clients, native **Mesh (`Machines` UI)**, and the Linux node installer (`scripts/install-node.sh`).
+        - **Core protocol proposals**: Wire protocol, cryptography, or FEC/BBR core transport changes belong upstream at [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa).
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Platform(s)
+      options:
+        - All clients (iOS, macOS, Android, Windows)
+        - iOS
+        - macOS
+        - Android
+        - Windows
+        - Native Mesh / Machines UI
+        - Linux Server Installer / Docs
+        - Localization (i18n)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow friction, missing capability, or platform gap does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UX, behavior, or CLI flag you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative approaches you considered.
