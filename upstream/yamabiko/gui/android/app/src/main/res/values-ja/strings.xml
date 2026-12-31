@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="runs">トンネルは有効です</string>
+    <string name="end">オフにする</string>
+    <string name="denied">VPN の使用が許可されませんでした。</string>
+    <string name="taken">VPN はほかのアプリに切り替わりました。</string>
+</resources>

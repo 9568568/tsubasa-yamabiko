@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="runs">The tunnel is on</string>
+    <string name="end">Turn off</string>
+    <string name="denied">The system was not allowed to turn the VPN on.</string>
+    <string name="taken">The system has given the VPN to another application.</string>
+</resources>

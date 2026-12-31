@@ -696,11 +696,15 @@ func run(path string, verbose bool) {
 	// does not answer is then said, and another can be chosen.
 	if addr := controlOf(doc); addr != "" {
 		stopControl, where, err := serveControl(addr, path, control)
-		if err != nil {
+		switch {
+		case err == nil:
+			defer stopControl()
+			log.Printf("yamabiko: control plane at %s (/status · POST /switch?exit=NAME · /logs · POST /quit)", where)
+		case doc.Has("control"):
 			anew.Fatalf("yamabiko: control: %v", err)
+		default:
+			log.Printf("yamabiko: the panel cannot ask this one, for there is no socket file: %v", err)
 		}
-		defer stopControl()
-		log.Printf("yamabiko: control plane at %s (/status · POST /switch?exit=NAME · /logs · POST /quit)", where)
 	}
 	up, err := live.await()
 	if err != nil {
@@ -830,6 +834,7 @@ func run(path string, verbose bool) {
 	begin(setGateway, ofGateway...)
 	defer eff.end()
 
+	log.Printf("yamabiko: all of it is in place, %v after the start", thisRun.Age())
 	<-ctx.Done()
 	waitDesk() // its resolvers' connections close while the routes still stand
 	waitWires(live.transports()...)

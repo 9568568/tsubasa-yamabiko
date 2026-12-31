@@ -10,6 +10,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'appspage.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'machines.dart';
@@ -792,9 +793,17 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       };
 
   Widget _form() {
-    // Read again after a save, the form stays as it is until the answer.
-    if (_loading && _loads == 0) {
-      return const Center(child: CircularProgressIndicator());
+    // Read again after a save, the form stays as it is until the answer. One
+    // that was never read is not an empty one.
+    if (_loads == 0) {
+      return Center(
+          child: _loading
+              ? const CircularProgressIndicator()
+              : Text(
+                  tr('yamabiko does not answer at\n{address}',
+                      {'address': widget.api.address}),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: context.inkSoft)));
     }
     return FormTheme(child: _sections());
   }
@@ -1709,6 +1718,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                 whenAbsent: true),
           ]),
           Group(title: _phone ? tr('Tunnel') : tr('The adapter'), children: [
+            if (_phone && Platform.isAndroid)
+              _to('apps', tr('Applications in the tunnel'),
+                  () => AppsPage.open(context)),
             _text(
                 'tun_addr',
                 tr('Address'),

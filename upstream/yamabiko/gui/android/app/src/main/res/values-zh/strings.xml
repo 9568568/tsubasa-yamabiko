@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="runs">隧道已开启</string>
+    <string name="end">关闭</string>
+    <string name="denied">系统未允许开启 VPN。</string>
+    <string name="taken">系统已将 VPN 交给其他应用。</string>
+</resources>
