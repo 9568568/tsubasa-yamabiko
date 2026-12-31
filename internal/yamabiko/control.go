@@ -140,22 +140,21 @@ func runControl(addr string, cli relay.Transport, exits []string, cfgPath string
 }
 
 // serveControl has control answer at addr: all of it at a socket file, and at an address and port
-// what may be looked at, with the rest at the file beside the configuration then.
+// what may be looked at, with the rest at the file beside the configuration then, or nowhere.
 func serveControl(addr, cfgPath string, control http.Handler) (stop func(), where string, err error) {
 	ln, where, err := controlListen(addr, cfgPath)
 	if err != nil {
 		return nil, "", err
 	}
-	doors, open := []net.Listener{ln}, lookable
+	doors := []net.Listener{ln}
 	if !strings.HasPrefix(addr, "unix:") {
 		if file, at, err := controlListen(socketOf(cfgPath), cfgPath); err != nil {
-			open = []string{"/"} // or nobody could drive it
-			log.Printf("yamabiko: control: anybody on this machine can drive yamabiko at %s, for there is no socket file to do it by: %v", addr, err)
+			log.Printf("yamabiko: control: nobody can drive yamabiko, for there is no socket file to do it by, and %s is there to look alone: %v. control = \"unix:PATH\" names another place for the file", addr, err)
 		} else {
 			doors, where = append(doors, file), at+", and to look at "+where
 		}
 	}
-	return answers(local.Guard(control, open...), cfgPath, doors...), where, nil
+	return answers(local.Guard(control, lookable...), cfgPath, doors...), where, nil
 }
 
 // answers has h answer at each of doors, until it is stopped.

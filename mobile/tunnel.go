@@ -119,7 +119,7 @@ func StartTunnel(config, stateDir string, flow PacketFlow) (string, error) {
 
 	last := leaveWord(stateDir)
 	stopWatching := watchMemory(flow.MemoryLeft, last.tell)
-	dev := &flowDevice{in: in, flow: flow, wake: make(chan struct{}, 1)}
+	dev := device(&flowDevice{in: in, flow: flow, wake: make(chan struct{}, 1)})
 	type up struct {
 		settings yamabiko.TunnelSettings
 		run      *yamabiko.Tunnel

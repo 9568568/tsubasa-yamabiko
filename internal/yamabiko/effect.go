@@ -81,7 +81,7 @@ const homeIn = "home_in"
 
 // unsaid are the defaults of those that the form leaves out where the file does.
 var unsaid = map[string]string{
-	"let_in": "false", "names_enabled": "true", "names_auto": "true", "names_remember": "true", "names_at_once": "true",
+	"control": `"` + besideIt + `"`, "let_in": "false", "names_enabled": "true", "names_auto": "true", "names_remember": "true", "names_at_once": "true",
 	"renew_flows": "true", "streams_tcp": "true", "streams_udp": "false", "streams_http3": "false", "gateway_enabled": "false", "mesh_find": "true",
 }
 

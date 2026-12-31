@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Panel" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@color/board</item>
+    </style>
+    <color name="board">#141816</color>
+</resources>

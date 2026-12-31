@@ -1,0 +1,11 @@
+/.gradle
+/.kotlin
+/gradlew
+/gradlew.bat
+/local.properties
+gradle-wrapper.jar
+GeneratedPluginRegistrant.java
+.cxx/
+app/libs/
+*.jks
+*.keystore

@@ -732,6 +732,10 @@ const Map<String, String> ja = {
   'Let connections in': '着信を許可',
   'From the other clients of a server that lets its clients reach each other. Off, nothing at the server\'s side can open a connection to this machine.':
       '同じサーバーのほかのクライアントから、この端末への接続を許可します（サーバーがクライアント間の通信を許可している場合）。オフのとき、サーバー側からこの端末へは接続できません。',
+  'Applications in the tunnel': 'トンネルを使うアプリ',
+  'Only ticked': '選択のみ',
+  'All but ticked': '選択以外',
+  '{n} ticked': '{n} 件を選択',
   'Largest packet': '最大パケット',
   'The adapter\'s MTU: what an application\'s packet may measure before the tunnel wraps it.':
       'アダプターの MTU。トンネルが包む前の、アプリのパケットの最大サイズです。',
@@ -1648,6 +1652,10 @@ const Map<String, String> zh = {
   'Let connections in': '允许连入',
   'From the other clients of a server that lets its clients reach each other. Off, nothing at the server\'s side can open a connection to this machine.':
       '同一服务器的其他客户端可以连接本机（服务器须允许客户端互访）。关闭时，服务器一侧无法向本机发起连接。',
+  'Applications in the tunnel': '走隧道的应用',
+  'Only ticked': '仅勾选的',
+  'All but ticked': '除勾选的以外',
+  '{n} ticked': '已勾选 {n} 个',
   'Largest packet': '最大包长',
   'The adapter\'s MTU: what an application\'s packet may measure before the tunnel wraps it.':
       '网卡的 MTU，即应用数据包在封装前的最大长度。',
