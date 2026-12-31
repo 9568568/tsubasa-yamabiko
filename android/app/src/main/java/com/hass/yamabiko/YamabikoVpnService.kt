@@ -17,6 +17,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Debug
 import android.os.ParcelFileDescriptor
+import android.provider.Settings
 import android.util.Log
 import mobile.Mobile
 import mobile.PacketFlow
@@ -125,23 +126,21 @@ class YamabikoVpnService : VpnService() {
     }
 
     private val flow = object : PacketFlow {
-        override fun writePacket(packet: ByteArray) {
-            downBytes.addAndGet(packet.size.toLong())
-            val o = out
-            if (o == null) {
-                if (pending.size < 512) pending.add(packet.copyOf())
-                return
-            }
-            try {
-                synchronized(o) { o.write(packet) }
-            } catch (e: Exception) {
-                Log.w("yamabiko", "writePacket: $e")
-            }
-        }
-        // 313.05 新增：核心要求网卡改设置（mesh 选出口等）。本 App 单节点
-        // 配置不启用 mesh，记录日志即可，不重建网卡。
+        // 314.03：核心在安卓上改走 attachTun 直接读写 TUN fd，
+        // PacketFlow.writePacket 不再被调用（上游官方客户端即空实现）。
+        // v32/v33 沿用旧泵包方式，核心收不到 TUN 包、回包也写不回，
+        // 表现为已连接但下行恒 0。流量计数改由 paths sent/received 汇总。
+        override fun writePacket(packet: ByteArray) {}
+        // 核心要求网卡改设置时按新 settings 重建适配器并重新 attachTun。
         override fun changeSettings(settings: String) {
-            DiagLog.log("核心 changeSettings（未启用 mesh，忽略）: ${settings.take(200)}")
+            DiagLog.log("核心 changeSettings，重建适配器: ${settings.take(200)}")
+            thread(name = "yamabiko-readapt") {
+                try {
+                    if (running) attachAdapter(JSONObject(settings))
+                } catch (e: Exception) {
+                    DiagLog.log("重建适配器失败：${e.message}")
+                }
+            }
         }
         // 313.90 新增：核心问系统还让本进程用多少内存（SetMemoryLimit 已删）。
         // 安卓无 iOS 那种 50MB 硬限，沿用旧版 256MB 进程总预算：
@@ -314,6 +313,56 @@ class YamabikoVpnService : VpnService() {
         connect(config)
     }
 
+
+    /** 按核心 settings 建 TUN 适配器并把 fd 交给核心（314.03 attachTun）。
+     *  路由口径与 v33 一致：outside 补集 + 局域网直连排除 + IPv6 ::/0 全捕获。 */
+    private fun attachAdapter(s: JSONObject) {
+        val builder = Builder()
+            .setSession("yamabiko")
+            .setMtu(ConfigFallback.clampMtu(s.optInt("mtu", 1380), s.optBoolean("ipv6", true)))
+            .addAddress(s.getString("address"), s.optInt("prefix", 24))
+            .setBlocking(true)
+        builder.allowFamily(android.system.OsConstants.AF_INET)
+        if (s.optBoolean("ipv6", true)) {
+            builder.allowFamily(android.system.OsConstants.AF_INET6)
+        }
+        val dnsList = mutableListOf<String>()
+        val dns = s.optJSONArray("dns")
+        if (dns != null) for (i in 0 until dns.length()) {
+            dnsList.add(dns.getString(i)); builder.addDnsServer(dns.getString(i))
+        }
+        val outside = mutableListOf<String>()
+        val arr = s.optJSONArray("outside")
+        if (arr != null) for (i in 0 until arr.length()) outside.add(arr.getString(i))
+        val lanDirect = getSharedPreferences("config", MODE_PRIVATE)
+            .getBoolean("lanDirect", true)
+        lanDirectActive = lanDirect
+        val tunCidr = "${s.getString("address")}/${s.optInt("prefix", 24)}"
+        val excludedV4 = if (lanDirect) outside + LAN_DIRECT_V4 else outside
+        val keepV4 = if (lanDirect) listOf(tunCidr) else emptyList()
+        val routesV4 = complementRoutes(excludedV4, keepV4, outside)
+        for ((addr, prefix) in routesV4) builder.addRoute(addr, prefix)
+        var routesV6 = 0
+        if (s.optBoolean("ipv6", true)) {
+            builder.addAddress(s.optString("address6").ifEmpty { "fd00::2" },
+                s.optInt("prefix6", 64))
+            builder.addRoute("::", 0)
+            routesV6 = 1
+        }
+        Log.i("yamabiko", "lanDirect=$lanDirect routes v4=${routesV4.size} v6=$routesV6 tun=$tunCidr")
+        DiagLog.log("路由 v4=${routesV4.size}条 v6=${if (routesV6 > 0) "::/0全捕获" else "无"} " +
+            "allowFamily=双栈 lanDirect=$lanDirect")
+        val pfd = builder.establish() ?: throw IllegalStateException("VPN 网卡建立失败（权限被拒？）")
+        // 用户自设私人 DNS 主机名时不强制明文解析（同上游官方客户端）；
+        // 否则把核心 DNS 交给核心做明文拒绝处理，避免私密 DNS 绕过 names。
+        val namedPrivateDns = try {
+            Settings.Global.getString(contentResolver, "private_dns_mode") == "hostname"
+        } catch (_: Exception) { false }
+        Mobile.attachTun(pfd.detachFd().toLong(),
+            if (namedPrivateDns) "" else dnsList.joinToString(","))
+        DiagLog.log("TUN 已 attachTun 交核心读写")
+    }
+
     private fun connect(rawConfig: String, fallbackLevel: Int = 0) {
         // tv-v8：旧持久化配置里的 fec min/harq 也去掉再连（见 ConfigFallback）
         val config = ConfigFallback.stripFecRedundancy(rawConfig)
@@ -326,68 +375,7 @@ class YamabikoVpnService : VpnService() {
             // physical network and tells us how to build the adapter.
             val settingsJson = Mobile.startTunnel(config, stateDir, flow)
             val s = JSONObject(settingsJson)
-            val builder = Builder()
-                .setSession("yamabiko")
-                .setMtu(ConfigFallback.clampMtu(s.optInt("mtu", 1380), s.optBoolean("ipv6", true)))
-                .addAddress(s.getString("address"), s.optInt("prefix", 24))
-                .setBlocking(true)
-            // tv-v6：显式 allowFamily 双栈。此前从未调用，电视 ROM 上
-            // IPv6 流量未被适配器捕获、直连家宽泄漏（出口 IPv6 与直通
-            // 同为 2409 开头）；核心 route.ipv6=block 的前提是系统把
-            // IPv6 包送进适配器由核心拒绝，应用再回落 IPv4 经隧道。
-            builder.allowFamily(android.system.OsConstants.AF_INET)
-            if (s.optBoolean("ipv6", true)) {
-                builder.allowFamily(android.system.OsConstants.AF_INET6)
-            }
-            val dns = s.optJSONArray("dns")
-            if (dns != null) for (i in 0 until dns.length()) builder.addDnsServer(dns.getString(i))
-            // Routes: everything except the core's "outside" networks
-            // (the server itself and, in split mode, direct networks).
-            // The server IP is in "outside", so the core's own wire sockets
-            // bypass the tunnel by route — no addDisallowedApplication,
-            // which also lets this app measure exit IP / proxy speed
-            // through the tunnel like any other app.
-            val outside = mutableListOf<String>()
-            val arr = s.optJSONArray("outside")
-            if (arr != null) for (i in 0 until arr.length()) outside.add(arr.getString(i))
-            // 局域网直连（v7，默认开）：私有/链路本地/组播网段并入 outside
-            // 排除表再算补集 addRoute（兼容 minSdk 26，不用 API 33 的
-            // excludeRoute）。隧道自身网段在 10.0.0.0/8 内，必须靠 keep
-            // 加回隧道（到对端 10.9.0.1 的包不能走物理网络）；keep 里与
-            // 核心 outside 重叠的部分不加回，服务器直连不受影响。
-            val lanDirect = getSharedPreferences("config", MODE_PRIVATE)
-                .getBoolean("lanDirect", true)
-            lanDirectActive = lanDirect
-            val tunCidr = "${s.getString("address")}/${s.optInt("prefix", 24)}"
-            val excludedV4 = if (lanDirect) outside + LAN_DIRECT_V4 else outside
-            val keepV4 = if (lanDirect) listOf(tunCidr) else emptyList()
-            val routesV4 = complementRoutes(excludedV4, keepV4, outside)
-            for ((addr, prefix) in routesV4) builder.addRoute(addr, prefix)
-            var routesV6 = 0
-            if (s.optBoolean("ipv6", true)) {
-                builder.addAddress("fd00::2", 64)
-                // tv-v6：IPv6 路由改 ::/0 全捕获，不再用补集排除
-                // fe80::/10、fc00::/7。电视实测补集路由下全局 IPv6
-                // 泄漏直连家宽；::/0 是各 ROM 都认的规范写法，核心
-                // block 拒绝后应用回落 IPv4。代价：ULA 局域网 IPv6
-                // 设备不再直连（链路本地 fe80 本就不经 VPN 路由），
-                // 电视看视频场景防泄漏优先。局域网直连开关只影响 IPv4。
-                builder.addRoute("::", 0)
-                routesV6 = 1
-            }
-            Log.i("yamabiko", "lanDirect=$lanDirect routes v4=${routesV4.size} v6=$routesV6 tun=$tunCidr")
-            DiagLog.log("路由 v4=${routesV4.size}条 v6=${if (routesV6 > 0) "::/0全捕获" else "无"} " +
-                "allowFamily=双栈 lanDirect=$lanDirect")
-            val pfd = builder.establish() ?: throw IllegalStateException("VPN 网卡建立失败（权限被拒？）")
-            synchronized(lifecycleLock) {
-                if (gen != generation) { pfd.close(); return }
-                fd = pfd
-                out = FileOutputStream(pfd.fileDescriptor)
-            }
-            while (true) {
-                val p = pending.poll() ?: break
-                flow.writePacket(p)
-            }
+            attachAdapter(s)
             upBytes.set(0); downBytes.set(0)
             lastUpBytes = 0; lastDownBytes = 0; upRate = 0; downRate = 0
             directUpCum = 0; directDownCum = 0; directUpRate = 0; directDownRate = 0
@@ -407,7 +395,7 @@ class YamabikoVpnService : VpnService() {
             startTicker(gen)
             snapshotUnderlyingNetworks()
             startWatchdog(gen)
-            pump(pfd, gen)
+            awaitCoreEnd(gen)
         } catch (e: Exception) {
             Log.e("yamabiko", "connect failed", e)
             DiagLog.log("连接失败：${e.message} 参数 ${ConfigFallback.summarize(config)} 降级级=$fallbackLevel")
@@ -483,6 +471,7 @@ class YamabikoVpnService : VpnService() {
                 }
                 val ok = probeThroughTunnel()
                 if (gen != generation || !running) break
+                refreshTrafficFromPaths()
                 val downNow = downBytes.get()
                 val downDelta = (downNow - lastDown).coerceAtLeast(0)
                 lastDown = downNow
@@ -532,6 +521,15 @@ class YamabikoVpnService : VpnService() {
 
     private data class PathStat(val id: Int, val dead: Boolean, val rttMs: Long,
         val loss: Double?, val sent: Long, val received: Long)
+
+    /** 314.03 后 TUN 包不经本 App，上下行累计改取核心 paths 的
+     *  sent/received 汇总（线路字节，含 FEC/重传，口径略大于 TUN 字节）。 */
+    private fun refreshTrafficFromPaths() {
+        val paths = pathStats()
+        if (paths.isEmpty()) return
+        upBytes.set(paths.sumOf { it.sent })
+        downBytes.set(paths.sumOf { it.received })
+    }
 
     /** 核心 /status 的 paths 明细（paths>1 时才有）；取不到返回空表。 */
     private fun pathStats(): List<PathStat> {
@@ -748,20 +746,13 @@ class YamabikoVpnService : VpnService() {
         }
     }
 
-    private fun pump(pfd: ParcelFileDescriptor, gen: Int) {
-        val input = FileInputStream(pfd.fileDescriptor)
-        val buf = ByteArray(32767)
-        while (gen == generation) {
-            val n = try { input.read(buf) } catch (e: Exception) { -1 }
-            if (n <= 0) break
-            upBytes.addAndGet(n.toLong())
-            Mobile.inputPacket(buf.copyOf(n))
-        }
+    /** 314.03 核心自己读写 TUN，本线程只等核心结束（awaitEnd），
+     *  核心自行退出/网卡被回收时走自动重连，与旧泵退出同口径。 */
+    private fun awaitCoreEnd(gen: Int) {
+        val err = try { Mobile.awaitEnd() } catch (_: Exception) { "" }
         if (gen == generation && running) {
-            val err = Mobile.tunnelLastError()
-            DiagLog.log("隧道泵退出 已断开 err=$err")
+            DiagLog.log("核心已结束 已断开 err=$err")
             status = "已断开" + if (err.isEmpty()) "" else "：$err"
-            // tv-v3：泵退出（核心崩/网卡被回收）自动重连，不永久停机
             val cfg = lastConfig
             if (cfg != null && persistedConfig() != null) autoRestart(cfg, "隧道断开")
             else stopAll()
@@ -838,7 +829,10 @@ class YamabikoVpnService : VpnService() {
             val nm = getSystemService(NotificationManager::class.java)
             while (gen == generation && running) {
                 try { Thread.sleep(if (isTv()) 5000 else 2000) } catch (_: Exception) { break }
-                if (gen == generation && running) nm.notify(NOTIF_ID, connectedNotification())
+                if (gen == generation && running) {
+                    refreshTrafficFromPaths()
+                    nm.notify(NOTIF_ID, connectedNotification())
+                }
             }
         }
     }
