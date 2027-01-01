@@ -4,7 +4,7 @@
 #
 # What is saved in the panel, or by POST /config, is in effect at once, and what is open stays open.
 # This file edited by hand is read at the next start, and so are, however they are saved: mode,
-# socks-listen, tun, tun-addr, tun-mtu, route.ipv6, conn-window, control, names.enabled, names.remember.
+# socks-listen, tun, tun-addr, tun-mtu, route.auto, route.ipv6, conn-window, control, names.enabled, names.remember.
 
 # ── Credentials ──────────────────────────────────────────────────────────────
 # Prefer the TSUBASA_PASSWORD env var over putting it here. Required unless every
@@ -17,7 +17,8 @@ password = "your pre-shared key"
 # (a) exits — simple list; all share the global password/obfs/transport. Supports
 #     seamless make-before-break switching between them (GUI / /switch).
 exits  = ["main=main.example:15300", "backup=backup.example:15300"]
-active = "main"   # which exit to start on
+active = "main"   # which exit to start on, or a lane's name ([lanes]), or "country:jp"
+# ask-where = false # do not ask through each exit where it comes out (one page at 1.1.1.1)
 # server = "main.example:15300"   # in place of exits, for one that needs no name
 
 # (b) nodes — structured per-node share-links; each carries its OWN
@@ -58,6 +59,7 @@ transport    = "udp"        # udp | faketcp | faketcp-auto
 # server-ports = [443, 8443]  # go to these UDP ports of the servers alone, and to all of them: a network may let a site's
                             # name through at some and not at others. Left out: any that a server has
 # renew-flows = false       # with a look: where the network cuts a connection, make the session anew and do not go on by another
+# knock = false             # with a look: where the network cuts what your side begins, do not have the server begin it
 
 # ── TUN interface (TUN mode) ─────────────────────────────────────────────────
 tun-addr = "10.9.0.2/24"    # this client's inner address (distinct per client); with route.ipv6 = "tunnel", its IPv6 one after a comma: "10.9.0.2/24,fd09::2/64"
@@ -151,6 +153,9 @@ enabled = true
 [route]
 domestic     = "cn"                       # the country that is home, by its code ("jp", "de", ...): its networks stay off the tunnel; "none" for no country
 direct       = ["192.168.0.0/16"]         # extra CIDRs to keep direct
+# mode       = "global"                   # everything by the server in use, whatever the rules say (default "rules")
+# auto       = false                      # the adapter alone: no route is set, no resolver unless dns names one, and no names
+                                          # are read. What goes into it is for this system's own routes to say
 # Rules, on one line or several: KIND,WHAT,WAY. From the top, the first that fits has a connection; those
 # about names and networks count as one there, and of them the closest has it. docs/routing.md has the whole of it.
 #   app,qbittorrent.exe,direct   a program, by its file name (Windows and Linux)
@@ -198,7 +203,9 @@ ipv6 = "block"
 # rule above that ends in a lane's name, where it could say "proxy", sends what
 # it rules through the tunnel by that node:
 #   suffix,example.org,work   list,work.txt,work   cidr,203.0.113.0/24,work   app,game.exe,work
-# Set to several it goes by the nearest of them that answers.
+# Set to several it goes by the nearest of them that answers, or, as the first word says, by all at once:
+# each site by one of them ("by:site"), or each connection ("by:connection"). "goes:last" has it wait for all
+# else. "country:jp" is all that come out in Japan. docs/routing.md has the whole of it.
 # Everything else goes by the node in use (`active`), as without lanes. Lanes
 # need `nodes` and the adapter (tun-addr).
 #   - A lane's node runs beside the one in use, on a session of its own: its
@@ -213,6 +220,10 @@ ipv6 = "block"
 # [lanes]
 # work  = "backup"
 # media = ["main", "backup"]
+# tv    = "country:jp"
+# daily = ["by:site", "main", "backup"]
+# files = ["by:connection", "main", "backup"]
+# later = ["goes:last", "backup"]
 
 # ── Names (adapter mode) ─────────────────────────────────────────────────────
 # yamabiko reads the DNS questions on its adapter and sends each name the way

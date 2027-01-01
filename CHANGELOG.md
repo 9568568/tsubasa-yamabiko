@@ -13,6 +13,109 @@ What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
 
+## 314.67 — 2026-12-31
+
+- **Where a network cuts each connection that is begun at your end after a few packets, the server begins them.** Some let
+  those be that are begun outside: behind a wall made like that a download has all the line, and had 1.2 Mbit/s. It needs a
+  look, and a server that is new as well; where it does not help, nothing is slower. It cannot help behind a router that
+  changes the ports of connections, as many mobile networks do. Settings, Paths and sessions has a switch for it (`knock`).
+  (What such networks let be was found by derpcrawler, on X. It has not run in such a network yet.)
+  ([How](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/how-it-works.md#when-every-connection-is-cut-after-a-few-packets))
+- **The first page in a network that cuts connections no longer stands still**: it took 3 s, or 30 if nothing else was asked for, and
+  takes one. And which website's name gets through there is found out two to four times as fast.
+- **Of several servers the one is used that sites answer through soonest**, and not the one that is nearest itself. A server at the near end
+  of a private line comes out at the far end, and each connection has to go there and back three or four times before a page begins. Of two
+  entered at one address, one was 23 ms away and had a page's first byte after 103 ms; the other, 47 ms away, after 52, and is what a
+  lane of both goes by now. yamabiko asks for one small page through each server that it uses, `https://1.1.1.1/cdn-cgi/trace`, which tells
+  where that comes out; `ask-where = false` has it not ask. `rtt()` in a script counts what lies behind a server too, and
+  `GET /status` says where each is. The servers stay as they are.
+- **A lane can be a country**: `video = "country:jp"` goes by the nearest of the servers that come out in Japan, as sites see it, and by no
+  other; `"geosite,netflix,country:jp"` says so in a rule. The panel has it in the lanes' menus, shows the country and the whole way
+  on each server's board, and on the sign of the one in use the way from this machine: in where, the server, and out where.
+- **A lane can use all its servers at once**: `daily = ["by:site", "line", "far"]` has each site go by one of them, and `"by:connection"`
+  each connection, all with the servers' own addresses. What begins goes by the server through which it is done first: a site of which
+  little comes by the nearest, one of which much comes where the line has the most to spare. Over two
+  lines of 130 Mbit/s that lose 8 % four downloads from four sites have 226 Mbit/s, and eight connections to one site 227; by the
+  nearest server both had 111. Of a private line of 20 Mbit/s and another of 200 the downloads have the wide one, 165 Mbit/s in place of
+  14, and the slowest pages beside them come after 57 ms in place of 108. A site keeps its server while it is used, so that it sees
+  one address; one of which much comes goes to another that has the room which its own has not, once a minute at most after the first.
+  In the panel it is a key under the lane's servers, and the front page says how many connections each has.
+- **Small machines in front of one server can be used all at once**, as a private line has them: fast for a while, and held to a few
+  megabits in the evening. They are the servers of a lane that is shared by connection, and sites see one address, that of the
+  server. Through one that is held to 5 Mbit/s a download of eight connections has 3.7, and through four 17; of three films of
+  4 Mbit/s each had 1, and they have all they want. Where one of two is held back and the other is not, a download has 174 in
+  place of 3.7. The server is to be new as well where what is more is dropped, and by a new one pages come sooner beside
+  downloads.
+  ([How to set them up](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#small-machines-in-front-of-a-server))
+- **What nobody waits for can go last**: `backup = ["goes:last", "far"]`, for updates, backups and copies to a cloud. It has what all
+  else by that server leaves, both ways, and one packet in sixteen while that wants all there is. By a line of 130 Mbit/s
+  that loses 8 %, with eight downloads under way that nobody waits for, another has 70 Mbit/s in place of 10, and a film
+  of 25 Mbit/s begins at once and goes on, that had 10 and stopped. It is for several servers at once too: by
+  two such lines two downloads have 180 in place of 44. For what comes down the server has to be new as well. In the
+  panel it is a key beside the others.
+- **What no rule is about can go by a lane**, and so by several servers at once, or by those of one country: `active = "daily"`, or
+  `active = "country:jp"`. On the front page it is the row "All else".
+- **Everything through the server, at a key**: "Global" on the front page, or `route.mode = "global"`. No rule has a say then, and no
+  country's networks stay outside. It takes effect at once, and your rules are kept for when you go back to them.
+- **On Windows a network that is no longer connected is not taken for the way to the server.** Wi-Fi that is off may keep its
+  routes, and where it came before the cable by its metric what went to the server was bound to it, and went nowhere.
+- **The addresses that names were found to have are kept over a restart also where a rule names a server**
+  (`"suffix,example.org,Tokyo"`). They were put aside then, and every name was asked for again.
+- **A network of machines that nobody uses is quiet, also where it was begun on a server** and a computer was invited with
+  the network's key. There each machine sent some ten thousand packets a second, and had a processor busy with it. An
+  invitation that the key has signed is taken back, once it was used or has run out, by the first machine that may admit
+  others; where that had come in by such a one itself its word did not count, and it said it again for ever. For the same
+  reason it could not put out a machine that the key has signed for, and can now. It is that machine, most often this
+  computer, that has to be new, and it is best updated first. (Reported, with all that it took to find it, by mowind,
+  tsubasa issue 101.)
+- **Two of your devices with the same `tun-addr` both have answers to DNS and all other UDP**, by a new server: it has the
+  later one go by another address there. Up to now they took them from each other. (Met by ttkqiqi, issue 24.)
+- **On Windows the network that you are in is no longer told the names that you open.** Windows asks the resolvers of every
+  network that it is in at once, for every name: what the tunnel said was what counted, but your router, and who runs the
+  network behind it, saw them all. That was so in every release up to now. Its own resolver asks in the tunnel alone while
+  yamabiko is up, and as fast as before; nothing of that stays when yamabiko ends, or is killed. (Found by YEz402uAPes as well,
+  issue 25.)
+- **The adapter alone**: with `auto = false` under `[route]` yamabiko sets no routes, no resolvers and nothing about IPv6, for a
+  machine whose routes are somebody else's to set, as a router with BGP. With `let-in = true` what begins at the server's
+  side reaches the networks behind it as well. ([How](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#a-machine-that-sets-its-own-routes); asked for by
+  YuChow9527, issue 18.)
+- **When the route that keeps the server outside the tunnel goes, yamabiko makes one.** On Linux, macOS and FreeBSD its own
+  packets went into the tunnel without it. It made such a route again where it had made the first, and not where somebody
+  else had: then it asked for a new session some 175 times a second and had none until it was started anew. The log said that
+  the server did not answer. It says now what is wrong, and there is a pause between two tries. (Reported by dave0003,
+  issue 27.)
+- **What there is to choose from is in sight, in the panel.** Two to four short words are keys side by side, and one press
+  does it. More are in a menu under their field, no longer over it. A country is chosen by its name, on a board that is set
+  as a timetable is: the first letters down its left side, and the names beside them, with the G20 at the top. What you
+  type, a name, the beginning of one or a code, leaves those that it says.
+
+### Faster
+
+- **A session begins at the speed that the line had.** After a start, or when the exit was updated, the first page went as over
+  any line, and a download had its speed to find. yamabiko remembers now what each exit told it, for each network that it
+  is in, and says it when it comes again. By 300 Mbit/s and 60 ms the first 1 MB takes 92 ms then, for 265; simulated, by the
+  80 Mbit/s that an evening leaves, 16 % lost, 313 for 768. The exit is to be as new.
+- **A download takes less of the way up.** Simulated, both ways at once by 1000 and 50 Mbit/s: an upload has 44 Mbit/s for 38.
+  By 300 and 2 one request in a hundred takes 136 ms for 161.
+- **What else is asked for waits a third less where the exit's processor is full** with a download, if the exit is as new; and
+  beside an upload where this machine's is.
+- **With `look` a session is there after one round trip where the line loses, too.** Simulated, 60 ms: with 5 % lost each way
+  one beginning in ten took 360 ms, and takes 61; with 20 % one in two did, and one in ten a second. For that several names are
+  asked for at once, as by a page: with one `look-name` of your own it is as before.
+
+### Fixed
+
+- **Where each connection is cut after a few packets, a name of yours is found though its first connection came to nothing.** With
+  several in `look-name`, and that connection on a port that was used up, the name was passed over: with every second port used up 11
+  of 46 starts had not found it after ten seconds, some never; now 18 of 18 have it within eight. And the very first connection
+  has a port that no run before it had, as those after it do. The exit need not be new. (Found by derpcrawler, on X.)
+- **On Android the panel shows how the VPN is also when it was left with the back key and opened again at once.** It heard nothing of
+  it from then on: it went on saying "In service" when the VPN was off, and its switch did nothing until the application was
+  ended. And turned on in the moment in which it goes off, the VPN comes on.
+- **An update goes through with the panel open since before the last one** (Windows). The old panel had its file open, which
+  Windows does not let be removed, and the next update ended with `Access is denied`. Such a file is moved out of the way now,
+  and a later start removes it. And a new file that a virus scanner has open for a moment is waited for.
+
 ## 314.03 — 2026-12-30
 
 - **yamabiko runs on Android**, 8 and later, as a preview: `yamabiko-314.03-android-arm64.apk`. It has run in an emulator, and

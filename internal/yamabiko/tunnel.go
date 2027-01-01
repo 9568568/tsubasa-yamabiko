@@ -213,6 +213,8 @@ func parseRouteSplit(raw string) (string, error) {
 // prepareForSystem is prepare where the adapter is the system's, with which some things cannot be had.
 func prepareForSystem(doc *conf.Doc) (*prepared, error) {
 	switch {
+	case !setsRoutes(doc):
+		return nil, errors.New("the configuration sets route.auto = false: that is for a machine whose own routes say what goes into the adapter, and here nobody's do")
 	case proxyListen(doc) != "":
 		return nil, errors.New("the configuration sets socks-listen: that is the proxy mode, which has no adapter")
 	case doc.Bool("gateway.enabled", false):
@@ -287,6 +289,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 	if err != nil {
 		return err
 	}
+	doc = inForce(doc)
 	direct, _ := directNets(doc)
 	split, _ := parseRouteSplit(doc.Str("route.split", ""))
 	// The system keeps this program's own sockets outside its adapter: none is
@@ -496,6 +499,10 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		return nil
 	}, append(served, spoken...)...)
 	eff.has(func(*conf.Doc) error { return nil }, ofRules...)
+	if opt.StateDir != "" {
+		live.keepsWhere(filepath.Join(opt.StateDir, "where"))
+	}
+	_ = eff.begin(live.asksWhere, "ask_where")
 	defer eff.end()
 	defer func() { // an exit is told that this client goes, and the system may end the program as soon as this returns
 		stop()

@@ -95,9 +95,13 @@ type Options struct {
 	// those names alone. Another name asked for there is one the system would have
 	// asked the machine's own resolvers for: it goes direct.
 	HostsAt func(a netip.Addr) bool
-	// Near is who may know a name that no rule is about, of the network that the machine is in, or nil: that one is asked
-	// for it then, and it goes direct.
-	Near func(name string) Resolver
+	// Near is who may know a name that no rule is about, of the networks that the machine is in, or nil: that one is asked
+	// for it then, and it goes direct. absent is said of one that was asked for in the tunnel and does not
+	// exist. It is called for each packet that is a question, or says so of a name.
+	Near func(name string, absent bool) Resolver
+	// NoneIsEmpty has an answer that there is no such name say that there is nothing of the kind asked for. Windows
+	// takes that from one resolver, and the other from no fewer than all that it has (netcfg.AsksOnlyHere).
+	NoneIsEmpty bool
 	// ServeStale keeps the answers that come through the tunnel and gives
 	// them again, until their TTL and for this long after, while a question
 	// renews them (cache.go). Zero keeps none.
@@ -640,7 +644,7 @@ func (d *Desk) question(u datagram, q question, now time.Time) (forward bool) {
 		d.count(func(s *Stats) { s.Questions++; s.Proxy++ })
 		return d.onward(u, q, Decision{Verdict: "proxy", Lane: rule.Lane, By: rule.Text}, now)
 	}
-	if near := d.near(q.Name); near != nil {
+	if near := d.near(q.Name, false); near != nil {
 		d.count(func(s *Stats) { s.Questions++; s.Direct++ })
 		d.resolve(near, u, q, Direct, ofTheNetwork, false)
 		return false
@@ -783,6 +787,17 @@ func (d *Desk) RouteInbound(pkt []byte) (deliver bool) {
 		return true
 	}
 	now, key := d.opt().Now(), holdKey{u.Dst, u.Src, id}
+	if rcode == rcodeNXDomain {
+		if verdict, _ := d.rules.Load().Match(q.Name); verdict == None {
+			if near := d.near(q.Name, true); near != nil {
+				d.resolve(near, datagram{Src: u.Dst, Dst: u.Src, Payload: questionOf(u.Payload, q)}, q, Direct, ofTheNetwork, false)
+				return false
+			}
+		}
+		if d.opt().NoneIsEmpty && u.Src.Addr().Is4() && emptied(u.Payload) {
+			pkt[len(pkt)-len(u.Payload)-2], pkt[len(pkt)-len(u.Payload)-1] = 0, 0 // no checksum, as IPv4 allows
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.renewedLocked(key, q, u.Payload, now) {
@@ -979,11 +994,20 @@ func (d *Desk) settledLocked(key holdKey, name string) {
 // ofTheNetwork is why a name goes direct that Near has somebody for.
 const ofTheNetwork = "a name of this network's own"
 
-func (d *Desk) near(name string) Resolver {
+func (d *Desk) near(name string, absent bool) Resolver {
 	if near := d.opt().Near; near != nil {
-		return near(name)
+		return near(name, absent)
 	}
 	return nil
+}
+
+// emptied has a DNS message that there is no such name say that there is nothing of the kind, if it is one.
+func emptied(msg []byte) bool {
+	if is := len(msg) >= dnsHeader && msg[3]&0x0F == rcodeNXDomain; !is {
+		return false
+	}
+	msg[3] &^= 0x0F
+	return true
 }
 
 // resolve gets a question answered by from, the domestic resolvers or a network's own (Near), and gives the
@@ -1071,6 +1095,9 @@ func (d *Desk) resolve(from Resolver, u datagram, q question, verdict Verdict, b
 // answer sends a DNS message to the application that asked u, as from the
 // resolver it asked.
 func (d *Desk) answer(u datagram, msg []byte) {
+	if d.opt().NoneIsEmpty {
+		emptied(msg)
+	}
 	if pkt, ok := buildUDP(u.Dst, u.Src, msg); ok {
 		_ = d.opt().ToApp(pkt)
 	}
@@ -1322,7 +1349,7 @@ func (d *Desk) Try(name string) (verdict, by string) {
 	if v, rule := d.rules.Load().Match(name); v != None {
 		return v.String(), rule.Text
 	}
-	if d.near(name) != nil {
+	if d.near(name, false) != nil {
 		return Direct.String(), ofTheNetwork
 	}
 	return d.Found(name)

@@ -14,6 +14,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/ferry"
 	"github.com/AFK-in-RL/tsubasa/netstack"
 	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/AFK-in-RL/yamabiko/internal/flows"
 	"github.com/AFK-in-RL/yamabiko/internal/names"
 )
 
@@ -34,6 +35,7 @@ var errNoAddress = errors.New("the name has no address")
 // are not known yet it begins by the name, and else, or where the exit takes none, it goes to one
 // of them. By a rule about addresses that may be another way than it began: it begins again there, then.
 func (r *streamRouter) toItsName(ctx context.Context, network string, s names.Stand, k flowKey) (net.Conn, error) {
+	f, _ := ctx.Value(booked{}).(*flows.Flow)
 	toOne := func(ctx context.Context) (net.Conn, error) {
 		return eachOf(ctx, s, k.Dst.Port(), func(to netip.AddrPort) (net.Conn, error) {
 			k := k
@@ -41,15 +43,15 @@ func (r *streamRouter) toItsName(ctx context.Context, network string, s names.St
 			if d := r.elsewhere(k); d != nil {
 				return d.DialContext(ctx, network, to.String())
 			}
-			return r.opens(k, to)
+			return r.opens(f, k, to)
 		})
 	}
 	if _, known := s.Known(); !known && s.Inside && !k.UDP {
-		if o, ok := r.openerAt(k, k.Dst.Addr()).(namedOpener); ok && o.NamesAvailable() {
+		if o, ok := r.openerAt(f, k, k.Dst.Addr()).(namedOpener); ok && o.NamesAvailable() {
 			if c, err := o.OpenNamed(s.Resolver, net.JoinHostPort(s.Name, strconv.Itoa(int(k.Dst.Port())))); err == nil {
 				b := newBegun(c, toOne)
 				if s.ByAddress {
-					b.known, b.other = s.WhenKnown(), func() bool { return r.elseThan(o, s, k) }
+					b.known, b.other = s.WhenKnown(), func() bool { return r.elseThan(o, s, f, k) }
 				}
 				return b, nil
 			}
@@ -59,12 +61,12 @@ func (r *streamRouter) toItsName(ctx context.Context, network string, s names.St
 }
 
 // elseThan says whether k, which o has opened by its name, s, goes another way by its address.
-func (r *streamRouter) elseThan(o namedOpener, s names.Stand, k flowKey) bool {
+func (r *streamRouter) elseThan(o namedOpener, s names.Stand, f *flows.Flow, k flowKey) bool {
 	addrs, _ := s.Known()
 	for _, a := range addrs {
 		if standable(a) {
 			k.Dst = netip.AddrPortFrom(a, k.Dst.Port())
-			return r.elsewhere(k) != nil || r.openerAt(k, a) != any(o)
+			return r.elsewhere(k) != nil || r.openerAt(f, k, a) != any(o)
 		}
 	}
 	return false

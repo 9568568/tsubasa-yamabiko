@@ -30,6 +30,9 @@ type fieldDefaults struct {
 	// is about without a lane or an exit.
 	Kinds []string `json:"kinds"`
 	Ways  []string `json:"ways"`
+	// By is the words by which a lane of several is dealt out (deal), and Goes those that say when it goes.
+	By   []string `json:"by"`
+	Goes []string `json:"goes"`
 }
 
 // cfgFields is the structured, GUI-friendly view of a yamabiko config. The
@@ -93,6 +96,7 @@ type cfgFields struct {
 	// the defaults, and an empty list leaves the system's DNS alone, so the two
 	// must stay apart on the way through the form.
 	RouteIPv6 string   `json:"route_ipv6"`
+	RouteAuto *bool    `json:"route_auto,omitempty"` // whether yamabiko sets routes (setsRoutes)
 	DNS       []string `json:"dns"`
 	// RouteSplit is route.split, read where the adapter is the system's;
 	// absent stays absent.
@@ -103,6 +107,7 @@ type cfgFields struct {
 	// RouteGeosite is route.geosite, where the file is had from that geosite rules are of; "": where they
 	// are kept (names.Categories).
 	RouteGeosite string `json:"route_geosite,omitempty"`
+	RouteMode    string `json:"route_mode,omitempty"` // route.mode: "global" has everything go by the server in use, whatever the rules say
 	Control      string `json:"control"`
 	Metrics      string `json:"metrics"`
 	Reorder      bool   `json:"reorder"`
@@ -110,6 +115,8 @@ type cfgFields struct {
 	ReorderDepth int    `json:"reorder_depth"` // how many datagrams ahead of a missing one are held
 	Paths        int    `json:"paths"`
 	RenewFlows   *bool  `json:"renew_flows,omitempty"`    // whether a path goes on by another flow when its own is cut
+	AskWhere     *bool  `json:"ask_where,omitempty"`      // whether a page is asked for through each exit, that says where it comes out
+	Knock        *bool  `json:"knock,omitempty"`          // whether the server begins flows where those begun here are cut (knock.go in relay)
 	AppsSmartDNS string `json:"apps_smart_dns,omitempty"` // the resolver a proxy asks; absent stays absent
 	// The names desk ([names]). Absent fields leave the key out of the file,
 	// so that its default holds; a client that does not know them does not
@@ -179,6 +186,8 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 			RouteGeosite:  names.Categories,
 			Kinds:         ruleKinds(),
 			Ways:          ways,
+			By:            []string{bySite, byConnection},
+			Goes:          []string{goesLast},
 		},
 		Active:         d.Str("active", ""),
 		TunAddr:        d.Str("tun-addr", ""),
@@ -215,9 +224,11 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		Direct:         d.Strs("route.direct"),
 		RouteRules:     ruleLines(d),
 		RouteIPv6:      d.Str("route.ipv6", routeIPv6Block),
+		RouteAuto:      boolField(d, "route.auto"),
 		RouteSplit:     d.Str("route.split", ""),
 		RouteRefresh:   d.Str("route.refresh", ""),
 		RouteGeosite:   d.Str("route.geosite", ""),
+		RouteMode:      d.Str("route.mode", ""),
 		DNS:            dnsField(d),
 		Control:        d.Str("control", ""),
 		Metrics:        d.Str("metrics", ""),
@@ -226,6 +237,8 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		ReorderDepth:   d.Int("reorder-depth", 0),
 		Paths:          d.Int("paths", 1),
 		RenewFlows:     boolField(d, "renew-flows"),
+		AskWhere:       boolField(d, "ask-where"),
+		Knock:          boolField(d, "knock"),
 		AppsSmartDNS:   proxyDNSField(d),
 		NamesEnabled:   boolField(d, "names.enabled"),
 		NamesAuto:      boolField(d, "names.auto"),
@@ -344,7 +357,7 @@ func strsField(d *conf.Doc, key string) []string {
 // spelled out when the key is absent. Never nil, so a form that sends it back
 // unchanged keeps what it was shown.
 func dnsField(d *conf.Doc) []string {
-	if d.Has("dns") {
+	if d.Has("dns") || !setsRoutes(d) {
 		return append([]string{}, d.Strs("dns")...)
 	}
 	return append([]string{}, defaultDNS...)
@@ -444,6 +457,12 @@ func composeTOML(f cfgFields, password string) string {
 	if f.RenewFlows != nil {
 		fmt.Fprintf(&b, "renew-flows = %v\n", *f.RenewFlows)
 	}
+	if f.AskWhere != nil {
+		fmt.Fprintf(&b, "ask-where = %v\n", *f.AskWhere)
+	}
+	if f.Knock != nil {
+		fmt.Fprintf(&b, "knock = %v\n", *f.Knock)
+	}
 	if f.Keepalive != "" {
 		fmt.Fprintf(&b, "keepalive = %s\n", q(f.Keepalive))
 	}
@@ -488,11 +507,17 @@ func composeTOML(f cfgFields, password string) string {
 	if v := strings.TrimSpace(f.RouteIPv6); v != "" {
 		fmt.Fprintf(&b, "ipv6 = %s\n", q(v))
 	}
+	if f.RouteAuto != nil {
+		fmt.Fprintf(&b, "auto = %v\n", *f.RouteAuto)
+	}
 	if v := strings.TrimSpace(f.RouteRefresh); v != "" {
 		fmt.Fprintf(&b, "refresh = %s\n", q(v))
 	}
 	if v := strings.TrimSpace(f.RouteGeosite); v != "" {
 		fmt.Fprintf(&b, "geosite = %s\n", q(v))
+	}
+	if f.RouteMode != "" {
+		fmt.Fprintf(&b, "mode = %s\n", q(f.RouteMode))
 	}
 	if v := strings.TrimSpace(f.RouteSplit); v != "" {
 		fmt.Fprintf(&b, "split = %s\n", q(v))

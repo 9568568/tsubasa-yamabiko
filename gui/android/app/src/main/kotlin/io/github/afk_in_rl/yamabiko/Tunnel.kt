@@ -49,11 +49,13 @@ class Tunnel : VpnService(), PacketFlow {
   private val turns = Executors.newSingleThreadExecutor() // one adapter after another, as the core wants them
   private val networks by lazy { getSystemService(ConnectivityManager::class.java) }
   private var wanted = ""
-  private var begun = false
+  private var last = 0 // of the starts
+  private var begun = false // until it has ended
+  private var latched = false // a start that came while it was ending
   @Volatile private var over = false // the person has turned it off, or the system
-  @Volatile private var ended = false
 
   override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
+    last = id
     if (intent?.action == END) {
       end()
       return START_NOT_STICKY
@@ -61,11 +63,13 @@ class Tunnel : VpnService(), PacketFlow {
     startForeground(1, notice())
     if (!begun) begin() // the system may ask as well, where it is to be always on
     else if (intent?.action == AGAIN) again()
+    else if (over) latched = true
     return START_STICKY
   }
 
   private fun begin() {
     begun = true
+    over = false
     startService(Intent(this, Wake::class.java))
     Vpn.isNow("starting")
     networks.registerDefaultNetworkCallback(moves)
@@ -83,16 +87,25 @@ class Tunnel : VpnService(), PacketFlow {
   }
 
   private fun hasEnded(why: String) {
-    ended = true
-    stopService(Intent(this, Wake::class.java))
-    Vpn.isNow("off", if (over) "" else why)
-    stopForeground(STOP_FOREGROUND_REMOVE)
-    stopSelf()
+    Handler(mainLooper).post {
+      begun = false
+      networks.unregisterNetworkCallback(moves)
+      Vpn.isNow("off", if (over) "" else why)
+      if (latched) {
+        latched = false
+        begin()
+      } else {
+        stopService(Intent(this, Wake::class.java))
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(last) // unless another start is on its way
+      }
+    }
   }
 
   private fun end() {
-    if (!begun) return stopSelf()
-    if (over || ended) return // and the tunnel that runs may be another's
+    latched = false
+    if (!begun) return stopSelf(last)
+    if (over) return
     over = true
     Vpn.isNow("stopping")
     thread { Mobile.stopTunnel() }
@@ -101,7 +114,6 @@ class Tunnel : VpnService(), PacketFlow {
   override fun onRevoke() = end()
 
   override fun onDestroy() {
-    if (begun) networks.unregisterNetworkCallback(moves)
     end()
     super.onDestroy()
   }
@@ -146,7 +158,7 @@ class Tunnel : VpnService(), PacketFlow {
   override fun changeSettings(wanted: String) = turns.execute { runCatching { adapt(wanted) } }
 
   /** Has the adapter made again, for other applications. */
-  private fun again() = turns.execute { runCatching { if (!ended) adapt(wanted) } }
+  private fun again() = turns.execute { runCatching { if (!over) adapt(wanted) } }
 
   /** It is the last that the system would end for want of memory: there is always some to be had. */
   override fun memoryLeft(): Long {

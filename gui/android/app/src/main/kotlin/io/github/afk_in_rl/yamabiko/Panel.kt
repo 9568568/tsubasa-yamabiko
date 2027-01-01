@@ -30,17 +30,18 @@ class Panel : FlutterActivity() {
   private var line: String? = null // that the application was opened by, before the panel was there
   private var asked: MethodChannel.Result? = null // for the VPN, while the system asks whether it may be
   private var listed: MethodChannel.Result? = null // for the applications, likewise
+  private val hears = { now: List<String> -> channel.invokeMethod("vpn", now) }
 
   override fun configureFlutterEngine(engine: FlutterEngine) {
     super.configureFlutterEngine(engine)
     channel = MethodChannel(engine.dartExecutor.binaryMessenger, "yamabiko")
     channel.setMethodCallHandler(::answer)
-    Vpn.changed = { channel.invokeMethod("vpn", it) }
+    Vpn.changed = hears
     if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) line = intent.dataString
   }
 
   override fun cleanUpFlutterEngine(engine: FlutterEngine) {
-    Vpn.changed = {}
+    if (Vpn.changed === hears) Vpn.changed = {} // opened again at once, another panel is there before this one goes
     super.cleanUpFlutterEngine(engine)
   }
 

@@ -8,6 +8,7 @@ package flows
 import (
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -33,6 +34,10 @@ type Book struct {
 	Opened func(*Flow)
 	// News is told when a connection opens, ends or carries something.
 	News news.News
+	// Ended is called for each connection that is over, once. Set before the book is used.
+	Ended func(*Flow)
+	// Meters is whether the connections' Rate is kept.
+	Meters atomic.Bool
 
 	mu     sync.Mutex
 	open   map[*Flow]bool
@@ -56,6 +61,9 @@ type Flow struct {
 	far      atomic.Pointer[conn] // its far side, once there is one
 	problem  string
 	ended    time.Time
+
+	fast   atomic.Uint64 // Rate when the application was last given bytes, as a float64, and when that was
+	fastAt atomic.Int64
 }
 
 // Way is where a connection went: the exit that opened it, and the lane that
@@ -150,6 +158,9 @@ func (b *Book) forget(now time.Time) {
 	b.failed = append(b.failed[:0], b.failed[n:]...)
 }
 
+// To is the name that it is for, where there is one, and by which way it goes.
+func (f *Flow) To() (host string, way Way) { return f.Host, f.Way }
+
 // Note and Noted keep something with the connection for the book's owner.
 func (f *Flow) Note(v any) { f.note.Store(v) }
 func (f *Flow) Noted() any { return f.note.Load() }
@@ -158,6 +169,27 @@ func (f *Flow) Noted() any { return f.note.Load() }
 // the last of them went.
 func (f *Flow) Amounts() (up, down uint64, last time.Time) {
 	return f.up.Load(), f.down.Load(), time.Unix(0, f.last.Load())
+}
+
+// lately is what Rate forgets in: what came so long ago counts for a third.
+const lately = time.Second
+
+// Rate is how fast the application has been given bytes lately, in bytes per second, where the book has Meters.
+func (f *Flow) Rate(now time.Time) float64 {
+	return math.Float64frombits(f.fast.Load()) * Left(now.Sub(time.Unix(0, f.fastAt.Load())))
+}
+
+// Left is how much of what came so long ago still counts in a Rate, of 1: and so how much of a connection that began then it does
+// not show yet.
+func Left(ago time.Duration) float64 { return math.Exp(-max(ago, 0).Seconds() / lately.Seconds()) }
+
+// Each has do done with every connection that is open. The book waits meanwhile.
+func (b *Book) Each(do func(*Flow)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for f := range b.open {
+		do(f)
+	}
 }
 
 // Problem is why the connection came to nothing; "" while it is open.
@@ -175,10 +207,14 @@ func (f *Flow) End(why error) {
 	}
 	b := f.book
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !b.open[f] {
+		b.mu.Unlock()
 		return
 	}
+	if b.Ended != nil {
+		defer b.Ended(f)
+	}
+	defer b.mu.Unlock()
 	delete(b.open, f)
 	b.News.Tell()
 	if why == nil || f.down.Load() > 0 {
@@ -208,6 +244,11 @@ type conn struct {
 
 func (c *conn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if n > 0 && c.f.book.Meters.Load() {
+		now := time.Now()
+		c.f.fast.Store(math.Float64bits(c.f.Rate(now) + float64(n)/lately.Seconds()))
+		c.f.fastAt.Store(now.UnixNano())
+	}
 	c.count(&c.f.down, n)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrDeadlineExceeded) {
 		c.why.CompareAndSwap(nil, &err)

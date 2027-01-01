@@ -31,6 +31,7 @@ transport = "udp"           # udp | faketcp | faketcp-auto
 # server-ports = [443, 8443]  # go to these UDP ports of the servers alone, and to all of them: a network may let a site's
                             # name through at some and not at others. Left out: any that a server has
 # renew-flows = false       # with a look: make the session anew when the network cuts a connection, and do not go on by another
+# knock = false             # with a look: where the network cuts what your side begins, do not have the server begin it
 
 # paths = 4                 # sockets to the server, each a path with its own source port: TCP as
                             # streams goes by all that add something, the rest by those that lose least

@@ -328,6 +328,17 @@ who holds a network, not where its machines are: a foreign company's servers
 inside the country go through the tunnel, a domestic company's abroad do not,
 until a rule or a probe says otherwise. It has IPv4 networks only.
 
+## Everything through the server
+
+```toml
+[route]
+mode = "global"
+```
+
+Everything goes by the server in use then, whatever your rules say and whichever country it is in. Only
+the networks you are in and those of `route.direct` stay outside. It is a key on the panel's front page, and
+takes effect at once. Your rules are kept, and hold again when you go back to them.
+
 ## Names no rule covers
 
 yamabiko asks a resolver, through the tunnel, what a client inside the home
@@ -373,11 +384,62 @@ A lane's name is of letters, digits, `-` and `_`. One with letters that are not
 English stands in quotes: `"vidéo" = "far"`.
 
 **Of several servers the nearest is taken**: `video = ["far", "farther"]`. yamabiko
-keeps a session with each and goes by the shortest round trip of those that answer.
-It leaves one for another that is nearer by more than 10 ms and by more than what
-either varies by, so that a site does not see your address change for nothing; and
-within a few seconds where the one in use answers no more. What is under way stays
-where it began. Choosing a server for the lane on the panel sets it to that one alone.
+keeps a session with each and goes by the one through which a new connection has its
+first answer soonest. That is not always the one with the shortest round trip: a server at
+the near end of a private line comes out at the far end, and all of the line lies between it
+and the sites. What lies behind a server is found out by one small page that is asked for
+through it, `https://1.1.1.1/cdn-cgi/trace`; `ask-where = false` has yamabiko not ask.
+It leaves one for another that is nearer by more than 10 ms, so that a site does not see
+your address change for nothing; and within a few seconds where the one in use answers no
+more. What is under way stays where it began. Choosing a server for the lane on the panel
+sets it to that one alone.
+
+**Or all that come out in one country**: `video = "country:jp"` goes by the nearest of those that
+sites see in Japan, whatever you call them. A rule can say so itself, as in
+`"geosite,netflix,country:jp"`. Where a server comes out is known once yamabiko has gone by
+it, and is kept. Until one is known to come out there, such a lane is closed.
+
+**Or all of them at once**, each connection by one of them, and out at that one's own address:
+
+```toml
+[lanes]
+daily = ["by:site", "line", "far", "farther"]
+files = ["by:connection", "far", "farther"]
+```
+
+Whatever begins goes by the server through which it is done first. A site of which little comes goes
+by the nearest. One of which much comes goes where the line has the most to spare, so two downloads do
+not share one line while another is idle, and a private line is left to what is small. How much comes
+of a site, yamabiko sees as you use it.
+
+- `by:site`: a site stays with its server for as long as you use it, and an hour more. It sees one
+  address, and you stay logged in. It goes to another when its own has got clearly slower. One of which
+  much comes also does when its own server is busy with something else and another is not. That is
+  seen to soon after it began, and later once a minute at most.
+- `by:connection`: a download in several parts goes by several servers. The site sees several addresses,
+  and some do not like that. It sees one where they are
+  [small machines in front of one server](setups.md#small-machines-in-front-of-a-server).
+
+Take servers that come out in one country: a site's address is asked for from there.
+
+<a id="what-nobody-waits-for"></a>
+**What nobody waits for goes last**, as updates, backups and copies to a cloud:
+
+```toml
+[lanes]
+backup = ["goes:last", "far"]
+```
+
+It has what all else by that server leaves: the whole line while nothing else wants it, and a sixteenth
+beside a download that would take all. A film beside eight such downloads does not stop. It holds for what
+you send too, and goes together with several servers: `["goes:last", "by:connection", "far", "farther"]`.
+Pages need no such lane, they go first anyway. Datagrams (calls, games, HTTP/3) go as they come. For
+what comes down the server has to be of 314.67 or later as well.
+
+In the panel these are keys under the lane's servers, in Settings under Routing.
+
+**What no rule is about can go by a lane too**: `active = "daily"` puts the lane in the place of the server
+in use, and `active = "country:jp"` the servers of a country. On the front page it is the row "All else".
 
 In a network of your own machines a lane may be set to one of those that take the
 others' traffic out: `video = "attic.internal"`, or `"home>attic.internal"`, by way of

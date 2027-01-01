@@ -48,10 +48,10 @@ Where you can choose the server, take one whose processor has AVX-512, GFNI
 and VAES (Intel from Ice Lake, AMD from Zen 4): tsubasa's README has
 [what they are worth](https://github.com/AFK-in-RL/tsubasa#which-server-to-take).
 
-`-multi` lets several devices use it. Each needs a `tun-addr` of its own, and
-picks itself one from the link below. With one address twice, or two devices on
-a server without `-multi`, pages open on both all the same, since the server
-opens TCP itself, but DNS gets no answers on one of them. tsubasa's
+`-multi` lets several devices use it. Each picks itself a `tun-addr` from the
+link below, and where two have the same, the server has the later one go by
+another. With two devices on a server without `-multi`, pages open on both all the
+same, since the server opens TCP itself, but DNS gets no answers on one of them. tsubasa's
 [`deploy/exit.toml.example`](https://github.com/AFK-in-RL/tsubasa/blob/main/deploy/exit.toml.example)
 is this command as a config file, each line explained, beside the
 `yamabiko.toml` that goes with it; its `deploy/systemd/` has a unit to keep
@@ -92,7 +92,7 @@ echo 'tsubasa://…' | yamabiko -config yamabiko.toml -init -home jp
 ```toml
 password = "a long random secret"     # or leave it out and set TSUBASA_PASSWORD
 exits    = ["home=server.example:15300"]
-tun-addr = "10.9.0.2/24"              # another on each of your devices
+tun-addr = "10.9.0.2/24"              # this device's in the tunnel
 control  = "unix:yamabiko.sock"       # for the panel: a file beside this one, no port
 
 [route]
@@ -307,9 +307,14 @@ Mac needs to be told before it opens `Yamabiko.app`.
   what is let in. What is open stays open. Where the server does not answer to what was saved,
   everything goes on as before and yamabiko keeps trying, so the two ends can be changed one after
   the other. What the adapter and the program are made with waits for yamabiko to start again: the
-  mode, `tun`, `tun-addr`, `tun-mtu`, `route.ipv6`, `conn-window`, `control`, `names.enabled` and
-  `names.remember`. `/status` says under `settings` what waits, and what could not be had and why. A
+  mode, `tun`, `tun-addr`, `tun-mtu`, `route.auto`, `route.ipv6`, `conn-window`, `control`,
+  `names.enabled` and `names.remember`. `/status` says under `settings` what waits, and what could not be had and why. A
   file that is edited by hand is read at the next start.
+- **The adapter alone**, with `auto = false` under `[route]`: for a machine whose routes are somebody else's
+  to set, as a router with BGP. There is the adapter with its own network, and yamabiko sets no other route, no
+  resolver unless `dns` names one, and nothing about IPv6 or names. What you route into the adapter goes through the
+  tunnel, its TCP as streams; what the machine forwards there for others is to have the adapter's address
+  (`masquerade`), or its UDP has no answer. The way to the server is yours to keep out of it.
 - **A desktop panel.** The panel in `gui/` shows which exit is in use and how
   each is doing, the paths to every server in use with the round trip and the
   last two minutes' traffic of each, what every program is connected to and by
@@ -459,18 +464,25 @@ there too, where one rule wants one node.
   configuration no longer has is closed in the same way, and yamabiko says so
   when it starts.
 - **Of several nodes the nearest.** `media = ["Main", "Backup"]` keeps a session with
-  each, and the lane goes by the one with the shortest round trip. It moves where
-  another is nearer by more than 10 ms, and by more than either varies, or where the
-  one in use answers no more. What is under way stays where it began. Between two
-  exits on Linux it moved within four seconds of a delay put on one, or of its
-  being cut off.
+  each, and the lane goes by the one through which a new connection has its first answer
+  soonest, with what lies behind it counted. It moves where another is nearer by more than
+  10 ms, or where the one in use answers no more. What is under way stays where it began.
+  `media = "country:jp"` is all that come out in Japan.
+- **Or all of them at once**: `["by:site", "Main", "Backup"]` has each site go by one of them, and
+  `"by:connection"` each connection. What begins goes where it is done first. `"goes:last"` has
+  what goes by the lane wait for all else: updates, backups. [Routing](docs/routing.md) says
+  how they are shared, and what that brings.
+- **For all else too.** `active = "media"` puts the lane in the place of the node in use, and
+  `route.mode = "global"` has everything go by that, whatever the rules say.
 - **Set while it runs.** `POST /switch?exit=NODE&lane=LANE`, or the choice
   beside the lane on the panel's board, sets a lane to another node. Its new
   connections go there once the node answers, those under way finish where
   they are, and nothing changes if the node does not answer. The choice is
   written to the configuration. A configuration saved through the control
   address or the panel has its lanes take effect with its rules, without a
-  restart.
+  restart. `POST /switch?rest=LANE` is that for what no rule is about, and
+  `POST /switch?mode=global` has everything go by the node in use until
+  `mode=rules`.
 - **One address, two names.** Where a lane's name and a name of no lane are
   answered with the same address, the address stays the lane's: the name of
   no lane works by any exit, the lane's may work by its own only. Between the

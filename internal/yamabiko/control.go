@@ -4,6 +4,7 @@ package yamabiko
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -227,6 +228,12 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			"exits":   exits,
 			"stats":   metrics.Snapshot(cli.Stats(), cli.Hops()),
 		}
+		if l, ok := cli.(*liveClient); ok && l.Rest() != "" {
+			m["rest"] = l.Rest() // the lane that has all of which no rule says otherwise
+		}
+		if eff != nil {
+			m["mode"] = eff.now().Str("route.mode", modeRules)
+		}
 		if len(twins) > 0 {
 			m["machines"] = twins // the exits of the config that are machines of the network, and their names there
 		}
@@ -269,6 +276,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		}
 		if sv, ok := cli.(interface{ Servers() []serverView }); ok {
 			m["servers"] = sv.Servers() // each client that runs, and its session's paths
+			if l, ok := cli.(*liveClient); ok {
+				if where := l.Where(); len(where) > 0 {
+					m["where"] = where // each exit is entered and comes out, of which that is known
+				}
+			}
 		} else if s := scoreOf(cli); s != nil {
 			m["score"] = s // of the one server a proxy has
 		}
@@ -362,6 +374,34 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 	mux.HandleFunc("/switch", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		// ?mode= has the rules say where things go, or everything go by the server in use, and ?rest= has a lane or a country in
+		// the place of that server. They are settings as any.
+		if mode, rest := r.URL.Query().Get("mode"), r.URL.Query().Get("rest"); mode != "" || rest != "" {
+			configMu.Lock()
+			defer configMu.Unlock()
+			err := editFields(cfgPath, func(f *cfgFields) error {
+				if mode != "" {
+					f.RouteMode = strings.TrimPrefix(mode, modeRules)
+				}
+				f.Active = cmp.Or(rest, f.Active)
+				return nil
+			})
+			d, perr := (*conf.Doc)(nil), err
+			if err == nil {
+				d, perr = conf.ParseFile(cfgPath)
+			}
+			if perr != nil {
+				http.Error(w, perr.Error(), http.StatusBadRequest)
+				return
+			}
+			log.Printf("yamabiko: from the panel: %s%s", strings.TrimSpace(mode+" "+rest), takes(w, d))
+			if elsewhere {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			writeJSON(w, status())
 			return
 		}
 		name := r.URL.Query().Get("exit")
@@ -962,7 +1002,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		default:
 			lane := laneOfWay(way)
 			exit = l.exitOf(lane)
-			if on := rs.lanes[lane]; d != nil && len(on) == 1 {
+			if on := rs.lanes[lane]; d != nil && len(on) == 1 && inCountry(on[0]) == "" {
 				exit = on[0]
 			} else if d != nil && len(on) > 1 && !slices.Contains(on, exit) {
 				exit = "" // which is the nearest is known once it runs
