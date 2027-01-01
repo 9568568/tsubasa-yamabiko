@@ -1,6 +1,8 @@
 package com.theslugger.yamabiko.vpn
 
 import android.app.Notification
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -1483,6 +1485,8 @@ class YamabikoVpnService : VpnService() {
             .setContentTitle("Yamabiko")
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_stat_wing2)
+            .setLargeIcon(BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher_wing))
+            .setColor(Color.rgb(6, 48, 58))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
