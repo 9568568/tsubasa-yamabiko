@@ -28,6 +28,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'afar.dart';
 import 'asks.dart';
+import 'choosing.dart';
 import 'core.dart';
 import 'desktop.dart';
 import 'devicespage.dart';
@@ -50,6 +51,7 @@ import 'ruletable.dart';
 import 'serverpage.dart';
 import 'settingspage.dart';
 import 'theme.dart';
+import 'whereabouts.dart';
 import 'updating.dart';
 import 'windowbar.dart';
 
@@ -339,6 +341,23 @@ class Api {
       }
     }
     if (r.statusCode == 202) throw RestartNeeded(r.body.trim());
+    if (r.statusCode != 200) {
+      throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
+    }
+    return Status.fromJson(jsonDecode(r.body) as Map<String, dynamic>);
+  }
+
+  /// Has everything go by the server in use, or as the rules say ([mode]), and
+  /// has a lane or a country in the place of that server ([rest]).
+  Future<Status> goBy({String? mode, String? rest}) async {
+    final r = await _client
+        .post(Uri.parse('$base/switch').replace(queryParameters: {
+          if (mode != null) 'mode': mode,
+          if (rest != null) 'rest': rest
+        }))
+        .within(
+            const Duration(seconds: 65)); // there may be thousands of routes
+    if (r.statusCode == 202) return status(); // a phone's
     if (r.statusCode != 200) {
       throw r.body.trim().isEmpty ? 'HTTP ${r.statusCode}' : r.body.trim();
     }
@@ -668,6 +687,14 @@ class Status {
 
   /// How many questions there are; null: no rule asks any.
   final int? asked;
+
+  /// The lane, or the country, that has all that no rule is about; '': the
+  /// server in use has it.
+  final String rest;
+
+  /// Whether the rules say where things go, 'rules', or everything goes by the
+  /// server in use, 'global'; '' of a yamabiko that knows of no other way.
+  final String mode;
   Status(this.active, this.exits, this.stats, this.hops,
       [this.tracks = const [],
       this.finishing = const {},
@@ -682,7 +709,9 @@ class Status {
       this.settings,
       this.failed = const {},
       this.asked,
-      this.wrong = ''])
+      this.wrong = '',
+      this.rest = '',
+      this.mode = ''])
       : servers = servers ??
             [
               if (tracks.isNotEmpty)
@@ -714,6 +743,9 @@ class Status {
       Exits(((j['exits'] as List?) ?? const []).map((e) => '$e').toList(), {
         for (final e in ((j['machines'] as Map?) ?? const {}).entries)
           '${e.key}': '${e.value}'
+      }, {
+        for (final e in ((j['where'] as Map?) ?? const {}).entries)
+          if (Whereabouts.fromJson(e.value) case final w?) '${e.key}': w
       }),
       stats,
       (stats['hops'] as List?) ?? const [],
@@ -760,6 +792,8 @@ class Status {
       },
       (j['asked'] as num?)?.toInt(),
       '${j['rules_wrong'] ?? ''}',
+      '${j['rest'] ?? ''}',
+      '${j['mode'] ?? ''}',
     );
   }
 }
@@ -1331,7 +1365,10 @@ class _HomeShellState extends State<HomeShell>
   }
 
   Future<void> _switchTo(String name) async {
-    if (_switching || name == _status?.active) return;
+    if (_switching ||
+        name == _status?.active && (_status?.rest ?? '').isEmpty) {
+      return;
+    }
     setState(() {
       _switching = true;
       _pending = name;
@@ -1403,6 +1440,25 @@ class _HomeShellState extends State<HomeShell>
       }
     }
     await _lookAtRest();
+  }
+
+  /// Has all that no rule is about go by a lane or a country, or changes
+  /// whether the rules say where things go.
+  Future<void> _goBy({String? mode, String? rest}) async {
+    if (_laneBusy != null) return;
+    setState(() => _laneBusy = '');
+    try {
+      final s = await _api.goBy(mode: mode, rest: rest);
+      if (mounted) setState(() => _status = s);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            behavior: SnackBarBehavior.floating,
+            content: Text(tr('The move failed: {error}', {'error': e}))));
+      }
+    } finally {
+      if (mounted) setState(() => _laneBusy = null);
+    }
   }
 
   /// Sets a lane to another node.
@@ -1543,6 +1599,8 @@ class _HomeShellState extends State<HomeShell>
             pending: _pending,
             onSwitch: _switchTo,
             onLane: _setLane,
+            onMode: (m) => _goBy(mode: m),
+            onRest: (r) => _goBy(rest: r),
             onRoute: _route,
             laneBusy: _laneBusy,
             onRetry: _poll,
@@ -1623,6 +1681,7 @@ class _HomeShellState extends State<HomeShell>
                 ? () => setState(() => _at = _Tab.logs)
                 : null,
             service: _status?.withSystem != null,
+            home: _api.afar ? null : _launcher?.home,
             onSaved: _saved),
       };
 
@@ -1836,6 +1895,7 @@ class _HomeShellState extends State<HomeShell>
           // cannot read the one shown can still find theirs. A choice
           // applies at once.
           PopupMenuButton<Lang>(
+            popUpAnimationStyle: quick,
             key: const ValueKey('lang-menu'),
             icon: const Icon(Icons.translate),
             tooltip: tr('Language'),
@@ -1970,6 +2030,11 @@ class NodeCheck {
 
   String get detail =>
       ok ? '$rttMs ms' : (underTcp ? tr('not checked') : tr('no answer'));
+
+  /// The same with where it comes out, and what lies behind the server.
+  String detailTo(Whereabouts? w) => w == null
+      ? detail
+      : '${w.outName} · ${ok ? '${rttMs + w.behind} ms' : detail}';
 }
 
 /// Asks what the panel is to look like, which it does at once.
@@ -1994,17 +2059,14 @@ Future<void> pickLook(BuildContext context) => showDialog<void>(
                 ],
               ),
               const SizedBox(height: 18),
-              SegmentedButton<bool?>(
-                key: const ValueKey('night'),
-                showSelectedIcon: false,
-                segments: [
-                  ButtonSegment(value: false, label: Text(tr('Day'))),
-                  ButtonSegment(value: true, label: Text(tr('Night'))),
-                  ButtonSegment(value: null, label: Text(tr('As the system'))),
-                ],
-                selected: {cur.night},
-                onSelectionChanged: (s) => saveLook(Look(cur.line, s.first)),
-              ),
+              Choice({
+                false: tr('Day'),
+                true: tr('Night'),
+                null: tr('As the system'),
+              }, cur.night,
+                  key: const ValueKey('night'),
+                  width: 380,
+                  onChanged: (night) => saveLook(Look(cur.line, night))),
             ]),
           ),
         ),
@@ -2178,6 +2240,11 @@ class DashboardView extends StatelessWidget {
   /// Sets a lane to a node; [laneBusy] is the lane being set just now.
   final void Function(String lane, String exit)? onLane;
   final String? laneBusy;
+
+  /// Has the rules say where things go, or not; and has a lane or a country in
+  /// the place of a server.
+  final void Function(String mode)? onMode;
+  final void Function(String rest)? onRest;
   final Future<void> Function() onRetry;
   final Map<String, NodeCheck> checks;
   final bool checking;
@@ -2228,6 +2295,8 @@ class DashboardView extends StatelessWidget {
     this.onRoute,
     this.onLane,
     this.laneBusy,
+    this.onMode,
+    this.onRest,
     required this.onRetry,
     this.checks = const {},
     this.checking = false,
@@ -2291,6 +2360,9 @@ class DashboardView extends StatelessWidget {
     // Where one is a machine, there may be more ways to it.
     final route = exits.any((e) => s.exits.machine(e) != null) ? onRoute : null;
     final running = {for (final e in exits) exitParts(e).$1, ...exits};
+    // The servers that all else is dealt out among.
+    final among =
+        s.lanes.where((l) => l.name == s.rest && l.by.isNotEmpty).firstOrNull;
     final elsewhere = [
       for (final name in checked)
         if (!running.contains(name) && insideExit(name) == null) name
@@ -2317,11 +2389,13 @@ class DashboardView extends StatelessWidget {
                   key: ValueKey('exit:$e'),
                   name: e,
                   service: c?.service ?? Service.unknown,
-                  detail: c?.detail ??
+                  detail: c?.detailTo(s.exits.where[e]) ??
                       (e == active ? tr('in use') : tr('not checked')),
-                  inUse: e == active,
+                  inUse: e == active || (among?.among.contains(e) ?? false),
                   busy: switching && e == s.exits.plain(pending ?? ''),
-                  onTap: switching || e == s.active ? null : () => onSwitch(e),
+                  onTap: switching || e == s.active && s.rest.isEmpty
+                      ? null
+                      : () => onSwitch(e),
                 );
               }),
             // Nodes in the configuration that this run is not connected
@@ -2347,12 +2421,21 @@ class DashboardView extends StatelessWidget {
           address: checks[exitParts(s.active).$1]?.server,
           secured: s.secured,
           finishing: s.finishing,
+          rttMs: s.servers.where((r) => r.inUse).firstOrNull?.rttMs ?? 0,
         ),
         if (s.lanes.where((l) => !l.own).toList() case final lanes
             when lanes.isNotEmpty) ...[
           BarHeading(tr('Lanes')),
           LaneBoard(lanes,
-              exits: s.exits, busy: laneBusy, onSet: onLane, onRoute: route),
+              rest: s.mode.isEmpty ? null : s.rest,
+              active: active,
+              global: s.mode == 'global',
+              onRest: onRest,
+              onServer: switching ? null : onSwitch,
+              exits: s.exits,
+              busy: laneBusy,
+              onSet: onLane,
+              onRoute: route),
         ],
         if (s.timetabled) ...[
           BarHeading(tr('Tracks'),
@@ -2459,6 +2542,9 @@ class DashboardView extends StatelessWidget {
                           : tr('as of {time}', {'time': _clock(checkedAt!)}),
                       style: TextStyle(fontSize: 12, color: context.inkSoft)),
                 ])),
+            if (status case Status(:final mode)
+                when mode.isNotEmpty && !context.narrow)
+              _mode(context, mode),
             const SizedBox(width: 12),
             OutlinedButton.icon(
               onPressed: checking || onCheck == null ? null : onCheck,
@@ -2471,6 +2557,11 @@ class DashboardView extends StatelessWidget {
               label: Text(tr('Check')),
             ),
           ]),
+          if (status case Status(:final mode)
+              when mode.isNotEmpty && context.narrow) ...[
+            const SizedBox(height: 10),
+            _mode(context, mode),
+          ],
           const SizedBox(height: 12),
           LayoutBuilder(builder: (context, box) {
             // On a narrow page they fill their row.
@@ -2483,6 +2574,15 @@ class DashboardView extends StatelessWidget {
           }),
         ]),
       );
+
+  /// Whether the rules say where things go.
+  Widget _mode(BuildContext context, String mode) => Tooltip(
+      message: tr('Global: everything goes by the server in use, whatever the '
+          'rules say.'),
+      child: KeyRow({'rules': tr('By the rules'), 'global': tr('Global')}, mode,
+          key: const ValueKey('mode'),
+          height: onPhone ? null : 32,
+          onChanged: laneBusy != null ? null : onMode));
 
   /// The servers there are, and the one to start on, while that can be chosen.
   Widget _toStart(BuildContext context) {

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AFK-in-RL/tsubasa/netstack"
@@ -34,6 +35,8 @@ type flowsView struct {
 	own   []netip.Addr // the adapter's: a connection from one goes into the tunnel
 	match *procmatch.Latest
 	now   func() time.Time
+
+	over atomic.Pointer[func(*flows.Flow)] // is told of each connection that has ended (liveClient.brought)
 
 	mu   sync.Mutex
 	seen map[uint64]*seenFlow // what the last look had, by flowView.ID
@@ -84,6 +87,11 @@ func newFlowsView(own ...netip.Addr) *flowsView {
 			v.own = append(v.own, a)
 		}
 	}
+	v.book.Ended = func(f *flows.Flow) {
+		if over := v.over.Load(); over != nil {
+			(*over)(f)
+		}
+	}
 	// A connection that comes to nothing is over before the next look: whose
 	// it is, is found out as it opens.
 	v.book.Opened = func(f *flows.Flow) {
@@ -127,6 +135,9 @@ func (v *flowsView) name(addr netip.Addr) (name, site string) {
 	}
 	return v.desk.NameOf(addr)
 }
+
+// booked is where the context of a connection has its *flows.Flow.
+type booked struct{}
 
 // bookedDialer keeps the book of the connections it opens.
 type bookedDialer struct {
@@ -176,7 +187,7 @@ func (d bookedDialer) DialContext(ctx context.Context, network, addr string) (ne
 	}
 	k := flowKey{UDP: network[0] == 'u', Src: d.from(ctx), Dst: netip.AddrPortFrom(dst.Unmap(), uint16(pn))}
 	f := d.view.book.Open(k.UDP, k.Src, k.Dst, host, d.way(k))
-	c, err := d.Dialer.DialContext(ctx, network, addr)
+	c, err := d.Dialer.DialContext(context.WithValue(ctx, booked{}, f), network, addr)
 	if err != nil {
 		f.End(err)
 		return nil, err

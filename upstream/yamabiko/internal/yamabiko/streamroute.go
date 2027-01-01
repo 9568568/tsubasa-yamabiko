@@ -131,17 +131,17 @@ func (r *streamRouter) takes() (tcp, udp bool) {
 func (r *streamRouter) setOpener(o streamOpener) { r.opener.Store(&openerBox{o}) }
 
 // placedOpener is an opener with more than one client behind it: openerTo is
-// the one that k goes by, whose far end is at to, openerOf the one that pkt does, which is of
+// the one that k goes by, whose far end is at to and which is f in the book if it is there, openerOf the one that pkt does, which is of
 // none, and openerBy the one of a lane; nil when there is none to carry it.
 type placedOpener interface {
-	openerTo(k flowKey, to netip.Addr) relay.Transport
+	openerTo(f *flows.Flow, k flowKey, to netip.Addr) relay.Transport
 	openerOf(pkt []byte) relay.Transport
 	openerBy(lane string) relay.Transport
 }
 
 // openerAt is the client that k goes by, nil where nobody carries it.
-func (r *streamRouter) openerAt(k flowKey, to netip.Addr) any {
-	return r.openerFor(func(p placedOpener) relay.Transport { return p.openerTo(k, to) })
+func (r *streamRouter) openerAt(f *flows.Flow, k flowKey, to netip.Addr) any {
+	return r.openerFor(func(p placedOpener) relay.Transport { return p.openerTo(f, k, to) })
 }
 
 func (r *streamRouter) openerFor(which func(placedOpener) relay.Transport) any {
@@ -184,7 +184,7 @@ func (r *streamRouter) available(k flowKey, udp bool) bool {
 	if !udp && r.asked != nil && r.asked(k) {
 		return r.tcp // by whom, is known after that
 	}
-	o := r.openerAt(k, k.Dst.Addr()) // nobody: it goes on as a packet, to be refused
+	o := r.openerAt(nil, k, k.Dst.Addr()) // nobody: it goes on as a packet, to be refused
 	if udp {
 		d, ok := o.(datagramOpener)
 		return r.udp && ok && d.DatagramsAvailable()
@@ -262,12 +262,13 @@ func (r *streamRouter) DialContext(ctx context.Context, network, addr string) (n
 			return r.toItsName(ctx, network, s, k)
 		}
 	}
-	return r.opens(k, at)
+	f, _ := ctx.Value(booked{}).(*flows.Flow)
+	return r.opens(f, k, at)
 }
 
-// opens opens what k is, to to, by the client that has it.
-func (r *streamRouter) opens(k flowKey, to netip.AddrPort) (net.Conn, error) {
-	switch o := r.openerAt(k, to.Addr()).(type) {
+// opens opens what k is, and f in the book, to to, by the client that has it.
+func (r *streamRouter) opens(f *flows.Flow, k flowKey, to netip.AddrPort) (net.Conn, error) {
+	switch o := r.openerAt(f, k, to.Addr()).(type) {
 	case nil:
 		return nil, errLaneClosed
 	case streamOpener:

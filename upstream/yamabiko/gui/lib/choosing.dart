@@ -50,9 +50,10 @@ class KeyRow<T> extends StatelessWidget {
       : down = {value},
         several = false,
         height = height ?? (onPhone ? 44 : 36);
-  KeyRow.several(this.options, this.down, {super.key, required this.onChanged})
+  KeyRow.several(this.options, this.down,
+      {super.key, required this.onChanged, double? height})
       : several = true,
-        height = onPhone ? 44 : 36;
+        height = height ?? (onPhone ? 44 : 36);
 
   static const _words =
       TextStyle(fontSize: 13, height: 1.2, fontWeight: FontWeight.w600);

@@ -182,6 +182,13 @@ func reply(query []byte, q question, rcode int) []byte {
 	return out
 }
 
+// questionOf is the message that msg is an answer to.
+func questionOf(msg []byte, q question) []byte {
+	out := reply(msg, q, rcodeOK)
+	binary.BigEndian.PutUint16(out[2:], flagRD)
+	return out
+}
+
 // hostTTL is how long an answer about a name of our own holds: a machine that
 // is given another address is found again within it.
 const hostTTL = 30

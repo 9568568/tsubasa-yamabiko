@@ -42,7 +42,7 @@ crashed; another VPN application taking its place; the system's always-on VPN, a
 With Go, Flutter, a JDK and an Android SDK that has an NDK in it (`ANDROID_HOME`):
 
 ```sh
-VERSION=314.03 sh gui/android/core.sh
+VERSION=314.67 sh gui/android/core.sh
 cd gui && flutter build apk --release --target-platform android-arm64
 ```
 

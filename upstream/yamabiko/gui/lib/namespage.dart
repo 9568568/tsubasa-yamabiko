@@ -7,6 +7,7 @@
 
 import 'package:material_ui/material_ui.dart';
 
+import 'choosing.dart';
 import 'editing.dart';
 import 'l10n.dart';
 import 'rail.dart';
@@ -515,19 +516,16 @@ class WayChip extends StatelessWidget {
       ]),
     );
     if (onWay == null) return chip;
-    return PopupMenuButton<String>(
-      tooltip: tip ?? tr('Choose which way it goes'),
-      onSelected: onWay,
-      itemBuilder: (context) => [
-        PopupMenuItem(
-            enabled: false,
-            height: 34,
-            child: Text(about,
-                style: TextStyle(fontSize: 12, color: context.inkSoft))),
-        for (final way in ways)
-          PopupMenuItem(value: way, height: 40, child: Text(word(way))),
-      ],
-      child: chip,
-    );
+    return MenuUnder({for (final way in ways) way: word(way)},
+        ways.where((way) => word(way) == text).firstOrNull,
+        again: true,
+        about: about,
+        onChanged: onWay,
+        builder: (_, open, show) => Tooltip(
+            message: tip ?? tr('Choose which way it goes'),
+            child: InkWell(
+                onTap: show,
+                borderRadius: BorderRadius.circular(6),
+                child: chip)));
   }
 }
