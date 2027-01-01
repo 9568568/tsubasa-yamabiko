@@ -4,6 +4,7 @@ package com.theslugger.tsubasa.link
 
 import com.theslugger.tsubasa.wire.AckPayload
 import com.theslugger.tsubasa.wire.DropWindow
+import com.theslugger.tsubasa.stream.CCResume
 import com.theslugger.tsubasa.wire.FrameCodec
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
@@ -20,6 +21,9 @@ data class HopStatus(
 )
 
 /** Per-path flow packet credit entry carried by `FieldCredit (0x1a)` (`path u8 | packets u16 BE`). */
+/** One knock entry (314.67, PROTOCOL 5.15): `port u16 | server u16 | nonce u16`. */
+data class KnockEntry(val port: Int, val server: Int, val nonce: Int)
+
 data class PathCredit(
     val path: Int,
     val packets: Int
@@ -36,7 +40,7 @@ data class PathCredit(
  */
 class LinkFields {
     companion object {
-        const val N_DECL = (FrameCodec.FIELD_DECL_HI - FrameCodec.FIELD_DECL_LO) + 1 // 11 (0x10..0x1A)
+        const val N_DECL = (FrameCodec.FIELD_DECL_HI - FrameCodec.FIELD_DECL_LO) + 1 // 14 (0x10..0x1D)
 
         const val ON_TRIAL: Int = 1
         const val CREDIT_ENTRY_LEN: Int = 3
@@ -80,6 +84,55 @@ class LinkFields {
                 val packets = FrameCodec.readBE16(v, off + 1)
                 out.add(PathCredit(path, packets))
                 off += CREDIT_ENTRY_LEN
+            }
+            return out
+        }
+
+        /**
+         * Encodes `FieldLine (0x1b)` (314.67, PROTOCOL 5.14):
+         * `rate u32 | round trip u16 | loss u16 | lost u16 | all u32`, rates in kbit/s.
+         */
+        fun encodeLine(r: CCResume): ByteArray {
+            fun kbit(rate: Double): Long =
+                minOf((rate * 8.0 / 1000.0 + 0.5).toLong(), 0xFFFF_FFFFL).coerceAtLeast(0L)
+            val out = ByteArray(14)
+            FrameCodec.putBE32(out, 0, kbit(r.bandwidth))
+            FrameCodec.putBE16(out, 4, (r.minRttNanos / 1_000_000L).coerceIn(1L, 0xFFFFL).toInt())
+            FrameCodec.putBE16(out, 6, (r.loss.coerceIn(0.0, 1.0) * 65535.0 + 0.5).toInt())
+            FrameCodec.putBE16(out, 8, (r.seen.coerceIn(0.0, 1.0) * 65535.0 + 0.5).toInt())
+            FrameCodec.putBE32(out, 10, kbit(r.all))
+            return out
+        }
+
+        /** Decodes `FieldLine (0x1b)`; `more=true` as it is of another hour (upstream fields.go). */
+        fun parseLine(v: ByteArray): CCResume? {
+            if (v.size < 10) return null
+            return CCResume(
+                bandwidth = FrameCodec.readBE32(v, 0).toDouble() * 1000.0 / 8.0,
+                minRttNanos = FrameCodec.readBE16(v, 4).toLong() * 1_000_000L,
+                loss = FrameCodec.readBE16(v, 6).toDouble() / 65535.0,
+                seen = FrameCodec.readBE16(v, 8).toDouble() / 65535.0,
+                more = true,
+                all = if (v.size >= 14) FrameCodec.readBE32(v, 10).toDouble() * 1000.0 / 8.0 else 0.0
+            )
+        }
+
+        fun encodeKnocks(knocks: List<KnockEntry>): ByteArray {
+            val out = ByteArray(minOf(knocks.size, 8) * 6)
+            for (i in 0 until minOf(knocks.size, 8)) {
+                FrameCodec.putBE16(out, i * 6, knocks[i].port)
+                FrameCodec.putBE16(out, i * 6 + 2, knocks[i].server)
+                FrameCodec.putBE16(out, i * 6 + 4, knocks[i].nonce)
+            }
+            return out
+        }
+
+        fun parseKnocks(v: ByteArray): List<KnockEntry> {
+            val out = ArrayList<KnockEntry>()
+            var off = 0
+            while (off + 6 <= v.size && out.size < 8) {
+                out.add(KnockEntry(FrameCodec.readBE16(v, off), FrameCodec.readBE16(v, off + 2), FrameCodec.readBE16(v, off + 4)))
+                off += 6
             }
             return out
         }

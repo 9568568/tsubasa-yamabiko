@@ -67,6 +67,8 @@ sealed class LinkEvent {
     class Have(val digest: ByteArray, val half: Long) : LinkEvent()
     class From(val addr: ByteArray, val port: Int) : LinkEvent()
     class Credit(val credits: List<PathCredit>) : LinkEvent()
+    class Line(val resume: CCResume) : LinkEvent()
+    class Knocked(val knocks: List<KnockEntry>) : LinkEvent()
 }
 
 data class HARQConfig(
@@ -914,6 +916,19 @@ class TsubasaLink(
             }
         }
         return listOf(LinkEvent.Credit(entries))
+    }
+
+    /** What the peer last declared the way to us carries (314.67 `FieldLine`), null before it has. */
+    @Volatile var lineResume: CCResume? = null
+        private set
+
+    /**
+     * Tells the server what it measured of the way to us in an earlier session (314.67 `SayLine`),
+     * so it can begin at that speed. No-op unless CAP_LINE was negotiated.
+     */
+    fun sayLine(r: CCResume): Boolean {
+        if (!session.hasCapability(TsubasaCrypto.CAP_LINE)) return false
+        return ctl.declare(FrameCodec.FIELD_LINE, LinkFields.encodeLine(r))
     }
 
     /** Returns true once a peer `FieldReport` has acknowledged packets from the current flow on `path`. */
@@ -2547,6 +2562,16 @@ class TsubasaLink(
             }
         }
         FrameCodec.FIELD_CREDIT -> onFieldCredit(v)
+        FrameCodec.FIELD_LINE -> {
+            val r = LinkFields.parseLine(v)
+            if (r == null) emptyList() else {
+                lineResume = r
+                listOf(LinkEvent.Line(r))
+            }
+        }
+        FrameCodec.FIELD_KNOCKED -> listOf(LinkEvent.Knocked(LinkFields.parseKnocks(v)))
+        // FieldKnock is a server-side request; we do not announce CAP_KNOCK, ignore if sent.
+        FrameCodec.FIELD_KNOCK -> emptyList()
         else -> emptyList()
     }
 

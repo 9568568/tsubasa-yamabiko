@@ -35,6 +35,8 @@ import com.theslugger.tsubasa.routing.PacketDNSInterceptor
 import com.theslugger.tsubasa.routing.Refuser6
 import com.theslugger.tsubasa.routing.SplitRules
 import com.theslugger.tsubasa.transport.HostResolver
+import com.theslugger.tsubasa.transport.LineMemory
+import com.theslugger.tsubasa.stream.CCResume
 import com.theslugger.tsubasa.transport.ServerEndpoint
 import com.theslugger.tsubasa.transport.TsubasaEngine
 import com.theslugger.tsubasa.transport.TunnelConfig
@@ -686,6 +688,28 @@ class YamabikoVpnService : VpnService() {
             }
 
             // 2. Start engine first so initial handshake succeeds before hijacking system routes.
+            // 314.67 line memory: seed from prefs, persist what servers tell us.
+            run {
+                val prefs = getSharedPreferences("line_memory", MODE_PRIVATE)
+                for ((k, v) in prefs.all) {
+                    val parts = (v as? String)?.split(",") ?: continue
+                    if (parts.size == 6) {
+                        LineMemory.seed(k, CCResume(
+                            bandwidth = parts[0].toDoubleOrNull() ?: continue,
+                            minRttNanos = parts[1].toLongOrNull() ?: continue,
+                            loss = parts[2].toDoubleOrNull() ?: 0.0,
+                            seen = parts[3].toDoubleOrNull() ?: 0.0,
+                            more = true,
+                            all = parts[4].toDoubleOrNull() ?: 0.0
+                        ), parts[5].toLongOrNull() ?: continue)
+                    }
+                }
+                LineMemory.listener = { k, r ->
+                    prefs.edit().putString(k, listOf(
+                        r.bandwidth, r.minRttNanos, r.loss, r.seen, r.all, System.currentTimeMillis()
+                    ).joinToString(",")).apply()
+                }
+            }
             val eng = TsubasaEngine(
                 logSink = { msg -> Log.i(TAG, msg) },
                 udpProtector = { sock -> protect(sock) },

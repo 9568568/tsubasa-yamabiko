@@ -70,7 +70,7 @@ class TsubasaEngine(
     private val dnsResolver: ((String) -> List<InetAddress>)? = null
 ) {
     companion object {
-        const val ENGINE_VERSION = "3.5.8-kotlin"
+        const val ENGINE_VERSION = "3.5.8-kotlin+314.67"
         const val LOOK_QUIC_MAX_WIRE = 1250
         internal const val PASSTHROUGH_RAW_MAX_IP = 1280
         private const val MAX_IN_FLIGHT_TX_BATCHES = 4
@@ -698,6 +698,21 @@ class TsubasaEngine(
             val fresh = ensureStreamConn() ?: throw StreamException.Unavailable()
             fresh.open(addr)
         }
+    }
+
+    /**
+     * Opens a stream that goes after all others (314.67 cap32 `last/`), when the peer
+     * negotiated CAP_LAST; otherwise a plain stream. For updates/backups nobody waits for.
+     */
+    fun openLastStream(addr: String): TsubasaStream =
+        if (currentLinkHasCap(TsubasaCrypto.CAP_LAST)) openStream("last/$addr") else openStream(addr)
+
+    /** What the server measured the way to us carries (314.67), bytes/sec, 0 if unsaid. */
+    fun carriesBps(): Double {
+        val cfg = stateLock.withLock { config } ?: return 0.0
+        val lk = stateLock.withLock { link }
+        val r = lk?.lineResume ?: LineMemory.recall(cfg.server, underTcp = false)
+        return if (r == null) 0.0 else maxOf(r.all, r.bandwidth)
     }
 
     fun streamStats(): StreamStats? {
@@ -1482,6 +1497,8 @@ class TsubasaEngine(
         }
         // Contract #1 & #3: declare FieldEvery(250ms) and wire non-STREAM FieldReport wakeup.
         lk.wantReports(TsubasaLink.REPORT_EVERY_NANOS)
+        // 314.67: say back what this server measured of the way to us last time.
+        LineMemory.recall(cfg.server, underTcp = false)?.let { lk.sayLine(it) }
         lk.onReport { wakeStreamConn() }
         if (prevLink != null) {
             lk.inheritRate(prevLink)
@@ -1924,6 +1941,19 @@ class TsubasaEngine(
                             for (p in newSpare) acc.add(p)
                         }
                     }
+                    is LinkEvent.Line -> {
+                        sawProgress = true
+                        stateLock.withLock { config }?.let { cfg ->
+                            LineMemory.remember(cfg.server, underTcp = false, ev.resume)
+                        }
+                        logger.log(
+                            "line: server measured %.1f Mbps (all %.1f) rtt %dms loss %.2f%%".format(
+                                ev.resume.bandwidth * 8 / 1e6, ev.resume.all * 8 / 1e6,
+                                ev.resume.minRttNanos / 1_000_000, ev.resume.seen * 100
+                            )
+                        )
+                    }
+                    is LinkEvent.Knocked -> { sawProgress = true }
                     is LinkEvent.Carry, is LinkEvent.Addrs, is LinkEvent.Hops, is LinkEvent.Place,
                     is LinkEvent.MapData, is LinkEvent.Via, is LinkEvent.Have, is LinkEvent.From,
                     is LinkEvent.Credit -> {

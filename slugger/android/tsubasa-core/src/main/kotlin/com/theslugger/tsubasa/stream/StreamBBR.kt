@@ -118,8 +118,14 @@ data class CCResume(
     val minRttNanos: Long,
     val loss: Double = 0.0,
     val seen: Double = 0.0,
-    val more: Boolean = false
-)
+    val more: Boolean = false,
+    /** What all paths carry together for long (314.67 `FieldLine.all`); not a jump basis. */
+    val all: Double = 0.0
+) {
+    /** Whether a path of that round trip can be the one measured (314.67 `Resume.Fits`). */
+    fun fits(rttNanos: Long): Boolean =
+        rttNanos.toDouble() >= 0.5 * minRttNanos && rttNanos.toDouble() <= 2.0 * minRttNanos
+}
 
 /** Snapshot of a path's congestion-control state (`cc/view.go`, v312.25). */
 data class CCView(
@@ -373,6 +379,7 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
         private const val CR_QUEUE_RTT = 1.5
         private const val CR_EXCESS_LOSS = 0.05
         private const val CR_RETREAT_SHARE = 0.5
+        private const val CR_JUMP_SHARE = 0.75 // 314.67: jump at 3/4 remembered rate
         private const val CR_CEILING = 0.9
     }
 
@@ -1062,7 +1069,7 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
                     cr.outcome = "not used: the round trip differs"
                     return
                 }
-                if (hint.more && CR_RETREAT_SHARE * hint.bandwidth * (minRTTNanos * 1e-9) < initCwnd.toDouble()) {
+                if (hint.more && CR_JUMP_SHARE * hint.bandwidth * (minRTTNanos * 1e-9) < initCwnd.toDouble()) {
                     cr.state = CRState.DONE
                     cr.outcome = "not used: any path is taken to carry as much"
                     return
@@ -1130,7 +1137,7 @@ class StreamBBR(mssRaw: Int, nowNanos: Long = System.nanoTime()) {
     }
 
     private fun jump(r: CCResume, rttNanos: Long) {
-        bw.update(bwRound, CR_RETREAT_SHARE * r.bandwidth)
+        bw.update(bwRound, CR_JUMP_SHARE * r.bandwidth)
         if (minRTTNanos == 0L || rttNanos < minRTTNanos) {
             minRTTNanos = rttNanos
         }

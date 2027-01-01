@@ -71,11 +71,14 @@ object TsubasaCrypto {
     const val CAP_RUNS: Long = 1L shl 26
     const val CAP_OUTSIDERS: Long = 1L shl 27
     const val CAP_CREDIT: Long = 1L shl 28
+    const val CAP_LINE: Long = 1L shl 29
+    const val CAP_KNOCK: Long = 1L shl 31
+    const val CAP_LAST: Long = 1L shl 32
 
     const val CAPABILITIES: Long =
         CAP_PQ or CAP_STREAM or CAP_DATAGRAM or CAP_310 or CAP_BACK or CAP_312 or
             CAP_TWO_KEYS or CAP_WAITS or CAP_DATAGRAM_PACKET or CAP_ANY_CUT or
-            CAP_PROBED or CAP_ELSEWHERE or CAP_CREDIT
+            CAP_PROBED or CAP_ELSEWHERE or CAP_CREDIT or CAP_LINE or CAP_LAST
 
     const val ALL_CAPABILITIES: Long = CAPABILITIES
 
