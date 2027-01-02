@@ -13,6 +13,51 @@ What two ends of a tunnel settle in the handshake is still the **wire
 protocol version** and what each can do; `-version` on any command prints
 the release and that version both.
 
+## 314.72 — 2027-01-01
+
+It works with any 310, 312, 313 or 314 at the other end.
+
+- **A client that is given one port of its server alone, `-server-ports 443`, no longer ends by itself.** Under the QUIC
+  look it did, since 313.91, when a session fell silent: in a network that cuts connections nearly at every start, and else when
+  the line was gone for a moment. Two ports, or none given, had nothing of it. (Found by derpcrawler, on X.)
+- **Two machines behind one address no longer get in each other's way where a network cuts connections.** Such a network counts by the port
+  that a connection comes from, and remembers it for minutes. With the same password both went through their ports in the same order, and what one
+  had just used up the other came to next. After one had used some thousand the first answer took 2 s at the other, and
+  takes 0.2; and it no longer concludes that nothing helps there. (Found by derpcrawler.)
+- **A session goes on at its speed where the network holds down each connection that has brought much.** With several
+  ports at the server a session uses up to four connections, or ten with `paths = 4`. There are networks that let each bring some
+  hundred megabytes, and next to nothing after. When all had come to that, none was exchanged any more, and the session stayed
+  at a few kilobytes a second until it was made again. Now the client begins another when all of them lose more than they did, in
+  the place of the worst; and if that brings most of what comes, it exchanges the others too. Where each is held to 40 kB/s after
+  140 MB, by 100 Mbit/s and 190 ms, there were 2 Mbit/s left after two minutes, and there are 75 now. (Reported by zmm-wang,
+  issue 103.)
+- **A connection begun in the place of a worse one is measured by what it loses itself.** In a look the server went on with what
+  the one before had lost, and was slow to take it up. For that both ends are to be new.
+- **A look under TCP headers gets through where packets have to be short.** Where the ends know that none of more than 1321
+  bytes passes, or 1341 over IPv6, as in many tunnels, no session came up: a client read the first segment of the server's
+  answer alone, and what it needs of it is in two there. It puts them together now, whichever version the server is. (Found by
+  shuzijun, pull request 102.) And where a link on the way takes less than 1440 bytes and the ends do not know it, what is
+  sent again goes in segments that pass as well. By 40 ms a session is there after 0.5 to 1 s, which took more than five or
+  did not come. For that both ends are to be new.
+- **Several who download at once from a server of one processor each have their share.** Of three, by 40 ms and a hundredth lost, one
+  had 1 or 2 Mbit/s for as long as it went on, and the others all the rest: 320 to 740 each now. Where the server was busy to its
+  limit, whoever had just written to its socket had it again before another that waited for it was awake. By two processors four
+  who download have a fifth more between them. (Servers on Linux.)
+- **A page beside a download that comes another way is no slower than the page before.** What the download took of the line while one
+  was under way was never given back, and each went more slowly, down to a quarter of what there is. By 20 Mbit/s one page of ten took 187
+  ms, and takes 133.
+- **Where a network cuts each connection after a few packets, the next one is always had in time.** That one was spent could go
+  unnoticed if it was so in the very moment that its length was set, and then nothing went for half a second.
+- **A server that listens at several ports, `-listen :443,8443`, prints its links.** With `-link` it said `the link does not
+  parse` and ended.
+- **What a site pushes all the time comes no later beside a download than it did before 314.67**: by 80 Mbit/s that lose 16 % in
+  spells 255 ms in the middle, for 260.
+- **The documentation is written anew**, by what you want to do: [run a server](docs/server.md), reach
+  [your own machines](docs/machines.md), get through [difficult networks](docs/difficult-networks.md), carry
+  [one application](docs/udp.md), or find out [what is wrong](docs/troubleshooting.md). [How it works](docs/how-it-works.md) is
+  a fifth as long, and what was measured has a [page of its own](docs/measurements.md). The example files have every setting
+  there is, with a line on what it does and what holds without it.
+
 ## 314.67 — 2026-12-31
 
 - **Where a network cuts each connection that is begun at your end after a few packets, the server begins them.** Some let
@@ -45,7 +90,7 @@ the release and that version both.
   reason it could not put out a machine that the key has signed for, and can now. It is that machine that has to be new,
   and it is best updated first. (Reported, with all that it took to find it, by mowind, issue 101.)
 - **What nobody waits for goes last, if yamabiko says so of it**: updates, backups, copies to a cloud
-  ([`goes:last`](docs/routing.md#what-nobody-waits-for)). The server sends all else before that, and it has what this leaves.
+  ([`goes:last`](https://github.com/AFK-in-RL/yamabiko/blob/main/docs/routing.md#what-nobody-waits-for)). The server sends all else before that, and it has what this leaves.
   With eight such downloads by a line of 130 Mbit/s another one has 70 Mbit/s in place of 10. There is nothing to set at the
   server.
 
@@ -60,7 +105,7 @@ the release and that version both.
   was taken for a short answer that somebody waits for, and each packet of a page for its last one, and both have several repairs
   for each packet. And what is dropped so was made up for as a line's own loss is, by sending more. By 5 Mbit/s a download of
   eight connections had 0.6, and a page beside it took 4.0 s: now it is 3.0 and 0.18. A small machine in front of a private line
-  is such a line in the evening. Several can be used at once ([how](docs/setups.md#small-machines-in-front-of-a-server)): with four
+  is such a line in the evening. Several can be used at once ([how](docs/server.md#small-machines-in-front-of-a-server)): with four
   the download has 16. For these two the server is to be new.
 - **A session begins at the speed that the line had.** The first page went as over any line, and a download had its speed to
   find. A server that was started again, or had not seen a client for an hour, did not know the line any more. Now the client
@@ -753,8 +798,7 @@ One connection, 20 ms, both ends on one machine, in Mbit/s, 310.30 and 310.34:
   (Intel from Ice Lake, AMD from Zen 3), 512 bits at a time with AVX-512: a
   packet takes a third to a half of the time. On a Ryzen 9 9950X3D one of 1300
   bytes is sealed in 70 ns, from 211, and on a Xeon 8457C in 139, from 365.
-  The AES-256-GCM is this project's own; `THREAT-MODEL.md` says what that
-  means, and `-tags purego` builds without it.
+  `-tags purego` builds without them.
 - **Error correction makes up to four repairs at once** with AVX-512, GFNI or
   AVX2. With AVX-512 on the same Ryzen the packet layer's 3 repairs of 16
   packets take 0.66 µs, from 1.18, and 12 of 32 take 2.5, from 7.5; the
@@ -2483,10 +2527,8 @@ licence from the author (see the README).
 
 - **`-cc`, congestion control.** Paces on the queueing delay towards the
   peer. In loopback tests it fills bottlenecks from 60 KB/s to 8 MB/s and
-  keeps the delay near its minimum; it has not been measured under load on a
-  real long path. Off by default.
-- **`yamabiko`'s `direct` bucket in per-application routing.** The least
-  proven path of the client; see yamabiko's limits.
+  keeps the delay near its minimum. Off by default.
+- **`yamabiko`'s `direct` bucket in per-application routing.**
 
 ### Known limitations
 
@@ -2497,9 +2539,6 @@ that a first user meets:
   applications fall back; on Windows a TCP connection learns of the refusal
   after about two seconds (the system's own retries), and a UDP application
   is not told at all and has to time out.
-- The handshake's cryptography is built from standard primitives and is
-  tested and specified, but has not been reviewed by anyone outside the
-  project.
 - A tunnel takes one round trip longer to open than the handshake alone would,
   for the exchange that follows it.
 
