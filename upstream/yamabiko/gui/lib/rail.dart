@@ -322,7 +322,7 @@ class StationSign extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 14),
+          padding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _Numbering(code: 'YB', number: at < 0 ? 0 : at + 1),
             const SizedBox(width: 8),
@@ -424,33 +424,6 @@ class StationSign extends StatelessWidget {
                             )
                           : const SizedBox(width: double.infinity),
                 ),
-                if (exits.where[one] case final where?
-                    when pending == null && rttMs > 0)
-                  Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 460),
-                          child: WayThrough(where, rttMs))),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 300),
-                  curve: Curves.easeOut,
-                  child: finishing.isEmpty
-                      ? const SizedBox(width: double.infinity)
-                      : Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
-                              alignment: WrapAlignment.center,
-                              children: [
-                                for (final f in finishing.entries)
-                                  _FinishingChip(
-                                      key: ValueKey('finishing:${f.key}'),
-                                      exit: exits.words(f.key),
-                                      connections: f.value),
-                              ]),
-                        ),
-                ),
               ]),
             ),
             const SizedBox(width: 8),
@@ -468,6 +441,38 @@ class StationSign extends StatelessWidget {
                           color: line),
                     )
                   : null,
+            ),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 14),
+          child: Column(children: [
+            if (exits.where[one] case final where?
+                when pending == null && rttMs > 0)
+              Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 460),
+                      child: WayThrough(where, rttMs))),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeOut,
+              child: finishing.isEmpty
+                  ? const SizedBox(width: double.infinity)
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            for (final f in finishing.entries)
+                              _FinishingChip(
+                                  key: ValueKey('finishing:${f.key}'),
+                                  exit: exits.words(f.key),
+                                  connections: f.value),
+                          ]),
+                    ),
             ),
           ]),
         ),

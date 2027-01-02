@@ -976,7 +976,7 @@ func (l *liveClient) place(pkt []byte) (*tunPort, bool) {
 	if lane == blockedLane {
 		l.mux.refuse(pkt)
 		if k, _, ok := approute.FlowOf(pkt); ok {
-			l.view.refused(k, routing.way(k, k.Dst.Addr()), routing.apps)
+			l.view.refused(k, "", routing.way(k, k.Dst.Addr()), routing.apps)
 		}
 		return nil, true
 	}
@@ -1005,8 +1005,7 @@ func (l *liveClient) laneOf(k flowKey, to netip.Addr) string { return laneOfWay(
 
 // wayTo is where k goes, which begins now.
 func (l *liveClient) wayTo(k flowKey) flows.Way {
-	w := l.dealt(l.saidOf(k, k.Dst.Addr()), k, "")
-	return l.shown(w, l.exitOf(laneOfWay(w)))
+	return l.goesBy(l.dealt(l.saidOf(k, k.Dst.Addr()), k, ""))
 }
 
 // dealt is w, by which k goes, which is for name if that is known, by the exit that it is dealt to.
@@ -1017,6 +1016,9 @@ func (l *liveClient) dealt(w approute.Way, k flowKey, name string) approute.Way 
 	}
 	return w
 }
+
+// goesBy is w as somebody is to see it now.
+func (l *liveClient) goesBy(w approute.Way) flows.Way { return l.shown(w, l.exitOf(laneOfWay(w))) }
 
 // exitOf is the exit that has a lane's new connections, or that it waits for.
 func (l *liveClient) exitOf(lane string) string {

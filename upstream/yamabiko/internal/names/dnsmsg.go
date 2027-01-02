@@ -15,10 +15,11 @@ import (
 // own (hostReply), or a stand-in (stand.go).
 
 const (
-	typeA    = 1
-	typeAAAA = 28
-	typeOPT  = 41
-	classIN  = 1
+	typeA     = 1
+	typeAAAA  = 28
+	typeOPT   = 41
+	typeHTTPS = 65
+	classIN   = 1
 
 	rcodeOK       = 0
 	rcodeServFail = 2

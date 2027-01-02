@@ -28,7 +28,7 @@ func validateYamabikoDoc(d *conf.Doc) error {
 		"route.direct": true, "route.rules": true,
 		"apps.direct": true, "apps.smart": true, "apps.proxy": true,
 		"subscription.nodes": true,
-		"names.domestic":     true, "names.probe": true,
+		"names.domestic":     true, "names.probe": true, "ads.lists": true, "ads.allow": true,
 		"socks.allow": true, "socks.no-key": true,
 		"gateway.lan": true,
 	}

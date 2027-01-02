@@ -331,7 +331,7 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 
 	// Direct connections end in a stack here and are opened again outside.
 	apps := &appsRouter{run: ctx} // no program is told from another here
-	apps.view, apps.outside = view, bookedDialer{outsideDialer, view, netstack.Source, apps.beside}
+	apps.view, apps.outside = view, bookedDialer{strangers{outsideDialer, apps}, view, netstack.Source, apps.beside}
 	outside, err := netstack.New(uint32(mtu), asksFirst{apps.outside, apps, approute.Direct}, toApps)
 	if err != nil {
 		return fmt.Errorf("direct engine: %v", err)
@@ -420,6 +420,11 @@ func RunTunnel(ctx context.Context, config []byte, dev relay.PacketIO, opt Tunne
 		view.desk, apps.desk = desk, desk
 		dr.listed = desk.NetOut
 		streams.stand = desk.Stand
+		streams.heard = newHearsay(ctx, desk, apps, outsideDialer)
+		apps.streams.Store(streams)
+		if err := eff.begin(streams.heard.goBy, "dns", "names_probe"); err != nil {
+			return err
+		}
 		streams.elsewhere = func(k flowKey) netstack.Dialer {
 			to := k.Dst.Addr()
 			if w, _ := apps.way(k); w.To == approute.Direct || desk.Outside(to) || dr.outside(to) {

@@ -26,6 +26,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/link"
 	"github.com/AFK-in-RL/tsubasa/local"
 	"github.com/AFK-in-RL/tsubasa/metrics"
+	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/news"
 	"github.com/AFK-in-RL/tsubasa/procmatch"
 	"github.com/AFK-in-RL/tsubasa/relay"
@@ -213,7 +214,8 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		}
 		return err
 	}
-	status := func() map[string]any {
+	// stands is of the status what a tray shows: the exits, which is used, and whether it has answered.
+	stands := func() map[string]any {
 		active, exits, twins := "", exits, map[string]string(nil)
 		if i := cli.ActiveServer(); i >= 0 && i < len(exits) {
 			active = exits[i]
@@ -222,23 +224,12 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			active = l.ActiveExit()
 			exits, twins = l.all()
 		}
-		m := map[string]any{
-			"active":  active,
-			"version": version.Version,
-			"exits":   exits,
-			"stats":   metrics.Snapshot(cli.Stats(), cli.Hops()),
-		}
+		m := map[string]any{"active": active, "exits": exits}
 		if l, ok := cli.(*liveClient); ok && l.Rest() != "" {
 			m["rest"] = l.Rest() // the lane that has all of which no rule says otherwise
 		}
-		if eff != nil {
-			m["mode"] = eff.now().Str("route.mode", modeRules)
-		}
 		if len(twins) > 0 {
 			m["machines"] = twins // the exits of the config that are machines of the network, and their names there
-		}
-		if serviceRun.user != "" {
-			m["service"] = map[string]bool{"auto": serviceRun.auto.Load()}
 		}
 		// Until the first session is up: whose, and what came of the last try.
 		if w, ok := cli.(interface {
@@ -247,6 +238,17 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 			if name, problem, waiting := w.Waiting(); waiting {
 				m["waiting"] = map[string]string{"name": name, "problem": problem}
 			}
+		}
+		return m
+	}
+	status := func() map[string]any {
+		m := stands()
+		m["version"], m["stats"] = version.Version, metrics.Snapshot(cli.Stats(), cli.Hops())
+		if eff != nil {
+			m["mode"] = eff.now().Str("route.mode", modeRules)
+		}
+		if serviceRun.user != "" {
+			m["service"] = map[string]bool{"auto": serviceRun.auto.Load()}
 		}
 		if p, ok := cli.(interface{ Paths() []link.PathStat }); ok {
 			if paths := p.Paths(); len(paths) > 1 {
@@ -314,6 +316,7 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		if !others {
 			return "" // the same rules: nothing to say, nothing disturbed
 		}
+		netcfg.ForgetNames()
 		return "; the rules about names took effect at once"
 	}
 	if apps != nil {
@@ -908,7 +911,11 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		writeJSON(w, append(out, theNode.Load().stats()...))
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		if requireGET(w, r) {
+		switch {
+		case !requireGET(w, r):
+		case r.URL.Query().Has("brief"): // it is told of with each packet, and followed all the time
+			answerAfter(w, r, &sessionNews, 0, time.Second, stands)
+		default:
 			answer(w, r, &sessionNews, 0, status)
 		}
 	})
@@ -925,6 +932,36 @@ func newControl(cli relay.Transport, exits []string, cfgPath string, apps *appsR
 		answer(w, r, &desk.News, 0, func() map[string]any {
 			return map[string]any{"enabled": true, "stats": desk.Snapshot(), "recent": desk.Recent()}
 		})
+	})
+	// GET /ads: what has been blocked as an advert today, by which lists, and how these are (adsReport).
+	mux.HandleFunc("GET /ads", func(w http.ResponseWriter, r *http.Request) {
+		if desk == nil {
+			http.Error(w, "the names desk is off", http.StatusNotFound)
+			return
+		}
+		answerAfter(w, r, &desk.News, time.Minute, time.Second, func() map[string]any {
+			d, err := (*conf.Doc)(nil), error(nil)
+			if eff != nil {
+				d = eff.now()
+			} else if d, err = conf.ParseFile(cfgPath); err != nil {
+				return map[string]any{"problem": err.Error()}
+			}
+			return adsReport(d, beside, desk)
+		})
+	})
+	// POST /ads/pause?minutes=N: none is blocked for so long, up to a day; 0: they are again.
+	mux.HandleFunc("POST /ads/pause", func(w http.ResponseWriter, r *http.Request) {
+		n, err := strconv.Atoi(r.URL.Query().Get("minutes"))
+		if err != nil || n < 0 || n > 24*60 {
+			http.Error(w, "minutes= is a number up to 1440", http.StatusBadRequest)
+			return
+		}
+		names.PauseAds(time.Now().Add(time.Duration(n) * time.Minute))
+		netcfg.ForgetNames()
+		if desk != nil {
+			desk.News.Tell()
+		}
+		writeJSON(w, map[string]int{"minutes": n})
 	})
 	// GET /names/try?name=N: which way a name would go and why, asking nobody.
 	mux.HandleFunc("/names/try", func(w http.ResponseWriter, r *http.Request) {

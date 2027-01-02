@@ -49,7 +49,7 @@ type Book struct {
 type Flow struct {
 	UDP      bool
 	Src, Dst netip.AddrPort // the application's end, and where it asked to go
-	Host     string         // the name it asked for, where it gave one
+	Host     string         // the name it asked for, where it gave one; and Way, as Goes has them (To)
 	Way      Way
 	Refused  bool // it was let go nowhere (Refuse)
 	Began    time.Time
@@ -158,8 +158,23 @@ func (b *Book) forget(now time.Time) {
 	b.failed = append(b.failed[:0], b.failed[n:]...)
 }
 
+// Goes has the connection be for host, as it has said since it was entered, and go by way.
+func (f *Flow) Goes(host string, way Way) {
+	if f == nil {
+		return
+	}
+	f.book.mu.Lock()
+	defer f.book.mu.Unlock()
+	f.Host, f.Way = host, way
+	f.book.News.Tell()
+}
+
 // To is the name that it is for, where there is one, and by which way it goes.
-func (f *Flow) To() (host string, way Way) { return f.Host, f.Way }
+func (f *Flow) To() (host string, way Way) {
+	f.book.mu.Lock()
+	defer f.book.mu.Unlock()
+	return f.Host, f.Way
+}
 
 // Note and Noted keep something with the connection for the book's owner.
 func (f *Flow) Note(v any) { f.note.Store(v) }

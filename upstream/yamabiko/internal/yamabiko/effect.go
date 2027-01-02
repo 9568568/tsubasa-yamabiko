@@ -71,7 +71,7 @@ var (
 		"cc_enabled", "reorder", "reorder_hold", "reorder_depth", "max_rate", "streams_tcp", "renew_flows", "knock"}
 	served = []string{"nodes", "exits", "password", "active"}
 
-	ofRules   = []string{"route_rules", "lanes", "route_refresh", "route_geosite", "route_mode"} // takeRules
+	ofRules   = []string{"route_rules", "lanes", "route_refresh", "route_geosite", "route_mode", "ads_level", "ads_lists", "ads_allow"} // takeRules
 	ofDesk    = []string{"names_auto", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "names_at_once", "domestic", "direct", "dns", homeIn}
 	ofRoutes  = []string{"domestic", "direct", "dns", "names_probe", homeIn}
 	ofStreams = []string{"streams_tcp", "streams_udp", "streams_http3", "gateway_enabled", "let_in"}
@@ -81,7 +81,7 @@ var (
 	ofProxy   = append([]string{"apps_smart_dns"}, ofAccess...)       // of a proxy alone
 
 	// what a proxy, which has no adapter, does not go by
-	ofNoProxy = []string{"tun", "let_in", "route_auto", "domestic", "direct", "dns", "route_rules", "route_refresh", "route_geosite", "route_mode", "lanes",
+	ofNoProxy = []string{"tun", "let_in", "route_auto", "domestic", "direct", "dns", "route_rules", "route_refresh", "route_geosite", "route_mode", "lanes", "ads_level", "ads_lists", "ads_allow",
 		"names_enabled", "names_auto", "names_remember", "names_domestic", "names_probe", "names_subnet", "names_serve_stale", "names_at_once",
 		"streams_http3", "gateway_enabled", "gateway_lan", "mesh_dir", "mesh_find", "ask_where"}
 
