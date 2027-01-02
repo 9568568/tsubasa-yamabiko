@@ -155,6 +155,8 @@ const Map<String, String> ja = {
   'Starting': '起動中',
   'Restart service': '再起動',
   'Stop service': '運行停止',
+  'Stop service?': '運行を停止しますか？',
+  'This closes the tunnel.': 'トンネルを閉じます。',
   'Line colour': 'ラインカラー',
   'Day': 'ライト',
   'Night': 'ダーク',
@@ -168,6 +170,9 @@ const Map<String, String> ja = {
   'Show': '表示',
   'Run at startup': 'ログイン時に起動',
   'Quit': '終了',
+  'Quit yamabiko?': 'yamabiko を終了しますか？',
+  'This closes the tunnel. To keep it running, close the window instead.':
+      'トンネルも閉じます。動かしたままにするには、ウィンドウだけを閉じてください。',
   'Saved. yamabiko takes its settings when it starts.':
       '保存しました。設定は yamabiko の起動時に反映されます。',
   'Saved.': '保存しました。',
@@ -311,6 +316,8 @@ const Map<String, String> ja = {
   'questions': '件',
   '{n} sorted by a probe': 'うちプローブで判定 {n} 件',
   '{n} IPv6 questions answered empty': 'IPv6 の問い合わせ {n} 件に空の応答',
+  'Another DNS on this machine had a wrong address for {name} ({addr}). It opens at the right one. {n} so far':
+      'この端末の別の DNS が {name} に誤ったアドレス（{addr}）を返していました。正しいアドレスで開きます。これまでに {n} 件',
   'Probes': 'プローブ',
   '{n} names sorted with their site · {checked} answers checked, {corrected} corrected':
       'サイトに合わせて振り分け {n} 件 · 応答の再確認 {checked} 件、訂正 {corrected} 件',
@@ -1095,6 +1102,34 @@ const Map<String, String> ja = {
   'Continue': '続ける',
   'yamabiko is not running. Its configuration is read-only.':
       'yamabiko は停止中です。設定は表示のみです。',
+  // adverts
+  'Adverts': '広告',
+  'Standard': '標準',
+  'Ultra': 'ウルトラ',
+  'Block adverts and trackers': '広告とトラッカーをブロック',
+  'For this device and those that go through it. Ultra also blocks what systems and applications report about their use.':
+      'この端末と、ここを経由する端末が対象です。「ウルトラ」では、システムやアプリが送信する利用状況もブロックします。',
+  'Paused until {time}': '{time} まで一時停止中',
+  'Pause': '一時停止',
+  'Go on': '再開',
+  '{n} minutes': '{n} 分',
+  '1 hour': '1 時間',
+  'Blocked today': '本日のブロック',
+  '{n} times': '{n} 回',
+  'since {time}': '{time} から',
+  'Let through': '許可',
+  'Sites that are not blocked': 'ブロックしないサイト',
+  'Each with all names under it.': '配下のドメインもすべて含みます。',
+  '{n} names, as of {time}': '{n} 件のドメイン、{time} 更新',
+  'not fetched: {why}': '取得できませんでした：{why}',
+  'being fetched': '取得中',
+  'More lists': 'その他の一覧',
+  'An address, or a file beside the configuration: names, hosts, or the forms of AdGuard and dnsmasq.':
+      'URL、または設定ファイルと同じ場所にあるファイル。ドメインのみ、hosts、AdGuard、dnsmasq の形式に対応します。',
+  'Times': '回数',
+  'Show less': '折りたたむ',
+  'Show all {n}': '{n} 件すべて表示',
+  'an advert, by {list} · {entry}': '広告の一覧 {list} · {entry}',
 };
 
 /// The Chinese table (Simplified), key for key what the Japanese one has.
@@ -1111,6 +1146,8 @@ const Map<String, String> zh = {
   'Starting': '正在启动',
   'Restart service': '重新启动',
   'Stop service': '停止运行',
+  'Stop service?': '停止运行？',
+  'This closes the tunnel.': '连接将断开。',
   'Line colour': '线路颜色',
   'Day': '浅色',
   'Night': '深色',
@@ -1124,6 +1161,9 @@ const Map<String, String> zh = {
   'Show': '显示',
   'Run at startup': '开机启动',
   'Quit': '退出',
+  'Quit yamabiko?': '退出 yamabiko？',
+  'This closes the tunnel. To keep it running, close the window instead.':
+      '连接将一并断开。如需继续运行，关闭窗口即可。',
   'Saved. yamabiko takes its settings when it starts.':
       '已保存。设置在 yamabiko 启动时生效。',
   'Saved.': '已保存。',
@@ -1262,6 +1302,8 @@ const Map<String, String> zh = {
   'questions': '次查询',
   '{n} sorted by a probe': '其中 {n} 次由探测判定',
   '{n} IPv6 questions answered empty': '{n} 次 IPv6 查询返回空应答',
+  'Another DNS on this machine had a wrong address for {name} ({addr}). It opens at the right one. {n} so far':
+      '这台设备上别的 DNS 给了 {name} 一个错的地址（{addr}），已改为打开正确的。至今 {n} 次',
   'Probes': '探测',
   '{n} names sorted with their site · {checked} answers checked, {corrected} corrected':
       '{n} 个域名随站点分流 · 复查应答 {checked} 次，纠正 {corrected} 次',
@@ -2027,4 +2069,32 @@ const Map<String, String> zh = {
   'Continue': '继续',
   'yamabiko is not running. Its configuration is read-only.':
       'yamabiko 未运行，配置只能查看。',
+  // adverts
+  'Adverts': '广告',
+  'Standard': '标准',
+  'Ultra': '极限',
+  'Block adverts and trackers': '拦截广告和跟踪',
+  'For this device and those that go through it. Ultra also blocks what systems and applications report about their use.':
+      '对本机和经由它上网的设备有效。极限还拦截系统和应用上报的使用统计。',
+  'Paused until {time}': '已暂停，至 {time}',
+  'Pause': '暂停',
+  'Go on': '恢复',
+  '{n} minutes': '{n} 分钟',
+  '1 hour': '1 小时',
+  'Blocked today': '今日已拦截',
+  '{n} times': '{n} 次',
+  'since {time}': '自 {time} 起',
+  'Let through': '放行',
+  'Sites that are not blocked': '不拦截的网站',
+  'Each with all names under it.': '包括其下所有域名。',
+  '{n} names, as of {time}': '{n} 个域名，更新于 {time}',
+  'not fetched: {why}': '未能下载：{why}',
+  'being fetched': '正在下载',
+  'More lists': '其他名单',
+  'An address, or a file beside the configuration: names, hosts, or the forms of AdGuard and dnsmasq.':
+      '网址，或配置旁的文件。支持纯域名、hosts、AdGuard 和 dnsmasq 格式。',
+  'Times': '次数',
+  'Show less': '收起',
+  'Show all {n}': '显示全部 {n} 项',
+  'an advert, by {list} · {entry}': '广告名单 {list} · {entry}',
 };

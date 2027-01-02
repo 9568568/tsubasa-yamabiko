@@ -271,7 +271,12 @@ func runKeeper(uid string) error {
 	k := newKeeper(func() *exec.Cmd { return exec.Command(exe, "-kept", "-for", uid) })
 	srv := &http.Server{Handler: k, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8 << 10}
 	go srv.Serve(ln)
-	k.keep(ctx, startsWithSystem())
+	now, does := startsWithSystem(), "starts yamabiko"
+	if !now {
+		does = "waits: yamabiko is not to start with the system, and starts from the panel"
+	}
+	fmt.Fprintf(os.Stderr, "yamabiko: the service %s; its log is %s\n", does, logTo) // where the system keeps what a service says
+	k.keep(ctx, now)
 	return nil
 }
 

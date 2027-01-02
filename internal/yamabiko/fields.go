@@ -33,6 +33,8 @@ type fieldDefaults struct {
 	// By is the words by which a lane of several is dealt out (deal), and Goes those that say when it goes.
 	By   []string `json:"by"`
 	Goes []string `json:"goes"`
+	// AdsLevels is what ads.level can be.
+	AdsLevels []string `json:"ads_levels"`
 }
 
 // cfgFields is the structured, GUI-friendly view of a yamabiko config. The
@@ -107,17 +109,21 @@ type cfgFields struct {
 	// RouteGeosite is route.geosite, where the file is had from that geosite rules are of; "": where they
 	// are kept (names.Categories).
 	RouteGeosite string `json:"route_geosite,omitempty"`
-	RouteMode    string `json:"route_mode,omitempty"` // route.mode: "global" has everything go by the server in use, whatever the rules say
-	Control      string `json:"control"`
-	Metrics      string `json:"metrics"`
-	Reorder      bool   `json:"reorder"`
-	ReorderHold  string `json:"reorder_hold"`  // as 40ms: how long a missing datagram is waited for
-	ReorderDepth int    `json:"reorder_depth"` // how many datagrams ahead of a missing one are held
-	Paths        int    `json:"paths"`
-	RenewFlows   *bool  `json:"renew_flows,omitempty"`    // whether a path goes on by another flow when its own is cut
-	AskWhere     *bool  `json:"ask_where,omitempty"`      // whether a page is asked for through each exit, that says where it comes out
-	Knock        *bool  `json:"knock,omitempty"`          // whether the server begins flows where those begun here are cut (knock.go in relay)
-	AppsSmartDNS string `json:"apps_smart_dns,omitempty"` // the resolver a proxy asks; absent stays absent
+	// AdsLevel is ads.level, "off", "standard" or "ultra", AdsLists more lists, and AdsAllow what is open all the same.
+	AdsLevel     string   `json:"ads_level,omitempty"`
+	AdsLists     []string `json:"ads_lists,omitempty"`
+	AdsAllow     []string `json:"ads_allow,omitempty"`
+	RouteMode    string   `json:"route_mode,omitempty"` // route.mode: "global" has everything go by the server in use, whatever the rules say
+	Control      string   `json:"control"`
+	Metrics      string   `json:"metrics"`
+	Reorder      bool     `json:"reorder"`
+	ReorderHold  string   `json:"reorder_hold"`  // as 40ms: how long a missing datagram is waited for
+	ReorderDepth int      `json:"reorder_depth"` // how many datagrams ahead of a missing one are held
+	Paths        int      `json:"paths"`
+	RenewFlows   *bool    `json:"renew_flows,omitempty"`    // whether a path goes on by another flow when its own is cut
+	AskWhere     *bool    `json:"ask_where,omitempty"`      // whether a page is asked for through each exit, that says where it comes out
+	Knock        *bool    `json:"knock,omitempty"`          // whether the server begins flows where those begun here are cut (knock.go in relay)
+	AppsSmartDNS string   `json:"apps_smart_dns,omitempty"` // the resolver a proxy asks; absent stays absent
 	// The names desk ([names]). Absent fields leave the key out of the file,
 	// so that its default holds; a client that does not know them does not
 	// turn the desk off by leaving them out.
@@ -188,6 +194,7 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 			Ways:          ways,
 			By:            []string{bySite, byConnection},
 			Goes:          []string{goesLast},
+			AdsLevels:     []string{adsOff, "standard", "ultra"},
 		},
 		Active:         d.Str("active", ""),
 		TunAddr:        d.Str("tun-addr", ""),
@@ -229,6 +236,9 @@ func fieldsFromDoc(d *conf.Doc) cfgFields {
 		RouteRefresh:   d.Str("route.refresh", ""),
 		RouteGeosite:   d.Str("route.geosite", ""),
 		RouteMode:      d.Str("route.mode", ""),
+		AdsLevel:       d.Str("ads.level", ""),
+		AdsLists:       d.Strs("ads.lists"),
+		AdsAllow:       d.Strs("ads.allow"),
 		DNS:            dnsField(d),
 		Control:        d.Str("control", ""),
 		Metrics:        d.Str("metrics", ""),
@@ -521,6 +531,18 @@ func composeTOML(f cfgFields, password string) string {
 	}
 	if v := strings.TrimSpace(f.RouteSplit); v != "" {
 		fmt.Fprintf(&b, "split = %s\n", q(v))
+	}
+	if f.AdsLevel != "" || len(f.AdsLists)+len(f.AdsAllow) > 0 {
+		b.WriteString("\n[ads]\n")
+		if f.AdsLevel != "" {
+			fmt.Fprintf(&b, "level = %s\n", q(f.AdsLevel))
+		}
+		if len(f.AdsLists) > 0 {
+			fmt.Fprintf(&b, "lists = %s\n", arr(f.AdsLists))
+		}
+		if len(f.AdsAllow) > 0 {
+			fmt.Fprintf(&b, "allow = %s\n", arr(f.AdsAllow))
+		}
 	}
 	if v := strings.TrimSpace(f.AppsSmartDNS); v != "" {
 		fmt.Fprintf(&b, "\n[apps]\nsmart-dns = %s\n", q(v))

@@ -163,6 +163,9 @@ func readRules(d *conf.Doc, cfgPath string, files bool) (rs ruleSet, err error) 
 	rs.where = names.NewRules(laneNames(rs.lanes)...)
 	rs.where.Home, _ = domesticOf(d) // validated
 	rs.where.Categories = categoriesAt(d)
+	if err := readAds(d, cfgPath, files, rs.where); err != nil {
+		return rs, err
+	}
 	var led []string
 	for i, kind := range kinds {
 		what, to := whats[i], goes[i]

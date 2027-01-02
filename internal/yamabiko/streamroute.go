@@ -61,6 +61,8 @@ type streamRouter struct {
 
 	// stand is what an address stands for that a program was given for a name (standin.go); nil: none does.
 	stand standsFor
+	// heard is what is known of the addresses that programs have from somebody else (hearsay.go); nil: they go by those.
+	heard *hearsay
 	// asked says of a connection that it is to begin here whatever becomes of it (appsRouter.asksAbout); nil: none is.
 	asked func(flowKey) bool
 	// elsewhere is what opens a connection that does not go as a stream from here; nil: it does.
@@ -158,10 +160,15 @@ func (r *streamRouter) openerFor(which func(placedOpener) relay.Transport) any {
 	return b.streamOpener
 }
 
+// openerBy is the client of a lane.
+func (r *streamRouter) openerBy(lane string) any {
+	return r.openerFor(func(p placedOpener) relay.Transport { return p.openerBy(lane) })
+}
+
 // takesNames says whether a connection by a lane can begin by a name.
 func (r *streamRouter) takesNames(lane string) bool {
 	tcp, _ := r.takes()
-	o, ok := r.openerFor(func(p placedOpener) relay.Transport { return p.openerBy(lane) }).(namedOpener)
+	o, ok := r.openerBy(lane).(namedOpener)
 	return tcp && ok && o.NamesAvailable()
 }
 
@@ -173,6 +180,28 @@ func (r *streamRouter) wayTo(k flowKey) flows.Way {
 		}
 	}
 	return flows.Way{}
+}
+
+// dealt is w, by which k goes, which is for name, by the exit that it is dealt to.
+func (r *streamRouter) dealt(w approute.Way, k flowKey, name string) approute.Way {
+	if b := r.opener.Load(); b != nil {
+		if o, ok := b.streamOpener.(interface {
+			dealt(approute.Way, flowKey, string) approute.Way
+		}); ok {
+			return o.dealt(w, k, name)
+		}
+	}
+	return w
+}
+
+// seenBy is w as somebody is to see it.
+func (r *streamRouter) seenBy(w approute.Way) flows.Way {
+	if b := r.opener.Load(); b != nil && w.To != approute.Direct && w.To != approute.Block {
+		if o, ok := b.streamOpener.(interface{ goesBy(approute.Way) flows.Way }); ok {
+			return o.goesBy(w)
+		}
+	}
+	return flows.Way{By: w.By, Line: w.Line}
 }
 
 // available says whether the client that has k carries what is of TCP, or of
@@ -261,6 +290,9 @@ func (r *streamRouter) DialContext(ctx context.Context, network, addr string) (n
 		if s, ok := r.stand(at.Addr()); ok {
 			return r.toItsName(ctx, network, s, k)
 		}
+	}
+	if !k.UDP && r.heard.strange(at.Addr()) {
+		return r.toASite(ctx, network, k)
 	}
 	f, _ := ctx.Value(booked{}).(*flows.Flow)
 	return r.opens(f, k, at)

@@ -13,6 +13,77 @@ What yamabiko and the server it connects to settle in the handshake is still
 the tsubasa **wire protocol version** and what each can do;
 `yamabiko -version` prints the release and that version both.
 
+## 314.72 — 2027-01-01
+
+It works with a server of any 310, 312, 313 or 314.
+
+- **Adverts and trackers are blocked, by one setting**: *Adverts* among the settings of the panel, or `level = "standard"` or `"ultra"`
+  under `[ads]`. It is for every program on the device and for the devices that go through it, whatever the rules about where things
+  go. 203 pages asked for 444 things of adverts and trackers each, on average, and ask for 19, or 11 with `ultra`. Of 101 that were
+  timed half had loaded after 2.0 s, and have after 1.3, or 1.1; nine of ten after 29 s, and after 2.4, or 2.0. A new site begins no
+  later, and the lists, of up to 390,000 names, take none of yamabiko's own memory. The page shows what was blocked today, lets a site
+  through at once, and has a pause. Adverts that come from the site itself, as in videos on YouTube, are not among them.
+  ([How](docs/routing.md#adverts))
+- **A client that is given one port of its server alone, `server-ports = [443]`, no longer ends by itself.** Under the QUIC
+  look it did, since 313.91, when a session fell silent: in a network that cuts connections nearly at every start, and else when
+  the line was gone for a moment. Two ports, or none given, had nothing of it. (Found by derpcrawler, on X.)
+- **Two machines behind one address no longer get in each other's way where a network cuts connections.** Such a network counts by the port
+  that a connection comes from, and remembers it for minutes. With the same password both went through their ports in the same order, and what one
+  had just used up the other came to next. After one had used some thousand the first answer took 2 s at the other, and
+  takes 0.2; and it no longer concludes that nothing helps there. (Found by derpcrawler.)
+- **A download goes on at its speed where the network holds down each connection that has brought much.** An exit with several
+  ports is reached by up to four connections, or ten with `paths = 4`. There are networks that let each bring some hundred
+  megabytes, and next to nothing after. When all had come to that, it stayed at a few kilobytes a second until yamabiko was started again.
+  Now it begins another in the place of the worst, and, if that brings most of what comes, exchanges the others too. Where each
+  is held to 40 kB/s after 140 MB, by 100 Mbit/s and 190 ms, there were 2 Mbit/s left after two minutes, and there are 75 now.
+  The exit is best as new: it takes a new connection up sooner then. (Reported by zmm-wang, issue 103 of tsubasa.)
+- **A page beside a download that comes by another server is no slower than the page before.** Each went more slowly, down to a quarter of
+  what there is. By 20 Mbit/s one page of ten took 187 ms, and takes 133. (The server is to be new.)
+- **The icon in the tray tells whether yamabiko runs.** It is grey while it does not, or has no server yet, and with the pointer over
+  it says which server is in use. Its menu has the servers, so that another is one click away, and starts and stops yamabiko.
+  (Asked for by xhit-ux.)
+- **Rules about sites hold whoever has answered for the name.** Where a browser, or another program, looked names up by itself no rule
+  about them held, and the connections page had addresses alone. The name is taken from the connection now, at no cost in time:
+  the rules hold, and the page has it with the rule that it goes by. What goes to an address in your own country stays outside the
+  tunnel as ever, and is looked at only [below a rule about a program](docs/routing.md#which-rule-wins). What says no name, as SSH, goes to
+  the address that it has.
+- **A site opens though somebody else had a wrong address for it.** If nobody answers there, or it shows another site's certificate,
+  the connection goes to where yamabiko finds the name, and the program notices nothing. A right address costs no time. A
+  wrong one does once: over 100 ms there and back a site answers after 107 ms, 213 if the address is somebody else's and 317 if
+  nobody is there; the first wrong address of all takes a second, or, if somebody is there, may end with a warning about its
+  certificate. The names page says when an address was wrong. The server need not be new.
+  ([How](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/how-it-works.md#an-address-from-somebody-else))
+- **A system or a browser that would go over to an encrypted DNS by itself is told not to**, where it asks first.
+- **On a phone everything can go by the server in use**, and all else by a lane or a country. Both keys of the first page said
+  `open : no such file or directory`, in 314.67.
+- **With a look under TCP headers yamabiko connects where packets have to be short** (`transport = "faketcp"` or
+  `"faketcp-auto"`, and a `look`). Where none of more than 1321 bytes passes, or 1341 over IPv6, as in many tunnels, it never
+  did. It does with any server now. (Found by shuzijun, pull request 102 of tsubasa.) And where a link on the way takes less
+  than 1440 bytes and nobody says so, it takes 0.9 s by a line of 40 ms, and did not come. For that the server is to be new.
+- **Quit in the tray stops yamabiko as well**, once it has asked. It ended the panel alone, and the tunnel went on
+  with nothing to show it. To keep yamabiko running, close the window; one that starts with the system does so the next time, too.
+  On a Mac the panel's own Quit, Cmd+Q, is the same.
+- **A Mac shuts down, restarts and logs out with the panel open.** The panel called that off, once, before it ended.
+- **`max-rate` is for all servers together.** Where a lane has several at once what goes up by them keeps within your upload
+  speed in all, as it does by one, and what else you do does not wait behind it.
+- **What is written on the sign of the server in use no longer lies over itself** where that comes out close to where it
+  stands, as with 234 ms to it and 17 ms from there on. On a phone none of it could be read.
+- **The service says in the system's own log what it does.** Where it is not to start with the system it waits for the panel,
+  and nothing said so. A unit of your own by the name `yamabiko.service` and the one that the panel makes are in each other's
+  way: have one of the two. (Reported by dave0003, issue 29.)
+- **The documentation is written anew**: [the panel](docs/panel.md), page by page; [every setting](docs/settings.md);
+  [each system](docs/systems.md); [a whole home](docs/home.md), with a file for a gateway that gives the devices their addresses
+  itself; [routing](docs/routing.md); and [scripts](docs/control.md). In the example configuration two settings are to be filled
+  in, and every other one stands below, off, with a line on what it does and what holds without it.
+- **An exit that you choose by hand for a lane of several stays chosen.** If yamabiko was just then comparing them, it went on by the
+  nearest, and after 20 s said that the lane was set elsewhere meanwhile.
+- **On Windows programs begin a connection sooner to sites that have no HTTPS record**, as most have none. Windows asks for one with
+  each name that it looks up, and waits. That there is none is kept now as other answers are. By a server 44 ms away it was asked
+  for again every ten seconds or so, and the connection began 50 to 150 ms late.
+- **By a lane that is shared by site a site keeps its server for longer.** One of which a megabyte or so comes went to another
+  to have that 20 ms sooner, and saw another address of yours: in eleven hours of use 23 sites did so 79 times. It does if a page
+  of it is a tenth of a second sooner by another, or its own answers no more.
+
 ## 314.67 — 2026-12-31
 
 - **Where a network cuts each connection that is begun at your end after a few packets, the server begins them.** Some let
@@ -46,7 +117,7 @@ the tsubasa **wire protocol version** and what each can do;
   4 Mbit/s each had 1, and they have all they want. Where one of two is held back and the other is not, a download has 174 in
   place of 3.7. The server is to be new as well where what is more is dropped, and by a new one pages come sooner beside
   downloads.
-  ([How to set them up](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#small-machines-in-front-of-a-server))
+  ([How to set them up](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/server.md#small-machines-in-front-of-a-server))
 - **What nobody waits for can go last**: `backup = ["goes:last", "far"]`, for updates, backups and copies to a cloud. It has what all
   else by that server leaves, both ways, and one packet in sixteen while that wants all there is. By a line of 130 Mbit/s
   that loses 8 %, with eight downloads under way that nobody waits for, another has 70 Mbit/s in place of 10, and a film
@@ -77,7 +148,7 @@ the tsubasa **wire protocol version** and what each can do;
   issue 25.)
 - **The adapter alone**: with `auto = false` under `[route]` yamabiko sets no routes, no resolvers and nothing about IPv6, for a
   machine whose routes are somebody else's to set, as a router with BGP. With `let-in = true` what begins at the server's
-  side reaches the networks behind it as well. ([How](https://github.com/AFK-in-RL/tsubasa/blob/main/docs/setups.md#a-machine-that-sets-its-own-routes); asked for by
+  side reaches the networks behind it as well. ([How](docs/systems.md#a-router-that-sets-its-own-routes); asked for by
   YuChow9527, issue 18.)
 - **When the route that keeps the server outside the tunnel goes, yamabiko makes one.** On Linux, macOS and FreeBSD its own
   packets went into the tunnel without it. It made such a route again where it had made the first, and not where somebody
@@ -242,7 +313,7 @@ can stop it.
 - **yamabiko as a service of Linux**, where systemd runs that: `sudo yamabiko -install -config yamabiko.toml`, and
   `-uninstall`. An administrator's password is asked for then and not at any start after it, it is started again when it
   crashes, and it starts with the system if that is wanted. The panel makes it one at the first start.
-  ([yamabiko-linux.md](deploy/yamabiko-linux.md).)
+  ([yamabiko-linux.md](docs/systems.md#linux).)
 
 ### Changed
 

@@ -213,6 +213,11 @@ func isSpare(lane string) bool       { return strings.Contains(lane, spareOf) }
 // with sees another address then, which is not worth what nobody can tell.
 const felt = 10 * time.Millisecond
 
+// pageAsks is how many questions a page asks one after another. A site that is gone on with is weighed by a page, which asks those and has the
+// bytes behind the last: it may ask who is there when it sees another address, and keeps its exit for what nobody can tell of all that. (Of one
+// question, a megabyte that came 20 ms sooner was enough: 23 sites changed their exit 79 times in eleven hours.)
+const pageAsks = 10
+
 // chooseEvery is how often the ways are compared, at most.
 var chooseEvery = time.Second
 
@@ -274,9 +279,9 @@ func (r *liveRun) wayOf() (w wayTo, answers bool) {
 }
 
 // nearest is the exit by which what brings size bytes goes, which goes by now's: of those that answer the one by which it is through
-// first, but for one that is so by no more than what either varies by, or a third of the time that the bytes take. One whose flows
+// first, but for one that is so by no more than worth, what either varies by, or a third of the time that the bytes take. One whose flows
 // are cut is farther than any.
-func nearest(now string, of []wayTo, size float64) string {
+func nearest(now string, of []wayTo, size float64, worth time.Duration) string {
 	at := slices.IndexFunc(of, func(w wayTo) bool { return w.exit == now })
 	best := -1
 	for i, w := range of {
@@ -288,7 +293,7 @@ func nearest(now string, of []wayTo, size float64) string {
 	case at < 0 && best < 0 && len(of) > 0:
 		return of[0].exit
 	case best < 0, at >= 0 && (of[best].cut || !of[at].cut) && (of[at].rtt == 0 ||
-		of[at].through(size)-of[best].through(size) <= max(felt, of[at].varies+of[best].varies, (of[at].through(size)-of[at].rtt)/3)):
+		of[at].through(size)-of[best].through(size) <= max(worth, of[at].varies+of[best].varies, (of[at].through(size)-of[at].rtt)/3)):
 		return now
 	}
 	return of[best].exit
@@ -331,7 +336,7 @@ func (l *liveClient) choose() {
 		if l.at[lane] == nil {
 			now = "" // it is set to one that has not answered yet
 		}
-		if exit := nearest(now, ways[lane], 0); slices.Contains(exits, exit) && l.want[lane] != exit {
+		if exit := nearest(now, ways[lane], 0, felt); slices.Contains(exits, exit) && l.fitsLocked(lane, exit) && l.want[lane] != exit { // somebody may have chosen meanwhile
 			l.want[lane], moved = exit, true
 		}
 	}
@@ -443,7 +448,7 @@ func (l *liveClient) deal(lane string, k flowKey, name string) string {
 		for i := range of {
 			w, c := &of[i], l.coming[of[i].exit].by(now)
 			if was != "" {
-				w.rtt = w.idle()
+				w.rtt, w.varies = pageAsks*w.idle(), pageAsks*w.varies
 			}
 			if lasts[lane] {
 				c.n += c.last
@@ -451,7 +456,7 @@ func (l *liveClient) deal(lane string, k flowKey, name string) string {
 			w.takes += c.n * w.carries / (1 + w.at)
 			w.at += c.n
 		}
-		if exit = nearest(was, of, brings); much {
+		if exit = nearest(was, of, brings, pageAsks*felt); much {
 			s.weighed, s.rests = now, min(2*s.rests, siteRests)
 		}
 	}

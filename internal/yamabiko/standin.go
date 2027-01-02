@@ -120,10 +120,13 @@ type begun struct {
 	stop  context.CancelFunc
 	once  sync.Once // settle
 	sure  chan struct{}
+	at    *visit // of one that began by an address (hearsay.go); nil: by a name
 
 	mu     sync.Mutex
 	c      net.Conn
 	sent   []byte // what was written, until it is sure
+	whole  bool   // at has heard what it is for
+	gone   bool   // and has it go elsewhere
 	ended  bool   // and that it was all
 	closed bool
 }
@@ -168,9 +171,18 @@ func (b *begun) settle() {
 				_ = c.Close()
 			}
 		}
+		b.passLocked()
+	})
+}
+
+// passLocked has what is written go straight on from now on.
+func (b *begun) passLocked() {
+	select {
+	case <-b.sure:
+	default:
 		b.sent = nil
 		close(b.sure)
-	})
+	}
 }
 
 // nowhere is a connection that was not to be made: whoever reads is told so, and not that it is over, as it may be.
@@ -196,6 +208,9 @@ func (b *begun) isElsewhere() bool {
 		if came = true; relay.NoAddress(err) {
 			return true
 		}
+		if b.at != nil && !b.hears(err) {
+			return false
+		}
 		select { // it was asked before this began, and is here as soon, or was lost on its way
 		case <-b.known:
 		case <-time.After(knownIn):
@@ -211,9 +226,23 @@ func (b *begun) isElsewhere() bool {
 		return true
 	}
 	if !came {
-		err = <-first
+		if b.at != nil { // it goes on where it began, and who is there may have much to hear before he answers
+			b.mu.Lock()
+			b.passLocked()
+			b.mu.Unlock()
+		}
+		if err = <-first; b.at != nil {
+			b.hears(err)
+		}
 	}
 	return relay.NoAddress(err)
+}
+
+// hears is at's.
+func (b *begun) hears(err error) (waits bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.at.hears(err)
 }
 
 func closeWrite(c net.Conn) {
@@ -248,7 +277,12 @@ func (b *begun) Write(p []byte) (int, error) {
 		if len(b.sent)+len(p) <= maxSent {
 			defer b.mu.Unlock()
 			b.sent = append(b.sent, p...)
-			_, _ = b.c.Write(p) // if it has failed, who reads finds why
+			if b.at != nil && !b.whole {
+				b.whole, b.gone = b.at.says(b.sent)
+			}
+			if !b.gone {
+				_, _ = b.c.Write(p) // if it has failed, who reads finds why
+			}
 			return len(p), nil
 		}
 	}

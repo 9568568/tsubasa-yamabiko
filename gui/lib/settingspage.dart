@@ -10,6 +10,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'ads.dart';
 import 'appspage.dart';
 import 'choosing.dart';
 import 'countries.dart';
@@ -24,7 +25,16 @@ import 'ruletable.dart';
 import 'theme.dart';
 
 /// The sections of the form, in the order the page lists them.
-enum SettingsSection { servers, routing, names, mode, wire, repair, upkeep }
+enum SettingsSection {
+  servers,
+  routing,
+  names,
+  ads,
+  mode,
+  wire,
+  repair,
+  upkeep
+}
 
 /// An exit's name and address, which are edited in a row.
 class Pair {
@@ -799,6 +809,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
         SettingsSection.servers => (Icons.dns_outlined, tr('Servers')),
         SettingsSection.routing => (Icons.alt_route, tr('Routing')),
         SettingsSection.names => (Icons.sell_outlined, tr('Names')),
+        SettingsSection.ads => (Icons.front_hand_outlined, tr('Adverts')),
         SettingsSection.mode => (
             Icons.lan_outlined,
             _phone ? tr('Tunnel') : tr('Adapter or proxy')
@@ -843,6 +854,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   SettingsSection.servers => _servers(),
                   SettingsSection.routing => _routing(),
                   SettingsSection.names => _names(),
+                  SettingsSection.ads => [_ads()],
                   SettingsSection.mode => _mode(),
                   SettingsSection.wire => _wire(),
                   SettingsSection.repair => _repair(),
@@ -863,7 +875,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Wrap(spacing: 6, runSpacing: 6, children: [
-                for (final s in SettingsSection.values)
+                for (final s in _shown)
                   ChoiceChip(
                     key: ValueKey('to:${s.name}'),
                     showCheckmark: false, // it would move those after it
@@ -881,7 +893,7 @@ class _SettingsViewState extends State<SettingsView> with Editing {
           width: 196,
           child: SingleChildScrollView(
             child: Column(children: [
-              for (final s in SettingsSection.values) _sectionTile(s),
+              for (final s in _shown) _sectionTile(s),
             ]),
           ),
         ),
@@ -890,6 +902,9 @@ class _SettingsViewState extends State<SettingsView> with Editing {
       ]);
     });
   }
+
+  Iterable<SettingsSection> get _shown => SettingsSection.values.where(
+      (s) => s != SettingsSection.ads || _adsLevels.isNotEmpty && !_proxyMode);
 
   Widget _sectionTile(SettingsSection s) {
     final (icon, title) = _sectionLook(s);
@@ -2034,6 +2049,123 @@ class _SettingsViewState extends State<SettingsView> with Editing {
                   tr('What the adapter carries as packets.')),
             ]),
       ];
+
+  /// The levels that this yamabiko has: one from before there were any has none.
+  List<String> get _adsLevels => _strs(_defaults['ads_levels']);
+
+  static String _adsWord(String level) => switch (level) {
+        'off' => tr('Off'),
+        'standard' => tr('Standard'),
+        'ultra' => tr('Ultra'),
+        _ => level,
+      };
+
+  Widget _ads() => AdsToday(
+      ads: widget.api.ads,
+      builder: (context, now) {
+        final until = now?.paused;
+        final paused = until != null && until.isAfter(DateTime.now());
+        final on = now != null && now.lists.isNotEmpty;
+        return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Group(title: tr('Adverts'), children: [
+                _choice(
+                    'ads_level',
+                    tr('Block adverts and trackers'),
+                    tr('For this device and those that go through it. Ultra '
+                        'also blocks what systems and applications report '
+                        'about their use.'),
+                    {for (final l in _adsLevels) l: _adsWord(l)}),
+                if (on)
+                  Setting(
+                      label: paused
+                          ? tr('Paused until {time}', {'time': clock(until)})
+                          : tr('Pause'),
+                      control: Wrap(spacing: 8, children: [
+                        for (final (word, minutes) in paused
+                            ? [(tr('Go on'), 0)]
+                            : [
+                                (tr('{n} minutes', {'n': 5}), 5),
+                                (tr('1 hour'), 60)
+                              ])
+                          OutlinedButton(
+                              key: ValueKey('ads:pause:$minutes'),
+                              onPressed: () => _pauseAds(minutes),
+                              child: Text(word)),
+                      ])),
+              ]),
+              if (on) ...[
+                BarHeading(tr('Blocked today'),
+                    trailing: Text(
+                        [
+                          tr('{n} times', {'n': counted(now.total)}),
+                          // It began to count when yamabiko started.
+                          if (now.from case final from?
+                              when from.hour + from.minute > 0)
+                            tr('since {time}', {'time': clock(from)}),
+                        ].join(' · '),
+                        style:
+                            TextStyle(fontSize: 12, color: context.inkSoft))),
+                if (now.most.isNotEmpty)
+                  AdsBoard(now.most,
+                      onAllow: _saving || widget.readOnly ? null : _allow),
+              ],
+              Group(title: tr('Let through'), children: [
+                _list('ads_allow', tr('Sites that are not blocked'),
+                    tr('Each with all names under it.'),
+                    hint: 'example.com'),
+              ]),
+              Group(title: tr('Lists'), children: [
+                if (on)
+                  for (final l in now.lists)
+                    Setting(
+                        label: adListName(l.list),
+                        help: [
+                          if (l.at != null)
+                            tr('{n} names, as of {time}', {
+                              'n': counted(l.names),
+                              'time': '${l.at!.month}/${l.at!.day} '
+                                  '${clock(l.at!)}'
+                            }),
+                          if (l.problem.isNotEmpty)
+                            tr('not fetched: {why}', {'why': l.problem}),
+                          if (l.at == null && l.problem.isEmpty)
+                            tr('being fetched'),
+                        ].join(' · ')),
+                _list(
+                    'ads_lists',
+                    tr('More lists'),
+                    tr('An address, or a file beside the configuration: names, '
+                        'hosts, or the forms of AdGuard and dnsmasq.'),
+                    hint: 'https://example.com/ads.txt'),
+              ]),
+            ]);
+      });
+
+  Future<void> _pauseAds(int minutes) async {
+    try {
+      await widget.api.pauseAds(minutes);
+    } catch (e) {
+      if (mounted) _tell('$e', ok: false);
+    }
+  }
+
+  /// Lets a site through at once. What else was changed here still waits for
+  /// a save.
+  Future<void> _allow(Advert a) async {
+    final clean = !_formEdited;
+    await _write(() async {
+      final now = await widget.api.getFields()
+        ..remove('defaults');
+      now['ads_allow'] = {..._strs(now['ads_allow']), a.site}.toList();
+      final note = await widget.api.saveFields(now);
+      _given['ads_allow'] = now['ads_allow'];
+      _f['ads_allow'] = {..._strs(_f['ads_allow']), a.site}.toList();
+      if (clean) _asRead = _said;
+      return note;
+    });
+  }
 
   List<Widget> _upkeep() => [
         Group(

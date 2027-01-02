@@ -7,7 +7,6 @@ import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 
 import 'countries.dart';
-import 'journeys.dart';
 import 'l10n.dart';
 import 'theme.dart';
 
@@ -42,9 +41,6 @@ class WayThrough extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
-        final end = box.maxWidth - 8, all = max(1, rttMs + where.behind);
-        final machine =
-            where.behind == 0 ? end : 8 + (end - 8) * max(0.3, rttMs / all);
         final out =
             [where.outName, if (where.city.isNotEmpty) where.city].join(' ');
         // It is handed on to a machine that stands in another country: how far
@@ -52,68 +48,106 @@ class WayThrough extends StatelessWidget {
         final handed = where.behind == 0 &&
             where.entered.isNotEmpty &&
             where.entered != where.out;
-        final stops = [
-          (8.0, '', tr('This machine')),
-          if (handed) (8 + (end - 8) * 0.4, tr('In at'), _name(where.entered)),
-          if (where.behind > 0) (machine, tr('In at'), _name(where.entered)),
-          (end, handed || where.behind > 0 ? tr('Out at') : '', out),
-        ];
-        Widget far(int ms, double from, double to) => Positioned(
-            left: from,
-            width: max(0, to - from),
-            top: 0,
-            child: Text.rich(
-                TextSpan(text: '$ms', children: [
-                  TextSpan(
-                      text: ' ms',
-                      style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w400,
-                          color: context.inkSoft)),
-                ]),
+        final between = handed || where.behind > 0;
+        final base = DefaultTextStyle.of(context).style;
+        TextPainter text(String large, String small, Color c,
+                {FontWeight weight = FontWeight.w700, double height = 1.2}) =>
+            TextPainter(
+                text: TextSpan(
+                    text: large,
+                    style: base.merge(TextStyle(
+                        fontSize: 13,
+                        height: height,
+                        fontWeight: weight,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: c)),
+                    children: [
+                      TextSpan(
+                          text: small,
+                          style: TextStyle(
+                              fontSize: 10,
+                              height: small.startsWith('\n') ? 1.4 : null,
+                              fontWeight: FontWeight.w400,
+                              color: context.inkSoft)),
+                    ]),
                 textAlign: TextAlign.center,
-                style: TextStyle(
-                    fontSize: 13,
-                    height: 1.1,
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: context.ink)));
-        return SizedBox(
-          height: 34 + context.letters(30),
-          child: Stack(clipBehavior: Clip.none, children: [
-            Positioned.fill(
-                child: CustomPaint(
-                    painter: _WayPainter([for (final s in stops) s.$1], machine,
-                        context.lineColor, context.board))),
-            far(rttMs, 8, machine),
-            if (where.behind > 0) far(where.behind, machine, end),
-            for (final (at, caption, place) in stops)
-              Positioned.fill(
-                top: 33,
-                child: CustomSingleChildLayout(
-                    delegate: Under(at),
-                    child: Text.rich(
-                        TextSpan(children: [
-                          TextSpan(text: place),
-                          if (caption.isNotEmpty)
-                            TextSpan(
-                                text: '\n$caption',
-                                style: TextStyle(
-                                    fontSize: 10,
-                                    height: 1.4,
-                                    fontWeight: FontWeight.w400,
-                                    color: context.inkSoft)),
-                        ]),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                            fontSize: 13,
-                            height: 1.2,
-                            fontWeight:
-                                at == 8 ? FontWeight.w500 : FontWeight.w700,
-                            color: at == 8 ? context.inkSoft : context.ink))),
-              ),
-          ]),
-        );
+                textDirection: TextDirection.ltr,
+                textScaler: MediaQuery.textScalerOf(context),
+                textWidthBasis: TextWidthBasis.longestLine)
+              ..layout();
+        TextPainter far(int ms) => text('$ms', ' ms', context.ink, height: 1.1);
+        final there = far(rttMs), behind = far(where.behind);
+        final names = [
+          text(tr('This machine'), '', context.inkSoft,
+              weight: FontWeight.w500),
+          if (between)
+            text(_name(where.entered), '\n${tr('In at')}', context.ink),
+          text(out, between ? '\n${tr('Out at')}' : '', context.ink),
+        ];
+
+        // The names stand beside each other, however near the places are: the
+        // longest go on below where there is no room, and all is drawn smaller
+        // where that would break a word.
+        const apart = 10.0;
+        double wide(double most) => names.fold(
+            apart * (names.length - 1),
+            (sum, n) =>
+                sum +
+                min(n.maxIntrinsicWidth, max(n.minIntrinsicWidth, most))
+                    .ceil());
+        final width = max(box.maxWidth, wide(0)), end = width - 8;
+        var most = width;
+        while (wide(most) > width) {
+          most--;
+        }
+        for (final n in names) {
+          n.layout(maxWidth: max(n.minIntrinsicWidth, most).ceilToDouble());
+        }
+        final w = [for (final n in names) n.width.ceilToDouble()];
+        final from = max(0.0, 8 - w.first / 2);
+        final to = min(width - w.last, end - w.last / 2);
+        var stop = end;
+        if (between) {
+          // What is written over the line is clear of the square, too.
+          var least = from + w.first + apart + w[1] / 2;
+          var last = to - apart - w[1] / 2;
+          if (!handed) {
+            least = max(least, 8 + there.width + 26);
+            last = min(last, end - behind.width - 26);
+          }
+          final along = handed ? 0.4 : rttMs / (rttMs + where.behind);
+          stop = max(least, min(last, 8 + (end - 8) * along));
+        }
+        final machine = handed ? end : stop, y = there.height + 8;
+        Widget at(TextPainter t, double middle, double top) => Positioned(
+            left: middle - t.width.ceil() / 2,
+            width: t.width.ceilToDouble(),
+            top: top,
+            child: RichText(
+                text: t.text!,
+                textAlign: t.textAlign,
+                textScaler: t.textScaler));
+        final way = FittedBox(
+            fit: BoxFit.scaleDown,
+            child: SizedBox(
+              width: width,
+              height: y + 12 + names.map((n) => n.height).reduce(max),
+              child: Stack(children: [
+                Positioned.fill(
+                    child: CustomPaint(
+                        painter: _WayPainter(y, [8, if (between) stop, end],
+                            machine, context.lineColor, context.board))),
+                at(there, (8 + machine) / 2, 0),
+                if (where.behind > 0) at(behind, (machine + end) / 2, 0),
+                at(names.first, from + w.first / 2, y + 11),
+                if (between) at(names[1], stop, y + 11),
+                at(names.last, to + w.last / 2, y + 11),
+              ]),
+            ));
+        for (final t in [there, behind, ...names]) {
+          t.dispose();
+        }
+        return way;
       });
 
   static String _name(String code) =>
@@ -121,14 +155,14 @@ class WayThrough extends StatelessWidget {
 }
 
 class _WayPainter extends CustomPainter {
+  final double y;
   final List<double> stops;
   final double machine;
   final Color line, board;
-  _WayPainter(this.stops, this.machine, this.line, this.board);
+  _WayPainter(this.y, this.stops, this.machine, this.line, this.board);
 
   @override
   void paint(Canvas canvas, Size size) {
-    const y = 22.0;
     canvas.drawLine(
         Offset(stops.first, y),
         Offset(stops.last, y),
@@ -152,6 +186,7 @@ class _WayPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_WayPainter old) =>
+      old.y != y ||
       old.stops.toString() != stops.toString() ||
       old.machine != machine ||
       old.line != line ||
